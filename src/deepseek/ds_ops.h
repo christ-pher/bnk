@@ -59,6 +59,10 @@ void ds_attention(const float * q, const half * ring, const half * comp, const i
 // the DSpark drafter's block: T rows at positions pos0..pos0+T-1 whose keys are in the ring, every row attending to
 // the W positions before pos0 (none below p_lo: unfed ring slots) and to all T block rows (not causal), with the sinks;
 // the output de-rotated per row
+// Benchmark-only compact compressed latents. Local window rows remain FP16, one scale per 512-value latent.
+void ds_attention_tc_i8(const float * q, const half * ring, const int8_t * comp, const float * scales, const int32_t * idx,
+                        int k_sel, const float * sinks, float * out, int T, int H, int W, int n_rot, const int * pos0,
+                        const float * inv_freq, float scale, cudaStream_t s, int origin);
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
                         const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo = 0);
 // after a prompt chunk: positions [p_from, p_to) of the linear window buffer (row p - origin) into the ring
@@ -81,18 +85,36 @@ void ds_compress_commit(const float * kv, const float * score, float * st_kv, fl
 // ---- indexer (index-source layers)
 // iq [T][IH][ID]: rotate the last n_rot dims at pos0 + t
 // scores[t][c] = sum_h relu(iq[t][h] . ik[c]) * iw[t][h] for c < n_vis(t) = (pos0 + t + 1) / ratio, -inf beyond
-// (up to n_max rows of the key cache; grid sized for n_max)
+// (up to n_max rows of the key cache; grid sized for n_max). Masked blocks may be left unwritten.
 void ds_index_scores(const float * iq, const half * ikc, const float * iw, float * scores, int T, int IH, int ID,
-                     int ratio, int n_max, int64_t lds, const int * pos0, cudaStream_t s);
-// the top `k` of scores[t][0..n_vis) by radix select: idx[t][k] (-1 past n_vis). cand (optional, [T][n_blocks]
-// bytes): positions in blocks marked 0 are excluded.
-void ds_topk_select(const float * scores, int64_t lds, int T, int ratio, int k, const int * pos0, const uint8_t * cand,
+                     int ratio, int n_max, int64_t lds, const int * pos0, cudaStream_t s, const uint32_t * cand = nullptr, int bs = 0);
+class Gemm;
+inline constexpr int kDsIndexTcKeyTile = 2048;
+// Dense eager prefill. Store only causal scores, with bounded scratch for one key tile.
+void ds_index_scores_tc(Gemm & gemm, const float * iq, const half * ikc, const float * iw, float * scores,
+                        int T, int IH, int ID, int ratio, int pos0, int n_max, int64_t lds, int tile,
+                        half * query_half, float * dots, cudaStream_t s);
+// Experimental 128-wide int8 keys with a positive scale per key. Candidate blocks, if present, have size eight.
+void ds_index_scores_i8(const float * iq, const int8_t * keys, const float * scales, const float * iw, float * scores,
+                        int T, int IH, int ratio, int n_max, int64_t lds, const int * pos0, const uint32_t * cand,
+                        cudaStream_t s);
+// Experimental 8-key block compaction. Capacity must cover all selected blocks per row.
+void ds_index_scores_compact8(const float * iq, const half * ikc, const float * iw, float * scores, int T, int IH,
+                              int ratio, int n_max, int64_t lds, const int * pos0, const uint32_t * cand,
+                              int capacity, int * blocks, int * counts, cudaStream_t s);
+// Candidate mask row stride, in 32-bit words (one bit per candidate block).
+constexpr int64_t ds_candidate_words(int64_t blocks) { return (blocks + 31) / 32; }
+// Top `k` eligible keys of each row, padded with -1. A zero candidate bit excludes its block.
+void ds_topk_select(const float * scores, int64_t lds, int T, int ratio, int k, const int * pos0, const uint32_t * cand,
                     int bs, int32_t * idx, cudaStream_t s);
 // candidate blocks: block scores (max over bs positions; the block of position n_vis - 1 pinned), the top
-// `k_blocks` marked 1 in cand[t][..] (bytes, row stride ldb = (lds + bs - 1) / bs), the rest 0 up to n_blocks
-// (the grid, from the context bucket). scratch: [T][ldb] floats.
+// `k_blocks` marked in cand[t][..] (packed bits, stride ds_candidate_words(ldb)). Scratch has
+// [T][ldb] float scores where ldb = ceil(lds / bs).
 void ds_cand_blocks(const float * scores, int64_t lds, int T, int ratio, int bs, int k_blocks, int n_blocks,
-                    const int * pos0, float * scratch, uint8_t * cand, cudaStream_t s);
+                    const int * pos0, float * scratch, uint32_t * cand, cudaStream_t s);
+
+// Update a trimmed prefill chunk's position and its index score tile positions on the same stream.
+void ds_prefill_positions(int * position, int * tile_positions, int tiles, int base, int tile_rows, cudaStream_t s);
 
 // ---- Engram
 // key [T][hc][E], value [T][E] (the wkv projection's rows), w [hc][E] (q_weight * k_weight):

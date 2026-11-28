@@ -27,7 +27,7 @@ static const float * F(const QMat & m) { return (const float *) m.data; }
 static const bool g_pf_prof = getenv("BNK_DS_PF_PROF") != nullptr;
 struct PfProf {
     double engram_host = 0, eg_wait = 0, setup = 0, attn = 0, route = 0, enqueue = 0, cpu = 0, gather = 0, head = 0, total = 0;
-    double copy_mb = 0;
+    double copy_mb = 0, peer_mb = 0, prefetch_mb = 0, prefetch_used_mb = 0;
     int64_t cpu_pairs = 0, gpu_pairs = 0, staged = 0, resident = 0;
 };
 static thread_local PfProf g_prof;
@@ -121,12 +121,12 @@ void DsEngine::prefill_alloc(int N, int G) {
     // picks (topk_src: 3-7, 9-13, 15-19, 21-23 ...) and candidates (layers after cand_src) run after all of the
     // source layer's chunks, so a chunk-sized buffer gave every chunk the group's last chunk's picks: earlier rows
     // attended to compressed rows chosen for later ones (and written past their position). Candidates only where a
-    // stage owns the candidate source or a layer after it (NG x the context's blocks: ~268 MB at 8,192 rows and 262K)
+    // stage owns the candidate source or a layer after it (one bit per block: ~32 MiB at 8,192 rows and 262K)
     bool cand_here = false;
     for (int il = l0_; il < l1_; ++il) cand_here |= c.cand_src >= 0 && il >= c.cand_src;
     if (n_blocks_max_) {
         p.cand_scratch.alloc((size_t) p.score_rows * n_blocks_max_);
-        if (cand_here) p.cand.alloc((size_t) NG * n_blocks_max_);
+        if (cand_here) p.cand.alloc((size_t) NG * ds_candidate_words(n_blocks_max_));
     }
     p.idx.alloc((size_t) NG * c.idx_topk);
     p.pos.alloc((size_t) G * p.n_sub + 1);
@@ -247,7 +247,7 @@ void DsEngine::pf_engram(int il, int c_, int N) {
 }
 
 // attention of chunk c_ (N rows at position pos0) from p.xnc into p.out
-void DsEngine::pf_attn(int il, int c_, int N, int pos0) {
+void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
     const DsConfig & c = model_.ds;
     const DsLayer & L = model_.layers[il];
     const int E = c.n_embd, H = c.n_head, D = c.head_dim, QL = c.q_lora, R = c.n_rot, IH = c.idx_heads, ID = c.idx_dim;
@@ -284,21 +284,33 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0) {
         const int ks = c.kv_src[il];
         if (isrc) {
             ds_rope_heads(p.iq, N, IH, ID, R, d_pos0, rope_comp_, st_);
-            const int n_max = (int) std::min<int64_t>(lds_, ctx_grid_ / ratio + 1);
             for (int r0 = 0, j = 0; r0 < N; r0 += p.score_rows, ++j) {
                 const int n = std::min(p.score_rows, N - r0);
+                // Prefill is eager, so only launch keys visible to this tile's last row.
+                const int n_max = (pos0 + r0 + n) / ratio;
                 const int * pj = p.pos.p + c_ * p.n_sub + j;
-                ds_index_scores(p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH, p.scores, n, IH, ID, ratio, n_max,
-                                lds_, pj, st_);
-                const size_t row = (size_t) c_ * pf_max_ + r0;   // the chunk's rows in the group-sized buffers
+                const size_t row = (size_t) c_ * pf_max_ + chunk_trim + r0;   // the chunk's rows in the group-sized buffers
+                const uint32_t * cand = c.cand_src >= 0 && il > c.cand_src ? p.cand.p + row * ds_candidate_words(n_blocks_max_) : nullptr;
+                static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
+                const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
+                static const bool tc_scores = env_int("BNK_DS_INDEX_TC", 0) != 0;
+                // The output projection has not started, so its buffer can hold head dots.
+                // The preceding projections have also finished using the GEMM input scratch.
+                const bool tc_shape = tc_scores && !cand && n >= 16 && n_max >= 2048 && (int64_t) IH * ID <= E;
+                const int tc_tile = tc_shape ? (int) std::min<size_t>(kDsIndexTcKeyTile, p.out.n / ((size_t) n * IH)) / 128 * 128 : 0;
+                if (tc_tile)
+                    ds_index_scores_tc(gemm_, p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH,
+                                       p.scores, n, IH, ID, ratio, pos0 + r0, n_max, lds_, tc_tile, gemm_.xbuf(), p.out, st_);
+                else
+                    ds_index_scores(p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH, p.scores, n, IH, ID, ratio, n_max,
+                                    lds_, pj, st_, sparse_scores && can_prune ? cand : nullptr, c.cand_bs);
                 if (il == c.cand_src)
                     ds_cand_blocks(p.scores, lds_, n, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs, pj,
-                                   p.cand_scratch, p.cand.p + row * n_blocks_max_, st_);
-                const uint8_t * cand = c.cand_src >= 0 && il > c.cand_src ? p.cand.p + row * n_blocks_max_ : nullptr;
+                                   p.cand_scratch, p.cand.p + row * ds_candidate_words(n_blocks_max_), st_);
                 ds_topk_select(p.scores, lds_, n, ratio, c.idx_topk, pj, cand, c.cand_bs, p.idx.p + row * c.idx_topk, st_);
             }
         }
-        ds_attention(p.q, p.kwin, cur_->ckc[ks], p.idx.p + (size_t) c_ * pf_max_ * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o, N, H, D,
+        ds_attention(p.q, p.kwin, cur_->ckc[ks], p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o, N, H, D,
                      c.window, R, d_pos0, rope_of(il),
                      scale, st_, origin);
     } else {
@@ -309,8 +321,8 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0) {
     ds_ring_fill(p.kwin, origin, cur_->ring[il], std::max(pos0, pos0 + N - kDsRing), pos0 + N, D, st_);
     const int OG = c.o_groups, GW = H * D / OG, OL = c.o_lora;
     for (int g = 0; g < OG; ++g)
-        gemm_.run(qmat_rows(L.o_a, (int64_t) g * OL, OL), p.attn_o.p + (size_t) g * GW, (int64_t) H * D, N, p.oa.p + (size_t) g * OL,
-                  (int64_t) OG * OL);
+        gemm_.run(qmat_rows(L.o_a, (int64_t) g * OL, OL), p.attn_o.p + (size_t) g * GW, (int64_t) H * D, N,
+                  p.oa.p + (size_t) g * OL, (int64_t) OG * OL);
     gemm_.run(L.o_b, p.oa, (int64_t) OG * OL, N, p.out, E);
 }
 
@@ -330,13 +342,13 @@ void DsEngine::pf_kv_only(int il, int c_, int N) {
     ds_compress_commit(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], N, ratio, D, d_pos0, st_);
 }
 
-// the shared expert of chunk c_ from its rows of p.xn into its rows of p.shared
-void DsEngine::pf_shared(int il, int c_, int N) {
+// The shared expert over an interval of the prompt group.
+void DsEngine::pf_shared(int il, int row0, int N) {
     const DsConfig & c = model_.ds;
     const DsLayer & L = model_.layers[il];
     const int E = c.n_embd, Fx = c.n_ff;
     auto & p = pf_;
-    const size_t o = (size_t) c_ * pf_max_;
+    const size_t o = (size_t) row0;
     f32_to_f16(p.xn.p + o * E, gemm_.xbuf(), (int64_t) N * E, st_);
     if (L.sh_gu.valid()) gemm_.run_h(L.sh_gu, gemm_.xbuf(), E, N, p.sg, 2 * Fx);
     else {
@@ -408,7 +420,9 @@ void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
             p.pre_pos.push_back((int) i);
         }
         at += n;
-        g_prof.copy_mb += n * blob / 1048576.0;
+        const double mib = n * blob / 1048576.0;
+        g_prof.copy_mb += mib;
+        if (g_pf_prof) g_prof.prefetch_mb += mib;
         p.link_free = std::max(now_ms(), p.link_free) + n * (pf_pcie_us_mb_ * blob / 1e6 / 1000.0);
     }
     if (p.pre_list.empty()) return;
@@ -422,20 +436,22 @@ void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
                              cublasGetStatusString(st) + ", CUDA " + cudaGetErrorString(e));
 }
 
-void DsEngine::pf_moe(int il, int N) {
+void DsEngine::pf_moe(int il, int N, int row0) {
     const DsConfig & c = model_.ds;
     const DsLayer & L = model_.layers[il];
     const int E = c.n_embd, k = c.n_used, Fx = c.n_ff, NE = c.n_expert, P = N * k;
     auto & p = pf_;
+    const float * xn = p.xn.p + (size_t) row0 * E;
+    const uint8_t * vl_rows = p.vl.p + row0;
     double tp = now_ms();
     // routing in fp32 (near ties pick the experts)
     {
         const float one = 1.f, zero = 0.f;
-        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L.router), E, p.xn, E, &zero,
+        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L.router), E, xn, E, &zero,
                                               p.rlog, NE);
         if (st != CUBLAS_STATUS_SUCCESS) router_failed(st, il, N);
     }
-    ds_route(p.rlog, F(L.probs_b), N, NE, k, c.route_scale, c.route_norm, p.ids, p.w, st_, p.vl_on ? bias_vl(il) : nullptr, p.vl.p);
+    ds_route(p.rlog, F(L.probs_b), N, NE, k, c.route_scale, c.route_norm, p.ids, p.w, st_, p.vl_on ? bias_vl(il) : nullptr, vl_rows);
     CUDA_CHECK(cudaMemcpyAsync(p.h_ids, p.ids.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
     static const bool vl_trace = env_int("BNK_DS_VL_TRACE", 0) != 0;
     if (vl_trace && p.vl_on && bias_vl(il)) {   // checks: how many image rows the vision bias sends to other experts
@@ -443,7 +459,7 @@ void DsEngine::pf_moe(int il, int N) {
         std::vector<int32_t> a(P), b(P);
         std::vector<uint8_t> vl(N);
         CUDA_CHECK(cudaMemcpyAsync(b.data(), p.ids2.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
-        CUDA_CHECK(cudaMemcpyAsync(vl.data(), p.vl.p, (size_t) N, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(vl.data(), vl_rows, (size_t) N, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaStreamSynchronize(st_));
         memcpy(a.data(), p.h_ids, (size_t) P * 4);
         int img = 0, moved = 0, txt_moved = 0;
@@ -461,11 +477,11 @@ void DsEngine::pf_moe(int il, int N) {
     if (guess) {   // the next layer's router on this layer's FFN input: its experts, to prefetch during its attention
         const DsLayer & L2 = model_.layers[il + 1];
         const float one = 1.f, zero = 0.f;
-        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L2.router), E, p.xn, E,
+        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L2.router), E, xn, E,
                                               &zero, p.rlog, NE);
         if (st != CUBLAS_STATUS_SUCCESS) router_failed(st, il + 1, N);
         ds_route(p.rlog, F(L2.probs_b), N, NE, k, c.route_scale, c.route_norm, p.ids2, p.w2, st_, p.vl_on ? bias_vl(il + 1) : nullptr,
-                 p.vl.p);
+                 vl_rows);
         CUDA_CHECK(cudaMemcpyAsync(p.h_ids2, p.ids2.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -494,6 +510,7 @@ void DsEngine::pf_moe(int il, int N) {
             pre[e] = 1;
             p.stage_idx[e] = p.pre_pos[i];
             p.stage_buf[e] = p.pre_bufs[i];
+            if (g_pf_prof && cnt[e] && cache_.slot_of(il, e) < 0) g_prof.prefetch_used_mb += blob / 1048576.0;
         }
     std::vector<int> nr;   // candidates for PCIe / CPU, most-used first
     for (int e = 0; e < NE; ++e)
@@ -562,7 +579,7 @@ void DsEngine::pf_moe(int il, int N) {
     ds_copy_from_host(p.d_h_perm, p.perm.p, ((size_t) P * 4 + 15) / 16 * 16, st_);
     ds_copy_from_host(p.d_h_inv, p.inv.p, ((size_t) P * 4 + 15) / 16 * 16, st_);
     ds_zero_half(p.dd.p + (size_t) P * E, (size_t) E, st_);
-    f32_to_f16(p.xn, p.xg, (int64_t) N * E, st_);
+    f32_to_f16(xn, p.xg, (int64_t) N * E, st_);
     // the CPU tokens' rows (h_cpu_map: a token's row among them, -1 none), compact when they fit xc
     int M = 0;
     bool compact = false;
@@ -572,11 +589,11 @@ void DsEngine::pf_moe(int il, int N) {
             if (p.h_cpu_map[t.t] < 0) { p.h_cpu_map[t.t] = M; p.h_cpu_tok[M++] = t.t; }
         compact = M <= p.xc_rows;
         if (compact) {
-            ds_rows_gather(p.xn.p, p.d_h_cpu_tok, p.xc.p, M, E, st_);
+            ds_rows_gather(xn, p.d_h_cpu_tok, p.xc.p, M, E, st_);
             CUDA_CHECK(cudaMemcpyAsync(p.h_x, p.xc.p, (size_t) M * E * 4, cudaMemcpyDeviceToHost, st_));
         } else {
             for (int t = 0; t < N; ++t) p.h_cpu_map[t] = p.h_cpu_map[t] >= 0 ? t : -1;
-            CUDA_CHECK(cudaMemcpyAsync(p.h_x, p.xn.p, (size_t) N * E * 4, cudaMemcpyDeviceToHost, st_));
+            CUDA_CHECK(cudaMemcpyAsync(p.h_x, xn, (size_t) N * E * 4, cudaMemcpyDeviceToHost, st_));
         }
         CUDA_CHECK(cudaMemcpyAsync(p.h_w, p.w.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaEventRecord(p.xready, st_));
@@ -662,7 +679,9 @@ void DsEngine::pf_moe(int il, int N) {
             p.timed_mb += (waves[w].second - waves[w].first) * blob / 1048576.0;
             ++p.n_timed;
         }
-        g_prof.copy_mb += (waves[w].second - waves[w].first) * (pw ? dpeer.blob : blob) / 1048576.0;
+        const double mib = (waves[w].second - waves[w].first) * (pw ? dpeer.blob : blob) / 1048576.0;
+        if (pw) g_prof.peer_mb += mib;
+        else g_prof.copy_mb += mib;
         if (!pw) p.link_free = std::max(now_ms(), p.link_free) + (waves[w].second - waves[w].first) * t_pcie;
         CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
         const Set & s = sets[n_fixed + w];
@@ -722,7 +741,7 @@ void DsEngine::pf_moe(int il, int N) {
         extra = p.cpu.p;
     }
     // per token: the shared expert + the CPU part + its GPU experts
-    moe_gather_sum(p.dd, p.inv, p.w, N, k, E, p.shared, nullptr, extra, p.moe, st_);
+    moe_gather_sum(p.dd, p.inv, p.w, N, k, E, p.shared.p + (size_t) row0 * E, nullptr, extra, p.moe, st_);
 }
 
 // the logits of the group's last token (row 0 of the decode logits, last_T = 1)
@@ -772,15 +791,16 @@ int DsEngine::skip_keep() const {
 }
 
 // ------------------------------------------------------------------------------------------------ a group
-void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip) {
+void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone) {
     const double t0 = now_ms();
-    for (DsEngine * s = this; s; s = s->next_.get()) s->prefill_group_here(tokens, N, 0, skip);
+    for (DsEngine * s = this; s; s = s->next_.get())
+        s->prefill_group_here(tokens, N, 0, skip, use_helper, layer_cone);
     last_T = 1;
     std::lock_guard<std::mutex> lk(stats_mu_);
     times.total_ms += now_ms() - t0;
 }
 
-void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool skip) {
+void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone) {
     cache_.wait_exchanges(st_);   // the exchange's copies settle before a prompt group reads the cache
     DeviceScope dsc(dev_);
     join_commit_here();
@@ -795,7 +815,6 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     { std::lock_guard<std::mutex> lk(head_->stats_mu_); pf_eg_ms_ = 0; }
     const int pos0 = pos();
     ensure_ctx_here(pos0 + N + kMaxWindow);
-    ctx_grid_ = cur_->ctx_mapped;
     cur_->history.insert(cur_->history.end(), tokens, tokens + N);
     // image cells (negative placeholder ids, src/vision/images.h): the encoder's rows replace their embeddings, they route
     // with the vision bias and take no Engram contribution (the reference's image_mask)
@@ -815,9 +834,13 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         return;
     }
     // with the prompt helper a skipped group stops at hand_ on the first stage and starts there on the helper
-    const int lstart = yl >= 0 ? pf_l0() : l0_;
-    const int hand = yl >= 0 && head_->hand_ >= 0 && head_->hand_ > l0_ && head_->hand_ < l1_ ? head_->hand_ : -1;
+    const int lstart = use_helper ? pf_l0() : l0_;
+    const int hand = use_helper && head_->hand_ >= 0 && head_->hand_ > l0_ && head_->hand_ < l1_ ? head_->hand_ : -1;
     const int lend = hand >= 0 ? hand : yl >= 0 ? std::min(l1_, yl + 1) : l1_;
+    const int cone_start = layer_cone && last_ ? skip_layer() : -1;
+    if (cone_start >= 0 && env_int("BNK_DS_PF_CONE_TRACE", 0))
+        fprintf(stderr, "bnk: DeepSeek prefill cone GPU %d: layer %d keeps %d rows, layer %d keeps %d rows\n",
+                dev_, cone_start, N, lend - 1, N - (lend - 1 - cone_start) * (c.window - 1));
     pf_lend_ = hand >= 0 ? hand : yl >= 0 ? std::min(l1_, yl) : l1_;   // (pf_moe's guessed prefetch: none past this stage or into the skip layer)
     // the chunks: pf_max_ rows each, the remainder last
     const int nc = (N + pf_max_ - 1) / pf_max_;
@@ -917,9 +940,16 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
             g_prof.attn += prof_lap(st_, tl);
             break;
         }
-        for (int i = 0; i < nc; ++i) {
-            const int n = csz[i];
-            float * res_c = p.res.p + (size_t) coff[i] * HC, * pre_c = pre_ + (size_t) coff[i] * c.hc;
+        // The shared decoder latents were produced at cone_start. Each later layer needs only
+        // its suffix plus the local-window reach of the layer after it.
+        const int row0 = cone_start >= 0 && il > cone_start ? (il - cone_start) * (c.window - 1) : 0;
+        for (int i = row0 / pf_max_; i < nc; ++i) {
+            const int start = std::max(row0, coff[i]);
+            const int trim = start - coff[i];
+            const int n = csz[i] - trim;
+            if (trim)
+                ds_prefill_positions(&p.d_par[i].pos0, p.pos.p + i * p.n_sub, p.n_sub, pos0 + start, p.score_rows, st_);
+            float * res_c = p.res.p + (size_t) start * HC, * pre_c = pre_ + (size_t) start * c.hc;
             if (c.engram_index(il) >= 0) {
                 eg_join(il, i);
                 pf_engram(il, i, n);
@@ -931,18 +961,19 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
                         c.hc_eps, c.sinkhorn, st_);
             ds_hc_pre(res_c, pre_c, p.mixed, n, c.hc, E, st_);
             rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, n, E, E, E, c.eps, st_);
-            pf_attn(il, i, n, pos0 + coff[i]);
+            pf_attn(il, i, n, pos0 + start, trim);
             ds_hc_post(p.out, res_c, p.postc, p.combc, n, c.hc, E, st_);
-            ds_hc_mixes(res_c, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_ + (size_t) coff[i] * c.hc,
-                        p.post.p + (size_t) coff[i] * c.hc, p.comb.p + (size_t) coff[i] * c.hc * c.hc, n, c.hc, E, c.eps, c.hc_eps,
+            ds_hc_mixes(res_c, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_ + (size_t) start * c.hc,
+                        p.post.p + (size_t) start * c.hc, p.comb.p + (size_t) start * c.hc * c.hc, n, c.hc, E, c.eps, c.hc_eps,
                         c.sinkhorn, st_);
             ds_hc_pre(res_c, p.attn_pre, p.mixed, n, c.hc, E, st_);
-            rmsnorm_rows(p.mixed, F(L.ffn_norm), p.xn.p + (size_t) coff[i] * E, n, E, E, E, c.eps, st_);
-            pf_shared(il, i, n);
+            rmsnorm_rows(p.mixed, F(L.ffn_norm), p.xn.p + (size_t) start * E, n, E, E, E, c.eps, st_);
+            pf_shared(il, start, n);
         }
         g_prof.attn += prof_lap(st_, tl);
-        pf_moe(il, N);
-        ds_hc_post(p.moe, p.res, p.post, p.comb, N, c.hc, E, st_);
+        pf_moe(il, N - row0, row0);
+        ds_hc_post(p.moe, p.res.p + (size_t) row0 * HC, p.post.p + (size_t) row0 * c.hc,
+                   p.comb.p + (size_t) row0 * c.hc * c.hc, N - row0, c.hc, E, st_);
         std::swap(pre_, pre_next_);
         g_prof.gather += prof_lap(st_, tl);
     }
@@ -964,6 +995,10 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
                 N, nc, lstart, lend - 1, ms, N / (ms / 1000), (double) pf_eg_ms_, g_prof.eg_wait, g_prof.setup, g_prof.attn, g_prof.route, g_prof.enqueue,
                 g_prof.cpu, g_prof.gather, g_prof.head, g_prof.copy_mb, pf_pcie_us_mb_, (long long) g_prof.resident, (long long) g_prof.staged,
                 (long long) g_prof.gpu_pairs, (long long) g_prof.cpu_pairs, head_->pf_cpu_scale_);
+    if (g_pf_prof)
+        fprintf(stderr, "bnk: prompt transfers %d tokens, layers %d-%d: %.1f MiB host, %.1f MiB peer, "
+                        "%.1f of %.1f MiB prefetched used\n",
+                N, lstart, lend - 1, g_prof.copy_mb, g_prof.peer_mb, g_prof.prefetch_used_mb, g_prof.prefetch_mb);
     std::lock_guard<std::mutex> lk(head_->stats_mu_);
     pf_ms_ += ms;
     pf_tokens_ += N;
@@ -1032,6 +1067,9 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             if (is_image_id(tokens[k - 1])) img_end = k;
         const size_t keep = (size_t) skip_keep();
         const size_t cut = keep > 0 && n >= keep + (size_t) skip_min ? n - keep : 0;
+        static const bool cone = env_int("BNK_DS_PF_LAYER_CONE", 0) != 0;
+        // Shrink only a single, full exact-retention tail. Earlier groups still build every shared latent.
+        const bool use_cone = cone && cut && env_int("BNK_DS_SKIP_KEEP", -1) == 0 && keep <= (size_t) pf_group_;
         // groups of even size (a read of a group and a bit would leave a tiny last group to overlap with)
         auto group_of = [&](size_t len) {
             size_t group = pf_group_;
@@ -1051,12 +1089,15 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             posted = false;
         };
         // the prompt helper: its mirror takes the conversation so far before the skipped groups (BNK_DS_PF_HELP)
-        const bool help = cut && hand_ >= 0 && helper();
+        static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
+        const bool help = cut && n >= (size_t) help_min && hand_ >= 0 && helper();
         try {
             if (help) help_sync(true, pos());
             // the skipped rows [0, cut) first, then the rest while at least prefill_min of it is left
             for (const bool skip : {true, false}) {
                 if (skip && !cut) continue;
+                const bool use_helper = help && skip;
+                const bool layer_cone = use_cone && !skip;
                 if (!skip && help) {   // the skipped groups are through the helper: the first stage takes their state back
                     if (posted) {
                         pf_worker_->wait();
@@ -1072,19 +1113,19 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     const int32_t * tk = tokens.data() + i;
                     if (pipeline) {
                         const double c0 = now_ms();
-                        prefill_group_here(tk, N, buf, skip);
+                        prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
                         pf_worker_->wait();   // the previous group is through every stage
                         if (posted && on_prefill_progress) on_prefill_progress(handed, n);
                         const int b = buf;
-                        pf_worker_->post([this, tk, N, b, c0, skip]() {
-                            for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->prefill_group_here(tk, N, b, skip);
+                        pf_worker_->post([this, tk, N, b, c0, skip, use_helper, layer_cone]() {
+                            for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->prefill_group_here(tk, N, b, skip, use_helper, layer_cone);
                             std::lock_guard<std::mutex> lk(stats_mu_);
                             times.total_ms += now_ms() - c0;
                         });
                         posted = true;
                         buf ^= 1;
                     } else {
-                        prefill_group(tk, N, skip);
+                        prefill_group(tk, N, skip, use_helper, layer_cone);
                     }
                     i += N;
                     handed = i;

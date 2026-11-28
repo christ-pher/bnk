@@ -1,6 +1,6 @@
 """Exactness checks for the DeepSeek engine's snapshots, parking and disk states (docs/DS-PARK-PLAN.md).
 
-    .venv/bin/python tools/ds_park_check.py MODEL-00001-of-0000N.gguf [--gpus all] [--cases window,extend,rerender,disk]
+    .venv/bin/python tools/ds_park_check.py MODEL-00001-of-0000N.gguf [--gpus all] [--cases window,extend,rerender,disk,identity]
 
 Runs `bnk serve` greedily (static expert placement BNK_DS_ADAPT=0, no drafts BNK_DS_LOOKUP=0, BNK_EXACT=1, the
 prompt path's CPU / PCIe split pinned by BNK_CPU_US_PER_EXPERT_TOKEN). The engine is still not bit-deterministic
@@ -11,7 +11,8 @@ against the noise between two reference runs; a state that misses something show
              attention window's ring), vs turn 2 read from scratch in the same segments
   extend   : A, B (A parked), A's next turn extending its history, vs A then its next turn
   rerender : the same with A's answer re-rendered differently (A comes back from its snapshot)
-  disk     : A, the engine restarted (A written to disk at quit), A's next turn, vs A then its next turn"""
+  disk     : A, the engine restarted (A written to disk at quit), A's next turn, vs A then its next turn
+  identity : change the prefill threshold on restart, verify the old disk state remains but is not reused"""
 import argparse
 import json
 import os
@@ -30,9 +31,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("model")
 ap.add_argument("--engine", default=str(ROOT / "build" / "bnk"))
 ap.add_argument("--cases", default="window,extend,rerender,disk")
+ap.add_argument("--mtp", default="", help="optional DSpark checkpoint to exercise drafter-state restore")
 ap.add_argument("--gpus", default="", help="engine --gpus (all: the two-stage pipeline)")
 ap.add_argument("--gen", type=int, default=24)
 ap.add_argument("--refs", type=int, default=3, help="reference runs a case (their spread is the noise)")
+ap.add_argument("--extra-checkpoint", action="store_true", help="also save an earlier checkpoint in the first turn")
 ap.add_argument("--first", type=int, default=8, help="turn 1's reply length (short: less room for run-to-run drift)")
 ap.add_argument("--long", type=int, default=300, help="turn 1's reply length in the window case")
 ap.add_argument("--ctx-chars", type=int, default=12000)
@@ -57,12 +60,14 @@ eng = None
 n = 0
 
 
-def start():
+def start(**settings):
     global eng
     args = [a.engine, "serve", "--model", a.model, "--ctx", "65536", "--slots", "1", "--park-gib", "8", "--park-min", "0"]
+    if a.mtp:
+        args += ["--mtp", a.mtp, "--draft", "5"]
     if a.gpus:
         args += ["--gpus", a.gpus]
-    eng = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or sys.stderr, bufsize=0)
+    eng = subprocess.Popen(args, env={**env, **settings}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or sys.stderr, bufsize=0)
     while read().get("type") != "ready":
         pass
 
@@ -103,8 +108,11 @@ def gen(ids, cps, max_tokens):
             raise SystemExit(m)
     with open(dump, "rb") as f:
         f.seek(before)
-        row = np.frombuffer(f.read(), dtype=np.float32)
-    return out, reused, row
+        raw = f.read()
+    expected = len(tok.tokens) * np.dtype(np.float32).itemsize
+    if len(raw) != expected:
+        raise SystemExit(f"request r{n}: expected one {expected}-byte logit row, got {len(raw)} bytes")
+    return out, reused, np.frombuffer(raw, dtype=np.float32)
 
 
 def reset():
@@ -130,6 +138,7 @@ pa = chat([sys_a, q_a])
 pb = chat([{"role": "system", "content": "You answer questions about this code.\n\n" + ctx_b},
            {"role": "user", "content": "List three function names."}])
 cpa = last_user(pa)
+first_checkpoints = [cpa // 2, cpa] if a.extra_checkpoint else [cpa]
 rer = chat([sys_a, q_a, {"role": "assistant", "content": "It reviews code."}, {"role": "user", "content": "More?"}])
 ok = True
 
@@ -183,16 +192,16 @@ for case in ("extend", "rerender", "disk"):
     if case not in cases:
         continue
     reset()
-    a1 = gen(pa, [cpa], a.first)[0]
+    a1 = gen(pa, first_checkpoints, a.first)[0]
     nxt = pa + a1 + tok.encode("<｜User｜>And the second?<｜Assistant｜></think>") if case != "rerender" else rer
     refs = [gen(nxt, [last_user(nxt)], a.gen)]
     for _ in range(a.refs - 1):
         reset()
-        if gen(pa, [cpa], a.first)[0] != a1:
+        if gen(pa, first_checkpoints, a.first)[0] != a1:
             print(f"{case}: turn 1 drifted between runs; retrying the case is the fix")
         refs.append(gen(nxt, [last_user(nxt)], a.gen))
     reset()
-    if gen(pa, [cpa], a.first)[0] != a1:
+    if gen(pa, first_checkpoints, a.first)[0] != a1:
         print(f"{case}: turn 1 drifted between runs; retrying the case is the fix")
     if case == "disk":
         stop()
@@ -201,6 +210,23 @@ for case in ("extend", "rerender", "disk"):
         gen(pb, [last_user(pb)], 8)   # another conversation: A is parked
     test = gen(nxt, [last_user(nxt)], a.gen)
     report(case, refs, test, refs[0][1])
+if "identity" in cases:
+    reset()
+    gen(pa, first_checkpoints, a.first)
+    stop()
+    root = Path(a.park_dir)
+    prior = {file for file in root.glob("ds-*/*.bnkpark")}
+    prior_namespaces = {path for path in root.glob("ds-*") if path.is_dir()}
+    threshold = int(env.get("BNK_PREFILL_MIN", "24")) + 1
+    start(BNK_PREFILL_MIN=str(threshold))
+    existing = {path for path in root.glob("ds-*") if path.is_dir()}
+    _, reused, logits = gen(pa, first_checkpoints, a.first)
+    preserved = bool(prior) and all(file.exists() for file in prior)
+    separated = len(existing - prior_namespaces) == 1
+    good = preserved and separated and reused == 0 and np.isfinite(logits).all()
+    print(f"identity : old files preserved {preserved}, new namespace {separated}, "
+          f"reused {reused} (want 0) -> {'ok' if good else 'BAD'}", flush=True)
+    ok &= good
 stop()
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

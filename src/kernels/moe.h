@@ -152,11 +152,13 @@ struct TcItem {
 struct TcBlock {
     int32_t item, t0;
 };
+constexpr int kTcNarrowTile = 16;
 constexpr int kTcTile = 64;   // tokens per block
+// Narrow mode is valid only when every listed item fits in 16 tokens and has one block at offset zero.
 void moe_tc_gu(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * x,
-               int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st);
+               int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st, bool narrow = false);
 void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * h,
-                 half * D, int E, int F, cudaStream_t st);
+                 half * D, int E, int F, cudaStream_t st, bool narrow = false);
 
 // seq += 1 (first kernel of a forward)
 void bump_seq(uint32_t * seq, cudaStream_t st);

@@ -109,6 +109,19 @@ void Gemm::run(const QMat & W, const float * X, int64_t ldx, int N, float * Y, i
     run_h(W, x16_, W.cols, N, Y, ldy, accumulate);
 }
 
+void Gemm::project_groups(const QMat & W, const float * X, int N, int G, float * Y, half * input_scratch) {
+    const int M = (int) W.rows / G, K = (int) W.cols;
+    if ((size_t) W.rows * K > wcap_) throw std::runtime_error("gemm: grouped weight larger than workspace");
+    f32_to_f16(X, input_scratch, (int64_t) N * G * K, st_);
+    dequant_rows_f16(W, 0, W.rows, w16_, st_);
+    const float one = 1.f, zero = 0.f;
+    CUBLAS_CHECK(cublasGemmStridedBatchedEx(h_, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one,
+                                          w16_, CUDA_R_16F, K, (int64_t) M * K,
+                                          input_scratch, CUDA_R_16F, G * K, K, &zero,
+                                          Y, CUDA_R_32F, G * M, M, G, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
 void Gemm::grouped_h(const std::vector<const half *> & W, const std::vector<const half *> & X,
                      const std::vector<half *> & Y, const std::vector<int> & N, int M, int K) {
     const int G = (int) W.size();

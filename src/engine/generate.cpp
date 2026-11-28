@@ -266,8 +266,12 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
     if (static const char * dump = getenv("BNK_DUMP_LOGITS"); dump && *dump) {
         const std::vector<float> l = eng_.logits_host(eng_.last_T - 1);
         if (FILE * f = fopen(dump, "ab")) {
-            fwrite(l.data(), sizeof(float), l.size(), f);
-            fclose(f);
+            const size_t stored = fwrite(l.data(), sizeof(float), l.size(), f);
+            const int closed = fclose(f);
+            if (stored != l.size() || closed != 0)
+                fprintf(stderr, "bnk: incomplete logits dump to %s: %zu of %zu floats written\n", dump, stored, l.size());
+        } else {
+            fprintf(stderr, "bnk: could not open logits dump %s\n", dump);
         }
     }
     if (sp_.greedy()) {

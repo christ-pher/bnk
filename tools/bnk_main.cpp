@@ -579,8 +579,9 @@ int main(int argc, char ** argv) {
 
     if (mode == "pbench") {
         // prompt reads as the server does them (a snapshot where the last turn begins), after a warm-up read of
-        // --tokens-file. BNK_PB_FILES: "cold.txt|follow.txt,..." (follow: cold's tokens plus a new turn; optional);
-        // each pair is read from scratch, then its follow-up with the context cached, then --max-new tokens decoded.
+        // --tokens-file. BNK_PB_FILES: "cold.txt|follow.txt|follow2.txt,..." (optional follow-ups extend the cold tokens).
+        // Read the cold prefix once, then rewind to it before each additional follow-up.
+        // Uses the same --temp, --top-p and --seed settings as run.
         const int32_t im = env_int("BNK_PB_IM_START", 248045);
         auto ckpt = [&](const std::vector<int32_t> & p) {
             for (size_t i = p.size(); i-- > 1;)
@@ -596,6 +597,7 @@ int main(int argc, char ** argv) {
             if (b == std::string::npos) b = fl.size();
             const std::string item = fl.substr(a0, b - a0);
             const size_t bar = item.find('|');
+            const bool several_follows = bar != std::string::npos && item.find('|', bar + 1) != std::string::npos;
             const auto cold = read_tokens(item.substr(0, bar));
             eng.reset();
             Generator g1(eng, eng.mtp(), gopt);
@@ -603,67 +605,83 @@ int main(int argc, char ** argv) {
             static const bool pcold = getenv("BNK_PB_PROF") && !strcmp(getenv("BNK_PB_PROF"), "cold");
             if (pcold) cudaProfilerStart();
             double t0 = now_ms();
-            g1.start(cold, SamplingParams{}, ckpt(cold));
+            if (several_follows) g1.start(cold, run_sp, std::vector<int>{ckpt(cold), -1});
+            else g1.start(cold, run_sp, ckpt(cold));
             double t1 = now_ms();
             if (pcold) cudaProfilerStop();
             printf("cold   %7zu tokens: %8.1f ms  %7.1f tok/s\n", cold.size(), t1 - t0, cold.size() / ((t1 - t0) / 1000));
             fflush(stdout);
-            if (bar == std::string::npos) continue;
-            const auto fu = read_tokens(item.substr(bar + 1));
-            Generator g2(eng, eng.mtp(), gopt);
-            static const bool pprof = getenv("BNK_PB_PROF") && !pcold;   // nsys --capture-range=cudaProfilerApi
-            if (pprof) cudaProfilerStart();
-            t0 = now_ms();
-            int tok = g2.start(fu, SamplingParams{}, ckpt(fu));
-            t1 = now_ms();
-            if (pprof) cudaProfilerStop();
-            printf("follow %7zu new:    %8.1f ms  %7.1f tok/s\n", fu.size() - cold.size(), t1 - t0,
-                   (fu.size() - cold.size()) / ((t1 - t0) / 1000));
-            std::vector<int> out{tok};
-            const int64_t m0 = eng.times.misses, sw0 = eng.cache_swaps();
-            const double t2 = now_ms();
-            while ((int) out.size() < max_new && out.back() != c.eos_token)
-                for (int t : g2.next()) out.push_back(t);
-            const double t3 = now_ms();
-            const auto & gs = g2.stats;
-            if (max_new > 1)
-                printf("decode %7zu tokens: %8.1f ms  %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round\n",
-                       out.size() - 1, t3 - t2, (out.size() - 1) / ((t3 - t2) / 1000),
-                       (double) gs.emitted / std::max<int64_t>(1, gs.rounds), gs.verify_ms / std::max<int64_t>(1, gs.rounds),
-                       gs.draft_ms / std::max<int64_t>(1, gs.rounds));
-            printf("       expert misses %lld, cache swaps %lld\n", (long long) (eng.times.misses - m0),
-                   (long long) (eng.cache_swaps() - sw0));
-            if (getenv("BNK_PB_TOKENS")) {   // the decoded ids, to compare two variants' outputs
-                printf("tokens");
-                for (int t : out) printf(" %d", t);
-                printf("\n");
-            }
-            eng.save_counts();   // the routing counts rank the next load's expert placement (--counts)
-            fflush(stdout);
-            // BNK_PB_DRAFTS="4:0.8,6:0.5": the same turn decoded again with other speculation settings (from the
-            // snapshot where it starts)
-            const char * dr = getenv("BNK_PB_DRAFTS");
-            for (std::string ds = dr ? dr : ""; !ds.empty();) {
-                const size_t cm = ds.find(',');
-                const std::string one = ds.substr(0, cm);
-                ds = cm == std::string::npos ? "" : ds.substr(cm + 1);
-                GenOptions go = gopt;
-                go.max_draft = std::stoi(one.substr(0, one.find(':')));
-                go.min_p = std::stof(one.substr(one.find(':') + 1));
-                Generator g3(eng, eng.mtp(), go);
-                std::vector<int> o3{g3.start(fu, SamplingParams{}, ckpt(fu))};
-                const int64_t n0 = eng.times.misses;
-                const double a0 = now_ms();
-                while ((int) o3.size() < max_new && o3.back() != c.eos_token)
-                    for (int t : g3.next()) o3.push_back(t);
-                const double a1 = now_ms();
-                const auto & s3 = g3.stats;
-                printf("  draft %d / %.2f: %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round%s\n", go.max_draft,
-                       go.min_p, (o3.size() - 1) / ((a1 - a0) / 1000), (double) s3.emitted / std::max<int64_t>(1, s3.rounds),
-                       s3.verify_ms / std::max<int64_t>(1, s3.rounds), s3.draft_ms / std::max<int64_t>(1, s3.rounds),
-                       o3 == out ? "" : " (tokens differ)");
-                printf("       expert misses %lld\n", (long long) (eng.times.misses - n0));
+            for (size_t sep = bar; sep != std::string::npos;) {
+                const size_t next = item.find('|', sep + 1);
+                const auto fu = read_tokens(item.substr(sep + 1, next == std::string::npos ? next : next - sep - 1));
+                if (several_follows && (fu.size() <= cold.size() || !std::equal(cold.begin(), cold.end(), fu.begin())))
+                    throw std::runtime_error("pbench: each follow-up must extend its shared cold prefix");
+                if (sep != bar && eng.rollback((int) cold.size()) != (int) cold.size())
+                    throw std::runtime_error("pbench: cannot restore the shared cold prefix");
+                sep = next;
+                Generator g2(eng, eng.mtp(), gopt);
+                static const bool pprof = getenv("BNK_PB_PROF") && !pcold;   // nsys --capture-range=cudaProfilerApi
+                if (pprof) cudaProfilerStart();
+                t0 = now_ms();
+                int tok = g2.start(fu, run_sp, ckpt(fu));
+                t1 = now_ms();
+                if (pprof) cudaProfilerStop();
+                const auto & prompt_stats = g2.stats;
+                const auto fresh = prompt_stats.prompt_tokens - prompt_stats.reused_tokens;
+                printf("follow %7lld new:    %8.1f ms  %7.1f tok/s  (%lld reused)\n", (long long) fresh, t1 - t0,
+                       fresh / ((t1 - t0) / 1000), (long long) prompt_stats.reused_tokens);
+                std::vector<int> out{tok};
+                const int64_t m0 = eng.times.misses, sw0 = eng.cache_swaps();
+                const double t2 = now_ms();
+                while ((int) out.size() < max_new && out.back() != c.eos_token)
+                    for (int t : g2.next()) out.push_back(t);
+                const double t3 = now_ms();
+                const auto & gs = g2.stats;
+                if (max_new > 1)
+                    printf("decode %7zu tokens: %8.1f ms  %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round\n",
+                           out.size() - 1, t3 - t2, (out.size() - 1) / ((t3 - t2) / 1000),
+                           (double) gs.emitted / std::max<int64_t>(1, gs.rounds), gs.verify_ms / std::max<int64_t>(1, gs.rounds),
+                           gs.draft_ms / std::max<int64_t>(1, gs.rounds));
+                if (gs.drafted)
+                    printf("       drafts accepted %lld/%lld (model %lld/%lld, lookup %lld/%lld), sampled rows %lld lazy, %lld whole-vocab host\n",
+                           (long long) gs.accepted, (long long) gs.drafted,
+                           (long long) gs.mtp_accepted, (long long) gs.mtp_drafted,
+                           (long long) gs.lookup_accepted, (long long) gs.lookup_drafted,
+                           (long long) gs.lazy_rows, (long long) gs.host_rows);
+                printf("       expert misses %lld, cache swaps %lld\n", (long long) (eng.times.misses - m0),
+                       (long long) (eng.cache_swaps() - sw0));
+                if (getenv("BNK_PB_TOKENS")) {   // the decoded ids, to compare two variants' outputs
+                    printf("tokens");
+                    for (int t : out) printf(" %d", t);
+                    printf("\n");
+                }
+                eng.save_counts();   // the routing counts rank the next load's expert placement (--counts)
                 fflush(stdout);
+                // BNK_PB_DRAFTS="4:0.8,6:0.5": the same turn decoded again with other speculation settings (from the
+                // snapshot where it starts)
+                const char * dr = getenv("BNK_PB_DRAFTS");
+                for (std::string ds = dr ? dr : ""; !ds.empty();) {
+                    const size_t cm = ds.find(',');
+                    const std::string one = ds.substr(0, cm);
+                    ds = cm == std::string::npos ? "" : ds.substr(cm + 1);
+                    GenOptions go = gopt;
+                    go.max_draft = std::stoi(one.substr(0, one.find(':')));
+                    go.min_p = std::stof(one.substr(one.find(':') + 1));
+                    Generator g3(eng, eng.mtp(), go);
+                    std::vector<int> o3{g3.start(fu, run_sp, ckpt(fu))};
+                    const int64_t n0 = eng.times.misses;
+                    const double a0 = now_ms();
+                    while ((int) o3.size() < max_new && o3.back() != c.eos_token)
+                        for (int t : g3.next()) o3.push_back(t);
+                    const double a1 = now_ms();
+                    const auto & s3 = g3.stats;
+                    printf("  draft %d / %.2f: %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round%s\n", go.max_draft,
+                           go.min_p, (o3.size() - 1) / ((a1 - a0) / 1000), (double) s3.emitted / std::max<int64_t>(1, s3.rounds),
+                           s3.verify_ms / std::max<int64_t>(1, s3.rounds), s3.draft_ms / std::max<int64_t>(1, s3.rounds),
+                           o3 == out ? "" : " (tokens differ)");
+                    printf("       expert misses %lld\n", (long long) (eng.times.misses - n0));
+                    fflush(stdout);
+                }
             }
         }
         print_stages(eng);

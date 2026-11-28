@@ -215,7 +215,7 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     for (DsEngine * st = this; st; st = st->next_.get()) st->pull_init();
     cpu_->set_chunks(8);
     if (env_int("BNK_DS_LOOKUP", 1) != 0) lookup_drafter_ = std::make_unique<LookupOnlyDrafter>();
-    if (pf_max_ > 0 && next_) {   // two group transfer buffers for the whole pipeline (a group in flight on each side)
+    if (pf_max_ > 0 && next_) {   // two transfer buffers for overlapping groups
         for (int b = 0; b < 2; ++b) {
             CUDA_CHECK(cudaHostAlloc((void **) &pf_xfer_[b], (size_t) pf_group_ * (c.hc * model_.ds.n_embd + model_.ds.hc) * 4,
                                      cudaHostAllocPortable));
@@ -309,7 +309,7 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     iq_.alloc((size_t) W * c.idx_heads * c.idx_dim); iw_.alloc(W * c.idx_heads);
     scores_.alloc((size_t) W * lds_);
     idx_.alloc((size_t) W * c.idx_topk);
-    if (n_blocks_max_) { cand_scratch_.alloc((size_t) W * n_blocks_max_); cand_.alloc((size_t) W * n_blocks_max_); }
+    if (n_blocks_max_) { cand_scratch_.alloc((size_t) W * n_blocks_max_); cand_.alloc((size_t) W * ds_candidate_words(n_blocks_max_)); }
     if (!c.engram_layers.empty()) {
         eg_emb_.alloc((size_t) W * c.eg_cols() * c.eg_dim);
         eg_kv_.alloc((size_t) W * (c.hc + 1) * E);
@@ -843,12 +843,14 @@ void DsEngine::attn(int il, int T) {
             if (isrc) {
                 ds_rope_heads(iq_.p + r * IH * ID, w.T, IH, ID, R, pos0, rope_comp_, st_);
                 const int n_max = (int) std::min<int64_t>(lds_, ctx_grid_ / ratio + 1);
+                const uint32_t * cand = c.cand_src >= 0 && il > c.cand_src ? cand_.p + r * ds_candidate_words(n_blocks_max_) : nullptr;
+                static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
+                const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
                 ds_index_scores(iq_.p + r * IH * ID, w.q->ikc[ks], iw_.p + r * IH, scores_.p + r * lds_, w.T, IH, ID, ratio, n_max,
-                                lds_, pos0, st_);
+                                lds_, pos0, st_, sparse_scores && can_prune ? cand : nullptr, c.cand_bs);
                 if (il == c.cand_src)
                     ds_cand_blocks(scores_.p + r * lds_, lds_, w.T, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs,
-                                   pos0, cand_scratch_.p + r * n_blocks_max_, cand_.p + r * n_blocks_max_, st_);
-                const uint8_t * cand = c.cand_src >= 0 && il > c.cand_src ? cand_.p + r * n_blocks_max_ : nullptr;
+                                   pos0, cand_scratch_.p + r * n_blocks_max_, cand_.p + r * ds_candidate_words(n_blocks_max_), st_);
                 ds_topk_select(scores_.p + r * lds_, lds_, w.T, ratio, c.idx_topk, pos0, cand, c.cand_bs, idx_.p + r * c.idx_topk, st_);
             }
             ds_attention(q_.p + r * H * D, w.q->ring[il], w.q->ckc[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),

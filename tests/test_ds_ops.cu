@@ -12,6 +12,7 @@
 
 #include "core/util.h"
 #include "deepseek/ds_ops.h"
+#include "kernels/gemm.h"
 
 using namespace bnk;
 
@@ -330,7 +331,9 @@ int main() {
         CUDA_CHECK(cudaMalloc(&d_scores, (size_t) T * lds * 4));
         const int64_t ldb = (lds + bs - 1) / bs;
         CUDA_CHECK(cudaMalloc(&d_scratch, (size_t) T * ldb * 4));
-        uint8_t * d_cand; CUDA_CHECK(cudaMalloc(&d_cand, (size_t) T * ldb));
+        const int64_t mask_words = ds_candidate_words(ldb);
+        uint32_t * d_cand;
+        CUDA_CHECK(cudaMalloc(&d_cand, (size_t) T * mask_words * sizeof(uint32_t)));
         int32_t * d_idx; CUDA_CHECK(cudaMalloc(&d_idx, (size_t) T * topk * 4));
         ds_index_scores(d_iq, d_ikc, d_iw, d_scores, T, IH, ID, ratio, n_max, lds, d_pos0, st);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -362,7 +365,8 @@ int main() {
         ds_cand_blocks(d_scores, lds, T, ratio, bs, k_blocks, (n_max + bs - 1) / bs, d_pos0, d_scratch, d_cand, st);
         ds_topk_select(d_scores, lds, T, ratio, topk, d_pos0, d_cand, bs, d_idx, st);
         CUDA_CHECK(cudaDeviceSynchronize());
-        auto cand = down(d_cand, (size_t) T * ldb);
+        const auto cand = down(d_cand, (size_t) T * mask_words);
+        auto allowed = [&](int t, int b) { return (cand[(size_t) t * mask_words + b / 32] >> (b % 32)) & 1u; };
         auto idx = down(d_idx, (size_t) T * topk);
         int bad = 0;
         for (int t = 0; t < T; ++t) {
@@ -379,10 +383,10 @@ int main() {
             for (int j = 0; j < std::min(k_blocks, nb); ++j) ref_c[bsc[j].second] = 1;
             // the mask may differ only among tied block scores: compare the set of scores
             int diff = 0;
-            for (int b = 0; b < nb; ++b) if (ref_c[b] != cand[(size_t) t * ldb + b]) ++diff;
+            for (int b = 0; b < nb; ++b) if (ref_c[b] != allowed(t, b)) ++diff;
             // top-k: the chosen scores must equal the reference's k best scores among candidates
             std::vector<double> pool;
-            for (int c = 0; c < nvis; ++c) if (cand[(size_t) t * ldb + c / bs]) pool.push_back(gsc[(size_t) t * n_max + c]);
+            for (int c = 0; c < nvis; ++c) if (allowed(t, c / bs)) pool.push_back(gsc[(size_t) t * n_max + c]);
             std::sort(pool.rbegin(), pool.rend());
             std::vector<double> got;
             for (int j = 0; j < topk; ++j) { const int c = idx[(size_t) t * topk + j]; if (c >= 0) got.push_back(gsc[(size_t) t * n_max + c]); }
@@ -398,7 +402,33 @@ int main() {
         }
         printf("%-28s %s\n", "cand_blocks + topk_select", bad ? "FAIL" : "ok");
         if (bad) ++fails;
+        // Poison output so skipped writes cannot accidentally reuse the earlier dense scores.
+        CUDA_CHECK(cudaMemsetAsync(d_scores, 0xff, (size_t) T * lds * sizeof(float), st));
+        const int last_visible = (pos0 + T) / ratio;
+        ds_index_scores(d_iq, d_ikc, d_iw, d_scores, T, IH, ID, ratio, last_visible, lds, d_pos0, st, d_cand, bs);
+        ds_topk_select(d_scores, lds, T, ratio, topk, d_pos0, d_cand, bs, d_idx, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto masked_scores = down(d_scores, (size_t) T * lds);
+        const auto masked_idx = down(d_idx, (size_t) T * topk);
+        bool masked_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const int nvis = (pos0 + t + 1) / ratio;
+            for (int c = 0; c < nvis; ++c) {
+                const size_t offset = (size_t) t * lds + c;
+                masked_ok &= allowed(t, c / bs)
+                    ? masked_scores[offset] == sc[offset] : std::isnan(masked_scores[offset]);
+            }
+            const auto first = (size_t) t * topk;
+            std::vector<int32_t> expected(idx.begin() + first, idx.begin() + first + topk);
+            std::vector<int32_t> actual(masked_idx.begin() + first, masked_idx.begin() + first + topk);
+            std::sort(expected.begin(), expected.end());
+            std::sort(actual.begin(), actual.end());
+            masked_ok &= expected == actual;
+        }
+        printf("%-28s %s\n", "masked index scores", masked_ok ? "ok" : "FAIL");
+        if (!masked_ok) ++fails;
         // top-k without candidates on a short context (n_vis < k)
+        ds_index_scores(d_iq, d_ikc, d_iw, d_scores, T, IH, ID, ratio, n_max, lds, d_pos0, st);
         int * d_p2 = up(std::vector<int>{10});
         ds_topk_select(d_scores, lds, T, ratio, topk, d_p2, nullptr, bs, d_idx, st);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -413,6 +443,124 @@ int main() {
         }
         printf("%-28s %s\n", "topk_select (short)", bad2 ? "FAIL" : "ok");
         if (bad2) ++fails;
+        ds_cand_blocks(d_scores, lds, T, ratio, bs, k_blocks, (10 + T + bs - 1) / bs, d_p2, d_scratch, d_cand, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto full_mask = down(d_cand, (size_t) T * mask_words);
+        bool full_mask_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const int blocks = (10 + t + 1 + bs - 1) / bs;
+            full_mask_ok &= full_mask[(size_t) t * mask_words] == (1u << blocks) - 1;
+        }
+        printf("%-28s %s\n", "candidate mask (all visible)", full_mask_ok ? "ok" : "FAIL");
+        if (!full_mask_ok) ++fails;
+        // The compact path may see stale bits beyond the visible blocks and a partial final block.
+        {
+            std::vector<uint32_t> compact_mask((size_t) T * mask_words);
+            for (int t = 0; t < T; ++t)
+                compact_mask[(size_t) t * mask_words] = (1u << 31) | (t ? 2u : 0u);
+            DevBuf<int> blocks, counts;
+            blocks.alloc(T);
+            counts.alloc(T);
+            CUDA_CHECK(cudaMemcpyAsync(d_cand, compact_mask.data(), compact_mask.size() * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemsetAsync(d_scores, 0xff, (size_t) T * lds * sizeof(float), st));
+            ds_index_scores_compact8(d_iq, d_ikc, d_iw, d_scores, T, IH, ratio, 10 + T, lds, d_p2, d_cand,
+                                     1, blocks, counts, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto actual = down(d_scores, (size_t) T * lds);
+            const auto picked_counts = down(counts.p, T);
+            bool compact_ok = true;
+            for (int t = 0; t < T; ++t) {
+                compact_ok &= picked_counts[t] == (t ? 1 : 0);
+                for (int key = 0; key < 11 + t; ++key) {
+                    const size_t offset = (size_t) t * lds + key;
+                    compact_ok &= t && key / bs == 1 ? actual[offset] == sc[offset] : std::isnan(actual[offset]);
+                }
+            }
+            printf("%-28s %s\n", "compact index scores", compact_ok ? "ok" : "FAIL");
+            if (!compact_ok) ++fails;
+        }
+        // Exercise the fixed-size path and runtime fallback with short and fully masked rows.
+        for (const int candidate_size : {bs, 11}) {
+            const int64_t stride = ds_candidate_words((lds + candidate_size - 1) / candidate_size);
+            std::vector<uint32_t> thin_mask((size_t) T * stride);
+            for (int t = 1; t < T; ++t) thin_mask[(size_t) t * stride] = 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_cand, thin_mask.data(), thin_mask.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, st));
+            ds_index_scores(d_iq, d_ikc, d_iw, d_scores, T, IH, ID, ratio, 10 + T, lds, d_p2, st, d_cand, candidate_size);
+            ds_topk_select(d_scores, lds, T, ratio, topk, d_p2, d_cand, candidate_size, d_idx, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            idx = down(d_idx, (size_t) T * topk);
+            bool thin_ok = true;
+            for (int t = 0; t < T; ++t) {
+                const int count = t == 0 ? 0 : std::min(candidate_size, 10 + t + 1);
+                const auto first = idx.begin() + (size_t) t * topk;
+                std::sort(first, first + count);
+                for (int j = 0; j < topk; ++j) thin_ok &= first[j] == (j < count ? j : -1);
+            }
+            printf("%-28s size %d: %s\n", "topk_select (thin mask)", candidate_size, thin_ok ? "ok" : "FAIL");
+            if (!thin_ok) ++fails;
+        }
+        {
+            constexpr int tc_ratio = 2, start_pos = 3001, tile = 257;
+            const int visible_max = (start_pos + T) / tc_ratio;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos0, &start_pos, sizeof start_pos, cudaMemcpyHostToDevice, st));
+            ds_index_scores(d_iq, d_ikc, d_iw, d_scores, T, IH, ID, tc_ratio, visible_max, lds, d_pos0, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto reference = down(d_scores, (size_t) T * lds);
+            Gemm gemm;
+            gemm.init(st, 1, 1);
+            DevBuf<half> half_query;
+            DevBuf<float> dots;
+            half_query.alloc((size_t) T * IH * ID);
+            dots.alloc((size_t) tile * T * IH);
+            CUDA_CHECK(cudaMemsetAsync(d_scores, 0xff, (size_t) T * lds * sizeof(float), st));
+            ds_index_scores_tc(gemm, d_iq, d_ikc, d_iw, d_scores, T, IH, ID, tc_ratio, start_pos,
+                               visible_max, lds, tile, half_query, dots, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto actual = down(d_scores, (size_t) T * lds);
+            float max_error = 0.f, max_score = 0.f;
+            bool tc_ok = true;
+            for (int t = 0; t < T; ++t) {
+                const int visible = (start_pos + t + 1) / tc_ratio;
+                for (int c = 0; c < visible_max; ++c) {
+                    const size_t offset = (size_t) t * lds + c;
+                    if (c < visible) {
+                        tc_ok &= std::isfinite(actual[offset]);
+                        max_error = std::max(max_error, std::abs(actual[offset] - reference[offset]));
+                        max_score = std::max(max_score, std::abs(reference[offset]));
+                    } else {
+                        tc_ok &= std::isnan(actual[offset]);
+                    }
+                }
+            }
+            tc_ok &= max_error <= 0.002f * max_score;
+            printf("%-28s max err %.3e / %.3e: %s\n", "tensor-core index ratio 2", max_error, max_score,
+                   tc_ok ? "ok" : "FAIL");
+            if (!tc_ok) ++fails;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos0, &pos0, sizeof pos0, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+        }
+        if (env_int("BNK_DS_INDEX_STABLE", 0)) {
+            CUDA_CHECK(cudaMemsetAsync(d_scores, 0, (size_t) T * lds * sizeof(float), st));
+            ds_topk_select(d_scores, lds, T, ratio, 3, d_p2, nullptr, 0, d_idx, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto tied = down(d_idx, (size_t) T * 3);
+            bool stable_ok = true;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < 3; ++j) stable_ok &= tied[t * 3 + j] == j;
+            ds_cand_blocks(d_scores, lds, T, ratio, bs, 3, (n_max + bs - 1) / bs,
+                           d_pos0, d_scratch, d_cand, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto tied_blocks = down(d_cand, (size_t) T * mask_words);
+            for (int t = 0; t < T; ++t) {
+                const size_t row = (size_t) t * mask_words;
+                const int newest = (pos0 + t) / bs;
+                stable_ok &= tied_blocks[row] == 3u;
+                stable_ok &= tied_blocks[row + newest / 32] == (1u << (newest % 32));
+            }
+            printf("%-28s %s\n", "stable index cutoff ties", stable_ok ? "ok" : "FAIL");
+            if (!stable_ok) ++fails;
+        }
     }
     printf(fails ? "\n%d FAILURES\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

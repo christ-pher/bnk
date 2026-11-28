@@ -307,6 +307,7 @@ private:
     struct Worker;
     std::string park_dir_;
     size_t disk_limit_ = 0;
+    uint64_t disk_identity_ = 0;
     std::vector<DiskEntry> disk_;
     std::mutex disk_mu_;
     std::unique_ptr<Worker> disk_worker_;   // writes evicted entries in the background
@@ -316,7 +317,7 @@ public:
     void persist() override;
 private:
     void disk_init();
-    uint64_t disk_identity();
+    uint64_t compute_disk_identity();
     // writes the entry `id` of every stage to disk, taking it out of RAM (async: the writer frees its buffers)
     void disk_write(uint64_t id, bool async);
     uint64_t disk_load(size_t i);   // disk entry i into RAM as a parked entry on every stage: its id (0: failed)
@@ -343,7 +344,7 @@ private:
     DevBuf<float> qr_, qrn_, q_, kvr_, attn_o_, oa_;
     DevBuf<float> iq_, iw_, scores_, cand_scratch_;
     DevBuf<int32_t> idx_;
-    DevBuf<uint8_t> cand_;
+    DevBuf<uint32_t> cand_;
     int64_t lds_ = 0;        // row stride of scores_ (compressed rows of the longest context)
     int n_blocks_max_ = 0;
     DevBuf<float> eg_emb_, eg_kv_;
@@ -413,17 +414,17 @@ private:
     int pf_group_ = 0;   // tokens per group (the MoE buffers): pf_max_ * chunks
     int pf_lend_ = 0;    // the group's layers end here for the experts (the skip layer on a skipped group)
     void prefill_alloc(int N, int G);
-    void prefill_group(const int32_t * tokens, int N, bool skip = false);
+    void prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone);
     // skip: a long prompt's group before its last skip_keep() rows (docs/PREFILL-SKIP-PLAN.md): the layers before
     // skip_layer() as usual, that layer's compressed KV and index keys only, none after it
-    void prefill_group_here(const int32_t * tokens, int N, int buf, bool skip = false);
+    void prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone);
     int skip_layer() const;
     int skip_keep() const;
     void pf_kv_only(int il, int c, int N);
     void pf_engram(int il, int c, int N);
-    void pf_attn(int il, int c, int N, int pos0);
-    void pf_shared(int il, int c, int N);
-    void pf_moe(int il, int N);
+    void pf_attn(int il, int c, int N, int pos0, int chunk_trim);
+    void pf_shared(int il, int row0, int N);
+    void pf_moe(int il, int N, int row0);
     void pf_prefetch(int il, const std::vector<int> & order, int nbuf);
     void pf_head(int N);
     void pf_engram_gather(int N, int e, int t0, int t1);
@@ -462,7 +463,8 @@ private:
         DevBuf<float> mixed, xnc, out, attn_pre, postc, combc;
         DevBuf<float> qr, qrn, q, kvr, attn_o, oa, ckv, sc, iq, iw, scores, cand_scratch, sg, sh;
         DevBuf<int32_t> idx, tok;
-        DevBuf<uint8_t> cand, items;
+        DevBuf<uint32_t> cand;
+        DevBuf<uint8_t> items;
         DevBuf<float> eg_emb, eg_kv;
         DevBuf<half> kwin;                       // kwin: the window keys of the chunk and the 128 positions before it
         DevBuf<int32_t> pos;                     // the first position of every score sub-chunk (device), per chunk

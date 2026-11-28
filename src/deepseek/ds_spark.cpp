@@ -402,6 +402,9 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
         dump(("res" + std::to_string(il)).c_str(), res_blk_.p, (size_t) T * c_.hc_dim() * 4);
     }
     vram_step();
+    static const int profile = env_int("BNK_DS_SPARK_PHASES", 0);
+    // The resident stages and head still have work queued here. Report host elapsed time, including waits below.
+    const double head_start = profile > 0 ? now_ms() : 0;
     // the head: collapse with the last FFN's pre-mix (no head mixer), norm, the target's output matrix
     ds_hc_pre_norm_q(res_blk_, pre_, F(out_norm_), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
     gemv(main_->output, &act_, nullptr, 0, T, logits_, V, false, st_);
@@ -415,15 +418,19 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
     static const bool trace = getenv("BNK_DS_SPARK_TRACE") != nullptr;
     if (host_draft || trace)
         CUDA_CHECK(cudaMemcpyAsync(h_logits_.data(), logits_.p, (size_t) T * V * 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaMemcpyAsync(h_mixed_.data(), mixed_.p, (size_t) T * E * 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaStreamSynchronize(st_));
+    if (!conf_w_.empty() || trace)
+        CUDA_CHECK(cudaMemcpyAsync(h_mixed_.data(), mixed_.p, (size_t) T * E * 4, cudaMemcpyDeviceToHost, st_));
+    // The first Markov step waits for its own readbacks on this stream. That wait also covers the head data.
     // the Markov chain: position i's logits plus W2 W1[token_{i-1}], sampled (or argmax) at the request's temperature;
     // the confidence of position i from its collapsed state and W1[token_{i-1}]
     static thread_local std::mt19937_64 rng{0x5eed};
     int32_t prev = anchor;
     float survival = 1.f, expected = 1.f;   // tokens the round yields in expectation: the bonus token plus the kept drafts
-    std::vector<float> row((size_t) V);
+    std::vector<float> row(host_draft || trace ? (size_t) V : 0);
     std::vector<int> order;
+    const double markov_start = profile > 0 ? now_ms() : 0;
+    double readback_ms = 0;
+    int evaluated_rows = 0;
     for (int i = 0; i < T; ++i) {
         CUDA_CHECK(cudaMemcpyAsync(ids_.p, &prev, 4, cudaMemcpyHostToDevice, st_));
         dequant_gather(markov_w1_, ids_.p, 1, w1_row_, st_);
@@ -437,7 +444,12 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
         }
         if (host_draft || trace) CUDA_CHECK(cudaMemcpyAsync(h_bias_.data(), bias_.p, (size_t) V * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(h_w1_.data(), w1_row_.p, (size_t) RK * 4, cudaMemcpyDeviceToHost, st_));
+        const double wait_start = profile > 0 ? now_ms() : 0;
         CUDA_CHECK(cudaStreamSynchronize(st_));
+        if (profile > 0) {
+            readback_ms += now_ms() - wait_start;
+            ++evaluated_rows;
+        }
         const float * lg = h_logits_.data() + (size_t) i * V;
         float mx = -INFINITY;
         if (host_draft || trace)
@@ -452,7 +464,7 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
         }
         int32_t tok;
         std::vector<std::pair<int32_t, float>> dist;
-        if (!host_draft) {   // from the GPU's head: the draft distribution is the head renormalized (exactly known)
+        if (!host_draft) {   // the GPU head renormalized over its top candidates
             const int kk = kDraftK;   // (topk_rows leaves its K unordered)
             int best = 0;
             for (int j = 1; j < kk; ++j)
@@ -462,7 +474,7 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
             } else {
                 const float inv = 1.f / temperature_, top = h_mk_vals_[best];
                 double z = 0;
-                std::vector<double> e(kk);
+                double e[kDraftK];
                 for (int j = 0; j < kk; ++j) { e[j] = std::exp((double) (h_mk_vals_[j] - top) * inv); z += e[j]; }
                 const double u = std::uniform_real_distribution<double>(0, 1)(rng) * z;
                 double acc = 0;
@@ -514,7 +526,17 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
         b.dist.push_back(std::move(dist));
         prev = tok;
     }
-    draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (now_ms() - t_draft0);
+    const double done = now_ms();
+    draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (done - t_draft0);
+    if (profile > 0) {
+        static thread_local int blocks = 0;
+        if (++blocks % profile == 0)
+            fprintf(stderr,
+                    "dspark block: %d rows evaluated, %zu kept, stage host %.3f ms, head enqueue %.3f ms, "
+                    "Markov host %.3f ms (%.3f ms synchronizing)\n",
+                    evaluated_rows, b.toks.size(), head_start - t_draft0, markov_start - head_start,
+                    done - markov_start, readback_ms);
+    }
 }
 
 void DsSpark::vram_init(bool verbose) {

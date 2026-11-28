@@ -34,6 +34,8 @@ public:
     void run_h(const QMat & W, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate = false);
     // raw fp16 product: Y[N][M] = X[N][K] . W[M][K]^T
     void raw(const half * W, int M, int K, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, float beta);
+    // Grouped projection with interleaved token rows. W has G contiguous M-by-K matrices.
+    void project_groups(const QMat & W, const float * X, int N, int G, float * Y, half * input_scratch);
     // grouped raw products (one cuBLAS call): Y_g[N_g][M] = X_g[N_g][K] . W_g[M][K]^T, fp16 outputs
     void grouped_h(const std::vector<const half *> & W, const std::vector<const half *> & X,
                    const std::vector<half *> & Y, const std::vector<int> & N, int M, int K);

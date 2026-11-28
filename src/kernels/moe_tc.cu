@@ -27,7 +27,6 @@ constexpr int kTcLd = kTcK + 8;   // shared-memory row stride (halfs): 8 tokens'
 // measured slower (every block fills its own copy of the activation tile: twice the L2 traffic per row).
 constexpr int kTcWarps = 8, kTcThreads = 32 * kTcWarps;
 constexpr int kTcRows = 8 * kTcWarps;   // rows per row group of a block
-constexpr int kTcFill = kTcTile * 16 / kTcThreads;   // uint4 of the activation tile each thread stages per step
 
 // a row's sub-block as A fragments: R-layout rows (tables in shared memory when the format has them) or ggml rows
 template <int FMT, bool RL>
@@ -75,20 +74,22 @@ __device__ __forceinline__ void tc_prefetch(const uint8_t * row, const ROff & o,
 // Software pipelined: the activation tile of step s+1 is loaded into registers before step s's products and stored
 // into the other half of the double-buffered tile after them; the weights of step s+1 are unpacked after the
 // products too, from lines prefetched into L1 a step earlier. One barrier per step.
-template <int FMT, bool RL, bool GU>
-__global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restrict__ items, const TcBlock * __restrict__ blocks,
+template <int FMT, bool RL, bool GU, int Tile = kTcTile>
+__global__ void __launch_bounds__(kTcThreads, Tile == kTcNarrowTile ? 2 : 1) moe_tc_k(const TcItem * __restrict__ items, const TcBlock * __restrict__ blocks,
                                                    size_t off, size_t rowb, int nrows, int ncols,
                                                    const half * __restrict__ x, int64_t ldx,
                                                    const int32_t * __restrict__ perm, half * __restrict__ out,
                                                    int64_t ldo, ROff ro, ExpScales es) {
-    __shared__ __align__(16) half xs[2][kTcTile * kTcLd];
+    constexpr int kTcFill = Tile * 16 / kTcThreads;
+    constexpr int kGroups = Tile / 8;
+    __shared__ __align__(16) half xs[2][Tile * kTcLd];
     const TcBlock bk = blocks[blockIdx.x];
     const TcItem it = items[bk.item];
     // NVFP4 global scales: gate and up before the silu product, down on its product (all stored as fp16)
     const float sg = (GU && es.gate) ? es.gate[it.expert] : 1.f, su = (GU && es.up) ? es.up[it.expert] : 1.f;
     const float sd = (!GU && es.down) ? es.down[it.expert] : 1.f;
     const int p0 = it.p0 + bk.t0;                   // the tile's first pair
-    const int n = min(kTcTile, it.n - bk.t0);       // its tokens
+    const int n = min(Tile, it.n - bk.t0);       // its tokens
     const int ngrp = (n + 7) >> 3;                  // token groups of 8
     if constexpr (RL) rt_tables_load<FMT>();        // (synchronized below, before the first unpack)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -104,7 +105,7 @@ __global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restr
             rowp[g] = it.blob + off + (size_t) min(blockIdx.y * 2 * kTcRows + g * kTcRows + warp * 8 + j, nrows - 1) * rowb;
     }
     const int nsb = ncols / 32, nsteps = (nsb + 3) / 4;
-    // the activation tile of step s for k in [128 s, 128 s + 128): 64 tokens x 16 uint4, zeros past the tile's
+    // the activation tile of step s for k in [128 s, 128 s + 128): Tile tokens x 16 uint4, zeros past the tile's
     // tokens and past K; every load of a thread is issued before its first store
     auto fill_load = [&](int s, uint4 (&fill)[kTcFill]) {
 #pragma unroll
@@ -143,11 +144,11 @@ __global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restr
             tc_prefetch<FMT, RL>(rowp[1], ro, sb);
         }
     };
-    float c[2][8][8];
+    float c[2][kGroups][8];
 #pragma unroll
     for (int g = 0; g < 2; ++g)
 #pragma unroll
-        for (int t = 0; t < 8; ++t)
+        for (int t = 0; t < kGroups; ++t)
 #pragma unroll
             for (int i = 0; i < 8; ++i) c[g][t][i] = 0.f;
     uint32_t w[2][16];
@@ -167,7 +168,7 @@ __global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restr
         const half * xt = xs[s & 1];
         // two token groups at a time: 4 independent accumulator chains per mma step
 #pragma unroll
-        for (int g8 = 0; g8 < 8; g8 += 2) {
+        for (int g8 = 0; g8 < kGroups; g8 += 2) {
             if (g8 < ngrp) {   // block-uniform
                 uint32_t xa[16], xb[16];
                 const uint4 * pa = (const uint4 *) (xt + (g8 * 8 + j) * kTcLd + qp * 32);
@@ -197,7 +198,7 @@ __global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restr
 #pragma unroll
     for (int g = 0; g < 2; ++g)
 #pragma unroll
-        for (int t = 0; t < 8; ++t)
+        for (int t = 0; t < kGroups; ++t)
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 c[g][t][i] += __shfl_xor_sync(0xffffffff, c[g][t][i], 4);
@@ -205,7 +206,7 @@ __global__ void __launch_bounds__(kTcThreads, 1) moe_tc_k(const TcItem * __restr
             }
     if (qp != 0) return;
 #pragma unroll
-    for (int g8 = 0; g8 < 8; ++g8) {
+    for (int g8 = 0; g8 < kGroups; ++g8) {
         if (g8 >= ngrp) break;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -243,27 +244,40 @@ void moe_tc_set_situ(float beta, float lb) {
 }
 
 void moe_tc_gu(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * x,
-               int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st) {
+               int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st, bool narrow) {
     if (nblocks <= 0) return;
     if (E % kTcK != 0 || F % kTcRows != 0) throw std::runtime_error("moe_tc: unsupported expert shape");
     const ROff go{d.go[0], d.go[1], d.go[2], d.go[3], d.go[4]};
     const dim3 grid(nblocks, F / kTcRows);
     if (d.rlay) {
         auto f = [&]<int FMT>() {
+            if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
+                if (narrow) {
+                    moe_tc_k<FMT, true, true, kTcNarrowTile><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
+                    return;
+                }
+            }
             moe_tc_k<FMT, true, true><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
         };
         BNK_DISPATCH_R(d.gate_type, f);
     } else {
         auto f = [&]<int FMT>() {
+            if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
+                if (narrow) {
+                    moe_tc_k<FMT, false, true, kTcNarrowTile><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
+                    return;
+                }
+            }
             moe_tc_k<FMT, false, true><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
         };
-        BNK_DISPATCH_DP4A(d.gate_type, f);
+        if (d.gate_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
+        else BNK_DISPATCH_DP4A(d.gate_type, f);
     }
     check_launch("moe_tc_gu");
 }
 
 void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * h,
-                 half * D, int E, int F, cudaStream_t st) {
+                 half * D, int E, int F, cudaStream_t st, bool narrow) {
     if (nblocks <= 0) return;
     if (F % 32 != 0 || E % (2 * kTcRows) != 0) throw std::runtime_error("moe_tc: unsupported expert shape");
     const ROff dof{d.dof[0], d.dof[1], d.dof[2], d.dof[3], d.dof[4]};
@@ -271,14 +285,27 @@ void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, cons
     const dim3 grid(nblocks, E / (2 * kTcRows));
     if (d.rlay) {
         auto f = [&]<int FMT>() {
+            if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
+                if (narrow) {
+                    moe_tc_k<FMT, true, false, kTcNarrowTile><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
+                    return;
+                }
+            }
             moe_tc_k<FMT, true, false><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
         };
         BNK_DISPATCH_R(d.down_type, f);
     } else {
         auto f = [&]<int FMT>() {
+            if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
+                if (narrow) {
+                    moe_tc_k<FMT, false, false, kTcNarrowTile><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
+                    return;
+                }
+            }
             moe_tc_k<FMT, false, false><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
         };
-        BNK_DISPATCH_DP4A(d.down_type, f);
+        if (d.down_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
+        else BNK_DISPATCH_DP4A(d.down_type, f);
     }
     check_launch("moe_tc_down");
 }

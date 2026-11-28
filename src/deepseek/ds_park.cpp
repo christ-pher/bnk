@@ -449,6 +449,16 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt) {
     const int lost = take ? pos() : pos() - live;
     if (lost > 0 && lost >= opt_.park_min) park(keep, take);
     if (!take) return;
+    // Regression control: send a selected RAM entry through the exact disk path
+    // without restarting the model or changing the input replay.
+    if (keep && !park_dir_.empty() && env_int("BNK_DS_PARK_ROUNDTRIP", 0)) {
+        disk_write(keep, false);
+        keep = 0;
+        std::lock_guard<std::mutex> lk(disk_mu_);
+        for (size_t i = 0; i < disk_.size(); ++i)
+            if (disk_[i].stamp == disk_stamp_) { bestd = (int) i; break; }
+        if (bestd < 0) throw std::runtime_error("park round trip: disk snapshot was not written");
+    }
     if (bestd >= 0) {
         const double t0 = now_ms();
         keep = disk_load((size_t) bestd);
@@ -465,12 +475,13 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt) {
 //   header: magic "BNKDSPK1", identity (u64), stages, history length, snapshots (u32 each), the snapshot
 //   positions, the history (i32), then per stage: its entry's bytes (u64) and the DSpark range (i32 x2);
 //   then every stage's entry (the per-position rows, the state, the drafter's rings), then every stage's snapshots.
-// The identity covers the model files, the drafter, the stage layout and every part's size, so a file is only read
-// by an engine whose state has the same shape.
+// The identity covers state-producing artifacts, prefill policy, the stage layout and serialized sizes.
 
 namespace {
 
 constexpr char kMagic[8] = {'B', 'N', 'K', 'D', 'S', 'P', 'K', '1'};
+// Advance when an engine change makes previously produced state incompatible without changing the file format.
+constexpr uint32_t kStateVersion = 1;
 
 uint64_t fnv(uint64_t h, const void * p, size_t n) {
     const uint8_t * b = (const uint8_t *) p;
@@ -483,8 +494,15 @@ uint64_t fnv_file(uint64_t h, const std::string & path) {
     const std::string base = std::filesystem::path(path).filename().string();
     h = fnv(h, base.data(), base.size());
     struct stat st{};
-    const int64_t size = stat(path.c_str(), &st) == 0 ? (int64_t) st.st_size : -1;
-    return fnv(h, &size, sizeof size);
+    if (stat(path.c_str(), &st) != 0) return fnv(h, "missing", 7);
+    // stat follows GGUF snapshot symlinks. Include file identity and timestamps so replacements and
+    // in-place edits normally invalidate the cache without reading the full mapped checkpoint.
+    const uint64_t identity[] = {
+        (uint64_t) st.st_dev, (uint64_t) st.st_ino, (uint64_t) st.st_size,
+        (uint64_t) st.st_mtim.tv_sec, (uint64_t) st.st_mtim.tv_nsec,
+        (uint64_t) st.st_ctim.tv_sec, (uint64_t) st.st_ctim.tv_nsec,
+    };
+    return fnv(h, identity, sizeof identity);
 }
 
 struct Header {
@@ -517,13 +535,39 @@ bool read_header(FILE * f, Header & h) {
 
 }  // namespace
 
-uint64_t DsEngine::disk_identity() {
+uint64_t DsEngine::compute_disk_identity() {
     uint64_t h = 1469598103934665603ull;
     h = fnv(h, kMagic, 8);
-    h = fnv_file(h, model_path_);
+    h = fnv(h, &kStateVersion, sizeof kStateVersion);
+    for (const auto & path : model_.gguf.shard_paths()) h = fnv_file(h, path);
     h = fnv_file(h, opt_.mmproj);
+    if (!opt_.mmproj.empty()) {
+        const auto bias = std::filesystem::path(opt_.mmproj).parent_path() / "exp_probs_b_vl.f32";
+        h = fnv_file(h, bias.string());
+    }
     h = fnv_file(h, opt_.mtp);
+    const int keep = skip_keep();
+    // Placement controls may move expert work between CPU and GPU, which have different rounding.
+    const int policy[] = {
+        keep, keep > 0 ? std::max(1, env_int("BNK_DS_SKIP_MIN", 2048)) : 0,
+        pf_max_, pf_group_, opt_.prefill_min, hand_, hand_ >= 0 ? std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0)) : 0,
+        env_int("BNK_DS_ATTN_TC", 1) != 0,
+        env_int("BNK_DS_ATTN_SPLIT", 1) != 0,
+        env_int("BNK_EXACT", 0) != 0,
+        env_int("BNK_DS_INDEX_STABLE", 0) != 0,
+        env_int("BNK_DS_INDEX_TC", 0) != 0,
+        env_int("BNK_DS_PF_BALANCE", 1) != 0,
+        std::clamp(env_int("BNK_DS_PF_GUESS", 2), 0, 2),
+        env_int("BNK_DS_PF_GUESS_ALL", 0) != 0,
+        std::clamp(env_int("BNK_DS_PF_PREFETCH", 1), 0, 2),
+        env_int("BNK_DS_PF_RANK_MIN", 1024),
+        env_int("BNK_DS_STAGE_MIB", 1024),
+        env_int("BNK_DS_PF_LAYER_CONE", 0) != 0,
+        env_int("BNK_PIPE_PROMPT", 1) != 0,
+    };
+    h = fnv(h, policy, sizeof policy);
     for (DsEngine * s = this; s; s = s->next_.get()) {
+        for (const auto & path : s->model_.engram_gguf.shard_paths()) h = fnv_file(h, path);
         const int lay[2] = {s->l0_, s->l1_};
         h = fnv(h, lay, sizeof lay);
         const size_t sizes[2] = {s->snap_bytes(), s->park_bytes_here(64)};   // the state's and a 64-token entry's shape
@@ -537,8 +581,9 @@ void DsEngine::disk_init() {
     if (dir.empty() && getenv("BNK_PARK_DIR")) dir = getenv("BNK_PARK_DIR");
     const double gib = env_double("BNK_PARK_DISK_GIB", opt_.park_disk_gib);
     if (dir.empty() || gib <= 0 || opt_.park_gib <= 0) return;
+    disk_identity_ = compute_disk_identity();
     char name[32];
-    snprintf(name, sizeof name, "ds-%016llx", (unsigned long long) disk_identity());
+    snprintf(name, sizeof name, "ds-%016llx", (unsigned long long) disk_identity_);
     std::error_code ec;
     const std::filesystem::path d = std::filesystem::path(dir) / name;
     std::filesystem::create_directories(d, ec);
@@ -559,7 +604,7 @@ void DsEngine::disk_init() {
         if (e.path().extension() != ".bnkpark") continue;
         FILE * f = fopen(p.c_str(), "rb");
         Header h;
-        const bool ok = f && read_header(f, h) && h.identity == disk_identity();
+        const bool ok = f && read_header(f, h) && h.identity == disk_identity_;
         if (f) fclose(f);
         if (!ok) {
             std::filesystem::remove(e.path(), ec);
@@ -584,20 +629,38 @@ void DsEngine::disk_init() {
 // Takes entry `id` out of RAM on every stage and writes it (async: on the writer thread, which frees the buffers).
 void DsEngine::disk_write(uint64_t id, bool async) {
     if (park_dir_.empty()) return drop_parked_id(id);
-    std::vector<Parked> e;
-    std::vector<size_t> snap;
+    std::vector<std::pair<DsEngine *, int>> entries;
+    const Parked * first = nullptr;
+    // The header carries one history and checkpoint list for every stage. Validate the
+    // shared layout before moving any pinned buffers, then serialize checkpoints by position.
     for (DsEngine * s = this; s; s = s->next_.get()) {
         const int i = s->find_parked(id);
         if (i < 0) throw std::runtime_error("disk: a pipeline stage lost the parked conversation");
+        Parked & entry = s->parked_[i];
+        std::sort(entry.ckpts.begin(), entry.ckpts.end(), [](const Checkpoint & a, const Checkpoint & b) {
+            return a.pos < b.pos;
+        });
+        if (!first) first = &entry;
+        else if (entry.history != first->history ||
+                 !std::equal(entry.ckpts.begin(), entry.ckpts.end(), first->ckpts.begin(), first->ckpts.end(),
+                             [](const Checkpoint & a, const Checkpoint & b) { return a.pos == b.pos; }))
+            throw std::runtime_error("disk: parked stages disagree on history or checkpoint positions");
+        entries.emplace_back(s, i);
+    }
+    std::vector<Parked> e;
+    std::vector<size_t> snap, bytes;
+    e.reserve(entries.size());
+    snap.reserve(entries.size());
+    bytes.reserve(entries.size());
+    for (const auto & [s, i] : entries) {
+        const auto & entry = s->parked_[i];
+        bytes.push_back(s->park_bytes_here((int) entry.history.size()));
+        snap.push_back(s->snap_bytes());
         e.push_back(std::move(s->parked_[i]));
         s->parked_.erase(s->parked_.begin() + i);
-        snap.push_back(s->snap_bytes());
     }
-    std::vector<size_t> bytes;
-    for (DsEngine * s = this; s; s = s->next_.get())
-        bytes.push_back(s->park_bytes_here((int) e[0].history.size()));
     const int64_t stamp = ++disk_stamp_;
-    const uint64_t ident = disk_identity();
+    const uint64_t ident = disk_identity_;
     auto job = [this, e = std::move(e), snap, bytes, stamp, ident]() mutable {
         char name[32];
         snprintf(name, sizeof name, "%012lld.bnkpark", (long long) stamp);
@@ -698,7 +761,7 @@ uint64_t DsEngine::disk_load(size_t i) {
     }
     FILE * f = fopen(path.c_str(), "rb");
     Header h;
-    if (!f || !read_header(f, h) || h.identity != disk_identity()) {
+    if (!f || !read_header(f, h) || h.identity != disk_identity_) {
         if (f) fclose(f);
         return 0;
     }

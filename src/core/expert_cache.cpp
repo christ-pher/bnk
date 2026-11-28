@@ -602,6 +602,8 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
             }
         }
     }
+    const bool profile_fill = verbose && env_int("BNK_CACHE_LOAD_PROF", 0);
+    const double fill_start = profile_fill ? now_ms() : 0;
     for (int l = 0; l < n_layer_; ++l) {
         sb_[l] = slot_bytes(m, l);
         if (!owns(l)) continue;
@@ -622,6 +624,9 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
     CUDA_CHECK(cudaMalloc(&slot_of_dev_, slot_of_host_.size() * 4));
     CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_, slot_of_host_.data(), slot_of_host_.size() * 4, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
+    if (profile_fill)
+        fprintf(stderr, "bnk: expert cache fill layers %d-%d: %.3f s\n",
+                l0_, l1_ - 1, (now_ms() - fill_start) / 1000.0);
     const int n = (l1_ - l0_) * n_expert_;
     if (verbose)
         fprintf(stderr, "bnk: VRAM expert cache%s: %d of %d experts (%.1f%%), %.2f GiB%s\n",
