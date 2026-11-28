@@ -203,6 +203,9 @@ experts (top 6, sqrt-softplus routing, a clamped SwiGLU) plus a shared one, and 
 (IQ2_XS 155 GB, `./run.sh ds-xs`; ISTA's recommended IQ2_XXS does not load here, docs/DEEPSEEK-NEXT.md) with the shared
 Engram file (110.6 GB, IQ4_NL) beside them.
 
+Use `./run.sh ds-xs-v100` on two V100s to enable the long-prompt helper and both index optimizations.
+The preset shares the routing history of `ds-xs` and enables the helper from 12,288 fresh tokens.
+
 * **Memory plan.** The Engram tables stay memory-mapped on the NVMe (a token reads 48 rows of 144 bytes). The
   dense weights (2.7 + 2.9 GiB) go to the two cards as a layer pipeline split at layer 20 (the compressed-KV
   source stays with its consumers). The routed experts are placed *disjointly*: each card's cache takes the

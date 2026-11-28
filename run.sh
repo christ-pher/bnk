@@ -128,7 +128,11 @@ if [[ "${BNK_VISION:-1}" != 0 && -f "$HERE/configs/$NAME.json" ]]; then
     echo "note: the vision encoder is not downloaded; serving text only (./models.sh download $NAME fetches it)"
   fi
 fi
-COUNTS="$CACHE/counts-$NAME.bnkc"
+COUNTS_NAME="$NAME"
+if [[ -f "$HERE/configs/$NAME.json" ]]; then
+  COUNTS_NAME=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("counts_from", sys.argv[2]))' "$HERE/configs/$NAME.json" "$NAME")
+fi
+COUNTS="$CACHE/counts-$COUNTS_NAME.bnkc"
 # cold experts (docs/EXPERT-MIX.md): the config's "cold_experts" names a file in the cache directory. Missing, it is
 # written in the background (build/requant_experts, ~16 min on 24 threads) and used from the next start on; present,
 # tools/cold_drift.py checks it against today's routing counts and rewrites it in the background when more than a

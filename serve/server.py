@@ -166,7 +166,15 @@ class State:
         eargs += args.engine_args
         self.telemetry = Telemetry()
         self.console = Console(self.telemetry.bus, args.log_level)
-        self.engine = Engine(args.engine, eargs, log_path=args.log, on_telemetry=self.telemetry.on_engine,
+        engine_env = self.config.get("engine_env", {})
+        if not isinstance(engine_env, dict) or any(
+            not re.fullmatch(r"BNK_[A-Z0-9_]+", key) or not isinstance(value, str)
+            for key, value in engine_env.items()
+        ):
+            raise ValueError("engine_env must map BNK_ variable names to strings")
+        engine_env = {key: value for key, value in engine_env.items() if key not in os.environ}
+        self.engine = Engine(args.engine, eargs, log_path=args.log, env=engine_env,
+                             on_telemetry=self.telemetry.on_engine,
                              on_log=lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line}))
         self.convs = Conversations(self.tok, self.im_start, self.telemetry.bus.publish, parking=args.park_gib > 0)
         self.telemetry.decoding = self.convs.decoding
