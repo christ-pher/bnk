@@ -392,6 +392,7 @@ void Engine::pf_moe(int il, int N) {
     // where each used expert runs: VRAM cache, PCIe stage, or the CPU pool
     const size_t blob = store_->blob_bytes(il);
     std::vector<char> on_cpu(c.n_expert, 0);
+    std::vector<int> staged;
     if (!p.prefetch) {
         std::fill(p.stage_idx[il].begin(), p.stage_idx[il].end(), -1);
         std::vector<int> nr;
@@ -416,9 +417,8 @@ void Engine::pf_moe(int il, int N) {
             cpu_total = cpu_after;
             ++n_pcie;
         }
-        std::vector<int> staged(nr.begin(), nr.begin() + n_pcie);
+        staged.assign(nr.begin(), nr.begin() + n_pcie);
         for (size_t i = n_pcie; i < nr.size(); ++i) on_cpu[nr[i]] = 1;
-        pf_stage_list(il, staged);
     }
     std::vector<int> fill(off.begin(), off.end() - 1);
     std::vector<ExpertTask> cpu_tasks;
@@ -429,16 +429,18 @@ void Engine::pf_moe(int il, int N) {
         p.h_inv[i] = on_cpu[e] ? P : pos;       // CPU pairs read the zero row
         if (on_cpu[e]) cpu_tasks.push_back({i / k, i % k, e, 0.f});
     }
-    CUDA_CHECK(cudaMemcpyAsync(p.perm.p, p.h_perm, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(p.inv.p, p.h_inv, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemsetAsync(p.dd.p + (size_t) P * E, 0, (size_t) E * 2, st_));
-    if (pf_tc_) f32_to_f16(p.mixed, p.xg, (int64_t) N * E, st_);   // the chunk's input, read by pair through perm
-    else gather_rows_f16(p.mixed, E, p.perm, P, p.xg, st_);
+    // Make CPU inputs available before expert staging so the pool can work during the copies.
     if (!cpu_tasks.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(p.h_x, p.mixed.p, (size_t) N * E * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(p.h_w, p.w.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaEventRecord(p.xready, st_));
     }
+    CUDA_CHECK(cudaMemcpyAsync(p.perm.p, p.h_perm, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(p.inv.p, p.h_inv, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemsetAsync(p.dd.p + (size_t) P * E, 0, (size_t) E * 2, st_));
+    if (pf_tc_) f32_to_f16(p.mixed, p.xg, (int64_t) N * E, st_);   // the chunk's input, read by pair through perm
+    else gather_rows_f16(p.mixed, E, p.perm, P, p.xg, st_);
+    if (!p.prefetch) pf_stage_list(il, staged);
 
     // the experts on the GPU. Resident experts are R-layout cache slots; staged ones the host store's ggml blobs.
     const MoeLayerDesc d = cache_.desc(il);

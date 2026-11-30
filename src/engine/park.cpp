@@ -120,13 +120,13 @@ void Engine::pinned_give(uint8_t * p, size_t cap) {
     trim_spares();
 }
 
-float * Engine::ck_take() {
+float * Engine::ck_take(bool required) {
     if (!ck_spare_.empty()) {
         float * p = ck_spare_.back();
         ck_spare_.pop_back();
         return p;
     }
-    return ck_alloc();
+    return required ? ck_alloc() : (float *) pin_host(state_floats() * 4);
 }
 
 float * Engine::ck_alloc() {
@@ -199,17 +199,25 @@ void Engine::park(uint64_t keep, bool move_ckpts) {
         park_stats.evictions++;
     }
     const uint64_t id = ++park_age_;
-    // every stage's copies in flight together (each GPU on its own link), then waited for
-    bool ok = true;
-    for (Engine * s = this; s && ok; s = s->next_.get()) ok = s->park_copy(id, move_ckpts);
+    for (Engine * s = this; s; s = s->next_.get()) {
+        if (s->park_prepare(id)) continue;
+        // No copies have started. Return the reservations to the OS under memory pressure.
+        for (Engine * prepared = this; prepared; prepared = prepared->next_.get()) {
+            Parked & p = prepared->parked_.back();
+            DeviceScope ds(prepared->dev_);
+            for (const auto & k : p.ckpts) prepared->ck_free(k.host);
+            unpin_host(p.host, p.cap);
+            prepared->parked_.pop_back();
+            if (prepared == s) break;
+        }
+        if (opt_.verbose) fprintf(stderr, "bnk: could not pin host RAM to park a conversation\n");
+        return;
+    }
+    // Every stage's copies are in flight together (each GPU on its own link).
+    for (Engine * s = this; s; s = s->next_.get()) s->park_copy(move_ckpts);
     for (Engine * s = this; s; s = s->next_.get()) {
         DeviceScope ds(s->dev_);
         CUDA_CHECK(cudaStreamSynchronize(s->st_));
-    }
-    if (!ok) {
-        drop_parked_id(id);   // the stages that did park it
-        if (opt_.verbose) fprintf(stderr, "bnk: could not pin %.2f GiB to park a conversation\n", bytes / 1073741824.0);
-        return;
     }
     park_stats.parks++;
     park_stats.park_ms += now_ms() - t0;
@@ -218,19 +226,35 @@ void Engine::park(uint64_t keep, bool move_ckpts) {
                 (bytes + ck_bytes) / 1073741824.0, now_ms() - t0, parked_.size(), parked_bytes() / 1073741824.0);
 }
 
-// This stage's copy of the live conversation, entry `id` (false: no pinned memory for it). The device-to-host
-// copies are left in flight on st_: the caller synchronizes.
-bool Engine::park_copy(uint64_t id, bool move_ckpts) {
+bool Engine::park_prepare(uint64_t id) {
     DeviceScope ds(dev_);
-    join_commit_here();
     const int n = pos();
-    const size_t sfloats = state_floats();
     const size_t bytes = park_bytes_here(n);
-    size_t ck_bytes = 0;
-    for (const auto & k : cur_->ckpts) ck_bytes += k.pos >= 0 ? sfloats * 4 : 0;
-    Parked p;
+    parked_.emplace_back();
+    Parked & p = parked_.back();
+    p.used = id;
+    p.history = cur_->history;
+    p.mtp_cell = cur_->mtp_cell;
+    p.ckpts.reserve(cur_->ckpts.size());
     p.host = pinned_take(bytes, &p.cap);
     if (!p.host) return false;
+    for (const auto & k : cur_->ckpts) {
+        if (k.pos < 0) continue;
+        Checkpoint c = k;
+        c.host = ck_take(false);
+        if (!c.host) return false;
+        p.ckpts.push_back(c);
+    }
+    p.bytes = bytes + p.ckpts.size() * state_floats() * 4;
+    return true;
+}
+
+// The caller waits for the copies after launching them on all stages.
+void Engine::park_copy(bool move_ckpts) {
+    DeviceScope ds(dev_);
+    Parked & p = parked_.back();
+    const int n = pos();
+    const size_t state_bytes = state_floats() * 4;
     size_t off = 0;
     each_ctx(n, [&](void * d, size_t b) {
         CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, b, cudaMemcpyDeviceToHost, st_));
@@ -240,24 +264,17 @@ bool Engine::park_copy(uint64_t id, bool move_ckpts) {
         CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, f * 4, cudaMemcpyDeviceToHost, st_));
         off += f * 4;
     });
-    for (auto & k : cur_->ckpts) {   // the snapshots: moved, or copied host to host meanwhile
+    size_t i = 0;
+    for (auto & k : cur_->ckpts) {
         if (k.pos < 0) continue;
-        Checkpoint c = k;
+        Checkpoint & c = p.ckpts[i++];
         if (move_ckpts) {
-            k.host = ck_take();
+            std::swap(k.host, c.host);
             k.pos = -1;
         } else {
-            c.host = ck_take();
-            memcpy(c.host, k.host, sfloats * 4);
+            memcpy(c.host, k.host, state_bytes);
         }
-        p.ckpts.push_back(c);
     }
-    p.history = cur_->history;
-    p.mtp_cell = cur_->mtp_cell;
-    p.bytes = bytes + ck_bytes;
-    p.used = id;
-    parked_.push_back(std::move(p));
-    return true;
 }
 
 // Makes parked conversation i the live one (the live state is overwritten: park it first to keep it).

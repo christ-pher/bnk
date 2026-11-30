@@ -450,15 +450,16 @@ private:
     std::vector<float *> ck_spare_;      // snapshot buffers (all state_floats() long)
     uint8_t * pinned_take(size_t bytes, size_t * cap);
     void pinned_give(uint8_t * p, size_t cap);
-    float * ck_take();
+    float * ck_take(bool required = true);
     float * ck_alloc();   // a new snapshot buffer (throws when RAM cannot be pinned)
     void ck_free(float * p);
     void ck_give(float * p);
     void trim_spares(size_t extra = 0);   // spares beyond the parking budget (less `extra`) go back to the OS
     // move_ckpts: the live snapshots go along instead of being copied (the live state is replaced next).
-    // Decided on the first stage (park), carried out on every stage (park_copy: one entry each, in step)
+    // Reserve the host buffers on every stage before copying or moving live state.
     void park(uint64_t keep = 0, bool move_ckpts = false);
-    bool park_copy(uint64_t id, bool move_ckpts);
+    bool park_prepare(uint64_t id);
+    void park_copy(bool move_ckpts);
     size_t park_bytes_here(int n);   // this stage's live state for n cells (context + recurrent)
     void restore_copy(uint64_t id, bool finish);
     // VRAM for `need` more bytes on this stage when its expert cache has nothing left to give: idle conversations
