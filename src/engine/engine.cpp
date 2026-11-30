@@ -1854,6 +1854,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
             DeviceScope d2(s->dev_);
             s->pf_full_ = n >= opt_.stage_full_min || std::min(lay, n) >= opt_.prefetch_min;
             s->staging_fit();
+            if (opt_.prefill_selective) s->pf_.prefetch_used.assign(model_.cfg.n_layer, {});
         }
     }
     Engine * t = tail();

@@ -73,6 +73,7 @@ struct EngineOptions {
     int prefill_chunk = 2048;        // tokens per batched prompt pass (0 = decode windows only)
     int prefill_min = 24;            // fewer tokens than this go through decode windows
     int prefetch_min = 1024;         // chunks this long stream every non-resident expert one layer ahead
+    bool prefill_selective = false; // use the previous chunk's routes for expert prefetch
     double pcie_us_per_mb = 78.0;    // cost model for the prompt path's non-resident experts: PCIe per MB of blob
     double cpu_us_per_expert_token = 46.0;  // ... and the CPU pool per (expert, token)
     int gemm_min_tokens = 32;        // prompt-path experts with fewer tokens run on their quantized weights
@@ -332,7 +333,7 @@ private:
     void pf_attn(int il, int N);
     void pf_moe(int il, int N);
     void pf_stage_layer(int il);
-    void pf_stage_list(int il, const std::vector<int> & experts);
+    void pf_stage_list(int il, const std::vector<int> & experts, int offset = 0);
     void mtp_feed(const float * R_rows, const int32_t * tokens, int n, int pos0);
 
     Model model_;
@@ -576,6 +577,7 @@ private:
         uint8_t * stage[2] = {nullptr, nullptr};  // non-resident experts of a layer, streamed over PCIe
         size_t stage_bytes = 0;
         std::vector<std::vector<int>> stage_idx;   // [layer][expert] -> index in the stage (-1: resident)
+        std::vector<std::vector<char>> prefetch_used;   // experts routed by the previous chunk, per layer
         cudaStream_t copy = nullptr;
         cudaEvent_t copied[2] = {nullptr, nullptr}, used[2] = {nullptr, nullptr}, xready = nullptr;
         int wexp_experts = 0;                     // experts dequantized per grouped call
