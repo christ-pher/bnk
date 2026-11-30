@@ -188,21 +188,23 @@ void Engine::pf_stage_layer(int il) {
     std::vector<int> & idx = p.stage_idx[il];
     std::fill(idx.begin(), idx.end(), -1);
     std::vector<int> list;
+    const auto * used = p.prefetch_used.empty() ? nullptr : &p.prefetch_used[il];
     for (int e = 0; e < c.n_expert; ++e)
-        if (cache_.slot_of(il, e) < 0) list.push_back(e);
+        if (cache_.slot_of(il, e) < 0 && (!used || used->empty() || (*used)[e])) list.push_back(e);
     pf_stage_list(il, list);
 }
 
-void Engine::pf_stage_list(int il, const std::vector<int> & experts) {
+void Engine::pf_stage_list(int il, const std::vector<int> & experts, int offset) {
     auto & p = pf_;
     const int b = il & 1;
     CUDA_CHECK(cudaStreamWaitEvent(p.copy, p.used[b], 0));
     const size_t blob = store_->blob_bytes(il);
     std::vector<int> & idx = p.stage_idx[il];
-    int n = 0;
-    if (experts.size() * blob > p.stage_bytes)
+    int n = offset;
+    const size_t bytes = (offset + experts.size()) * blob;
+    if (bytes > p.stage_bytes)
         throw std::runtime_error("expert staging too small: " + std::to_string(experts.size()) + " experts of layer " +
-                                 std::to_string(il) + " need " + std::to_string((experts.size() * blob) >> 20) + " MiB");
+                                 std::to_string(il) + " need " + std::to_string(bytes >> 20) + " MiB");
     for (int e : experts) {
         idx[e] = n;
         CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + (size_t) n * blob, store_->blob(il, e), blob, cudaMemcpyHostToDevice, p.copy));
@@ -375,11 +377,12 @@ void Engine::pf_moe(int il, int N) {
     silu_mul(p.sg, p.su, p.sh, (int64_t) N * FF, st_);
     gemm_.run(L.sh_down, p.sh, FF, N, p.shared, E);
     sigmoid_inplace(p.sgate, N, st_);
+    const int P = N * k;
+    static const bool trace_experts = env_double("BNK_PREFILL_EXPERT_TRACE", 0) != 0;
     CUDA_CHECK(cudaMemcpyAsync(p.h_ids, p.ids.p, (size_t) N * k * 4, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
 
     // group the (token, slot) pairs by expert
-    const int P = N * k;
     std::vector<int> cnt(c.n_expert, 0), off(c.n_expert + 1, 0);
     for (int i = 0; i < P; ++i) cnt[p.h_ids[i]]++;
     for (int e = 0; e < c.n_expert; ++e) off[e + 1] = off[e] + cnt[e];
@@ -393,6 +396,7 @@ void Engine::pf_moe(int il, int N) {
     const size_t blob = store_->blob_bytes(il);
     std::vector<char> on_cpu(c.n_expert, 0);
     std::vector<int> staged;
+    int staging_offset = 0;
     if (!p.prefetch) {
         std::fill(p.stage_idx[il].begin(), p.stage_idx[il].end(), -1);
         std::vector<int> nr;
@@ -419,6 +423,15 @@ void Engine::pf_moe(int il, int N) {
         }
         staged.assign(nr.begin(), nr.begin() + n_pcie);
         for (size_t i = n_pcie; i < nr.size(); ++i) on_cpu[nr[i]] = 1;
+    } else if (!p.prefetch_used.empty()) {
+        auto & used = p.prefetch_used[il];
+        used.resize(c.n_expert);
+        for (int e = 0; e < c.n_expert; ++e) {
+            used[e] = cnt[e] != 0;
+            const int idx = p.stage_idx[il][e];
+            staging_offset = std::max(staging_offset, idx + 1);
+            if (idx < 0 && used[e] && cache_.slot_of(il, e) < 0) staged.push_back(e);
+        }
     }
     std::vector<int> fill(off.begin(), off.end() - 1);
     std::vector<ExpertTask> cpu_tasks;
@@ -440,7 +453,16 @@ void Engine::pf_moe(int il, int N) {
     CUDA_CHECK(cudaMemsetAsync(p.dd.p + (size_t) P * E, 0, (size_t) E * 2, st_));
     if (pf_tc_) f32_to_f16(p.mixed, p.xg, (int64_t) N * E, st_);   // the chunk's input, read by pair through perm
     else gather_rows_f16(p.mixed, E, p.perm, P, p.xg, st_);
-    if (!p.prefetch) pf_stage_list(il, staged);
+    if (!p.prefetch || !staged.empty()) pf_stage_list(il, staged, staging_offset);
+
+    if (trace_experts) {
+        // Each position is an expert ID. A staged expert was used (+) or copied without any routed pairs (-).
+        std::string transfers(c.n_expert, '.');
+        for (int e = 0; e < c.n_expert; ++e)
+            if (p.stage_idx[il][e] >= 0) transfers[e] = cnt[e] && !on_cpu[e] ? '+' : '-';
+        fprintf(stderr, "prefill experts gpu=%d layer=%d pos=%d tokens=%d bytes_per_expert=%zu cpu_pairs=%zu staged=%s\n",
+                dev_, il, pos() - N, N, blob, cpu_tasks.size(), transfers.c_str());
+    }
 
     // the experts on the GPU. Resident experts are R-layout cache slots; staged ones the host store's ggml blobs.
     const MoeLayerDesc d = cache_.desc(il);

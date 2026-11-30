@@ -149,6 +149,7 @@ int main(int argc, char ** argv) {
         else if (a == "--prefill-small") opt.prefill_small = std::stoi(next());
         else if (a == "--stage-small-mib") opt.stage_small_mib = std::stoi(next());
         else if (a == "--stage-full-min") opt.stage_full_min = std::stoi(next());
+        else if (a == "--prefill-selective") opt.prefill_selective = std::stoi(next()) != 0;
         else if (a == "--draft") gopt.max_draft = std::stoi(next());
         else if (a == "--temp") run_sp.temperature = std::stof(next());   // run: sample at this temperature (default greedy)
         else if (a == "--top-p") run_sp.top_p = std::stof(next());

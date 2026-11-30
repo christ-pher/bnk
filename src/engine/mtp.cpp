@@ -404,13 +404,13 @@ void MtpLayer::enqueue(int n, bool draft) {
     }
     copy_f32(R_, h2_, (int64_t) n * HC, st_);
     add_bcast_streams(R_, e2_, n, c.hc, E, st_);
-    // attention hyper-connection, K/V for every row
-    hc_pre(hc_attn_, R_, n, true, mixed_, inj_);
-    gemv_auto(wq_, mixed_, E, n, qfull_, H * D * 2, false, act_, st_);
+    // Cache-only updates need K/V and index keys. Query and residual injection are used when drafting.
+    hc_pre(hc_attn_, R_, n, draft, mixed_, inj_);
+    if (draft) gemv_auto(wq_, mixed_, E, n, qfull_, H * D * 2, false, act_, st_);
     gemv_auto(wk_, mixed_, E, n, k_, Hkv * D, false, act_, st_);
     gemv_auto(wv_, mixed_, E, n, v_, Hkv * D, false, act_, st_);
-    attn_prep(qfull_, k_, v_, q_norm_, k_norm_, q_, cur_->kc, cur_->vc, n, H, Hkv, D, c.n_rot, c.rope_base, pos_dev_.p,
-              c.rms_eps, st_);
+    attn_prep(qfull_, k_, v_, q_norm_, k_norm_, q_, cur_->kc, cur_->vc, n, draft ? H : 0, Hkv, D, c.n_rot, c.rope_base,
+              pos_dev_.p, c.rms_eps, st_);
     if (sparse_) {  // index keys of every row (pooled blocks that end in the window), the draft row's query
         gemv_auto(idx_k_, mixed_, E, n, ik_, c.idx_dim, false, act_, st_);
         qsa_store_keys(ik_, cur_->kraw, n, c.idx_dim, pos_dev_.p, st_);
