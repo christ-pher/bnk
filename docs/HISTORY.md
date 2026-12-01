@@ -1,0 +1,463 @@
+# History: what each version changed
+
+The README used to collect these sections as versions landed; they moved here unchanged (2026-12-01). Numbers are
+as measured at the time, on the machine described in the README. Newer entries: `docs/ROADMAP.md` ("Done").
+
+## Performance, as recorded at each version
+
+All numbers were measured on the machine above. "Greedy" runs decode deterministically with a warm expert cache;
+"served" runs go through the HTTP server with each model's default sampling (`configs/`), which is what a chat
+client sees.
+
+### Qwen3.8-27B (dense) on the two V100s
+
+`unsloth/Qwen3.8-27B-GGUF` Q8_0 (27 GiB, every weight in VRAM) through the dense engine (`docs/DENSE.md`): the
+model's layers are the Flash-Next blocks without the experts, so the same kernels run it. Its layer outputs match
+llama.cpp's fp32 path within ~1% (the int8 activation quantization), same top token everywhere tested.
+
+| Greedy, Q8_0 | Layer pipeline (`--gpus 0,1`) | Tensor parallel (`--tp 1`, the config's default) |
+|---|---|---|
+| Decode without drafting | 30.8 tok/s | **42.4 tok/s** |
+| Decode with the model's MTP block drafting | 80.6 tok/s (3.4 tokens per round) | **104 tok/s** |
+| 3,000-token prompt | 1,100 tok/s | **1,330 tok/s** |
+| 12,000-token prompt | | **1,309 tok/s** (869 with the CUDA-core attention kernel) |
+| 64K / 250K-token cold read | | 970 / 531 tok/s |
+| Decode with drafting at 64K / 250K of context | | 85 / 54 tok/s |
+| Served (sampled, thinking, 545-token answer) | | 87.5 tok/s |
+| Served with DFlash2 (v0.4.3; sampled, thinking, 8 prompts x 2) | | **88-91 tok/s** (MTP: 70.8); NVFP4 27B 95.7 |
+
+Decode is weight-bandwidth-bound (each card streams its 13 GB per forward); tensor parallelism lets both cards
+stream at once, with 128 exchanges of the partial sums per forward in between: direct GPU-to-GPU copies (9.4 us
+each) since v0.4.2, 23 us each through host memory before.
+
+### What v0.6.0 changed: the DeepSeek expert cache follows the routing, and what a drafter would buy
+
+The DeepSeek engine's expert placement was fixed at load from the routing counts of everything ever served, mostly the
+coding agent: fresh code missed 52% of its experts, an essay 80%, against 11-27% inside the agent's own long session,
+and every miss is a CPU expert read. The cache now adapts while serving by **exchange** (`ExpertCache::adapt_exchange`,
+`docs/DEEPSEEK.md`): every 4 decode forwards each GPU moves its hottest non-resident experts into the slots of its
+coldest resident ones; because a resident expert has no host copy here, the leaving expert first gets one in a spare
+blob of the host store (a helper thread, from the mapped model file), then the slot is unmapped, refilled and mapped.
+Measured on content the ranking never saw: an essay's misses 79% -> 29% within 500 tokens and 19.3 -> 29.7 tok/s; a
+Python module 52% -> 20% and 24.5 -> 32-36 tok/s; likelihood and KL against the static placement within the engine's
+run-to-run noise. `BNK_DS_ADAPT=0` keeps the old static placement. The routing-counts file is now capped
+(`BNK_COUNTS_CAP`, halved past 2^28 routings) so the next start ranks by the recent workload.
+
+Also: a bench that answers whether speculative decoding pays on a machine like this (`BNK_ORACLE`, `BNK_ORACLE_WS`:
+teacher-forced verify windows of a fixed width, `docs/DEEPSEEK-NEXT.md`). With the static placement a verified row
+cost 0.43 of a plain round, the extra token's CPU expert misses, which is why only prompt-lookup drafts ran; with the
+exchange it costs 0.13-0.19, which makes DeepSeek's own DSpark draft head (3 MoE layers of 128 experts, in the official
+safetensors) worth porting next: modelled x1.35-1.9 on code.
+
+### What v0.5.2 changed: the DeepSeek prompt path on the tensor cores, decode's launches and a PCIe lane
+
+The second performance pass over the DeepSeek engine (`docs/DEEPSEEK-NEXT.md` has the state and the plan). Prompts went
+from 467 to 652 tok/s on 8,192 tokens (12.5 s, both cards in sequence) and read 16,000 tokens at 828 tok/s (two groups
+pipelined over the cards); 2,048-token prompts stay PCIe-bound at ~290. Quality unchanged: the copy test after a
+4,096-token prefix scores ppl 1.037, top-1 99.61%, on every build measured. Decode: 19-20 tok/s plain on the container's old 32-CPU set, 22.4 tok/s once the container had all 48 CPUs and the pool pinned one worker a core (44.7 ms a token: CPU experts 26.3, GPU kernels 21.4, the Engram rows 1.3) (the DeepSeek default now; `BNK_CPU_PIN=0` off); the PCIe lane is off by default (below).
+
+* **Prompt attention on the tensor cores** (`attention_tc_k`, `BNK_DS_ATTN_TC=0` the fp32 kernel). The model has one
+  shared KV head, so a token's 64 query heads attend to the same 640 rows (128 window + 512 selected): a block takes
+  32 heads of one token, the rows go by in tiles of 32 staged once in shared memory for both products (S = Q K^T and
+  O = P V through wmma), the online softmax rescales the O accumulators through a fragment row map read at the start,
+  q in fp16 after a power-of-two scaling (logit error ~1e-4). 40 -> 9.5 ms per 2,048-token layer-chunk. Project Maya's
+  three-phase Volta design with fp16 high + low parts came first and measured 17-21 ms: shared-memory traffic and 136
+  block syncs per block; the fused single pass has ~80 with twice the heads a block.
+* **A bubble the timeline found.** Each layer's MoE started ~51 ms after the routing: a 168 MB device-to-host copy of
+  every token's FFN input for the CPU tasks, on the compute stream at 3.2 GB/s beside the expert stream, everything
+  behind it waiting (~1 s per stage at 8K). The tokens with CPU tasks (a few hundred) are gathered compact on the
+  device and only they go out: 507 -> 652 tok/s. The per-phase profiler (`BNK_DS_PF_PROF=1`) had hidden this behind a
+  slow-looking stage 1 of its own making: it synchronizes after every phase.
+* **Decode's launches** 48 -> 28 a layer (GPU kernel time 23.5 -> 21.4 ms a token): the grouped output projection as
+  one block-diagonal GEMV (`GemvSplit::grp_rows`; 8 x (quantize + GEMV) before), the hyper-connection pre-mix +
+  rmsnorm + quantization in one kernel, the Sinkhorn mixes' two kernels as one (the last of a token's 25 blocks runs
+  the finish), rope + kv_prep as one, DeepSeek's routing + the plan as one. What is left on the GPU is near its floor:
+  the dense GEMVs read ~145 MB of weights a layer (6.4 ms a token at HBM speed).
+* **The PCIe lane for decode's missed experts** (`BNK_DS_PULL=P`, 0 off). In layer il, layer il + 1's router is applied
+  to il's FFN input (Strata's guess: 86% of the picks are routed), its non-resident picks are pulled from the store's
+  host memory (registered mapped; a 16-block kernel reads it at the link's 13 GB/s) into spare R-layout slots at the end
+  of il + 1's cache region while il's FFN and il + 1's attention run, and the slot table is patched so the plan kernel
+  finds them resident: the CPU is spared them (33 -> 26 ms a token at P = 1, 22 at P = 2). Non-blocking: the plan takes
+  what has landed, a late pull costs the CPU an expert, never the GPU a stall (none late in any run). It is **off by default**: measured 17.6 tok/s against 19-20 with it off, so it ships off by default (`BNK_DS_PULL=1` turns it on). The trace says why: the routing + plan kernel writes the mailbox into host memory and fences it, and those writes queue behind the pull's saturating reads on the same link (26 -> 223 us a layer, even with the pull launched after the plan), and the repack on the side stream costs 170 us of SM time a layer. The CPU saving is real (33 -> 26 ms at one expert a layer, 22 at two); the GPU-side loss has to go first.
+* **A bimodal host cost found late:** the Engram row gather took 2 ms a token in most runs and 50 ms in three (10 tok/s
+  decode), by run rather than warming up. Not the NVMe (a cold 4 KB read is 113 us): the gather spawned 8 threads per
+  token, and a thread placed beside a spinning pool worker waits out a scheduler slice. It runs on the pool's own
+  spinning workers now (`CpuExpertPool::parallel`).
+* **Measured and kept off:** Project Maya's signed-grid table variant of the IQ2_XXS CPU dot (`BNK_CPU_XXS_CT=1`; the
+  "IQ2_XS" GGUF's experts are ~85% IQ2_XXS by bytes) is bit-exact but slower on this EPYC 7402 (0.44 vs 0.34 ms an
+  expert: the 256 KB table shares Zen 2's 512 KB L2 with the weight stream); groups of 8 chunks for prompts
+  (`BNK_DS_PF_CHUNKS=8`: 606 vs 828 tok/s at 16K, one group leaves the cards no overlap). The CPU pool is instruction
+  bound (34 GB/s of weights against 8 channels of DDR4-2400), and the container sees 32 of the host's 48 logical CPUs
+  covering 22 of 24 cores when the pass began; with all 48 and the pool pinned one worker a core (`cpu_order()`: one per physical core of the allowed set first) decode went 19-20 -> 22.4 tok/s. A non-spinning SMT pool is the untested CPU lever.
+* Tools: `bench_ds_attn` times the attention kernel; `bnk run` prints the lane's pulled / routed / late counts;
+  `tests/test_ds_gemv` covers the grouped GEMV, `tests/test_ds_ops` the kernels at both window sizes.
+
+### What v0.5.1 changed: the DeepSeek prompt path and decode kernels
+
+The first performance pass over the DeepSeek engine (`docs/DEEPSEEK-NEXT.md` has the state and the plan). Prompts went
+from 111 to 279 tok/s on 2,048 tokens and from ~110 to 467 tok/s on 8,192 (end to end, both cards in sequence; quality
+unchanged: the copy test after a 4,096-token prefix scores KL 0.02 against v0.5.0's logits, top-1 identical on 99.8% of
+rows). Decode: 12.95 -> 17.0 tok/s plain (77 -> 59 ms per token; the GPU's share of a layer fell from 1 ms to 0.4 ms, the CPU
+experts' 31-37 ms are now most of it), 32 tok/s when the output copies earlier text (prompt-lookup drafts, 4.7 tokens per verify window).
+
+* **Layer-major prompt path** (Strata's trick for this model). A group of up to four 2,048-token chunks
+  (`BNK_DS_PF_CHUNKS`) goes through each layer before the next, so a non-resident expert crosses PCIe once per layer
+  per group instead of once per chunk; the ~260 non-resident experts of a layer (2.4 GB) stream through two 1 GiB
+  staging buffers in waves, with the next layer's experts prefetched during this layer's attention from the next
+  layer's router applied one layer early (its guess is right for nearly every expert a long chunk uses); the CPU pool
+  takes what a cost model with measured PCIe and CPU constants says (little: the 2-bit CPU decode costs ~300 us per
+  expert-token). Groups are pipelined over the two cards when a prompt has several.
+* **Two things the profiler found.** `Gemm::run` converted strided inputs one row per launch: 16,000 launches per
+  layer for the grouped output projection, 65 ms of host-bound time (one kernel now). And the copy engine serves
+  copies in order: the compute stream's small transfers (routing tables, the CPU answer) queued behind the 2 GB expert
+  prefetch and stalled the stream until the prefetch was through (a layer took 320 ms wall for 114 ms of kernels);
+  those transfers are kernels over mapped pinned memory now.
+* **Decode.** The attention kernel launched 8 blocks for one token, each walking 640 keys serially (0.5 ms per layer,
+  20 ms per token): windows of up to 16 rows now use a block per (token, head) with the keys split over its 8 warps
+  (0.08 ms). The Sinkhorn mixes read their 2 MB mixer matrix on one SM (85 us each, twice per layer): small windows
+  spread the 24 dots over 25 blocks. The CPU pool claims work dynamically (`BNK_CPU_CHUNKS` 8 for this engine: a
+  3-expert step 0.91 -> 0.64 ms) and quantizes only the tokens it has tasks for; Engram rows are read on 8 threads (a
+  cold table costs ~100 us per row in NVMe page faults). Prompt-lookup drafting runs through a drafter that never
+  drafts itself (`LookupOnlyDrafter`, `BNK_DS_LOOKUP=0` off): copying text decodes at 32 tok/s against 12.3.
+* **Tried and dropped** (measured slower): IQ2 CPU kernels decoding 2 or 4 rows at once, SMT threads in the pool, a
+  batched-keys fp32 attention for prompts (kept behind `BNK_DS_ATTN_BATCH=1`), prefetching by rank into both buffers
+  (streams cold experts a chunk never uses). Not done: DSpark (Strata skips it where most experts live outside VRAM:
+  verify rounds read 3.3x a token's bytes; measured here 2026-10-26: a verified row costs 0.43-0.48 of a plain round,
+  `docs/DEEPSEEK-NEXT.md`), a tensor-core prompt attention (30 ms per layer-chunk today, the biggest
+  GPU item left). Vision came later (2026-10-28, `docs/VISION.md`).
+* Tools: `bench_ds_cpu` (the pool on real experts), `bench_ds_attn` (the attention kernel on a chunk),
+  `BNK_DS_PF_PROF=1` (a per-phase line for every prompt group), `bnk run` prints the n-gram row and mailbox wait times.
+
+### What v0.5.0 changed: DeepSeek-V4.1-Flash
+
+A third engine, `src/deepseek/` (`docs/DEEPSEEK.md`; the handoff and plan in `docs/DEEPSEEK-NEXT.md`), for the GGUF
+architecture `deepseek41`: 40 layers of latent attention with one shared 512-wide KV head, a 128-token sliding
+window plus compressed KV (2:1 or 1:1) shared from four source layers and selected per query by an indexer (top
+512, candidate blocks of 8 at layer 20), 4-stream hyper-connections mixed by 20 Sinkhorn iterations, 384 routed
+experts (top 6, sqrt-softplus routing, a clamped SwiGLU) plus a shared one, and Engram: two hashed n-gram tables of
+98 GB each, read 48 rows per token. The files are
+[ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF)
+(IQ2_XS 155 GB, `./run.sh ds-xs`; ISTA's recommended IQ2_XXS does not load here, docs/DEEPSEEK-NEXT.md) with the shared
+Engram file (110.6 GB, IQ4_NL) beside them.
+
+Use `./run.sh ds-xs-v100` on two V100s to enable the long-prompt helper and both index optimizations.
+The preset shares the routing history of `ds-xs` and enables the helper from 12,288 fresh tokens.
+
+* **Memory plan.** The Engram tables stay memory-mapped on the NVMe (a token reads 48 rows of 144 bytes). The
+  dense weights (2.7 + 2.9 GiB) go to the two cards as a layer pipeline split at layer 20 (the compressed-KV
+  source stays with its consumers). The routed experts are placed *disjointly*: each card's cache takes the
+  hottest ~4,900 experts straight from the file (no host copy), the pinned host arena holds only the other
+  ~10,400 (90 GiB), the CPU computes those as in the Qwen engine (`ExpertStore` skip list, `ExpertCache` fill from
+  the file). The cache is static; the routing counts of each session rank the next load.
+* **Measured (IQ2_XS, two V100s):** decode 12.6-13.8 tok/s without a drafter; prompts 100-118 tok/s in batched
+  chunks of up to 2,048 tokens (the chunk's window keys in a linear buffer, experts on the tensor cores: resident
+  from the cache, the most-used others streamed into a 1 GiB staging arena per buffer, the rest on the CPU pool);
+  prose perplexity 2.88; a passage repeated twice is copied with every token right (the compressed-KV path over
+  336+ tokens). Load ~4 minutes. Strata 0.2.4 reports 5-11 tok/s on single 12 GB cards for the same files.
+* **Kernels** (`src/deepseek/ds_ops.cu`, each checked against a CPU reference in `tests/test_ds_ops.cu`):
+  Sinkhorn mixes, pre/post mixing, pair RoPE with YaRN (angles reduced in double), window + compressed attention
+  with sinks and the query's rotation removed from the output, the compressor with its open-group state across
+  windows, indexer scores, candidate blocks and top-k by radix select, the Engram gate, sqrt-softplus routing.
+* **Server:** the tokenizer's `joyai-llm` pre-tokenizer (exact against DeepSeek's tokenizer.json), the model's
+  DSML tool calls (it writes `<｜DSML｜ calls>`, not the template's `tool_calls`; both parse), thinking and
+  `reasoning_effort` (1-100, low/high/max) through the GGUF's own template.
+* The bug of the night: a new engine must call `ggml_cpu_init()`, or ggml's single-token `vec_dot` kernels (the
+  CPU pool's path for an expert with one token) return zeros; decode scored ppl 17 against 3 for 8-token windows
+  until found. `bnk hdump` now takes `BNK_HDUMP_T` / `BNK_HDUMP_T2` (two window sizes in one load) and the engine
+  `BNK_DS_TRACE` for the next hunt. Not done yet: the DSpark drafter, prompt-path overlap of the two GPUs, vision (all
+  three done since).
+
+### What v0.4.3 changed: the DFlash2 drafter and NVFP4 for the 27B
+
+All of it is the dense engine (the MoE models run the shared kernels unchanged: FP4-Local and IQ3_S Flash-Next
+measured the same speed, identical copy output). Details and every measurement in `docs/1CAT-VLLM-IDEAS.md` and
+`docs/DENSE.md`.
+
+* **DFlash2 drafter** (`incoai/Qwen3.8-27B-DFlash2`, converted by `tools/dflash_gguf.py` to
+  `~/.cache/bnk/dflash2-27b.gguf`; the 27B configs' `"dflash"` key, `BNK_DFLASH=0` drafts with the MTP). Sampled
+  drafts verified by rejection sampling, so the output distribution is exactly the model's; the drafter is split
+  over both GPUs. Served 27B Q8_0 (temperature 1, thinking, 8 prompts x 2): 70.8 -> 88-91 tok/s; greedy code
+  108 -> 158 tok/s. Without the drafter file the server notes it and drafts with the MTP.
+* **NVFP4 27B** (`./run.sh qwen27b-nvfp4`): `nvidia/Qwen3.8-27B-NVFP4` converted by llama.cpp's
+  `convert_hf_to_gguf.py --outtype q8_0` (19.8 GB); the loader applies NVFP4's per-tensor global scales. Served
+  95.7 tok/s with DFlash2. Against Q8_0: NLL +0.65%, same top token 92.3% (UD-Q4_K_XL: +0.19%, 96.2%).
+* **16-row verify windows** for lookup drafts (copies, edits, tool calls): +27% on a copy task.
+* **Snapshots every 8,192 tokens** of a long prompt: a second request on a shared 20K-token document 18.7 -> 6.8 s.
+* **Tensor-core GEMV** splits K over 8 warps: 4-16-row forwards ~5% faster for Q8_0 and NVFP4.
+
+### What v0.4.2 changed: GPU peer-to-peer for the 27B
+
+* **Peer copies between the V100s.** The Proxmox host's IOMMU translated every DMA and blocked GPU-to-GPU writes,
+  so a peer copy took ~50 ms and the 27B's tensor parallel exchange went through host memory. With `iommu=pt` on
+  the host's kernel command line (a reboot), an exchange takes 9.4 us instead of 23. The dense engine now pushes
+  its decode partials straight into the other card's memory (`BNK_TP_P2P=0` restores the host path). Q8_0 27B,
+  the same tokens: greedy decode 43.4 -> 46.4 tok/s, with MTP 72.7 -> 77.0, a 3,000-token prompt 1,340 -> 1,490
+  tok/s. FP4-Local's pipeline hands over once per forward and keeps its host path (under 0.5% to gain:
+  `docs/DUAL-GPU.md`). Without passthrough the engine still enables peer access when the driver reports it, so
+  check `build/bench_xfer` on a new host (`docs/DENSE.md`).
+* **Qwen3.8-27B UD-Q4_K_XL** (`./run.sh qwen27b-q4`): unsloth's 17.6 GB 4-bit GGUF through the dense engine,
+  tensor parallel, two slots; quality against the Q8_0 config not yet measured.
+* The Q8_0 27B config now keeps its KV cache in fp16 (`--kv8` dropped).
+
+### What v0.4.1 changed: the day's performance work, and cold experts in smaller formats
+
+Everything since v0.4.0 (all of 2026-10-19), each with its own section below or its own doc:
+
+* **Cold experts in smaller formats** (`docs/EXPERT-MIX.md`): FP4-Local kept a quarter of its experts outside
+  VRAM, which bound its prompt reads to PCIe copies and its decode to CPU misses. Routing is skewed (the coldest
+  30% of each layer's experts carry 4.7% of routings), so the coldest 70% now live in the formats of the IQ3_S
+  release, borrowed from its own data-aware blocks, and everything fits. Reads 1,120 -> 1,620 tok/s, code decode
+  114 -> 135, prose 87 -> 88 (94 with lookahead); quality between FP4-Local and the IQ3_S release on held-out
+  text (NLL +0.5% against the release's +1.0%). The file (`tools/requant_experts`, 33 GB in the cache
+  directory) is regenerated in the background by `run.sh` when the routing drifts; `BNK_COLD_EXPERTS=0` serves
+  plain FP4-Local.
+* **Draft 7** for the IQ3_S release and the 27B (their verify windows are free): copy-heavy output +5%.
+* **Prompt-lookup drafting and prefix forking**, **lookahead pipelining** for one stream on two GPUs, and the
+  **toks tokenizer**: the sections below.
+* **The RCO IQ3_S 27B** (the `-mtp` file; its config was removed 2026-11-28) loaded: the dense engine re-quantizes the few
+  formats its kernels do not read (Q2_K, IQ1_M, BF16 matrices) to Q8_0 at load. Same speed as the Q8_0 27B at
+  12 GB instead of 29 (its IQ-format GEMVs are unpack-bound), quality slightly below (NLL +1.3%).
+* A performance inventory with two orderings and the ideas behind this work: `docs/PERF-IDEAS-2026-10-19.md`.
+
+### What lookahead pipelining changed (2026-10-19)
+
+On the two-GPU pipeline a single stream used each card half the time: GPU 0's layers, then GPU 1's, and the next
+window waits for the verdict. Lookahead runs the next window on GPU 0 while GPU 1 verifies this one, assuming
+every draft is accepted, against a shadow copy of the recurrent state; when the verdict agrees (the drafter's
+confidence, or a lookup match, decides when to try) the round shrinks to GPU 1's half, and when it does not,
+nothing was touched. Copy-heavy output gains a fifth (a verbatim file rewrite on FP4-Local: 177 -> 209 tok/s,
+86% of speculations confirmed), code a few percent, prose nothing. `docs/LOOKAHEAD.md`; `BNK_LOOKAHEAD=0`
+turns it off.
+
+### What prompt-lookup drafting and prefix forking changed (2026-10-19)
+
+Two of the opportunities in `docs/PERF-IDEAS-2026-10-19.md`, details and measurements in `docs/LOOKUP-FORK.md`:
+
+* **Prompt-lookup drafting.** When the last three tokens occurred earlier in the conversation, what followed
+  them is proposed as up to 7 drafts for the verify window (the MTP drafter proposes 4, one step each); the
+  MTP's first draft arbitrates when the match is short. Copy-heavy output, what coding agents produce when they
+  re-emit files, goes from 4.6-4.9 to 7.2 tokens per round: a verbatim file rewrite decodes at 213 tok/s on
+  the 27B (was 135) and 175 on FP4-Local (was 150), same tokens; prose is unchanged.
+* **Prefix forking.** The server snapshots the state where the first turn after a system message begins, and
+  a new conversation that starts with a system prompt another conversation has read gets that prefix copied
+  into its slot (16-21 ms for 3,600 tokens, from a sibling on the GPU or a parked one) while the sibling keeps
+  its own state: a fleet of agents with one system prompt reads it once. First turns of such siblings: 3-5.5 s ->
+  0.15-0.2 s at 3,600 tokens of shared prompt.
+
+### What the toks tokenizer changed (2026-10-19)
+
+The server encodes prompts through [toks](https://github.com/actual-computer/toks), a C tokenizer library (AVX2
+and NEON kernels, Apache-2.0) that returns exactly the ids Hugging Face `tokenizers` returns, loaded over a
+`tokenizer.json` that bnk writes from the GGUF's own vocabulary (`serve/tokenizer_json.py`); without its wheel
+the Python path runs as before, with the same ids (`tools/tok_check.py` checks both). The tokenizer itself is
+18-33x faster on prose and code (a 256K-token prompt: 205 -> 10 ms), which takes 0.1-0.3 s off a cold 64K-256K
+first turn and nothing off follow-up turns, whose encoding was already a few milliseconds. Each response's
+`timings` now carries `tokenize_ms`. Details and the sweep on both models: `docs/TOKS.md`.
+
+### What v0.4.0 changed: the dense Qwen3.8 models
+
+A second engine (`src/dense/`, behind the `EngineApi` interface in `src/engine/engine_api.h`) runs the dense
+`qwen35` models with every weight in VRAM; `bnk` picks the engine from the GGUF's architecture, so the
+mixture-of-experts path is untouched (its greedy output is identical token for token, its speed within noise).
+What the engine adds: tensor parallelism over the two cards (heads, DeltaNet groups and FFN rows split, partial
+sums exchanged through pinned host memory since peer copies take 51 ms on this PCIe fabric), one CUDA graph
+spanning both devices per window, a tensor-core flash-attention kernel for prompt chunks and a split-KV one for
+decode windows (one pass over the cache per GQA group, 8-bit KV cells dequantized while staging), and the model's
+own MTP block as the drafter. The DeltaNet output gate of this family is SiLU rather than sigmoid: the one place
+the shared kernels gained a variant. Config `qwen27b` (`configs/Qwen3.8-27B-Q8_0.json`): 262K context, 8-bit KV,
+two slots. Design, profiles and open items: `docs/DENSE.md`.
+
+### What v0.3.1 changed: faster turns on both models
+
+A performance sweep measured with the LocalMaxxing context sweep (`-c 16`), details in `docs/PERF-2026-10-16.md`:
+
+| | FP4-Local v0.3.0 | v0.3.1 | IQ3_S v0.3.0 | v0.3.1 |
+|---|---|---|---|---|
+| 4K / 16K cold read | 1,186 / 1,935 tok/s | **1,337 / 2,067** | 1,948 / 2,430 | **1,990 / 2,465** |
+| decode at 4K / 16K | 105 / 97 tok/s | **114 / 119** | 105-122 | **121 / 129** |
+| follow-up turn wait at 4K / 16K | 1.2 / 1.2 s | **0.94 / 0.99 s** | 0.60 / 0.59 s | **0.56 / 0.58 s** |
+
+* The n-gram PLE table is locked in RAM at load (`BNK_PLE_LOCK=0` only advises it). Its rows are read at hashed
+  positions out of a 27-29 GB file mapping; a row whose page the cache had dropped was a disk read, which made a
+  follow-up turn take 600 ms or 1,150 ms depending on what else had used the page cache. The service unit sets
+  `LimitMEMLOCK=infinity`.
+* The token embedding table lives in page-locked host memory (`BNK_EMBD_HOST=0` keeps it on the GPU) and a BF16
+  output head becomes Q8_0 at load (`BNK_HEAD_Q8=0`): 1.2-1.9 GiB per card back to the expert cache. FP4-Local goes
+  from 72% to 75 / 79% of its experts resident, so its reads copy less over PCIe and its decode runs fewer experts
+  on the CPU.
+* NVFP4 experts on the CPU use a multi-row AVX2 kernel, 1.45x ggml's per-token dot product, bit-identical to it.
+
+Output on the IQ3_S release is unchanged token for token.
+
+### What v0.3.0 changed: NVFP4 models on the V100s
+
+NVIDIA's FP4 release of this model, [nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local)
+(ModelOpt NVFP4 experts, MXFP8 dense weights, quantization-aware distilled: GPQA 91.5 against 92.2 for BF16), runs
+on the two V100s, cards whose silicon has no FP4 or FP8 arithmetic at all. A weight format is only bits: bnk decodes
+NVFP4 (e2m1 codes with an e4m3 scale per 16 weights) to int8 or fp16 in registers inside its existing quantized
+kernels, as it does for the IQ formats, and the products run on the V100's own fp16 tensor cores and `dp4a`. Every
+weight is the checkpoint's, bit for bit: the routed experts (NVFP4, with their per-expert global scales), the
+n-gram table (NVFP4, as a 16-wide block type), embeddings, routers and norms (BF16 / F32). The dense MXFP8
+projections are stored as Q8_0, the one re-quantization. `docs/NVFP4.md` has the design and the measurements.
+
+| Two V100s, 4K-token follow-up, drafting | FP4-Local (NVFP4) | IQ3_S release |
+|---|---|---|
+| Experts | 63.3 GiB, 74% resident per card, the rest on the CPU | 46.8 GiB, all resident |
+| Decode, ranked expert cache | 93-99 tok/s | 105-120 tok/s |
+| Drafts accepted | 41-44 of 49 | similar |
+
+Converting it is two commands (`tools/convert_nvfp4.py`, which drives llama.cpp's converter and decodes the
+checkpoint's compressed expert scales, and `tools/convert_ple_nvfp4.py` for the table; about 20 minutes, 70 GB of
+RAM, 105 GB of disk for the two GGUFs) and the config `fp4-local`. Any NVFP4 GGUF of this architecture loads: the
+format is in every path (decode, the tensor-core prompt path, the CPU experts, the VRAM cache).
+
+### What the tensor-core prompt path changed (2026-10-15, two V100s)
+
+The routed experts of a prompt chunk run on the tensor cores in one launch per layer (`src/kernels/moe_tc.cu`:
+the quantized sub-blocks unpacked once per 64-token tile into fp16 fragments), instead of an fp16 copy of every
+used expert through HBM and one small cuBLAS kernel per expert; long prompts read in 4,096-token chunks. The
+LocalMaxxing context sweep (`/opt/benchmarks/bnk_bench.py`, batch 1, cold read then a ~512-token follow-up turn):
+
+| depth | cold read, before -> after | follow-up turn wait, before -> after | decode |
+|---|---|---|---|
+| 4K | 1,283 -> **1,948 tok/s** | 729 -> **600 ms** | unchanged |
+| 16K | 1,639 -> **2,430** | 743 -> **588** | unchanged |
+| 32K | 1,861 -> **2,741** | 771 -> **603** | unchanged |
+| 64K | 2,059 -> **2,874** | 838 -> **621** | unchanged |
+| 128K | 1,955 -> **2,875** | 953 -> **752** | unchanged |
+| 256K | 2,109 -> **2,653** | 1,160 -> **946** | unchanged |
+
+Greedy output is unchanged token for token; `tests/test_moe_tc.cu` checks the kernel against a host reference
+on every expert format. What was tried and not kept, and what is next: `docs/ROADMAP.md`, `docs/PLAN.md`.
+
+### What v0.1.3 changed
+
+A fix for agent workloads with more conversations than slots, where v0.1.2 could fail requests after a while with
+`CUDA VMM create: out of memory`, then `not enough VRAM for a context of ...` or `prompt buffers: not enough VRAM`:
+
+| | v0.1.2 | v0.1.3 |
+|---|---|---|
+| VRAM the budget believed free but the driver did not have (one agent session, ~60 parks/resumes) | ~1.5 GiB, growing | ~0.1 GiB, corrected at once |
+| Requests failed for VRAM in that session | 3+ | 0 |
+
+Batched layouts change all the time, so the engine replaces cached forward graphs often (it keeps 32). It credited
+a destroyed graph's ~18 MiB back to the VRAM budget, but the driver keeps that memory for the next graph: each
+replacement made the budget think it had 18 MiB more than it did, the expert cache grew into it, and the next
+mapping failed. Destroyed graphs are no longer credited, and the budget now re-reads the driver's free memory
+whenever it hands out VRAM: anything taken outside it (graphs, workspaces, staging) comes back out of the expert
+cache, keeping the 0.75 GiB reserve. A failed mapping is unwound and retried once after reclaiming, and a VRAM
+error now says why (`budget used / limit, driver free, reserve, cache gave`). The terminal's live line and the
+dashboard's decode charts also show the **combined** speed of all requests decoding together (each request's own
+rate counts the whole shared step, so with 3 at once each shows ~20 tok/s while the server delivers ~60).
+
+### What v0.1.2 changed
+
+| | v0.1.1 | v0.1.2 |
+|---|---|---|
+| An agent decoding while another agent's 42K-token first turn is read: its longest stall | 36.1 s | **6.7 s** |
+| 3 conversations decoding together, drafting overhead per round | 7.99 ms | **6.04 ms** |
+| ... their total decode speed (`bnk multi`, ~32-42K each, two runs each) | 80.8 / 85.7 tok/s | **86.9 / 90.9 tok/s** (+6-7%) |
+| 3-agent server benchmark (3 turns of up to 1,500 tokens), overall | 34.2-35.6 tok/s | 33.1-35.5 tok/s (unchanged within noise) |
+
+The first row is decoding between another request's prompt chunks; the reading request takes longer in exchange
+(36 s of its own reading became 52 s of wall time: `BNK_READ_SHARE` sets the split). The next two rows are batched
+drafting, which pays while several conversations decode together; in the closed-loop server benchmark the agents
+are often at different stages, and the difference stays inside the run-to-run noise. v0.1.2 also fixes a crash
+("expert staging too small") when a prompt was read while the expert cache had swaps in flight, which batched
+decoding made likely.
+
+### What v0.1.1 changed
+
+| | Before | v0.1.1 |
+|---|---|---|
+| 3 agents at ~45-50K tokens each, follow-up turn read (`tools/multi_agent_bench.py`) | 41 s | **2.0 s** |
+| ... the whole 3-agent run (4 turns each) | 721 s | **256 s** |
+| A real coding agent's 3 workers: share of busy time spent reading prompts | 93% | **26%** |
+| Decode, served (temperature 1.0, top-k 20), 3 agents at ~45-50K context | 54.0 tok/s | **61.9 tok/s** (+15%) |
+| Decode at 78K context, drafting + commit overhead per round | 2.97 ms | **2.46 ms** (+1.3% decode) |
+| Prompt attention kernel (8K rows at ~62-70K depth) | 88.8 ms | **50.1 ms** (1.77x) |
+| Reading a 78K-token prompt | 63.3 s | **58.8 s** (+7%) |
+| 3 conversations decoding at once, engine (`bnk multi`, ~32-42K each) | 65-68 tok/s total | **84 tok/s** (+24%) |
+| 3 agents through the server, generation-heavy (3 turns of up to 1,500 tokens) | 31.2 tok/s overall | **35.7 tok/s** (+14%) |
+
+The first two rows come from parking conversations in host RAM, the next three from moving sampling to the GPU
+and overlapping the drafter with the commit, the attention rows from a rewritten prompt-attention kernel, and the
+last two from batched decoding. How each was found and measured: `docs/ROADMAP.md`.
+
+### Decoding
+
+Measured before v0.1.1. Sampled decoding has since gained ~15% from sampling on the GPU (measured with three
+agents at ~45-50K context, temperature 1.0); greedy decoding is unchanged by it.
+
+| | IQ3_S (47 GB of experts) | Orca IQ4_XS (61 GB of experts) |
+|---|---|---|
+| Speculative, greedy, short context | **65 tok/s** | **71 tok/s** |
+| Speculative, served (sampled), short context | ~58 tok/s | ~61 tok/s |
+| Without speculation, greedy | 53 tok/s | 47 tok/s |
+| Speculative at 120K tokens of context | 44 tok/s | 59 tok/s |
+| Speculative at 228K tokens of context | 43 tok/s | 52 tok/s |
+
+The long-context rows decode 300 tokens after a prompt of real source code (llama.cpp's), greedily, with the
+models' speculation settings.
+
+### Prompt processing
+
+The same source-code prompts, read from scratch (measured before v0.1.1's attention kernel, which reads long
+prompts ~7% faster):
+
+| Prompt length | IQ3_S | Orca IQ4_XS |
+|---|---|---|
+| ~1.8K tokens | 338 tok/s | 290 tok/s |
+| ~30K tokens | 685 tok/s | 628 tok/s |
+| ~120K tokens | 714 tok/s (2.8 min) | 666 tok/s (3.0 min) |
+| ~228K tokens | 922 tok/s (4.1 min) | 848 tok/s (4.5 min) |
+
+Code routes to a wide spread of experts, so most of a chunk's experts stream over PCIe; text with narrower
+routing processes faster (a synthetic 228K-token prompt ran at 1,094 tok/s).
+
+### Long conversations and agents
+
+The workload that matters most in practice. Logs of real use show agent-style sessions: a median context of
+56-66K tokens (a quarter of requests above 100K), ~97% of each prompt shared with the previous turn, and far more
+time spent generating than reading prompts once conversations are kept between turns.
+
+One conversation (`tools/agent_bench.py`: the repository's own sources as an 80K-token context, then turns that
+each add a tool result and a question; Orca, before v0.1.1):
+
+| | Orca IQ4_XS at ~80K tokens of context |
+|---|---|
+| Decode, greedy | 65-74 tok/s |
+| Decode, served (temperature 0.6) | 58 tok/s |
+| Expert misses (served by the CPU) | 7-9% |
+| Starting a follow-up turn | ~0.5 s for a short message, ~4 s for a 1K-token tool result |
+
+Several agents at once (`tools/multi_agent_bench.py`: three agents with their own ~45-50K contexts, IQ3_S):
+
+| | One at a time, no parking | Parking (v0.1.1) | Parking + batched decoding (v0.1.1) |
+|---|---|---|---|
+| Follow-up turn read | 41 s | 2.0 s | 1.9 s |
+| 4 turns x 600 tokens each, wall time | 721 s | 256 s | |
+| 3 turns x up to 1,500 tokens each, overall tok/s | | 31.2 | **35.7** |
+
+Runs of these benchmarks vary by about ±5% between batches (the adaptive expert cache, GPU clocks, the VM's
+host), so comparisons are made back to back and repeated.
+
+For reference, the engine bnk replaces reached ~57 tok/s for decoding and 400-700 tok/s for prompt processing on
+the same machine.
+
+### Correctness
+
+Logits match llama.cpp's reference implementation token by token: 44/44 argmax agreement and a mean KL divergence
+of 0.003 on the validation prompt, comparable to the variation llama.cpp shows against itself across batch sizes.
+Exactness checks that every change has to pass (static CPU expert tier, greedy):
+
+* speculative decoding emits exactly the tokens of plain greedy decoding;
+* a conversation parked in host RAM and brought back emits exactly the tokens it would have without the
+  interruption (`tools/park_check.py`, also with several slots);
+* each conversation decoded in a batch with others emits exactly the tokens it emits alone (`bnk multi`), and
+  batched drafting proposes exactly the drafts each conversation's own drafter would;
+* requests served concurrently, with prompts read between other requests' decoding rounds, emit exactly what
+  they emit alone (`tools/serve_check.py`).
+
+A needle hidden at 40% depth in a 228K-token prompt is retrieved verbatim.
+

@@ -114,8 +114,13 @@ if [[ -n "$CFG" ]]; then
 fi
 DRAFT_VOCAB="${BNK_DRAFT_VOCAB-$CACHE/draft-vocab-$NAME.bin}"
 if [[ -n "$MTP" && "$MTP" != builtin && ! -f "$MTP" ]]; then
-  echo "note: no MTP draft layer at $MTP; running without speculative decoding."
-  echo "      build it once with: .venv/bin/python tools/build_mtp.py --out $MTP --cache $(dirname "$MTP")/official"
+  echo "note: no draft model at $MTP; running without speculative decoding."
+  if [[ "$MTP" == "$MTP_DEFAULT" ]]; then
+    echo "      build it once with: ./setup.sh --mtp"
+  else
+    echo "      the config's drafter (\"mtp\") is missing: ./models.sh download $NAME fetches a drafter that is part of the"
+    echo "      model's files; DeepSeek's DSpark drafter is converted once (docs/DSPARK.md)"
+  fi
   MTP=""
 fi
 if [[ -n "$MTP" && -n "$DRAFT_VOCAB" && ! -f "$DRAFT_VOCAB" ]]; then

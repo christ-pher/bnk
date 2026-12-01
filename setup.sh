@@ -202,7 +202,7 @@ if [[ -n "$MODELS" ]]; then   # a models folder instead of the Hugging Face cach
   MODELS="$(mkdir -p "$MODELS" && cd "$MODELS" && pwd)"
   { grep -v '^BNK_MODELS=' "$ENVF" 2>/dev/null || true; echo "BNK_MODELS=\"$MODELS\""; } > "$ENVF.tmp" && mv "$ENVF.tmp" "$ENVF"
 else
-  MODELS="$(sed -n 's/^BNK_MODELS="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ENVF" 2>/dev/null | tail -1)"
+  MODELS="$(sed -n 's/^BNK_MODELS="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ENVF" 2>/dev/null | tail -1 || true)"
 fi
 ok "models go to: ${MODELS:-the Hugging Face cache (${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub})}"
 if [[ -z "$DOWNLOAD" && $NO_DL == 0 ]] && ! "${MODELS_PY[@]}" resolve iq3_s >/dev/null 2>&1; then
@@ -214,7 +214,7 @@ for m in ${DOWNLOAD//,/ }; do
 done
 # the draft layer: where it already is (an earlier setup), else bnk's cache folder
 if [[ -z "$MTP_OUT" ]]; then
-  MTP_OUT="$(sed -n 's/^BNK_MTP="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ENVF" 2>/dev/null | tail -1)"
+  MTP_OUT="$(sed -n 's/^BNK_MTP="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ENVF" 2>/dev/null | tail -1 || true)"
   [[ -z "$MTP_OUT" ]] && MTP_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/bnk/mtp/mtp-q2_0.gguf"
 fi
 if [[ $MTP == 1 ]]; then
