@@ -21,6 +21,15 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-01, v0.6.8: your own configs, and two contributed fixes**:
+  * **`configs/local/`** (ignored by git): overrides merged over a shipped config, or models of your own
+    (`./models.sh add` writes there), so pulling an update no longer conflicts with local edits; shipped configs carry
+    no machine-specific paths (`"mtp"` may name a file of the model's download).
+  * **#4 (tawek):** two huge prompts sent at once interleaved on the engine's stdin, and the lost requests leaked
+    turn slots until the server crawled to one request at a time; a write lock fixes it, and a request is given up
+    only when the engine reports serving nothing while it waits (a long prompt read is never cancelled).
+  * **#2 (tawek):** a vision placeholder the model emitted as text no longer poisons the conversation (dropped from
+    output; orphan placeholders stripped from prompts), Inkling's tokens included.
 * **2026-12-01, v0.6.7: Inkling prompts 2x, and its 1M context** (`docs/INKLING-PLAN.md`):
   * **Prompt reads:** the prompt MoE's expert grouping moved to the GPU (the two GPUs took turns waiting on the host:
     busy 58% -> 95%), chunks of 2,048 rows (was 512), and a prompt attention kernel with 32-row blocks and key-split
