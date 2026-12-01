@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 bnk.env
 .claude/
+
+# your own model configs and overrides (configs/local/README.md)
+configs/local/*
+!configs/local/README.md

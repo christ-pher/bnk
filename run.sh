@@ -2,7 +2,8 @@
 # Start the bnk server.
 #   ./run.sh                     # no model arg on a terminal: pick from a dropdown of the models in configs/
 #   ./run.sh [NAME|ALIAS|PATH-to-first-shard.gguf] [--port 8080] [--ctx 262144] [--no-mtp] [server options...]
-#   Models are configs/<name>.json; ./models.sh lists, adds and downloads them (tools/models.py).
+#   Models are configs/<name>.json (your own settings: configs/local/, see tools/models.py); ./models.sh lists,
+#   adds and downloads them.
 #   BNK_DRAFT_VOCAB= (empty) drafts over the whole vocabulary, e.g. for non-English chats
 #   BNK_THINK_GUARD=0  turn off the thinking-loop guard (on by default; serve/loop_guard.py)
 #   BNK_LOG_LEVEL=quiet|info|debug  terminal output (default info: a line per request, live status while generating)
@@ -100,10 +101,15 @@ if [[ ! -f "$WEB/dist/index.html" || -n "$(find "$WEB/src" "$WEB/index.html" -ne
   (cd "$WEB" && { [[ -d node_modules ]] || "${NPM[@]}" ci --silent; } && "${NPM[@]}" run build --silent) >/dev/null || echo "warning: dashboard build failed (the APIs still work)"
 fi
 
+# the model's effective config: configs/<name>.json with the user's configs/local/<name>.json merged over it (or the
+# user's own model in configs/local/), file names resolved for this machine (tools/models.py effective)
+CFG=""
+[[ "$choice" == *.gguf ]] || CFG="$("${MODELS_PY[@]}" effective "$NAME")" || exit 1
+
 # a model's own drafter: configs/<name>.json "mtp": "" runs without speculation, "builtin" drafts with the MTP block
 # inside the model file (the dense qwen35 family), a path names a draft-layer GGUF
-if [[ -f "$HERE/configs/$NAME.json" ]]; then
-  cfg_mtp=$("$HERE/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["mtp"] if "mtp" in c else "<default>")' "$HERE/configs/$NAME.json")
+if [[ -n "$CFG" ]]; then
+  cfg_mtp=$("$HERE/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["mtp"] if "mtp" in c else "<default>")' "$CFG")
   [[ "$cfg_mtp" != "<default>" ]] && MTP="$cfg_mtp"
 fi
 DRAFT_VOCAB="${BNK_DRAFT_VOCAB-$CACHE/draft-vocab-$NAME.bin}"
@@ -116,32 +122,32 @@ if [[ -n "$MTP" && -n "$DRAFT_VOCAB" && ! -f "$DRAFT_VOCAB" ]]; then
   "$HERE/.venv/bin/python" "$HERE/tools/draft_vocab.py" --gguf "$MODEL" --out "$DRAFT_VOCAB" >/dev/null
 fi
 
-if [[ -z "$PLE" && -f "$HERE/configs/$NAME.json" ]]; then
-  PLE=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ple_gguf",""))' "$HERE/configs/$NAME.json")
-  [[ -n "$PLE" && ! -f "$PLE" ]] && { echo "the PLE table $PLE (configs/$NAME.json) is missing" >&2; exit 1; }
+if [[ -z "$PLE" && -n "$CFG" ]]; then
+  PLE=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ple_gguf",""))' "$CFG")
+  [[ -n "$PLE" && ! -f "$PLE" ]] && { echo "the PLE table $PLE (the config of $NAME) is missing" >&2; exit 1; }
 fi
 # the vision encoder (images in chat requests) when the config names one; BNK_VISION=0 serves text only
 MMPROJ=""
-if [[ "${BNK_VISION:-1}" != 0 && -f "$HERE/configs/$NAME.json" ]]; then
+if [[ "${BNK_VISION:-1}" != 0 && -n "$CFG" ]]; then
   MMPROJ="$("${MODELS_PY[@]}" mmproj "$NAME" 2>/dev/null || true)"
-  if [[ -z "$MMPROJ" ]] && "$HERE/.venv/bin/python" -c 'import json,sys; s=json.load(open(sys.argv[1])).get("source",{}); sys.exit(0 if s.get("mmproj") or s.get("mmproj_path") or s.get("mmproj_from") else 1)' "$HERE/configs/$NAME.json"; then
+  if [[ -z "$MMPROJ" ]] && "$HERE/.venv/bin/python" -c 'import json,sys; s=json.load(open(sys.argv[1])).get("source",{}); sys.exit(0 if s.get("mmproj") or s.get("mmproj_path") or s.get("mmproj_from") else 1)' "$CFG"; then
     echo "note: the vision encoder is not downloaded; serving text only (./models.sh download $NAME fetches it)"
   fi
 fi
 COUNTS_NAME="$NAME"
-if [[ -f "$HERE/configs/$NAME.json" ]]; then
-  COUNTS_NAME=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("counts_from", sys.argv[2]))' "$HERE/configs/$NAME.json" "$NAME")
+if [[ -n "$CFG" ]]; then
+  COUNTS_NAME=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("counts_from", sys.argv[2]))' "$CFG" "$NAME")
 fi
 COUNTS="$CACHE/counts-$COUNTS_NAME.bnkc"
 # cold experts (docs/EXPERT-MIX.md): the config's "cold_experts" names a file in the cache directory. Missing, it is
 # written in the background (build/requant_experts, ~16 min on 24 threads) and used from the next start on; present,
 # tools/cold_drift.py checks it against today's routing counts and rewrites it in the background when more than a
 # tenth of its slots would hold another expert. BNK_COLD_AUTO=0 leaves the file alone either way.
-if [[ -f "$HERE/configs/$NAME.json" && "${BNK_COLD_AUTO:-1}" != 0 ]]; then
-  COLD=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cold_experts",""))' "$HERE/configs/$NAME.json")
+if [[ -n "$CFG" && "${BNK_COLD_AUTO:-1}" != 0 ]]; then
+  COLD=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cold_experts",""))' "$CFG")
   if [[ -n "$COLD" ]]; then
     [[ "$COLD" == /* ]] || COLD="$CACHE/$COLD"
-    BANDS=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cold_bands","iq2_s/q2_0:30,iq3_s/q2_0:40"))' "$HERE/configs/$NAME.json")
+    BANDS=$("$HERE/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cold_bands","iq2_s/q2_0:30,iq3_s/q2_0:40"))' "$CFG")
     regen=""
     if [[ ! -f "$COLD" ]]; then
       [[ -f "$COUNTS" ]] && regen="no cold-experts file yet" || echo "note: no cold-experts file and no routing counts yet; serve once, then restart to write it"
@@ -159,7 +165,7 @@ if [[ -f "$HERE/configs/$NAME.json" && "${BNK_COLD_AUTO:-1}" != 0 ]]; then
 fi
 ARGS=(--model "$MODEL" --counts "$COUNTS" --log "$CACHE/engine-$NAME.log")
 # per-model tuning: sampling defaults, speculation, the thinking-loop guard (configs/<name>.json)
-[[ -f "$HERE/configs/$NAME.json" ]] && ARGS+=(--config "$HERE/configs/$NAME.json")
+[[ -n "$CFG" ]] && ARGS+=(--config "$CFG")
 [[ -n "$MTP" ]] && ARGS+=(--mtp "$MTP")
 [[ -n "$PLE" ]] && ARGS+=(--ple-gguf "$PLE")
 [[ -n "$MMPROJ" ]] && ARGS+=(--mmproj "$MMPROJ")

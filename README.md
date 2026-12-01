@@ -640,8 +640,15 @@ exactly these models, and `./models.sh` manages them:
 ./models.sh download iq3_s                     # download one (resumes if interrupted, checks every SHA-256)
 ./models.sh download iq3_s --dir /data/models  # ... into a folder of your choice (remembered in bnk.env)
 ./models.sh add SomeOrg/Some-Model-GGUF --include 'IQ4_XS/*' --alias some
-                                               # add a model: writes configs/<name>.json, then download it
+                                               # add a model: writes configs/local/<name>.json, then download it
 ```
+
+**Your own settings go in `configs/local/`**, which git ignores, so `git pull` never conflicts with them and updates
+never overwrite them (`configs/local/README.md`). A `configs/local/<name>.json` with a shipped config's name holds
+only the keys you change and is merged over it (objects key by key, lists and values replace, `null` removes a key):
+the rest keeps following updates. A new name there is a model of your own; `./models.sh add` writes there.
+`./models.sh list` marks both. If you edited a file in `configs/` itself before this, move your changes into
+`configs/local/<name>.json` and run `git checkout configs/` before pulling.
 
 | Config | Model | Size |
 |---|---|---|
@@ -657,7 +664,8 @@ in the cache.
 
 **Adding a model.** `./models.sh add REPO` reads the repo's file list; if it holds several models (quantization
 levels), it lists them with the `--include` pattern for each. The new config pins the repo's current commit and
-starts from bnk's default sampling and speculation (see [Per-model configs](#using-it)); tune them there. A model
+starts from bnk's default sampling and speculation (see [Per-model configs](#using-it)); tune them there (it lives in
+`configs/local/`). A model
 downloaded some other way can be configured by hand with `"source": {"path": "/path/to/model-00001-of-0000N.gguf"}`.
 `./run.sh /path/to/model-00001-of-0000N.gguf` also runs any GGUF without a config.
 
@@ -782,7 +790,9 @@ expert cache starts warm after the first session.
 | `BNK_DS_ADAPT=4`, `BNK_DS_ADAPT_SWAPS=8` | DeepSeek: the adaptive expert exchange, every N decode forwards up to M exchanges in flight a GPU (`0` keeps the placement from the start static); `BNK_COUNTS_CAP=268435456` caps the routing-counts file (halved past it, so the ranking follows the recent workload) |
 | `BNK_DS_SPARK_ROUND_MS=40`, `BNK_DS_SPARK_ROW_MS=10`, `BNK_DS_SPARK_PMIN=0` | DeepSeek's DSpark drafter (`docs/DSPARK.md`): the schedule's plain-round and verify-row costs, and a floor on a draft's survival probability; `BNK_DS_SPARK_TRACE=1` prints every drafted position |
 
-**Per-model configs** - `configs/<name>.json`:
+**Per-model configs** - `configs/<name>.json` (your overrides and own models: `configs/local/`, see [Models](#models)).
+`"mtp"` names the model's drafter: a file of its download (`"dspark-Inkling-2-Mini-Q8_0.gguf"`), a path in
+`~/.cache/bnk`, or an absolute path:
 
 ```json
 {

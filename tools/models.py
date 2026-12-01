@@ -1,9 +1,16 @@
 """Manage the models bnk can serve. Every model is a file in configs/ (its settings and where to download it from).
 
+Your own settings go in configs/local/ (git ignores it, so pulling an update never conflicts with them):
+  * configs/local/NAME.json with the name of a shipped config is merged over it, key by key: write only what you
+    change, e.g. {"sampling": {"temperature": 0.7}, "server_args": ["--model-id", "x", "--ctx", "131072"]}.
+    Objects merge, anything else (lists too) replaces; null removes a key. The shipped config's other settings keep
+    following updates.
+  * configs/local/NAME.json with a new name is a model of your own (`./models.sh add` writes there).
+
     ./models.sh list                                 the configured models, and which are downloaded
     ./models.sh download iq3_s [--dir DIR]           download a model and check every file's SHA-256
     ./models.sh add REPO [--include PATTERN] [--name NAME] [--alias ALIAS]
-                                                     write configs/NAME.json for a GGUF repo on Hugging Face
+                                                     write configs/local/NAME.json for a GGUF repo on Hugging Face
 
 Where models go: the Hugging Face cache (~/.cache/huggingface/hub, or $HF_HOME / $HF_HUB_CACHE) unless a models
 folder is set. `download --dir DIR` sets one: the model goes to DIR/<name>/ and DIR is saved to bnk.env as
@@ -40,6 +47,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 CONFIGS = HERE / "configs"
+LOCAL = CONFIGS / "local"   # the user's own configs and overrides (ignored by git)
 ENV_FILE = HERE / "bnk.env"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bnk"
 VERIFIED = CACHE / "verified.json"   # files already hashed: path -> size, mtime, sha256
@@ -69,8 +77,32 @@ def save_env(key: str, value: str) -> None:
     ENV_FILE.write_text("\n".join(lines + [f'{key}="{value}"']) + "\n")
 
 
+def merge(base: dict, over: dict) -> dict:
+    """over on top of base: objects merge key by key, other values replace, null removes the key."""
+    out = dict(base)
+    for k, v in over.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_json(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text())
+    except ValueError as e:
+        raise SystemExit(f"{p.relative_to(HERE)}: not valid JSON ({e})")
+
+
 def configs() -> dict[str, dict]:
-    return {p.stem: json.loads(p.read_text()) for p in sorted(CONFIGS.glob("*.json"))}
+    """The shipped configs, each with its configs/local/ override merged in, and the user's own models."""
+    out = {p.stem: load_json(p) for p in sorted(CONFIGS.glob("*.json"))}
+    for p in sorted(LOCAL.glob("*.json")) if LOCAL.is_dir() else []:
+        out[p.stem] = merge(out[p.stem], load_json(p)) if p.stem in out else load_json(p)
+    return dict(sorted(out.items()))
 
 
 def find(choice: str) -> tuple[str, dict]:
@@ -78,7 +110,8 @@ def find(choice: str) -> tuple[str, dict]:
     for name, cfg in configs().items():
         if choice.lower() in [name.lower()] + [a.lower() for a in cfg.get("aliases", [])]:
             return name, cfg
-    raise SystemExit(f"no model '{choice}' in configs/ (./models.sh list shows them; ./models.sh add REPO adds one)")
+    raise SystemExit(f"no model '{choice}' in configs/ or configs/local/ (./models.sh list shows them; "
+                     f"./models.sh add REPO adds one)")
 
 
 def locate(name: str, cfg: dict) -> Path | None:
@@ -119,6 +152,34 @@ def locate_mmproj(name: str, cfg: dict) -> Path | None:
     rev = src.get("mmproj_revision", src.get("revision"))
     ps = [try_to_load_from_cache(src["repo"], x, revision=rev) for x in need]
     return Path(ps[0]) if all(isinstance(p, str) for p in ps) else None
+
+
+def resolve_file(name: str, cfg: dict, value: str) -> str:
+    """A file a config names ("mtp"): a path as given (~ expanded), a file of the model's own download (listed in
+    its source), else a file in bnk's cache directory (~/.cache/bnk)."""
+    p = Path(value).expanduser()
+    if p.is_absolute():
+        return str(p)
+    src = cfg.get("source", {})
+    if value in src.get("files", []):
+        if env_models() and (Path(env_models()).expanduser() / name / value).exists():
+            return str(Path(env_models()).expanduser() / name / value)
+        if "repo" in src:
+            from huggingface_hub import try_to_load_from_cache
+            got = try_to_load_from_cache(src["repo"], value, revision=src.get("revision"))
+            if isinstance(got, str):
+                return got
+        return str((Path(env_models()).expanduser() / name / value) if env_models() else CACHE / value)
+    return str(CACHE / value)
+
+
+def effective(name: str, cfg: dict) -> dict:
+    """The config run.sh and the server use: overrides merged, file names resolved to paths on this machine."""
+    cfg = dict(cfg)
+    mtp = cfg.get("mtp")
+    if isinstance(mtp, str) and mtp not in ("", "builtin"):
+        cfg["mtp"] = resolve_file(name, cfg, mtp)
+    return cfg
 
 
 def remote_files(repo: str, revision: str | None) -> tuple[str, dict[str, dict]]:
@@ -187,7 +248,9 @@ def cmd_list(_a) -> int:
         p = locate(name, cfg)
         aliases = ", ".join(cfg.get("aliases", []))
         src = cfg.get("source", {})
-        print(f"  {name}" + (f"  ({aliases})" if aliases else ""))
+        mine = (LOCAL / f"{name}.json").exists()
+        tag = ("  [your override: configs/local/]" if (CONFIGS / f"{name}.json").exists() else "  [yours: configs/local/]") if mine else ""
+        print(f"  {name}" + (f"  ({aliases})" if aliases else "") + tag)
         print(f"      {'downloaded: ' + str(p) if p else 'not downloaded'}")
         if "repo" in src:
             print(f"      https://huggingface.co/{src['repo']}")
@@ -206,6 +269,16 @@ def cmd_resolve(a) -> int:
     p = locate(name, cfg)
     print(f"{name}\t{p or ''}")
     return 0 if p else 2
+
+
+def cmd_effective(a) -> int:
+    """Write the model's effective config to the cache directory and print its path (run.sh passes it on)."""
+    name, cfg = find(a.choice)
+    out = CACHE / "configs" / f"{name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(effective(name, cfg), indent=2, ensure_ascii=False) + "\n")
+    print(out)
+    return 0
 
 
 def cmd_mmproj(a) -> int:
@@ -304,10 +377,14 @@ def cmd_add(a) -> int:
         return 1
     stem, files = next(iter(groups.items()))
     name = a.name or Path(stem).name
-    path = CONFIGS / f"{name}.json"
+    path = LOCAL / f"{name}.json"   # the user's: git ignores configs/local/
+    if (CONFIGS / f"{name}.json").exists():
+        print(f"configs/{name}.json is a shipped config: pick another --name (or put overrides in {path.relative_to(HERE)})")
+        return 1
     if path.exists() and not a.force:
         print(f"{path.relative_to(HERE)} already exists (--force replaces it)")
         return 1
+    LOCAL.mkdir(parents=True, exist_ok=True)
     cfg = {"notes": f"{a.repo} ({Path(stem).name}). Sampling and speculation are bnk's defaults; not tuned yet.",
            "aliases": a.alias,
            "source": {"repo": a.repo, "revision": commit, "files": files, **({"mmproj": mm[0]} if mm else {})},
@@ -330,7 +407,7 @@ def main() -> int:
     p.add_argument("--dir", help="models folder (saved to bnk.env); default: BNK_MODELS, else the Hugging Face cache")
     p.add_argument("--no-verify", action="store_true", help="skip the SHA-256 check (sizes are still checked)")
     p.set_defaults(fn=cmd_download)
-    p = sub.add_parser("add", help="write configs/NAME.json for a GGUF repo on Hugging Face")
+    p = sub.add_parser("add", help="write configs/local/NAME.json for a GGUF repo on Hugging Face")
     p.add_argument("repo", help="for example ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
     p.add_argument("--include", help="glob picking one model in the repo, for example 'IQ3_S/*'")
     p.add_argument("--name", help="config name (default: the GGUF's name)")
@@ -338,6 +415,9 @@ def main() -> int:
     p.add_argument("--revision", help="pin this branch or commit (default: main, pinned to its current commit)")
     p.add_argument("--force", action="store_true", help="replace an existing config")
     p.set_defaults(fn=cmd_add)
+    p = sub.add_parser("effective", help=argparse.SUPPRESS)
+    p.add_argument("choice")
+    p.set_defaults(fn=cmd_effective)
     p = sub.add_parser("mmproj", help=argparse.SUPPRESS)
     p.add_argument("choice")
     p.set_defaults(fn=cmd_mmproj)

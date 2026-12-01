@@ -30,7 +30,7 @@
     "--ctx",
     "262144"
   ],
-  "mtp": "/root/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf",
+  "mtp": "dspark-Inkling-2-Mini-Q8_0.gguf",
   "speculation": {
     "draft": 2,
     "draft_min_p": 0.0

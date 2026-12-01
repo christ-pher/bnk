@@ -23,7 +23,7 @@
       }
     ]
   },
-  "mtp": "/root/.cache/bnk/dspark/DeepSeek-V4.1-Flash-1017-DSpark.gguf",
+  "mtp": "dspark/DeepSeek-V4.1-Flash-1017-DSpark.gguf",
   "sampling": {
     "temperature": 1.0,
     "top_p": 1.0,
