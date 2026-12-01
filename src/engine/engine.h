@@ -312,6 +312,11 @@ private:
     void fwd_service();
     void fwd_end();
     void prefill_chunk_here(const int32_t * tokens, int N, int buf = 0);
+    // layer-major prompt groups (BNK_PF_GROUP_TOKENS, docs/FLASH-NEXT-PREFILL-PLAN.md): several chunks through each of
+    // this stage's layers in turn, so a layer's non-resident experts cross PCIe once for the group, not once a chunk
+    void prefill_group_here(const int32_t * tokens, const std::vector<int> & sizes, int buf);
+    bool group_wanted(const std::vector<int32_t> & tokens, size_t from) const;   // the whole pipeline, from the head
+    void group_xfer_ensure();   // the pinned rows a group hands to the next stage (allocated at first use)
     // the VRAM budget shared by the expert cache, the context (KV) and the prompt path
     VramBudget budget_;
     void enqueue_forward(int T);
@@ -546,6 +551,12 @@ private:
     int pf_cap_ = 0;   // the largest chunk the host-side buffers take
     // elastic VRAM (budget_ is declared first so it outlives every buffer charged to it)
     ElasticBuf pf_arena_, pf_stage_b_[2];
+    ElasticBuf pf_group_;                 // a group's residual rows, chunk after chunk (mapped while a read uses it)
+    int pf_group_tokens_ = 0;             // the most tokens a group holds (0: no groups)
+    float * pf_gxfer_in_[2] = {nullptr, nullptr}, * pf_gxfer_out_[2] = {nullptr, nullptr};   // pinned: a group's rows
+    WinParams * h_gpar_ = nullptr, * d_gpar_ = nullptr;   // a group's chunks' parameters (kMaxGroupChunks)
+    int pf_pos0_ = -1;                    // while a group runs: the current chunk's first position (else pos() - N)
+    static constexpr int kMaxGroupChunks = 256;
     void prefill_layout(int N);
     void predict_stats(int il, int T);
     // BNK_ROUTE_LOG=file: per decode forward, every row's routed experts per layer (negative: not resident), the
