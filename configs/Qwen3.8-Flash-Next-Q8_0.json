@@ -10,7 +10,8 @@
       "Q8_0/Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf",
       "Q8_0/Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf",
       "Q8_0/Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf"
-    ]
+    ],
+    "mmproj": "mmproj-BF16.gguf"
   },
   "sampling": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0 },
   "thinking_loop_guard": true,
