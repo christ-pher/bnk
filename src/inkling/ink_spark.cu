@@ -202,6 +202,8 @@ InkSpark::~InkSpark() {
     for (auto & P : parts_)
         for (cudaEvent_t e : P.evs)
             if (e) cudaEventDestroy(e);
+    if (far_ev_q_) cudaEventDestroy(far_ev_q_);
+    if (far_ev_a_) cudaEventDestroy(far_ev_a_);
     if (h_in_) cudaFreeHost(h_in_);
     for (void * p : allocs_) cudaFree(p);
     if (h_u_) cudaFreeHost(h_u_);
@@ -306,6 +308,8 @@ void InkSpark::load(const std::string & path, const QMat & tok_embd, int n_vocab
     CUDA_CHECK(cudaStreamSynchronize(st_));
     const int KVD = KVH_ * D_, QD = H_ * D_, S = QD + 2 * KVD;
     ring_swa_ = std::max(2048, n_swa_ + chunk + kMaxBlock);
+    far_ = heads.size() > 1 && KVH_ % 2 == 0 && env_int("BNK_INK_SPARK_FAR", 1) != 0;
+    far_dev_ = far_ ? heads[1].dev : dev_;
     layers_.resize(n_layer_);
     for (int il = 0; il < n_layer_; ++il) {
         Layer & L = layers_[il];
@@ -324,9 +328,16 @@ void InkSpark::load(const std::string & path, const QMat & tok_embd, int n_vocab
         L.ffn_norm = upload_f32(b + "ffn_norm.weight");
         L.window = swa_[il] ? n_swa_ : 0;
         L.ring = swa_[il] ? ring_swa_ : max_ctx;
-        L.K.alloc((size_t) L.ring * KVD);
-        L.V.alloc((size_t) L.ring * KVD);
+        const bool split = far_ && !L.window;
+        L.K.alloc((size_t) L.ring * (split ? KVD / 2 : KVD));
+        L.V.alloc(L.K.n);
         vram_bytes_ += 2 * L.K.n * sizeof(half);
+        if (split) {
+            DeviceScope df(far_dev_);
+            L.K1.alloc(L.K.n);
+            L.V1.alloc(L.K.n);
+            vram_bytes_ += 2 * L.K.n * sizeof(half);
+        }
         if (L.qkv.rows != S || L.gu.rows != 2 * F_ || L.kvctx.rows != 2 * KVD) throw std::runtime_error("inkspark: layer shapes");
     }
     tok_norm_ = upload_f32("token_embd_norm.weight");
@@ -382,6 +393,14 @@ void InkSpark::load(const std::string & path, const QMat & tok_embd, int n_vocab
     f_rnn_.alloc(E_); state_.alloc(rank_); joint_in_.alloc(2 * rank_ + 2 * E_); joint_out_.alloc(3 * rank_);
     markov_.alloc(rank_);
     attn_scratch_.alloc((size_t) 16 * B * H_ * 130);
+    if (far_) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&far_ev_q_, cudaEventDisableTiming));
+        near_attn_.alloc((size_t) B * QD / 2);
+        DeviceScope df(far_dev_);
+        far_q_.alloc((size_t) B * QD / 2); far_attn_.alloc((size_t) B * QD / 2); far_scratch_.alloc((size_t) 16 * B * H_ * 130);
+        far_pos_.alloc(1);
+        CUDA_CHECK(cudaEventCreateWithFlags(&far_ev_a_, cudaEventDisableTiming));
+    }
     draw_tok_.alloc(B); draw_ids_.alloc((size_t) B * kCand); draw_p_.alloc((size_t) B * kCand); draw_u_.alloc(B + 1);
     tok_dev_.alloc(1); prev_.alloc(1); pos_dev_.alloc(1); in_dev_.alloc(2);
     CUDA_CHECK(cudaHostAlloc((void **) &h_in_, 2 * sizeof(int32_t), cudaHostAllocDefault));
@@ -400,19 +419,28 @@ void InkSpark::load(const std::string & path, const QMat & tok_embd, int n_vocab
         Parked & pk = parked_[sl];
         pk.K.resize(layers_.size());
         pk.V.resize(layers_.size());
+        pk.K1.resize(layers_.size());
+        pk.V1.resize(layers_.size());
         for (size_t k = 0; k < layers_.size(); ++k) {
             pk.K[k].alloc(layers_[k].K.n);
             pk.V[k].alloc(layers_[k].V.n);
             vram_bytes_ += 2 * layers_[k].K.n * sizeof(half);
+            if (layers_[k].K1.n) {
+                DeviceScope df(far_dev_);
+                pk.K1[k].alloc(layers_[k].K1.n);
+                pk.V1[k].alloc(layers_[k].V1.n);
+                vram_bytes_ += 2 * layers_[k].K1.n * sizeof(half);
+            }
         }
         pk.f_rnn.alloc(E_);
     }
     loaded_ = true;
     if (verbose)
         fprintf(stderr, "bnk: inkling: DSpark drafter %s: %d layers, blocks of %d (%d drafts), taps at visits %d/%d/%d/%d, "
-                        "Markov rank %d, %.2f GiB in VRAM (the head's vocabulary over %zu GPUs)\n",
+                        "Markov rank %d, %.2f GiB in VRAM (the head's vocabulary over %zu GPUs%s)\n",
                 path.substr(path.find_last_of('/') + 1).c_str(), n_layer_, block_, n_draft_, targets_[0], targets_[1],
-                targets_[2], targets_[3], rank_, vram_bytes_ / double(1 << 30), parts_.size());
+                targets_[2], targets_[3], rank_, vram_bytes_ / double(1 << 30), parts_.size(),
+                far_ ? ", full-attention caches split over both by KV heads" : "");
 }
 
 // ------------------------------------------------------------------------------------------------ injection
@@ -437,11 +465,8 @@ void InkSpark::feed(const float * feats, int n, int pos0) {
     for (int il = 0; il < n_layer_; ++il) {
         Layer & L = layers_[il];
         mm(L.kvctx, mixed_.p + (size_t) il * chunk_ * E_, E_, n, kv_, 2 * KVD);
-        const int rows = n * KVH_;
-        k_head_post<<<(rows + 7) / 8, 256, 0, st_>>>(kv_, 2 * KVD, n, KVH_, L.k_ctx_norm, eps_, true, true, pos0, nullptr,
-                                                      rope_base_, L.K, L.ring, KVD);
-        k_head_post<<<(rows + 7) / 8, 256, 0, st_>>>(kv_.p + KVD, 2 * KVD, n, KVH_, nullptr, eps_, false, false, pos0,
-                                                      nullptr, rope_base_, L.V, L.ring, KVD);
+        store_heads(L, false, kv_, 2 * KVD, n, L.k_ctx_norm, true, true, pos0, nullptr);
+        store_heads(L, true, kv_.p + KVD, 2 * KVD, n, nullptr, false, false, pos0, nullptr);
     }
     check_launch("inkspark feed");
     fed_hi_ = pos0 + n;
@@ -504,15 +529,36 @@ void InkSpark::enqueue_draft(int nb) {
         mm(L.qkv, xn_, E_, nb, qkv_, S);
         k_head_post<<<(nb * H_ + 7) / 8, 256, 0, st_>>>(qkv_, S, nb, H_, L.q_norm, eps_, true, true, 0, pos_dev, rope_base_,
                                                          nullptr, 0, 0);
-        k_head_post<<<(nb * KVH_ + 7) / 8, 256, 0, st_>>>(qkv_.p + QD, S, nb, KVH_, L.k_norm, eps_, true, true, 0, pos_dev,
-                                                           rope_base_, L.K, L.ring, KVD);
-        k_head_post<<<(nb * KVH_ + 7) / 8, 256, 0, st_>>>(qkv_.p + QD + KVD, S, nb, KVH_, nullptr, eps_, false, false,
-                                                           0, pos_dev, rope_base_, L.V, L.ring, KVD);
+        store_heads(L, false, qkv_.p + QD, S, nb, L.k_norm, true, true, 0, pos_dev);
+        store_heads(L, true, qkv_.p + QD + KVD, S, nb, nullptr, false, false, 0, pos_dev);
         // every row over the context and the whole block; the window counted from the block's first row (key splits
         // fixed: the graph's grid; empty ones cost little)
         const int ns = L.window ? 4 : 16;
-        ink_attention_plain(qkv_, S, L.K, L.V, L.ring, L.window ? L.window + nb - 1 : 0, pos_dev, 0, nb, H_, KVH_,
-                            1.f / sqrtf((float) D_), true, ns, attn_, attn_scratch_, st_);
+        if (L.K1.n) {   // split: the second half of the heads on the far GPU, the first here, side by side
+            const int hq = QD / 2;
+            CUDA_CHECK(cudaMemcpy2DAsync(far_q_.p, (size_t) hq * 4, qkv_.p + hq, (size_t) S * 4, (size_t) hq * 4, nb,
+                                         cudaMemcpyDeviceToDevice, st_));   // pushed (faster than pulled)
+            CUDA_CHECK(cudaMemcpyAsync(far_pos_.p, pos_dev, sizeof(int), cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaEventRecord(far_ev_q_, st_));
+            {
+                DeviceScope df(far_dev_);
+                cudaStream_t fs = parts_[1].st;
+                CUDA_CHECK(cudaStreamWaitEvent(fs, far_ev_q_, 0));
+                ink_attention_plain(far_q_, hq, L.K1, L.V1, L.ring, 0, far_pos_, 0, nb, H_ / 2, KVH_ / 2,
+                                    1.f / sqrtf((float) D_), true, ns, far_attn_, far_scratch_, fs);
+                CUDA_CHECK(cudaMemcpy2DAsync(attn_.p + hq, (size_t) QD * 4, far_attn_.p, (size_t) hq * 4, (size_t) hq * 4, nb,
+                                             cudaMemcpyDeviceToDevice, fs));
+                CUDA_CHECK(cudaEventRecord(far_ev_a_, fs));
+            }
+            ink_attention_plain(qkv_, S, L.K, L.V, L.ring, 0, pos_dev, 0, nb, H_ / 2, KVH_ / 2, 1.f / sqrtf((float) D_),
+                                true, ns, near_attn_, attn_scratch_, st_);
+            CUDA_CHECK(cudaMemcpy2DAsync(attn_.p, (size_t) QD * 4, near_attn_.p, (size_t) hq * 4, (size_t) hq * 4, nb,
+                                         cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaStreamWaitEvent(st_, far_ev_a_, 0));
+        } else {
+            ink_attention_plain(qkv_, S, L.K, L.V, L.ring, L.window ? L.window + nb - 1 : 0, pos_dev, 0, nb, H_, KVH_,
+                                1.f / sqrtf((float) D_), true, ns, attn_, attn_scratch_, st_);
+        }
         mm(L.wo, attn_, QD, nb, o_, E_);
         ink_add(x_, x_, o_, (int64_t) nb * E_, st_);
         ink_rms(x_, E_, L.ffn_norm, xn_, E_, nb, E_, eps_, st_);
@@ -627,6 +673,23 @@ int InkSpark::step(int32_t, int, float * prob) {
     return blk_.toks[blk_.next++];
 }
 
+void InkSpark::store_heads(const Layer & L, bool isV, float * src, int64_t ld, int n, const float * w, bool norm,
+                           bool rope, int pos0, const int * pos_dev) {
+    const int KVD = KVH_ * D_;
+    half * c0 = isV ? L.V.p : L.K.p;
+    if (!L.K1.n) {
+        k_head_post<<<(n * KVH_ + 7) / 8, 256, 0, st_>>>(src, ld, n, KVH_, w, eps_, norm, rope, pos0, pos_dev, rope_base_,
+                                                          c0, L.ring, KVD);
+        return;
+    }
+    // the second half's rows written straight into the far GPU's cache (peer writes)
+    const int hk = KVH_ / 2;
+    k_head_post<<<(n * hk + 7) / 8, 256, 0, st_>>>(src, ld, n, hk, w, eps_, norm, rope, pos0, pos_dev, rope_base_, c0,
+                                                    L.ring, KVD / 2);
+    k_head_post<<<(n * hk + 7) / 8, 256, 0, st_>>>(src + (int64_t) hk * D_, ld, n, hk, w, eps_, norm, rope, pos0, pos_dev,
+                                                    rope_base_, isV ? L.V1.p : L.K1.p, L.ring, KVD / 2);
+}
+
 static void swap_buf(DevBuf<half> & a, DevBuf<half> & b) { std::swap(a.p, b.p); std::swap(a.n, b.n); std::swap(a.owned, b.owned); }
 static void swap_buf(DevBuf<float> & a, DevBuf<float> & b) { std::swap(a.p, b.p); std::swap(a.n, b.n); std::swap(a.owned, b.owned); }
 
@@ -638,9 +701,12 @@ void InkSpark::select(int slot) {
     for (int pass = 0; pass < 2; ++pass) {
         Parked & pk = parked_[pass == 0 ? cur_ : slot];
         if (pk.K.empty()) { pk.K.resize(layers_.size()); pk.V.resize(layers_.size()); }
+        if (pk.K1.empty()) { pk.K1.resize(layers_.size()); pk.V1.resize(layers_.size()); }
         for (size_t k = 0; k < layers_.size(); ++k) {
             swap_buf(layers_[k].K, pk.K[k]);
             swap_buf(layers_[k].V, pk.V[k]);
+            swap_buf(layers_[k].K1, pk.K1[k]);
+            swap_buf(layers_[k].V1, pk.V1[k]);
         }
         swap_buf(f_rnn_, pk.f_rnn);
         std::swap(fed_hi_, pk.fed_hi);

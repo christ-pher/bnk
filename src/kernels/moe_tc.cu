@@ -84,6 +84,7 @@ __global__ void __launch_bounds__(kTcThreads, Tile == kTcNarrowTile ? 2 : 1) moe
     constexpr int kGroups = Tile / 8;
     __shared__ __align__(16) half xs[2][Tile * kTcLd];
     const TcBlock bk = blocks[blockIdx.x];
+    if (bk.item < 0) return;                        // a padding block (a plan made on the device: ink_tc_plan)
     const TcItem it = items[bk.item];
     // NVFP4 global scales: gate and up before the silu product, down on its product (all stored as fp16)
     const float sg = (GU && es.gate) ? es.gate[it.expert] : 1.f, su = (GU && es.up) ? es.up[it.expert] : 1.f;

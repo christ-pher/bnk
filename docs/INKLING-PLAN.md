@@ -168,3 +168,43 @@ only (images or a prompt chunk: one after the other, as before); BNK_INK_BATCH=0
 Greedy: each conversation's reply together identical to alone (code and prose, 400 tokens). Two agents, temperature
 1, 400 tokens each, 4 pairs: 76-90 -> 100-105 tok/s combined (+22%). One agent unchanged (code 90.0 vs 89.3, prose
 80.1 vs 79.4).
+
+## 2026-12-01: 1M context and the prompt path
+
+**Native context.** The GGUF's `inkling2_loop.context_length` is 1,048,576. `configs/Inkling-2-Mini-UD-Q8_K_XL-1M.json`
+(`./run.sh inkling-1m`): `--ctx 1048576`, `--max-tokens 65536`, one slot (the 1M K/V cache is 16.2 GiB a GPU), prompt
+chunks of 1,024 (`engine_env`). The DSpark drafter's full-attention layer (4 GiB of cache at 1M, all of it on GPU 0
+before) is now split over both GPUs by KV heads (`BNK_INK_SPARK_FAR`, default on with two GPUs): each GPU holds half
+the cache and runs the attention for its half of the heads; GPU 0 writes the far half's new rows over the peer link,
+the far half's query rows go across and its output rows come back (~100 KB a round). Drafting unchanged (code 96 /
+prose 78 tok/s, acceptance as before). Free at 1M: 0.8 / 1.2 GiB.
+
+**Prompt speed** (`bnk pbench`, cold reads, two GPUs, drafter on):
+
+| | 32K | 128K | 4K after 120K |
+|---|---|---|---|
+| before (chunks of 512) | 1,076 | 880 | - |
+| chunks of 2,048 | 1,506 | - | - |
+| + the MoE plan on the device | 1,994 | 1,430 | 1,047 |
+| + 32-row attention blocks, far tiles | 2,052 | 1,541 (120K: 1,608) | 1,099 |
+| + key-split scores (now) | 2,169 (2 slots, vision) | 1,774 (120K) | 1,228 |
+
+* The prompt MoE grouped its pairs on the host: a copy, a sync, the grouping, an upload and a second sync on every
+  visit, rank by rank, so the GPUs took turns (busy 58% of the time). `ink_tc_plan` (ink_ops.cu) builds the grouping,
+  the tensor-core items and the 64-token tiles in one block on the device, over a fixed grid (padding tiles item -1:
+  `moe_tc_k` returns on them); no host round trip, both GPUs busy ~95%. Same logits as the host plan
+  (`BNK_INK_HOST_PLAN=1`).
+* Chunks of 2,048 by default (`BNK_INK_CHUNK`): the BF16 dense weights are converted to fp16 once a chunk (8% of the
+  time at 2,048, 20% at 512) and the experts' 64-token tiles fill (512 x 8 / 128 = 32 tokens an expert). Each chunk
+  row costs ~0.6 MB a GPU; the MoE fallback buffers (`gx_` ...) are now allocated only if that path runs.
+* Attention for prompt chunks (`k_attn_tc_keys`, ink_attn.cu): 32 rows a block (each K / V tile in shared memory
+  serves 4x the rows), each quad pair scores its own 8 keys over the whole head (no cross-pair sums, the softmax
+  once instead of four times), and far tiles (every key at least the bias extent back) add the rows' constant bias
+  without masks. 14 -> 21.5 TFLOPS on the full-attention visits; `BNK_INK_ATTN_RG=1` / `BNK_INK_ATTN_KEYS=0` for the
+  old kernel.
+* Accuracy: NLL of 599 tokens after a 32K prompt 1.4934 (old) vs 1.4945-1.4984 across chunk sizes and kernels, the
+  old kernels at 2,048 rows 1.4967: summation-order noise.
+* Where a 2,048-row chunk goes now (8K, per GPU): experts 27%, the peer exchange of the partial sums 16% (7 GB of fp32
+  for 8K tokens), the depth mix 15%, attention 10%, BF16 -> fp16 8%. At depth attention dominates (52% of a 4K read
+  after 120K before the attention work, 43% after); it is latency-bound (one 12-warp block an SM: 168 registers,
+  occupancy 19%, issue slots 26% busy). Next: a register-lean attention (2 blocks an SM), then the exchange.

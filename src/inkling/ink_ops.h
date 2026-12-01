@@ -3,6 +3,7 @@
 // the full layers' the whole context).
 #pragma once
 
+#include "kernels/moe.h"
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -112,5 +113,11 @@ void ink_ctrl_concat(const InkCtrlJob * jobs, int n, int T, int E, cudaStream_t 
 void ink_ctrl_down(const InkCtrlJob * jobs, int n, int T, int E, int rank, cudaStream_t s);
 void ink_ctrl_up(const InkCtrlJob * jobs, int n, int T, int E, int rank, cudaStream_t s);
 void ink_ctrl_combine_norm(const InkCtrlJob * jobs, int n, int T, int E, float eps, cudaStream_t s);
+// A prompt chunk's routed pairs grouped by expert on the device (no host round trip): ids [n] (n = T * k) ->
+// rows [p] (the token of grouped pair p), inv [i] (pair i's place), one tensor-core item per used expert (gate | up
+// and down blobs at base + e * stride) and its 64-token tiles; blocks [nblocks_max], the unused ones item -1
+void ink_tc_plan(const int32_t * ids, int n, int k, int n_exp, const uint8_t * gu_base, size_t gu_stride,
+                 const uint8_t * dn_base, size_t dn_stride, int32_t * rows, int32_t * inv, TcItem * igu, TcItem * idn,
+                 TcBlock * blocks, int nblocks_max, cudaStream_t s);
 
 }  // namespace bnk

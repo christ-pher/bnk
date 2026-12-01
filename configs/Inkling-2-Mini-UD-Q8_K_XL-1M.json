@@ -1,0 +1,40 @@
+{
+  "notes": "Inkling 2 Mini UD-Q8_K_XL (as configs/Inkling-2-Mini-UD-Q8_K_XL.json) at its native context: 1,048,576 tokens (the GGUF's inkling2_loop.context_length) and replies of up to 65,536 tokens. One conversation slot: the K/V cache of 1M tokens is ~16.5 GiB on each GPU, so a second slot does not fit. The DSpark drafter's full-attention layer keeps its 4 GiB cache on GPU 1 and runs its attention there (BNK_INK_SPARK_FAR, src/inkling/ink_spark.cu), which is what lets GPU 0 hold the 1M cache. Sampling, thinking, drafter and images as the 262K config. Prompt chunks of 1,024 rows (engine_env), not the default 2,048: the larger chunk's buffers do not fit beside the 1M cache.",
+  "aliases": [
+    "inkling-1m"
+  ],
+  "source": {
+    "repo": "unsloth/Inkling-2-Mini-GGUF",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "files": [
+      "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+      "dspark-Inkling-2-Mini-Q8_0.gguf"
+    ],
+    "mmproj": "mmproj-F16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Inkling-2-Mini-1M",
+    "--max-tokens",
+    "65536",
+    "--slots",
+    "1",
+    "--ctx",
+    "1048576"
+  ],
+  "mtp": "/root/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf",
+  "speculation": {
+    "draft": 2,
+    "draft_min_p": 0.0
+  },
+  "engine_env": {
+    "BNK_INK_CHUNK": "1024"
+  }
+}

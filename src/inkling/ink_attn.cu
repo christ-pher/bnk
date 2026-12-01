@@ -15,6 +15,7 @@
 
 #include "kernels/gemv.h"
 #include "kernels/mma.cuh"
+#include "core/util.h"
 
 namespace bnk {
 
@@ -80,26 +81,30 @@ __global__ void k_rel_table_small(const float * R, int64_t ldr, const float * si
     table[(int64_t) th * (extent + 1) + d] = (b - sk) * kLog2e;
 }
 
-template <int G>
-__global__ void __launch_bounds__(32 * G) k_attn_tc(const float * __restrict__ q, const half * __restrict__ kc,
+// RG row groups of 8 a block (prompt chunks: 4, so each K / V tile in shared memory serves 32 rows, not 8); a warp
+// is one (row group, query head) pair
+template <int G, int RG>
+__global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restrict__ q, const half * __restrict__ kc,
         const half * __restrict__ vc, const float * __restrict__ table, float * __restrict__ out,
         float * __restrict__ part_o, float * __restrict__ part_ml, int N, int H, int Hkv, int ring, int extent,
         int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags) {
     const bool uniform = flags & 1, sinkless = flags & 2;
     __shared__ __align__(16) half ks[kKeys * kKS];
     __shared__ __align__(16) half vt[kD * kVS];
-    __shared__ __align__(16) half ps[G][kRows * kKeys];
-    constexpr int kThreads = 32 * G;
+    __shared__ __align__(16) half ps[G * RG][kRows * kKeys];
+    constexpr int kThreads = 32 * G * RG;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
-    const int hk = blockIdx.y, h = hk * G + warp, split = blockIdx.z;
+    const int hk = blockIdx.y, h = hk * G + warp % G, split = blockIdx.z;
     const int pos0 = p0.get();
-    const int r0 = blockIdx.x * kRows;
+    const int rb0 = blockIdx.x * kRows * RG;          // the block's first row
+    const int r0 = rb0 + (warp / G) * kRows;          // this warp's
     const int my_row = r0 + j;
     // uniform: every row sees what the last row sees (a draft block: non-causal over itself, the window from its
-    // first row; the caller widens the window by the block's rows)
-    const int n_kv = uniform ? pos0 + N : min(pos0 + N, pos0 + r0 + kRows);   // keys the block's rows may see, exclusive
-    const int lo = window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + r0) - window + 1) : 0;
+    // first row; the caller widens the window by the block's rows). The block's key range covers all its rows (the
+    // masks below are per row).
+    const int n_kv = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);   // keys the block may see, exclusive
+    const int lo = window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0;
     const int per = nsplit > 1 ? ((n_kv - lo + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : n_kv - lo;
     const int kbeg = lo + split * per, kend = min(n_kv, kbeg + per);
     const int KVD = Hkv * kD;
@@ -122,6 +127,12 @@ __global__ void __launch_bounds__(32 * G) k_attn_tc(const float * __restrict__ q
     const float * tab0 = table ? table + ((int64_t) trow0 * H + h) * (extent + 1) : nullptr;
     const float * tab1 = table ? table + ((int64_t) trow1 * H + h) * (extent + 1) : nullptr;
     float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.f, l1 = 0.f;
+    // far tiles (every key at least extent back from every row of the block, none masked): the bias is the rows'
+    // constant tab[extent] and no mask applies (the bulk of a long context's full-attention keys)
+    const int minq = uniform ? pos0 + N - 1 : pos0 + rb0;
+    const int maxq = uniform ? minq : pos0 + rb0 + kRows * RG - 1;
+    const int far_end = minq - (table ? extent : 0) + 1;   // tiles ending at or before this are far
+    const float fb0 = tab0 ? tab0[extent] : 0.f, fb1 = tab1 ? tab1[extent] : 0.f;
     float o[4][8];
 #pragma unroll
     for (int n = 0; n < 4; ++n)
@@ -173,6 +184,13 @@ __global__ void __launch_bounds__(32 * G) k_attn_tc(const float * __restrict__ q
                 s[st][i] += __shfl_xor_sync(0xffffffff, s[st][i], 8);
             }
         // the bias by distance, and the masks (causal, window, the split's end)
+        const bool far_tile = k0 + kKeys <= kend && k0 + kKeys <= far_end && (window <= 0 || maxq - k0 < window);
+        if (far_tile) {
+#pragma unroll
+            for (int st = 0; st < 4; ++st)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[st][i] += (i & 2) ? fb1 : fb0;
+        } else
 #pragma unroll
         for (int st = 0; st < 4; ++st)
 #pragma unroll
@@ -288,6 +306,209 @@ __global__ void __launch_bounds__(32 * G) k_attn_tc(const float * __restrict__ q
     }
 }
 
+// Prompt chunks: as k_attn_tc, but each quad pair scores its own 8 keys of the tile over the whole head (Q . K
+// without the cross-pair sums, and each score's softmax work done once, not by all four pairs)
+template <int G, int RG>
+__global__ void __launch_bounds__(32 * G * RG) k_attn_tc_keys(const float * __restrict__ q, const half * __restrict__ kc,
+        const half * __restrict__ vc, const float * __restrict__ table, float * __restrict__ out,
+        float * __restrict__ part_o, float * __restrict__ part_ml, int N, int H, int Hkv, int ring, int extent,
+        int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags) {
+    const bool uniform = flags & 1, sinkless = flags & 2;
+    __shared__ __align__(16) half ks[kKeys * kKS];
+    __shared__ __align__(16) half vt[kD * kVS];
+    __shared__ __align__(16) half ps[G * RG][kRows * kKeys];
+    constexpr int kThreads = 32 * G * RG;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int hk = blockIdx.y, h = hk * G + warp % G, split = blockIdx.z;
+    const int pos0 = p0.get();
+    const int rb0 = blockIdx.x * kRows * RG;          // the block's first row
+    const int r0 = rb0 + (warp / G) * kRows;          // this warp's
+    const int my_row = r0 + j;
+    // uniform: every row sees what the last row sees (a draft block: non-causal over itself, the window from its
+    // first row; the caller widens the window by the block's rows). The block's key range covers all its rows (the
+    // masks below are per row).
+    const int n_kv = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);   // keys the block may see, exclusive
+    const int lo = window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0;
+    const int per = nsplit > 1 ? ((n_kv - lo + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : n_kv - lo;
+    const int kbeg = lo + split * per, kend = min(n_kv, kbeg + per);
+    const int KVD = Hkv * kD;
+
+    const float scale2 = scale * kLog2e;
+    uint32_t qa[64];
+    {
+        const int rr = min(my_row, N - 1);
+        const float * qr = q + (int64_t) rr * ldq + (int64_t) h * kD;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float4 f = *(const float4 *) (qr + 4 * i);
+            qa[2 * i] = h2u(__floats2half2_rn(sat_h(f.x * scale2), sat_h(f.y * scale2)));
+            qa[2 * i + 1] = h2u(__floats2half2_rn(sat_h(f.z * scale2), sat_h(f.w * scale2)));
+        }
+    }
+    const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
+    const int qpos0 = uniform ? pos0 + N - 1 : pos0 + r0 + crow0, qpos1 = uniform ? qpos0 : qpos0 + 2;
+    const int trow0 = min(r0 + crow0, N - 1), trow1 = min(r0 + crow1, N - 1);
+    const float * tab0 = table ? table + ((int64_t) trow0 * H + h) * (extent + 1) : nullptr;
+    const float * tab1 = table ? table + ((int64_t) trow1 * H + h) * (extent + 1) : nullptr;
+    float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.f, l1 = 0.f;
+    // far tiles (every key at least extent back from every row of the block, none masked): the bias is the rows'
+    // constant tab[extent] and no mask applies (the bulk of a long context's full-attention keys)
+    const int minq = uniform ? pos0 + N - 1 : pos0 + rb0;
+    const int maxq = uniform ? minq : pos0 + rb0 + kRows * RG - 1;
+    const int far_end = minq - (table ? extent : 0) + 1;   // tiles ending at or before this are far
+    const float fb0 = tab0 ? tab0[extent] : 0.f, fb1 = tab1 ? tab1[extent] : 0.f;
+    float o[4][8];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[n][i] = 0.f;
+
+    for (int k0 = kbeg; k0 < kend; k0 += kKeys) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
+            const int key = idx / (kD / 8), c8 = idx % (kD / 8);
+            const int kk = min(k0 + key, kend - 1);
+            *(uint4 *) (ks + key * kKS + c8 * 8) = *(const uint4 *) (kc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+        }
+        for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
+            const int key = idx % kKeys, c8 = idx / kKeys;
+            const int kk = min(k0 + key, kend - 1);
+            const uint4 v = *(const uint4 *) (vc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+            const half * vh = (const half *) &v;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) vt[(c8 * 8 + i) * kVS + key] = vh[i];
+        }
+        __syncthreads();
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i] = 0.f;
+        {
+            const half * kr = ks + (qp * 8 + j) * kKS;   // this pair's key j
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const uint4 kv = *(const uint4 *) (kr + c * 8);
+                mma884(s, qa[4 * c], qa[4 * c + 1], kv.x, kv.y);
+                mma884(s, qa[4 * c + 2], qa[4 * c + 3], kv.z, kv.w);
+            }
+        }
+        // the bias by distance, and the masks (causal, window, the split's end)
+        const bool far_tile = k0 + kKeys <= kend && k0 + kKeys <= far_end && (window <= 0 || maxq - k0 < window);
+        if (far_tile) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[i] += (i & 2) ? fb1 : fb0;
+        } else
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = k0 + qp * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const bool r1 = (i & 2) != 0;
+                const int qpos = r1 ? qpos1 : qpos0;
+                const int d = qpos - key;
+                if (d < 0 || key >= kend || (window > 0 && d >= window)) {
+                    s[i] = -FLT_MAX;
+                } else {
+                    if (table) {
+                        const float * tab = r1 ? tab1 : tab0;
+                        s[i] += tab[d < extent ? d : extent];
+                    }
+                }
+            }
+        float tm0 = -FLT_MAX, tm1 = -FLT_MAX;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i & 2) tm1 = fmaxf(tm1, s[i]); else tm0 = fmaxf(tm0, s[i]);
+        }
+#pragma unroll
+        for (int x = 2; x <= 8; x <<= 1) {   // the row's columns: lane bit 1 and the pairs (bits 2, 3)
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, x));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, x));
+        }
+        const float mn0 = fmaxf(m0, tm0), mn1 = fmaxf(m1, tm1);
+        const float c0 = mn0 == -FLT_MAX ? 1.f : exp2f(m0 - mn0), c1 = mn1 == -FLT_MAX ? 1.f : exp2f(m1 - mn1);
+        float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const bool r1 = (i & 2) != 0;
+            const float mn = r1 ? mn1 : mn0;
+            const float p = (s[i] == -FLT_MAX || mn == -FLT_MAX) ? 0.f : exp2f(s[i] - mn);
+            s[i] = p;
+            if (r1) sum1 += p; else sum0 += p;
+        }
+#pragma unroll
+        for (int x = 2; x <= 8; x <<= 1) {
+            sum0 += __shfl_xor_sync(0xffffffff, sum0, x);
+            sum1 += __shfl_xor_sync(0xffffffff, sum1, x);
+        }
+        l0 = l0 * c0 + sum0;
+        l1 = l1 * c1 + sum1;
+        m0 = mn0;
+        m1 = mn1;
+        if (!__all_sync(0xffffffff, c0 == 1.f && c1 == 1.f)) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[n][i] *= (i & 2) ? c1 : c0;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) ? crow1 : crow0, key = qp * 8 + (i & 4) + (lane & 2) + (i & 1);
+            ps[warp][rr * kKeys + key] = __float2half_rn(s[i]);
+        }
+        __syncwarp();
+        uint32_t pa[8][2];
+#pragma unroll
+        for (int sstep = 0; sstep < 8; ++sstep) {
+            const uint2 v = *(const uint2 *) (ps[warp] + j * kKeys + sstep * 4);
+            pa[sstep][0] = v.x;
+            pa[sstep][1] = v.y;
+        }
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const half * vr = vt + ((qp + 4 * n) * 8 + j) * kVS;
+#pragma unroll
+            for (int sstep = 0; sstep < 8; ++sstep) {
+                const uint2 b = *(const uint2 *) (vr + sstep * 4);
+                mma884(o[n], pa[sstep][0], pa[sstep][1], b.x, b.y);
+            }
+        }
+    }
+    if (nsplit == 1) {   // with the sink's zero logit: M = max(m, 0), L = l 2^(m - M) + 2^(-M)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) ? crow1 : crow0;
+            const int row = r0 + rr;
+            if (row >= N) continue;
+            const float m = (i & 2) ? m1 : m0, l = (i & 2) ? l1 : l0;
+            const float M = sinkless ? m : fmaxf(m, 0.f), c = l > 0.f ? exp2f(m - M) : 0.f;
+            const float inv = 1.f / (l * c + (sinkless ? 0.f : exp2f(-M)));
+            float * orow = out + ((int64_t) row * H + h) * kD;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                orow[d] = o[n][i] * c * inv;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) ? crow1 : crow0;
+            const int row = r0 + rr;
+            if (row >= N) continue;
+            const int64_t th = ((int64_t) split * N + row) * H + h;
+            float * po = part_o + th * kD;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                po[d] = o[n][i];
+            }
+            if (qp == 0 && (lane & 2) == 0 && (i & 5) == 0) {
+                part_ml[th * 2] = (i & 2) ? m1 : m0;
+                part_ml[th * 2 + 1] = (i & 2) ? l1 : l0;
+            }
+        }
+    }
+}
+
 // out = (sum_s O_s c_s) / (sum_s l_s c_s + 2^(-M)), c_s = 2^(m_s - M), M over the splits and the sink's 0
 __global__ void k_attn_combine(const float * __restrict__ part_o, const float * __restrict__ part_ml,
                                float * __restrict__ out, int N, int H, int nsplit, int sinkless) {
@@ -313,9 +534,22 @@ template <int G>
 void launch(const float * q, const half * kc, const half * vc, const float * table, float * out, float * part_o,
             float * part_ml, int N, int H, int Hkv, int ring, int extent, int window, Pos0 p0, float scale, int nsplit,
             int64_t ldq, int flags, cudaStream_t s) {
-    const dim3 grid((N + kRows - 1) / kRows, Hkv, nsplit);
-    k_attn_tc<G><<<grid, 32 * G, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring, extent, window, p0,
-                                         scale, nsplit, ldq, flags);
+    static const int rg_env = env_int("BNK_INK_ATTN_RG", 4);
+    if (N >= 128 && rg_env == 4) {   // prompt chunks: 32 rows a block
+        constexpr int RG = 4;
+        const dim3 grid((N + kRows * RG - 1) / (kRows * RG), Hkv, nsplit);
+        static const bool keys_env = env_int("BNK_INK_ATTN_KEYS", 1) != 0;
+        if (keys_env)
+            k_attn_tc_keys<G, RG><<<grid, 32 * G * RG, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring,
+                                                               extent, window, p0, scale, nsplit, ldq, flags);
+        else
+            k_attn_tc<G, RG><<<grid, 32 * G * RG, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring, extent,
+                                                          window, p0, scale, nsplit, ldq, flags);
+    } else {
+        const dim3 grid((N + kRows - 1) / kRows, Hkv, nsplit);
+        k_attn_tc<G, 1><<<grid, 32 * G, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring, extent, window,
+                                                p0, scale, nsplit, ldq, flags);
+    }
     if (nsplit > 1) k_attn_combine<<<N * H, kD, 0, s>>>(part_o, part_ml, out, N, H, nsplit, (flags & 2) ? 1 : 0);
 }
 

@@ -166,7 +166,9 @@ void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, i
     model_.load(path, opt.verbose, tp_n, tp_rank);
     const InkConfig & c = model_.cfg;
     CUDA_CHECK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
-    chunk_ = std::max(kInkWin, std::min(env_int("BNK_INK_CHUNK", 512), 2048));
+    // prompt chunks: 2,048 rows (the BF16 weights' fp16 copies and the experts' 64-token tiles amortized over 4x the
+    // rows of 512: 32K reads 1,442 -> 1,994 tok/s); each chunk row costs ~0.6 MB a GPU, so the 1M config sets 1,024
+    chunk_ = std::max(kInkWin, std::min(env_int("BNK_INK_CHUNK", 2048), 2048));
     ring_ = c.n_swa + chunk_;
     conv_ch_ = 2 * c.kv_dim() + 2 * c.E;
     const int W = chunk_, E = c.E, F = c.n_ff, R = W * c.n_used;
@@ -197,7 +199,7 @@ void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, i
     static_assert(kInkWin * kInkAttnSplits <= 512 * 8, "attention scratch");
     attn_scratch_.alloc(ink_attn_scratch_floats(W, c.n_head, std::max(c.n_swa, c.rel_extent), std::max(8, kInkWin * kInkAttnSplits / W + 1)));
     rlog_.alloc((size_t) W * c.n_expert);
-    gx_.alloc((size_t) R * E); gu_.alloc((size_t) R * 2 * F); gh_.alloc((size_t) R * F); gd_.alloc((size_t) R * E);
+    // gx_ / gu_ / gh_ / gd_: the grouped GEMM path's (not NVFP4, or BNK_INK_MOE_TC=0), allocated when first used
     blocks_buf_.alloc((size_t) kMaxBlocks * W * E);
     logits_.alloc((size_t) kInkWin * (tp_rank == 0 ? c.n_vocab : c.vocab_n));
     tok_dev_.alloc(W); ids_dev_.alloc(R); rows_dev_.alloc(R); inv_dev_.alloc(R); argmax_dev_.alloc(kInkWin);
@@ -441,6 +443,29 @@ void InkEngine::moe(const InkLayer & L, const float * x, int T, float * out) {
         return;
     }
     ink_route(rlog_, L.exp_bias, T, c.n_expert, k, c.w_scale, ids_dev_, w_dev_, st_);
+    static const bool tc_off = env_int("BNK_INK_MOE_TC", 1) == 0;   // tests: the grouped GEMV / GEMM path
+    static const bool host_plan = env_int("BNK_INK_HOST_PLAN", 0) != 0;   // tests: the plan on the host, as before
+    if (!tc_off && !host_plan && L.gate_up.type == 40 && L.down.type == 40) {   // NVFP4, the plan on the device
+        // the tensor-core experts: one launch for every (expert, 64-token tile, row tile) of gate | up, one of down,
+        // over a fixed grid (the plan pads it); no host round trip, so the two GPUs never wait on the host
+        const int nb_max = (int) tc_blocks_.n;
+        ink_tc_plan(ids_dev_, n, k, c.n_expert, (const uint8_t *) L.gate_up.data, (size_t) 2 * F * L.gate_up.row_bytes,
+                    (const uint8_t *) L.down.data, (size_t) E * L.down.row_bytes, rows_dev_, inv_dev_, tc_items_gu_,
+                    tc_items_dn_, tc_blocks_, nb_max, st_);
+        MoeLayerDesc dg{}, dd{};
+        dg.gate_bytes = (size_t) F * L.gate_up.row_bytes;   // the up rows follow the gate rows
+        dg.grow = L.gate_up.row_bytes;
+        dg.gate_type = L.gate_up.type;
+        dg.scales.gate = dg.scales.up = L.d_gu_scale;
+        dd.drow = L.down.row_bytes;
+        dd.down_type = L.down.type;
+        dd.scales.down = L.d_down_scale;
+        f32_to_f16(x, xh_, (int64_t) T * E, st_);
+        moe_tc_gu(tc_items_gu_, tc_blocks_, nb_max, dg, xh_, E, rows_dev_, hh_, E, F, st_);
+        moe_tc_down(tc_items_dn_, tc_blocks_, nb_max, dd, hh_, dh_, E, F, st_);
+        moe_gather_sum(dh_, inv_dev_, w_dev_, T, k, E, nullptr, nullptr, nullptr, out, st_);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_ids_.data(), ids_dev_.p, (size_t) n * 4, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaMemcpyAsync(h_w_.data(), w_dev_.p, (size_t) n * 4, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -459,7 +484,6 @@ void InkEngine::moe(const InkLayer & L, const float * x, int T, float * out) {
     }
     CUDA_CHECK(cudaMemcpyAsync(rows_dev_.p, rows.data(), (size_t) n * 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(inv_dev_.p, inv.data(), (size_t) n * 4, cudaMemcpyHostToDevice, st_));
-    static const bool tc_off = env_int("BNK_INK_MOE_TC", 1) == 0;   // tests: the grouped GEMV / GEMM path
     if (!tc_off && L.gate_up.type == 40 && L.down.type == 40) {   // NVFP4
         // the tensor-core experts: one launch for every (expert, 64-token tile, row tile) of gate | up, one of down
         std::vector<TcItem> igu, idn;
@@ -491,6 +515,10 @@ void InkEngine::moe(const InkLayer & L, const float * x, int T, float * out) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync(wg_dev_.p, wg.data(), (size_t) n * 4, cudaMemcpyHostToDevice, st_));
+    if (!gx_.p) {   // (first use: the buffers of W * k pairs)
+        const size_t R = (size_t) chunk_ * k;
+        gx_.alloc(R * E); gu_.alloc(R * 2 * F); gh_.alloc(R * F); gd_.alloc(R * E);
+    }
     ink_gather(x, E, rows_dev_, n, E, gx_, st_);
     for (int e = 0; e < c.n_expert; ++e) {
         const int s = cnt[e], m = cnt[e + 1] - cnt[e];

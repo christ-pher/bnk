@@ -86,6 +86,7 @@ private:
         const float * attn_norm = nullptr, * q_norm = nullptr, * k_norm = nullptr, * k_ctx_norm = nullptr;
         const float * ctx_mix = nullptr, * ctx_norm = nullptr, * ffn_norm = nullptr;
         DevBuf<half> K, V;                        // context + block K / V, cells pos % ring
+        DevBuf<half> K1, V1;                      // split (far_): K / V hold the first half of the KV heads, these the rest
         int ring = 0, window = 0;
     };
     std::vector<Layer> layers_;
@@ -105,6 +106,17 @@ private:
         ActQ8 act;
     };
     std::vector<Part> parts_;
+    // the full-attention layers split over the two GPUs by KV heads (BNK_INK_SPARK_FAR, default on with two parts):
+    // their caches are the context's length (4 GiB at 1M), half on each GPU; GPU 0's kernels write the second half's
+    // new rows over the peer link, the second half's query rows go across and its attention rows come back
+    bool far_ = false;
+    int far_dev_ = 0;
+    DevBuf<float> far_q_, far_attn_, far_scratch_, near_attn_;
+    DevBuf<int32_t> far_pos_;
+    cudaEvent_t far_ev_q_ = nullptr, far_ev_a_ = nullptr;   // on GPU 0: the queries are ready; on the far GPU: rows done
+    // a context / block row's K or V (src [n][KVH * D] at ld) into the layer's cache(s), normed / roped as asked
+    void store_heads(const Layer & L, bool isV, float * src, int64_t ld, int n, const float * w, bool norm, bool rope,
+                     int pos0, const int * pos_dev);
     const float * joint_b_ = nullptr, * mctx_mix_ = nullptr, * mctx_norm_ = nullptr;
     std::vector<float> h_mix_[5];                 // the mixes' weights on the host (layers, then the Markov head's)
 
@@ -139,7 +151,7 @@ private:
 
     // conversations: the current one's state is live (layers_[].K / V, f_rnn_, fed_hi_, blk_); the others' are parked
     // here (the current slot's entry holds nothing): select swaps them
-    struct Parked { std::vector<DevBuf<half>> K, V; DevBuf<float> f_rnn; int fed_hi = 0; Block blk; };
+    struct Parked { std::vector<DevBuf<half>> K, V, K1, V1; DevBuf<float> f_rnn; int fed_hi = 0; Block blk; };
     std::vector<Parked> parked_;
     int cur_ = 0, n_slots_ = 1;
     std::vector<int> item_slot_;   // run_multi / step_multi: each item's slot (the next call's prev indices)

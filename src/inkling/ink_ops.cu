@@ -693,7 +693,57 @@ __global__ void k_ctrl_combine_norm(CtrlJobs J, int E, float eps) {
 
 int grid_for(int64_t n, int threads = 256) { return (int) std::min<int64_t>((n + threads - 1) / threads, 4096); }
 
+constexpr int kTcPlanMaxExp = 256;
+
+__global__ void k_tc_plan(const int32_t * __restrict__ ids, int n, int k, int n_exp, const uint8_t * gu_base,
+                          size_t gu_stride, const uint8_t * dn_base, size_t dn_stride, int32_t * rows, int32_t * inv,
+                          TcItem * igu, TcItem * idn, TcBlock * blocks, int nblocks_max) {
+    __shared__ int cnt[kTcPlanMaxExp], start[kTcPlanMaxExp], fill[kTcPlanMaxExp], item[kTcPlanMaxExp],
+        bstart[kTcPlanMaxExp];
+    __shared__ int total_blocks;
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) atomicAdd(&cnt[ids[i]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {   // (128 experts: a serial scan is cheaper than a sync more)
+        int p = 0, it = 0, b = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            start[e] = p; item[e] = cnt[e] ? it : -1; bstart[e] = b;
+            p += cnt[e];
+            if (cnt[e]) { ++it; b += (cnt[e] + kTcTile - 1) / kTcTile; }
+        }
+        total_blocks = b;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        const int m = cnt[e];
+        if (!m) continue;
+        const int it = item[e];
+        igu[it] = TcItem{gu_base + (size_t) e * gu_stride, start[e], m, e};
+        idn[it] = TcItem{dn_base + (size_t) e * dn_stride, start[e], m, e};
+        for (int t0 = 0, b = bstart[e]; t0 < m; t0 += kTcTile, ++b) blocks[b] = TcBlock{it, t0};
+    }
+    for (int b = total_blocks + threadIdx.x; b < nblocks_max; b += blockDim.x) blocks[b] = TcBlock{-1, 0};
+    // the pairs into their experts' runs (the order within a run does not matter: each row is computed on its own,
+    // and the sum over a token's pairs goes by pair index through inv)
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int e = ids[i];
+        const int p = start[e] + atomicAdd(&fill[e], 1);
+        rows[p] = i / k;
+        inv[i] = p;
+    }
+}
+
 }  // namespace
+
+void ink_tc_plan(const int32_t * ids, int n, int k, int n_exp, const uint8_t * gu_base, size_t gu_stride,
+                 const uint8_t * dn_base, size_t dn_stride, int32_t * rows, int32_t * inv, TcItem * igu, TcItem * idn,
+                 TcBlock * blocks, int nblocks_max, cudaStream_t s) {
+    if (n_exp > kTcPlanMaxExp) throw std::runtime_error("ink_tc_plan: too many experts");
+    k_tc_plan<<<1, 1024, 0, s>>>(ids, n, k, n_exp, gu_base, gu_stride, dn_base, dn_stride, rows, inv, igu, idn, blocks,
+                                 nblocks_max);
+    check_launch("ink_tc_plan");
+}
 
 void ink_rms(const float * x, int64_t ldx, const float * w, float * y, int64_t ldy, int rows, int n, float eps,
              cudaStream_t s) {

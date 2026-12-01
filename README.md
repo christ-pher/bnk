@@ -19,8 +19,9 @@ drafter's hot experts on the GPU (v0.6.5); 30-45 tok/s decode, 1,000-1,250 tok/s
 Since v0.6.3 (v0.6.4: a fix) it runs **Inkling 2 Mini** (`inkling2_loop`, Thinking Machines' looped MoE: 24 layers, the core run three
 times, 48 layer visits a token) through a fourth engine (`docs/INKLING-PLAN.md`): Unsloth's UD-Q8_K_XL in VRAM,
 tensor parallel over the two V100s, with the model's own DSpark drafter; ~78 tok/s prose, ~101 code (temperature 1),
-~1,050 tok/s prompts out to 40K, a 262K context and two conversation slots, batched into one forward (v0.6.5: two
-agents ~100 tok/s together). `./run.sh inkling`.
+a 262K context and two conversation slots, batched into one forward (v0.6.5: two agents ~100 tok/s together);
+prompts ~2,170 tok/s at 32K and ~1,770 at 120K (v0.6.7, twice v0.6.6's). `./run.sh inkling`, or `./run.sh inkling-1m`
+for its native 1,048,576-token context (one slot, replies up to 65,536 tokens).
 
 All four read **images** too (screenshots, mockups, documents) when the model's vision encoder is downloaded: OpenAI
 `image_url` parts and Anthropic `image` blocks, also in tool results (`docs/VISION.md`; DeepSeek since 2026-10-28).
