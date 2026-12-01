@@ -304,7 +304,8 @@ class StreamDecoder:
     replays the answer in its history renders that literal string back as an image placeholder with no image behind
     it — serve/vision.py expand then rejects the prompt, and every later request in the conversation with it."""
 
-    VISION = ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>", "<｜deepseek_image｜>")
+    VISION = ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>", "<｜deepseek_image｜>",
+              "<|unused_200054|>", "<|content_image|>")   # (the last two: Inkling 2's image token and its marker)
 
     def __init__(self, tok: Tokenizer):
         self.tok = tok

@@ -117,6 +117,8 @@ class Engine:
                 if self.on_telemetry:
                     self.on_telemetry(msg)
                 continue
+            if not msg.get("id") and t == "error":   # (a request line it could not parse: shown in the log panel,
+                self.log_tail.append(f"bnk: engine error: {msg.get('message', '')}")   # not dropped unseen)
             key = msg.get("id") or "_misc"
             with self.qlock:
                 q = self.queues.get(key)
@@ -201,12 +203,23 @@ class Engine:
                         raise
                     continue
                 started = False
+                idle_since = None
                 while True:
                     try:
-                        msg = q.get(timeout=1800)
-                    except queue.Empty:   # an answer that never comes (a line the engine could not parse):
-                        self.cancel(rid)  # give up rather than hold a turn slot for the next client forever
-                        raise EngineError("the engine sent nothing for this request in half an hour") from None
+                        msg = q.get(timeout=5)
+                    except queue.Empty:
+                        # an answer that never comes (a line the engine could not parse): give up once the engine
+                        # has reported serving nothing for a minute while this request still waits, rather than
+                        # hold a turn slot forever. Not a plain timeout: a long prompt's read (a 1M-token prompt
+                        # takes tens of minutes) sends this request nothing until it ends, but keeps active >= 1
+                        if (self.last_telemetry or {}).get("active", 1) == 0:
+                            idle_since = idle_since or time.monotonic()
+                            if time.monotonic() - idle_since > 60:
+                                self.cancel(rid)
+                                raise EngineError("the engine is idle but never answered this request (it was lost)") from None
+                        else:
+                            idle_since = None
+                        continue
                     if msg.get("exited") and not started and not attempt:
                         break   # retry
                     started = True
