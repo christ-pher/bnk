@@ -29,6 +29,16 @@ from .gguf_meta import read_metadata
 from .vision import ImageError, Images, anthropic_image, call_order, image_parts
 from .tokenizer import StreamDecoder, Tokenizer
 from .usage import Usage
+from .security import ROLES, SESSION_S, Security
+
+MAX_BODY = int(os.environ.get("BNK_MAX_BODY_MB", "64")) * 1024 * 1024   # a request body (images included)
+SESSION_COOKIE = "bnk_session"
+# open without a key: the dashboard's files, the health check, and signing in itself
+PUBLIC = {"/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+# the dashboard's page: scripts and styles only from the server itself (styles inline: the charts set them)
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+       "form-action 'self'")
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web" / "dist"      # the built dashboard (serve/web: npm run build)
@@ -181,6 +191,8 @@ class State:
         # token usage across runs and models (the Usage page): per config, else per model id
         self.usage = Usage(str(Path(args.cache_dir).expanduser() / "usage.sqlite"),
                            Path(args.config).stem if args.config else self.model_id, self.model_id)
+        # API keys and the key requirement (the Security page; serve/security.py)
+        self.security = Security(Path(args.cache_dir).expanduser() / "security.json", args.api_key)
 
 
 S: State | None = None
@@ -564,6 +576,12 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
 
 
 # ------------------------------------------------------------------------------------------- HTTP
+class BodyError(Exception):
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
 class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         """A client that drops its connection (a closed tab, an idle keep-alive) is not an error worth a traceback."""
@@ -575,39 +593,139 @@ class Server(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "bnk"
+    sys_version = ""       # no Python version in the Server header
+    timeout = 120          # a client that stalls mid-request (headers, body) is dropped; streams write well within it
+    _no_cors = False       # sign-in and security routes: the dashboard's own origin only
 
     def log_message(self, fmt, *a):
         if S.args.verbose or S.args.log_level == "debug":
             S.console.line("http: %s %s" % (self.address_string(), fmt % a))
 
-    # ---- helpers
-    def _auth(self) -> bool:
-        key = S.args.api_key
-        if not key:
+    # ---- access (serve/security.py)
+    def _cookie(self, name: str) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def _same_origin(self) -> bool:
+        """The browser's Origin, when it sends one, is this server: no other site's page made the request."""
+        o = self.headers.get("Origin")
+        if o is None:
             return True
-        h = self.headers.get("Authorization", "") or ""
-        if h == f"Bearer {key}" or self.headers.get("x-api-key") == key:
-            return True
-        self._json(401, {"error": {"message": "invalid API key", "type": "auth"}})
+        host = self.headers.get("Host", "")
+        return bool(host) and o in (f"http://{host}", f"https://{host}")
+
+    def _from_dashboard(self) -> bool:
+        # the custom header makes a cross-site browser request preflight, which these routes never pass
+        return self._same_origin() and self.headers.get("X-Bnk-Client") == "dashboard"
+
+    def _credentials(self) -> str:
+        h = (self.headers.get("Authorization") or "").strip()
+        if h[:7].lower() == "bearer ":
+            return h[7:].strip()
+        return (self.headers.get("x-api-key") or "").strip()
+
+    def _who(self) -> tuple[dict | None, str, bool]:
+        """(the caller's key record or None, how: "key" | "session" | "", whether credentials were sent)."""
+        key = self._credentials()
+        if key:   # a wrong key is refused even beside a good session cookie
+            return S.security.check_key(key), "key", True
+        tok = self._cookie(SESSION_COOKIE)
+        if tok:
+            rec = S.security.check_session(tok)
+            return rec, ("session" if rec else ""), False   # an expired cookie is not an attack
+        return None, "", False
+
+    def _deny(self, code: int, msg: str, extra=()):
+        self._json(code, {"error": {"message": msg, "type": "auth" if code in (401, 403) else "rate_limit"}}, extra)
         return False
 
+    def _gate(self, admin: bool = False) -> bool:
+        """Whether this /v1 or /api request may go on; it is answered (401/403/429) when not."""
+        sec = S.security
+        self.caller = None
+        if not sec.active():
+            if admin and not self._from_dashboard():
+                return self._deny(403, "security settings are changed from the dashboard")
+            return True
+        addr = self.client_address[0]
+        if sec.blocked(addr):
+            return self._deny(429, "too many failed attempts: wait a few minutes", [("Retry-After", "300")])
+        rec, how, sent = self._who()
+        if rec is None:
+            if sent:
+                sec.failed(addr)
+            return self._deny(401, "invalid API key" if sent else "an API key is required "
+                              "(Authorization: Bearer <key>, or x-api-key)", [("WWW-Authenticate", 'Bearer realm="bnk"')])
+        # the session cookie rides along on its own: anything it does beyond reading must come from the dashboard
+        if how == "session" and (self.command != "GET" or admin) and not self._from_dashboard():
+            return self._deny(403, "cross-site request refused")
+        if admin and rec.get("role") != "admin":
+            return self._deny(403, "this needs an admin key")
+        self.caller = rec
+        return True
+
+    def _session_cookie(self, token: str, max_age: int) -> tuple[str, str]:
+        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else ""
+        return ("Set-Cookie", f"{SESSION_COOKIE}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}")
+
+    # ---- helpers
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if self._no_cors:
+            return
+        allowed = S.security.origins()
+        origin = self.headers.get("Origin")
+        if "*" in allowed:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        elif origin and origin in allowed:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        else:
+            return
+        # never Allow-Credentials: other sites' pages cannot use the dashboard's session
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "600")
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, extra=()):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            self.send_header(k, v)
         self._cors()
         self.end_headers()
         self.wfile.write(data)
 
     def _body(self) -> dict:
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        return json.loads(self.rfile.read(n) or b"{}")
+        """The request's JSON object; BodyError (with its HTTP status) for anything else."""
+        if self.headers.get("Transfer-Encoding"):
+            raise BodyError(411, "chunked request bodies are not supported: send Content-Length")
+        raw = (self.headers.get("Content-Length") or "0").strip()
+        if not raw.isdigit():
+            raise BodyError(400, "bad Content-Length")
+        n = int(raw)
+        if n > MAX_BODY:
+            raise BodyError(413, f"request body over {MAX_BODY >> 20} MiB (BNK_MAX_BODY_MB)")
+        data = self.rfile.read(n)
+        if len(data) < n:
+            raise BodyError(400, "request body shorter than its Content-Length")
+        try:
+            obj = json.loads(data or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise BodyError(400, "invalid JSON") from None
+        if not isinstance(obj, dict):
+            raise BodyError(400, "the request body must be a JSON object")
+        return obj
 
     def _sse_start(self):
         self.send_response(200)
@@ -650,14 +768,42 @@ class Handler(BaseHTTPRequestHandler):
         self._write(s.encode())
 
     # ---- routes
+    def _route(self) -> str:
+        path = self.path.split("?")[0]
+        self._no_cors = path.startswith(("/api/security", "/api/auth"))
+        return path
+
     def do_OPTIONS(self):
+        self._route()
         self.send_response(204)
         self._cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        path = self._route()
+        try:
+            self._get(path)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                self._json(500, {"error": {"message": str(e), "type": type(e).__name__}})
+            except Exception:
+                pass
+
+    def _get(self, path: str):
+        if path == "/health":
+            up = S.engine.alive() and S.engine.ready.is_set()   # not while the engine is (re)loading
+            return self._json(200 if up else 503, {"status": "ok" if up else "down"})
+        if path == "/api/auth/status":
+            return self._json(200, self._auth_status())
+        if not (path.startswith("/v1/") or path.startswith("/api/")):
+            # the dashboard: files of the build, and index.html for anything else (client-side routes)
+            return self._static(path.lstrip("/") or "index.html")
+        if not self._gate(admin=path.startswith("/api/security")):
+            return
         if path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": S.model_id, "object": "model", "created": now(),
                                                                   "owned_by": "bnk"}]})
@@ -670,14 +816,80 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/layers":
             q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)
             w = q.get("window", "life")
-            return self._json(200, S.telemetry.layer_window(None if w == "life" else float(w)))
-        if path == "/health":
-            up = S.engine.alive() and S.engine.ready.is_set()   # not while the engine is (re)loading
-            return self._json(200 if up else 503, {"status": "ok" if up else "down"})
-        if path.startswith("/v1/") or path.startswith("/api/"):
-            return self._json(404, {"error": {"message": "not found"}})
-        # the dashboard: files of the build, and index.html for anything else (client-side routes)
-        return self._static(path.lstrip("/") or "index.html")
+            try:
+                sec = None if w == "life" else float(w)
+            except ValueError:
+                sec = -1.0
+            if sec is not None and not 0 < sec <= 10 * 365 * 86400:
+                return self._json(400, {"error": {"message": "window: seconds, or life"}})
+            return self._json(200, S.telemetry.layer_window(sec))
+        if path == "/api/security":
+            return self._json(200, S.security.public())
+        return self._json(404, {"error": {"message": "not found"}})
+
+    def _auth_status(self) -> dict:
+        active = S.security.active()
+        rec, _, _ = self._who()
+        return {"active": active, "authenticated": rec is not None or not active,
+                "role": rec["role"] if rec else (None if active else "admin"),
+                "name": rec["name"] if rec else None, "forced": S.security.forced}
+
+    def _login(self):
+        """The dashboard trades a key for a session cookie (HttpOnly: page scripts never see the key again)."""
+        if not self._from_dashboard():
+            return self._deny(403, "sign in from the dashboard")
+        addr = self.client_address[0]
+        if S.security.blocked(addr):
+            return self._deny(429, "too many failed attempts: wait a few minutes", [("Retry-After", "300")])
+        body = self._body()
+        rec = S.security.check_key(str(body.get("key") or "").strip())
+        if rec is None:
+            S.security.failed(addr)
+            return self._deny(401, "invalid key")
+        token = S.security.issue_session(rec["id"])
+        return self._json(200, {"ok": True, "role": rec["role"], "name": rec["name"]},
+                          [self._session_cookie(token, SESSION_S)])
+
+    def _logout(self):
+        if not self._from_dashboard():
+            return self._deny(403, "sign out from the dashboard")
+        return self._json(200, {"ok": True}, [self._session_cookie("", 0)])
+
+    def _security_post(self, path: str, body: dict):
+        sec = S.security
+        try:
+            if path == "/api/security/keys":
+                role = body.get("role", "user")
+                rec, key = sec.create_key(body.get("name", ""), role if role in ROLES else "")
+                return self._json(200, {"key": rec, "secret": key})
+            if path == "/api/security/keys/revoke":
+                sec.revoke(str(body.get("id", "")))
+                return self._json(200, sec.public())
+            if path == "/api/security/enabled":
+                on = body.get("enabled")
+                if not isinstance(on, bool):
+                    raise ValueError("enabled: true or false")
+                was = sec.active()
+                sec.set_enabled(on)
+                extra = []
+                if on and not was:   # whoever turns it on stays signed in (as the first admin key)
+                    first = sec.first_admin()
+                    kid = first["id"] if first else ("cli" if sec.forced else None)
+                    if kid:
+                        extra.append(self._session_cookie(sec.issue_session(kid), SESSION_S))
+                return self._json(200, sec.public(), extra)
+            if path == "/api/security/origins":
+                sec.set_origins(body.get("origins"))
+                return self._json(200, sec.public())
+            if path == "/api/security/logout-all":
+                sec.logout_all()   # this browser signs in again at once, others must use a key
+                extra = [self._session_cookie(sec.issue_session(self.caller["id"]), SESSION_S)] if self.caller else []
+                return self._json(200, sec.public(), extra)
+        except ValueError as e:
+            return self._json(400, {"error": {"message": str(e)}})
+        except KeyError as e:
+            return self._json(404, {"error": {"message": e.args[0] if e.args else "not found"}})
+        return self._json(404, {"error": {"message": "not found"}})
 
     def _overview(self) -> dict:
         with S.lock:
@@ -705,6 +917,8 @@ class Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     if self._hb_stop.is_set():
                         break
+                    if S.security.active() and self._who()[0] is None:
+                        break
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -713,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, name):
         root = WEB.resolve()
         p = (WEB / name).resolve()
-        if not str(p).startswith(str(root)) or not p.is_file():
+        if not p.is_relative_to(root) or not p.is_file():
             p = root / "index.html"
             if not p.is_file():
                 return self._json(404, {"error": {"message": "dashboard not built: cd serve/web && npm run build"}})
@@ -726,22 +940,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         # hashed build assets never change; the page itself is always revalidated
         self.send_header("Cache-Control", "public, max-age=31536000, immutable" if "/assets/" in str(p) else "no-cache")
+        if p.suffix == ".html":
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(data)
 
     def do_POST(self):
-        path = self.path.split("?")[0]
+        path = self._route()
         REQ.api = {"/v1/chat/completions": "openai", "/v1/completions": "completions",
                    "/v1/messages": "anthropic"}.get(path, path)
         if self.headers.get("X-Bnk-Client") == "dashboard":
             REQ.api = "dashboard"
-        if not self._auth():
+        try:
+            if path in ("/api/auth/login", "/api/auth/logout"):
+                return self._login() if path.endswith("login") else self._logout()
+            if not self._gate(admin=path.startswith("/api/security")):
+                return
+            # a browser page posting anything but JSON (a form, text/plain) skips the CORS preflight: refuse it
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if self.headers.get("Origin") is not None and ctype != "application/json":
+                return self._json(415, {"error": {"message": "send Content-Type: application/json"}})
+            body = self._body()
+        except BodyError as e:
+            self.close_connection = True   # the unread rest of the body would be taken for the next request
+            return self._json(e.code, {"error": {"message": e.msg}})
+        except (BrokenPipeError, ConnectionResetError):
             return
         try:
-            body = self._body()
-        except json.JSONDecodeError:
-            return self._json(400, {"error": {"message": "invalid JSON"}})
-        try:
+            if path.startswith("/api/security/"):
+                return self._security_post(path, body)
             if path == "/v1/chat/completions":
                 return self._chat(body)
             if path == "/v1/completions":
@@ -1052,6 +1280,10 @@ def main():
     srv = Server((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"bnk: listening on http://{args.host}:{args.port}  (UI at /, OpenAI API at /v1)", flush=True)
+    sec = S.security.public()
+    print(f"bnk: API keys {'required' if sec['active'] else 'not required'}"
+          + (" (--api-key)" if sec["forced"] else "") + f" - {len(sec['keys'])} stored, Security page or "
+          f"python -m serve.security", flush=True)
     def on_term(*_):   # SIGTERM like Ctrl-C: the engine gets its quit and keeps its conversations (DeepSeek: to disk)
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, on_term)
@@ -1060,6 +1292,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        S.security.flush()
         S.engine.stop()
 
 

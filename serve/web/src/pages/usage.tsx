@@ -1,7 +1,7 @@
 // Token usage across server runs and models: totals, a table per model, and a year of days as a heat map.
 // The numbers come from /api/usage (serve/usage.py, kept in <cache-dir>/usage.sqlite), refetched whenever a
 // request finishes and every 15 s while the page is open (a long generation counts as it decodes).
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import { StatCard } from "@/components/dash/stat-card"
 import { Badge } from "@/components/ui/badge"
@@ -141,7 +141,8 @@ export function UsagePage() {
         <CardHeader>
           <CardTitle>Daily tokens</CardTitle>
           <CardDescription>The last year, one square per day (local time of the server)</CardDescription>
-          <CardAction className="flex flex-wrap items-center gap-2">
+          {/* the filters go under the title on a narrow card, beside it on a wide one */}
+          <CardAction className="col-span-2 col-start-1 row-span-1 row-start-3 mt-2 flex flex-wrap items-center gap-2 justify-self-start @3xl/card-header:col-span-1 @3xl/card-header:col-start-2 @3xl/card-header:row-span-2 @3xl/card-header:row-start-1 @3xl/card-header:mt-0 @3xl/card-header:justify-self-end">
             <Select value={model} onValueChange={setModel}>
               <SelectTrigger size="sm" className="w-44">
                 <SelectValue />
@@ -232,9 +233,26 @@ export function UsagePage() {
   )
 }
 
-// ---- the heat map: 53 week columns (Sunday on top), five shades by quartile of the active days
+// ---- the heat map: up to 53 week columns (Sunday on top), five shades by quartile of the active days. The squares
+// grow to fill the card's width; when even the smallest squares do not fit, the oldest weeks are left out.
 const LEVELS = ["bg-muted", "bg-chart-1/25", "bg-chart-1/50", "bg-chart-1/75", "bg-chart-1"]
 const WEEKDAYS = ["", "Mon", "", "Wed", "", "Fri", ""]
+const LABEL_W = 28 // px: the weekday column
+const GAP = 3 // px between squares
+const MIN_CELL = 9 // px: below this, fewer weeks instead of smaller squares
+
+function useWidth<T extends HTMLElement>() {
+  const ref = useRef<T>(null)
+  const [width, setWidth] = useState(0)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const ro = new ResizeObserver(([e]) => setWidth(Math.floor(e.contentRect.width)))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  return [ref, width] as const
+}
 
 function Heatmap({ report, metric, model }: { report: Report; metric: Metric; model: string }) {
   const of = METRICS[metric].of
@@ -272,24 +290,34 @@ function Heatmap({ report, metric, model }: { report: Report; metric: Metric; mo
 
   const level = (v: number) => (v <= 0 ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4)
 
+  // as many of the latest weeks as fit at MIN_CELL or larger (all of them on any normal screen)
+  const [box, width] = useWidth<HTMLDivElement>()
+  const fit = width ? Math.max(4, Math.floor((width - LABEL_W + GAP) / (MIN_CELL + GAP))) : weeks.length
+  const first = Math.max(0, weeks.length - fit)
+  const shown = weeks.slice(first)
+  // a month's label sits over its first week; one cut off at the left edge is dropped unless it has room
+  const labels = months.map((m) => ({ ...m, col: m.col - first })).filter((m) => m.col >= 0 && (m.col > 0 || first === 0))
+
   return (
-    <div className="flex flex-col gap-3">
-      <div className="overflow-x-auto pb-1">
-        <div className="inline-grid gap-[3px]" style={{ gridTemplateColumns: `auto repeat(${weeks.length}, 11px)` }}>
-          {/* month labels */}
-          <div />
-          {weeks.map((_, col) => {
-            const m = months.find((x) => x.col === col)
-            return (
-              <div key={col} className="relative h-4 text-[10px] text-muted-foreground">
-                {m && <span className="absolute left-0 whitespace-nowrap">{m.label}</span>}
-              </div>
-            )
-          })}
-          {Array.from({ length: 7 }, (_, row) => (
-            <Row key={row} row={row} weeks={weeks} level={level} metric={metric} model={model} today={report.today} />
-          ))}
-        </div>
+    <div className="flex min-w-0 flex-col gap-3">
+      <div ref={box} className="w-full min-w-0">
+        {width > 0 && (
+          <div className="grid w-full" style={{ gridTemplateColumns: `${LABEL_W}px repeat(${shown.length}, minmax(0, 1fr))`, gap: GAP }}>
+            {/* month labels */}
+            <div />
+            {shown.map((_, col) => {
+              const m = labels.find((x) => x.col === col)
+              return (
+                <div key={col} className="relative h-4 text-[10px] text-muted-foreground">
+                  {m && <span className="absolute left-0 whitespace-nowrap">{m.label}</span>}
+                </div>
+              )
+            })}
+            {Array.from({ length: 7 }, (_, row) => (
+              <Row key={row} row={row} weeks={shown} level={level} metric={metric} model={model} today={report.today} />
+            ))}
+          </div>
+        )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>
@@ -319,14 +347,14 @@ function Row({ row, weeks, level, metric, model, today }: {
 }) {
   return (
     <>
-      <div className="pr-1 text-right text-[10px] leading-[11px] text-muted-foreground">{WEEKDAYS[row]}</div>
+      <div className="flex items-center justify-end pr-1 text-[10px] leading-none text-muted-foreground">{WEEKDAYS[row]}</div>
       {weeks.map((w) => {
         const c = w[row]
-        if (c.future) return <div key={c.day} className="size-[11px]" />
+        if (c.future) return <div key={c.day} className="aspect-square w-full" />
         return (
           <Tooltip key={c.day}>
             <TooltipTrigger asChild>
-              <div className={`size-[11px] rounded-[2px] ${LEVELS[level(c.v)]} ${c.day === today ? "ring-1 ring-foreground/40" : ""}`} />
+              <div className={`aspect-square w-full rounded-[2px] ${LEVELS[level(c.v)]} ${c.day === today ? "ring-1 ring-foreground/40" : ""}`} />
             </TooltipTrigger>
             <TooltipContent>
               <DayTip c={c} metric={metric} model={model} />

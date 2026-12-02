@@ -130,7 +130,13 @@ level, translated to each model's own scale; `"chat_template_kwargs": {"enable_t
 
 **Several agents at once.** Up to `--slots` conversations decode together in one batch; more wait their turn.
 Every conversation keeps its state between turns (on the GPU, or parked in host RAM), so a follow-up turn reads
-only its new tokens, and a long prompt being read does not freeze the others. `BNK_API_KEY=...` requires a key.
+only its new tokens, and a long prompt being read does not freeze the others.
+
+**API keys.** Off by default. The dashboard's Security page turns the key requirement on or off, makes and revokes
+keys (admin or user; only their hashes are stored) and sets the browser origins CORS allows. Clients send
+`Authorization: Bearer <key>` or `x-api-key`; the dashboard signs in with a key once. Locked out:
+`python -m serve.security disable` (or `new-key NAME`) on the server, which takes effect without a restart.
+`BNK_API_KEY=...` forces keys on, with that key accepted as an admin key.
 
 Every option, environment variable, the config format, the engine's command line and the benchmark tools:
 `docs/REFERENCE.md`.
