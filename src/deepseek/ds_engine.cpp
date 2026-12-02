@@ -268,7 +268,14 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
         for (int il = pl0_; il < l0_; ++il)
             ok &= c.ratio[il] == 0 || (c.kv_src[il] >= pl0_ && c.topk_src[il] >= pl0_);
         if (!ok) throw std::runtime_error("BNK_DS_PF_HELP=" + std::to_string(pl0_) + ": not a kv / index source boundary (8, 14)");
-        if (opt.verbose)
+        help_elastic_ = env_int("BNK_DS_PF_HELP_ELASTIC", 1) != 0;
+        if (help_elastic_) {
+            const size_t b = model_.park_prompt_layers();
+            help_on_ = false;
+            if (opt.verbose)
+                fprintf(stderr, "bnk: layers %d-%d: also on this GPU for long prompts' skipped groups, their %.2f GiB of dense weights "
+                                "in pinned RAM between them (borrowed VRAM while they run)\n", pl0_, l0_ - 1, b / 1073741824.0);
+        } else if (opt.verbose)
             fprintf(stderr, "bnk: layers %d-%d: also on this GPU for long prompts' skipped groups (%.2f GiB of dense weights in all)\n",
                     pl0_, l0_ - 1, model_.vram_dense_bytes / 1073741824.0);
     }
@@ -396,6 +403,7 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
         }
         pf_.stage_bytes = small;
     }
+    if (help_elastic_) help_arena_.reserve(vmem_round(std::max<size_t>(model_.prompt_layer_bytes(), 1)), &budget_, "prompt helper weights", false);
     seqs_.clear();
     for (int i = 0; i < std::max(1, opt.slots); ++i) {
         seqs_.push_back(std::make_unique<Seq>());
@@ -428,7 +436,7 @@ void DsEngine::init_cache(const Ranking & rank) {
     DeviceScope ds(dev_);
     const DsConfig & c = model_.ds;
     size_t ctx_full = 0;
-    for (int il = pf_l0(); il < l1_; ++il)
+    for (int il = help_elastic_ ? l0_ : pf_l0(); il < l1_; ++il)   // (an elastic helper's mirror borrows at read time)
         if (c.is_kv_src(il)) ctx_full += vmem_round((size_t) (opt_.max_ctx / c.ratio[il] + kMaxWindow) * c.head_dim * sizeof(half)) +
                                          vmem_round((size_t) (opt_.max_ctx / c.ratio[il] + kMaxWindow) * c.idx_dim * sizeof(half));
     ctx_full *= seqs_.size();
@@ -450,7 +458,13 @@ void DsEngine::init_cache(const Ranking & rank) {
     }
     // the exchange's swap staging (ExpertCache::adapt_init allocates it outside the budget at the first exchange)
     const size_t xchg = adapt_every_ > 0 ? (size_t) std::max(1, adapt_swaps_) * store_->max_blob_bytes() + (64u << 20) : 0;
-    const size_t hold = (ctx_full > mapped ? ctx_full - mapped : 0) + graphs + lane + xchg;
+    // an elastic helper holds nothing back from the cache: a long read borrows its weights and mirror from the
+    // context's headroom (~0.9-1.0 GiB at 19-84K, which fitted) and runs without the helper when that is short.
+    // BNK_DS_PF_HELP_HOLD=1 keeps the weights' VRAM out of the cache instead (always room; GPU 1's cache 0.84 GiB
+    // smaller)
+    static const bool hold_w = env_int("BNK_DS_PF_HELP_HOLD", 0) != 0;
+    const size_t helpw = help_elastic_ && hold_w ? vmem_round(model_.prompt_layer_bytes()) : 0;
+    const size_t hold = (ctx_full > mapped ? ctx_full - mapped : 0) + graphs + lane + xchg + helpw;
     budget_.sync();   // the limit from what the GPU really has free now (the drafter's weights were allocated outside the budget)
     const size_t avail = budget_.free();
     size_t budget = avail > hold ? avail - hold : 0;
@@ -543,7 +557,7 @@ void DsEngine::ensure_ctx_here(int cells) {
 void DsEngine::map_ctx(int cells) {
     const DsConfig & c = model_.ds;
     const bool grow = cells > cur_->ctx_mapped;
-    for (int il = pf_l0(); il < l1_; ++il) {
+    for (int il = ctx_l0(); il < l1_; ++il) {
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) cells / c.ratio[il] + kMaxWindow;
         if (grow) {
@@ -559,6 +573,61 @@ void DsEngine::map_ctx(int cells) {
 
 void DsEngine::reset() {
     for (DsEngine * s = this; s; s = s->next_.get()) s->reset_here();
+}
+
+bool DsEngine::help_acquire(int cells) {
+    if (!help_elastic_ || pl0_ < 0) return pl0_ >= 0;
+    if (help_on_) return true;
+    DeviceScope ds(dev_);
+    const DsConfig & c = model_.ds;
+    // the weights, and the mirror of the conversation being read up to the read's end
+    const int want = std::max(ctx_bucket(cells), cur_->ctx_mapped);
+    size_t mirror = 0;
+    for (int il = pl0_; il < l0_; ++il)
+        if (c.is_kv_src(il))
+            mirror += vmem_round(((size_t) want / c.ratio[il] + kMaxWindow) * c.head_dim * sizeof(half)) +
+                      vmem_round(((size_t) want / c.ratio[il] + kMaxWindow) * c.idx_dim * sizeof(half));
+    const size_t need = vmem_round(model_.prompt_layer_bytes()) + mirror + (64u << 20);
+    budget_.sync();
+    if (budget_.free() < need) {
+        if (opt_.verbose)
+            fprintf(stderr, "bnk: prompt helper: %.2f GiB free of the %.2f it needs: this read runs without it\n",
+                    budget_.free() / 1073741824.0, need / 1073741824.0);
+        return false;
+    }
+    try {
+        help_arena_.ensure(vmem_round(model_.prompt_layer_bytes()));
+    } catch (const std::runtime_error &) {
+        return false;
+    }
+    model_.place_prompt_layers(help_arena_.as<uint8_t>(), st_);
+    help_on_ = true;
+    help_seq_ = cur_;
+    for (int il = pl0_; il < l0_; ++il)   // the current conversation's mirror as far as its own context is mapped
+        if (c.is_kv_src(il)) {
+            const size_t rows = (size_t) cur_->ctx_mapped / c.ratio[il] + kMaxWindow;
+            cur_->ckv_buf[il].ensure(rows * c.head_dim * sizeof(half));
+            cur_->ikc_buf[il].ensure(rows * c.idx_dim * sizeof(half));
+        }
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    return true;
+}
+
+void DsEngine::help_release() {
+    if (!help_elastic_ || !help_on_) return;
+    DeviceScope ds(dev_);
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    model_.unplace_prompt_layers();
+    help_arena_.shrink_to(0);
+    help_on_ = false;
+    help_seq_ = nullptr;
+    const DsConfig & c = model_.ds;
+    for (auto & q : seqs_)
+        for (int il = pl0_; il < l0_; ++il)
+            if (c.is_kv_src(il)) {
+                q->ckv_buf[il].shrink_to(0);
+                q->ikc_buf[il].shrink_to(0);
+            }
 }
 
 void DsEngine::reset_here() {

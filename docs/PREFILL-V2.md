@@ -42,3 +42,38 @@ under the power cap, is most of the time. Volta has no asynchronous copies or `l
 registers bound the tile, so this design sits at a local optimum. The kernel stays as it is; a further gain needs
 a different design (warp-specialized loading, or fp16 weight copies for the hottest experts, which the
 no-requantization rule excludes).
+
+## 3. DeepSeek's prompt helper without its decode cost (done)
+
+The helper (docs/PREFILL-SKIP-PLAN.md, item 2b: GPU 1 runs layers 14-19 for a long prompt's skipped groups) read
+84K cold 33% faster but held layers 14-19's dense weights (0.85 GiB) and their mirror's full context on GPU 1 for
+good: 178 fewer resident experts, so it stayed off by default. The DeepSeek cache cannot shrink (a resident expert
+has no host copy), so the helper now borrows instead:
+
+* **Weights:** `DsModel::park_prompt_layers` moves layers 14-19's matrices to pinned RAM at load (the stacked
+  shared-expert halves stay views inside their allocation); `help_acquire` copies them into `help_arena_` (an
+  elastic buffer on the budget) before the skipped groups, `help_release` frees it after them.
+* **Mirror:** its compressed KV and index keys are mapped only for the conversation being read (`help_seq_`,
+  `ctx_l0()`), and unmapped for every slot after the read.
+* **Room:** the cache no longer holds the mirror's full context back. A read borrows from the context's headroom
+  (weights + its own mirror + 64 MiB); when that is short it runs without the helper (the console says so).
+  `BNK_DS_PF_HELP_HOLD=1` keeps the weights' VRAM out of the cache instead (always room, 0.84 GiB less cache).
+* **GEMM workspace:** a weight larger than the workspace now goes by row ranges (`Gemm::run_h`), so the helper
+  stage's workspace is sized for its own layers (layer 14's Engram projection had grown it by ~0.2 GiB).
+* `BNK_DS_PF_HELP_ELASTIC=0` restores the permanent helper.
+
+`bnk pbench`, ds-xs on two V100s, cold reads then a 200-token follow-up and 256 tokens of decode:
+
+| | GPU 1's expert cache | 19K cold | 84K cold |
+|---|---:|---:|---:|
+| no helper | 17.06 GiB | 1,233 tok/s | 1,002 |
+| permanent helper | 15.38 | 1,467 | 1,353 |
+| elastic, weights held back | 15.96 | 1,452 | 1,334 |
+| **elastic (default)** | **16.81** | **1,441** | **1,347** |
+
+The helper's VRAM cost on GPU 1 falls from 1.68 to 0.25 GiB (about 26 experts of 1,701 instead of 178) at the same
+read speed. Decode in these runs moved 23-33 tok/s with the drafter's acceptance, run to run, so it shows no
+difference between the variants either way. First-token logits: every variant's rows within KL 0.007 of each other
+with the same top token, the same spread as two runs without a helper (the cache's state differs between runs).
+Through the server (ds-xs, now with the helper in its config): a 38K-token prompt read at 1,430 tok/s while a short
+request arrived, a follow-up reusing 38,279 tokens; both answers correct.
