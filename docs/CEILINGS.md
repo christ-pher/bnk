@@ -173,3 +173,16 @@ still unfilled planned new slots for the same non-resident experts on top of the
 slots than it has experts: `expert cache: ... bytes exceed the reservation` on the next prompt. `grow_impl` now
 counts empty slots as taken (a layer never plans more than n_expert slots). After the fix (served, temperature 1):
 one conversation 96.3 tok/s, two 155.5 together, 10.9K read 2,402 tok/s, a 39.5K needle read at 2,935 tok/s, 3/3.
+
+**Built as a flag (the user's choice, 2026-12-02): `--ink-split-gpu` / `BNK_INK_SPLIT_GPU=1`.** `serve/engine.py`
+`EnginePair` drives two engines (`BNK_INK_TP=0`, `--gpus 0` / `--gpus 1`, one slot each, context `--split-ctx`,
+default 131,072) behind the single-engine interface; a request goes to the engine whose recent prompts share the
+longest prefix with it (>= 1,024 tokens keeps it there), else to the less busy one; cancel goes to the request's
+engine. Second engine's log: `engine-<config>-gpu1.log`. Measured through one server (temperature 1):
+
+| | tensor parallel | `--ink-split-gpu` |
+|---|---:|---:|
+| one agent | 86.7 tok/s | 76.3 (-12%) |
+| two agents together (3 runs) | 103.7 | 140.2 / 139.2 / 143.5 (**+35-38%**) |
+| two agents' cold ~8K reads at once | one after the other | 4.5 / 5.1 s, in parallel |
+| their follow-ups (+30 .. +2.9K tokens) | | 0.59-1.95 s: each stays on its engine |

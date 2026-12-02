@@ -257,3 +257,172 @@ class Engine:
                 self.proc.wait(timeout=60)   # the DeepSeek engine writes its conversations to disk first
             except Exception:
                 self.proc.kill()
+
+
+class _AllReady:
+    """`ready` of an EnginePair: set when every engine is."""
+    def __init__(self, engines):
+        self.engines = engines
+
+    def is_set(self) -> bool:
+        return all(e.ready.is_set() for e in self.engines)
+
+    def wait(self, timeout=None) -> bool:
+        return all(e.ready.wait(timeout) for e in self.engines)
+
+
+class EnginePair:
+    """One engine per GPU behind the interface of a single Engine (BNK_INK_SPLIT_GPU=1 / --ink-split-gpu).
+
+    Inkling's decode is bound by its chain of small kernels and exchanges rather than by the weights, so tensor
+    parallel over two V100s gains only ~20% over one card; two engines, one per card, serve two conversations at once
+    at nearly the full single-card speed each (measured: two agents 104 -> ~153 tok/s together, one agent 87 -> ~77;
+    docs/CEILINGS.md). Each conversation goes to the engine that already holds the longest prefix of its prompt (its
+    K/V and snapshots live there), else to the less busy engine, so an agent's later turns reuse its context."""
+
+    AFFINITY_MIN = 1024   # a shared prefix this long keeps a conversation on its engine, even if it has to wait
+    HISTORY = 8           # prompts remembered per engine
+
+    def __init__(self, engines: list[Engine]):
+        self.engines = engines
+        self.ready = _AllReady(engines)
+        self.lock = threading.Lock()
+        self.recent = [collections.deque(maxlen=self.HISTORY) for _ in engines]
+        self.busy = [0] * len(engines)
+        self.owner = {}   # request id -> engine index (for cancel)
+
+    # -- the single-engine interface the server uses
+    @property
+    def info(self) -> dict:
+        i = dict(self.engines[0].info)
+        if i:
+            i["slots"] = sum(e.slots() for e in self.engines)
+            i["split_gpus"] = len(self.engines)
+        return i
+
+    @property
+    def args(self):
+        return [e.args for e in self.engines]
+
+    @property
+    def started_at(self):
+        return self.engines[0].started_at
+
+    @property
+    def log_tail(self):
+        out = []
+        for k, e in enumerate(self.engines):
+            out += [f"[GPU {k}] {line}" for line in e.log_tail]
+        return out
+
+    @property
+    def on_log(self):
+        return self.engines[0].on_log
+
+    @on_log.setter
+    def on_log(self, fn):
+        for e in self.engines:
+            e.on_log = fn
+
+    @property
+    def on_restart(self):
+        return self.engines[0].on_restart
+
+    @on_restart.setter
+    def on_restart(self, fn):
+        for e in self.engines:
+            e.on_restart = fn
+
+    def start(self, timeout: float = 900):
+        errs = []
+
+        def run(e):
+            try:
+                e.start(timeout)
+            except Exception as x:   # noqa: BLE001 - reported below
+                errs.append(x)
+        ts = [threading.Thread(target=run, args=(e,), daemon=True) for e in self.engines]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        if errs:
+            raise errs[0]
+
+    def stop(self):
+        for e in self.engines:
+            e.stop()
+
+    def alive(self) -> bool:
+        return all(e.alive() for e in self.engines)
+
+    def stats(self) -> dict:
+        return self.engines[0].stats()
+
+    def slots(self) -> int:
+        return sum(e.slots() for e in self.engines)
+
+    def waiters(self) -> int:
+        return sum(e.waiters() for e in self.engines)
+
+    @staticmethod
+    def _common(a: list[int], b: list[int]) -> int:
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i] == b[i]:
+            i += 1
+        return i
+
+    def pick(self, prompt: list[int]) -> int:
+        with self.lock:
+            best, best_len = 0, -1
+            for k, rec in enumerate(self.recent):
+                for p in rec:
+                    c = self._common(prompt, p)
+                    if c > best_len:
+                        best, best_len = k, c
+            if best_len >= self.AFFINITY_MIN:
+                return best
+            load = [self.busy[k] + self.engines[k].waiters() for k in range(len(self.engines))]
+            return min(range(len(self.engines)), key=lambda k: (load[k], k))
+
+    def generate(self, prompt: list[int], params: dict, on_start=None):
+        k = self.pick(prompt)
+        with self.lock:
+            self.busy[k] += 1
+            self.recent[k].append(list(prompt))
+            for j, rec in enumerate(self.recent):   # the conversation now lives on k
+                if j != k:
+                    for p in list(rec):
+                        if self._common(prompt, p) >= self.AFFINITY_MIN:
+                            rec.remove(p)
+
+        mine = []   # this request's ids (a retry after an engine restart gets a new one)
+
+        def started(rid):
+            with self.lock:
+                self.owner[rid] = k
+                mine.append(rid)
+            if on_start:
+                on_start(rid)
+        try:
+            for msg in self.engines[k].generate(prompt, params, on_start=started):
+                if msg.get("_rid"):
+                    with self.lock:
+                        self.owner[msg["_rid"]] = k
+                        mine.append(msg["_rid"])
+                yield msg
+        finally:
+            with self.lock:
+                self.busy[k] -= 1
+                for rid in mine:
+                    self.owner.pop(rid, None)
+
+    def cancel(self, rid: str):
+        with self.lock:
+            k = self.owner.get(rid)
+        if k is None:
+            for e in self.engines:
+                e.cancel(rid)
+        else:
+            self.engines[k].cancel(rid)
