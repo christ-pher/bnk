@@ -16,6 +16,7 @@
 #include "core/util.h"
 #include "cpu/kernels.h"
 #include "cpu/mdot.h"
+#include "core/util.h"
 #include "ggml-cpu.h"
 
 namespace bnk {
@@ -427,6 +428,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         gidx[i] = g;
     }
     const int ng = (int) groups_.size();
+    static const bool prof_on = getenv("BNK_POOL_PROF") != nullptr;
+    const double tg1 = now_ms();
 
     gu_.resize((size_t) nt * 2 * F);
     hq_.resize(hrow * nt + 64);
@@ -454,6 +457,7 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         if (e > b) memset(out + (size_t) b * E, 0, sizeof(float) * (size_t) (e - b) * E);
     });
 
+    const double tq = now_ms();
     // phase 1: the gate/up rows of every expert group, split evenly
     const int R = ng * 2 * F;
     // work is cut into chunks_per_thread x threads ranges claimed from a counter (1: one fixed slice each)
@@ -510,6 +514,7 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
       }
     });
 
+    const double tp1 = now_ms();
     // phase 2: output rows, split evenly; each row decodes every group's down row once, then each token sums its
     // experts in task order (the same order a one-token window uses, so speculation reproduces plain decoding)
     const int nchunk2 = std::max(1, std::min(E, chunks_per_thread_ * pool_->size()));
@@ -527,6 +532,45 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         const void ** hs = hsv.data();
         float * vals = valsv.data();
         float * tv = tvv.data();
+        // Blocked over output rows when many tasks share the layer (prompt windows): each group's activation rows
+        // are read once per block of rows instead of once per row (at 2,048 tokens the activations are ~14 MB, far
+        // beyond L2, and the row-at-a-time loop streamed them from DRAM for every one of the E rows). The products
+        // and the per-token sums are the same operations in the same order, so the output is bit-identical.
+        // BNK_CPU_DOWN_BLOCK: rows per block (0 = the row-at-a-time loop), used from BNK_CPU_DOWN_BLOCK_MIN tasks.
+        static const int rb_cfg = (int) env_double("BNK_CPU_DOWN_BLOCK", 16);
+        static const int rb_min = (int) env_double("BNK_CPU_DOWN_BLOCK_MIN", 64);
+        if (rb_cfg > 1 && nt >= rb_min) {
+            thread_local std::vector<float> tvb;
+            tvb.resize((size_t) nt * rb_cfg);
+            for (int r0 = b; r0 < e; r0 += rb_cfg) {
+                const int nr = std::min(rb_cfg, e - r0);
+                for (int gi = 0; gi < ng; ++gi) {
+                    const std::vector<int> & grp = groups_[gi];
+                    const int n = (int) grp.size();
+                    const uint8_t * w0 = st.blob(il, tasks[grp[0]].expert) + L.gate_bytes + L.up_bytes;
+                    for (int k = 0; k < n; ++k) hs[k] = hq_.data() + grp[k] * hrow;
+                    const float sd = L.exp_sdown.empty() ? 1.f : L.exp_sdown[tasks[grp[0]].expert];
+                    for (int rr = 0; rr < nr; ++rr) {
+                        const uint8_t * w = w0 + (size_t) (r0 + rr) * drow;
+                        if (dn_multi && n >= dn_min) {
+                            mdot(L.down_type, F, w, hs, n, vals);
+                        } else if (down_q2) {
+                            for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
+                        } else {
+                            for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                        }
+                        for (int k = 0; k < n; ++k) tvb[(size_t) grp[k] * rb_cfg + rr] = vals[k] * sd;
+                    }
+                }
+                for (int i = 0; i < nt; ++i) {
+                    float * o = out + (size_t) tasks[i].t * E + r0;
+                    const float * t = tvb.data() + (size_t) i * rb_cfg;
+                    const float wi = tasks[i].w;
+                    for (int rr = 0; rr < nr; ++rr) o[rr] += wi * t[rr];
+                }
+            }
+            continue;
+        }
         for (int r = b; r < e; ++r) {
             for (int gi = 0; gi < ng; ++gi) {
                 const std::vector<int> & grp = groups_[gi];
@@ -547,6 +591,7 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         }
       }
     });
+    if (prof_on) fprintf(stderr, "pool prof: nt %d ng %d: group %.2f quant %.2f gate/up %.2f down %.2f ms\n", nt, ng, tg1 - t0, tq - tg1, tp1 - tq, now_ms() - tp1);
     last_ms = now_ms() - t0;
 }
 
