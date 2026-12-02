@@ -1,4 +1,5 @@
 #include "cpu/expert_pool.h"
+#include "core/gguf_model.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -20,6 +21,18 @@
 namespace bnk {
 
 // ------------------------------------------------------------------------------------------ store
+// MemAvailable in bytes (0 when unreadable): the container's own view under LXCFS
+static size_t meminfo_available() {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+    fclose(f);
+    return kb * 1024;
+}
+
 ExpertStore::~ExpertStore() {
     if (base_) {
         if (pinned_) cudaHostUnregister(base_);
@@ -144,11 +157,39 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     base_ = (uint8_t *) p;
 
     // copy in parallel; each job streams one contiguous range of one source tensor (a matrix of a run of
-    // experts), so a cold page cache reads the files sequentially
+    // experts). A source in the page cache is copied from the mapping; one that is not is read from the file
+    // directly (O_DIRECT, large reads: ~3.3 GB/s here, where faulting the mapping in managed ~1.5), which also
+    // leaves the page cache alone - nothing to hand back before the page lock below
     constexpr int PARTS = 4;
     std::atomic<int> next{0};
     const int jobs = c.n_layer * 3 * PARTS;
+    // Where the sources come from: a warm page cache (the last start's reads, or a prewarm) is copied from the
+    // mapping (~20 GiB/s); a cold one is read from the files. With RAM to spare for the files beside the arena
+    // (`keep`) those reads go through the page cache and stay there for the next start; without, they bypass it
+    // (O_DIRECT) and the mapping path hands its pages back (MADV_PAGEOUT), as a full container stalls the page lock.
+    bool stream = fast_read(), keep = false;
+    if (stream) {
+        double in = 0, all = 0;
+        size_t src_total = 0;
+        for (int il = 0; il < c.n_layer; ++il) {
+            const LayerWeights & L = m.layers[il];
+            src_total += (size_t) c.n_expert * (L.gate_bytes + L.up_bytes + L.down_bytes);
+            if (il % std::max(1, c.n_layer / 8) == 0) {
+                const size_t n = (size_t) c.n_expert * L.gate_bytes;
+                in += resident_share(L.gate_src, n) * n;
+                all += n;
+            }
+        }
+        const size_t avail = meminfo_available();   // the arena is reserved but not touched yet: not counted in
+        keep = getenv("BNK_KEEP_CACHE") ? atoi(getenv("BNK_KEEP_CACHE")) != 0
+                                        : avail > total_ + src_total + (24ull << 30);
+        stream = !(all > 0 && in / all >= 0.9);   // warm: copy from the mapping
+    }
+    const bool direct = stream && !keep;
+    std::atomic<size_t> direct_bytes{0};
     auto worker = [&]() {
+        constexpr size_t BUF = 32u << 20;
+        uint8_t * buf = stream ? (uint8_t *) aligned_alloc(4096, BUF) : nullptr;
         for (int j; (j = next.fetch_add(1)) < jobs;) {
             const int il = j / (3 * PARTS), mat = (j / PARTS) % 3, part = j % PARTS;
             const LayerWeights & L = m.layers[il];
@@ -156,6 +197,28 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
             const uint8_t * src = mat == 0 ? L.gate_src : mat == 1 ? L.up_src : L.down_src;
             const size_t sz = mat == 0 ? L.gate_bytes : mat == 1 ? L.up_bytes : L.down_bytes;
             const size_t dst_off = mat == 0 ? 0 : mat == 1 ? L.gate_bytes : L.gate_bytes + L.up_bytes;
+            uint8_t * const dst0 = base_ + layer_off_[il] + dst_off;
+            if (buf) {
+                // each run of kept experts in one read stream, scattered into their blobs as it arrives
+                bool ok = true;
+                for (int e = e0; e < e1 && ok;) {
+                    if (index_[il][e] < 0) { ++e; continue; }
+                    int r = e;
+                    while (r < e1 && index_[il][r] >= 0) ++r;
+                    const int ea = e;
+                    ok = stream_mapped(src + (size_t) ea * sz, (size_t) (r - ea) * sz, buf, BUF,
+                                       [&](const uint8_t * d, size_t off, size_t n) {
+                        while (n) {
+                            const size_t k = off / sz, within = off % sz, take = std::min(n, sz - within);
+                            memcpy(dst0 + (size_t) index_[il][ea + (int) k] * blob_[il] + within, d, take);
+                            d += take; off += take; n -= take;
+                        }
+                    }, direct);
+                    if (ok) direct_bytes += (size_t) (r - ea) * sz;
+                    e = r;
+                }
+                if (ok) continue;   // else this range again through the mapping
+            }
             const uint8_t * s0 = src + (size_t) e0 * sz;
             const size_t len = (size_t) (e1 - e0) * sz;
             const uintptr_t pa = (uintptr_t) s0 & ~(uintptr_t) 4095;
@@ -163,12 +226,13 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
             madvise((void *) pa, len + ((uintptr_t) s0 - pa), MADV_WILLNEED);
             for (int e = e0; e < e1; ++e) {
                 const int b = index_[il][e];
-                if (b >= 0) memcpy(base_ + layer_off_[il] + (size_t) b * blob_[il] + dst_off, src + (size_t) e * sz, sz);
+                if (b >= 0) memcpy(dst0 + (size_t) b * blob_[il], src + (size_t) e * sz, sz);
             }
             // hand the copied file pages back: at ~192 GiB the page lock below has to migrate pages first and
             // stalls in reclaim with the shards still mapped (pve-container 6.1.15 / kernel 7.0.14-26)
-            madvise((void *) pa, len + ((uintptr_t) s0 - pa), MADV_PAGEOUT);
+            if (!keep) madvise((void *) pa, len + ((uintptr_t) s0 - pa), MADV_PAGEOUT);
         }
+        free(buf);
     };
     std::vector<std::thread> th;
     for (int i = 0; i < threads; ++i) th.emplace_back(worker);
@@ -177,9 +241,11 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     pinned_ = cudaHostRegister(base_, total_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
     if (!pinned_) cudaGetLastError();
     if (verbose)
-        fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s (copied in %.1f s, %.2f GiB/s), %s\n", n_kept_, total_ / 1073741824.0,
+        fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s (copied in %.1f s, %.2f GiB/s, %s), %s\n", n_kept_, total_ / 1073741824.0,
                 spare ? (" with " + std::to_string(spare) + " spare blobs a layer").c_str() : "",
                 (t1 - t0) / 1000, total_ / 1073741824.0 / ((t1 - t0) / 1000),
+                !fast_read() ? "through the mapping" : direct_bytes ? (direct ? "read directly" : "read, kept in the page cache")
+                             : keep ? "from the page cache" : "from the page cache, handed back",
                 pinned_ ? "page-locked for DMA" : "NOT page-locked (DMA falls back to staging)");
 }
 

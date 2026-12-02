@@ -5,14 +5,33 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <regex>
 #include <stdexcept>
+#include <thread>
 
 #include "gguf.h"
 
 namespace bnk {
+
+// every open shard mapping, for the fast readers below: a pointer finds its file and offset
+namespace {
+struct Registered { const uint8_t * base; size_t size; int fd; std::string path; int dfd = -2; };   // dfd -2: not tried
+std::mutex reg_mu;
+std::vector<Registered> & registry() { static std::vector<Registered> r; return r; }
+
+bool find_mapping(const void * p, size_t len, Registered ** out) {
+    for (auto & r : registry())
+        if ((const uint8_t *) p >= r.base && (const uint8_t *) p + len <= r.base + r.size) { *out = &r; return true; }
+    return false;
+}
+}  // namespace
 
 static std::string fmt_shard(const std::string & prefix, int i, int n, const std::string & suffix) {
     char buf[64];
@@ -21,6 +40,17 @@ static std::string fmt_shard(const std::string & prefix, int i, int n, const std
 }
 
 GgufModel::~GgufModel() {
+    {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        auto & reg = registry();
+        for (auto & m : maps_)
+            for (size_t i = 0; i < reg.size(); ++i)
+                if (reg[i].base == m.base) {
+                    if (reg[i].dfd >= 0) close(reg[i].dfd);
+                    reg.erase(reg.begin() + i);
+                    break;
+                }
+    }
     for (auto & m : maps_) {
         if (m.base) munmap(m.base, m.size);
         if (m.fd >= 0) close(m.fd);
@@ -65,6 +95,10 @@ void GgufModel::open(const std::string & path) {
         if (mp.base == MAP_FAILED) throw std::runtime_error("mmap failed: " + paths_[s]);
         madvise(mp.base, mp.size, MADV_RANDOM);
         maps_.push_back(mp);
+        {
+            std::lock_guard<std::mutex> lk(reg_mu);
+            registry().push_back({(const uint8_t *) mp.base, mp.size, mp.fd, paths_[s]});
+        }
 
         gguf_context * c = ctx_[s];
         const size_t data_off = gguf_get_data_offset(c);
@@ -208,5 +242,104 @@ void GgufModel::advise(const TensorRef & t, int advice) const {
 }
 
 std::string ggml_type_str(ggml_type t) { return ggml_type_name(t); }
+
+bool fast_read() {
+    static const bool on = !(getenv("BNK_FAST_READ") && atoi(getenv("BNK_FAST_READ")) == 0);
+    return on;
+}
+
+size_t GgufModel::prefetch(const std::vector<std::string> & skip, int threads) const {
+    if (!fast_read()) return 0;
+    std::vector<std::pair<const void *, size_t>> ranges;
+    for (const auto & t : tensors_) {
+        bool skipped = false;
+        for (const auto & k : skip) skipped |= t.name.find(k) != std::string::npos;
+        if (!skipped && t.nbytes) ranges.push_back({t.data, t.nbytes});
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t n = prefetch_mapped(ranges, threads);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (n > (256u << 20))
+        fprintf(stderr, "bnk: read %.2f GiB of %s ahead (%.1f s, %.2f GiB/s)\n", n / 1073741824.0,
+                paths_.empty() ? "?" : paths_[0].substr(paths_[0].find_last_of('/') + 1).c_str(), s, n / 1073741824.0 / std::max(s, 1e-3));
+    return n;
+}
+
+size_t prefetch_mapped(const std::vector<std::pair<const void *, size_t>> & ranges, int threads) {
+    constexpr size_t PIECE = 16u << 20;
+    struct Job { int fd; uint64_t off; size_t n; };
+    std::vector<Job> jobs;
+    {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        for (const auto & [p, len] : ranges) {
+            Registered * r;
+            if (!len || !find_mapping(p, len, &r)) continue;
+            const uint64_t a = (uint64_t) ((const uint8_t *) p - r->base) & ~(uint64_t) 4095;
+            const uint64_t e = (uint64_t) ((const uint8_t *) p - r->base) + len;
+            for (uint64_t o = a; o < e; o += PIECE) jobs.push_back({r->fd, o, (size_t) std::min<uint64_t>(PIECE, e - o)});
+        }
+    }
+    // file order: neighbouring pieces go to the disk together
+    std::sort(jobs.begin(), jobs.end(), [](const Job & x, const Job & y) { return x.fd != y.fd ? x.fd < y.fd : x.off < y.off; });
+    std::atomic<size_t> next{0}, total{0};
+    auto worker = [&]() {
+        std::vector<uint8_t> buf(PIECE);
+        for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+            const Job & jb = jobs[j];
+            for (size_t done = 0; done < jb.n;) {
+                const ssize_t r = pread(jb.fd, buf.data(), jb.n - done, (off_t) (jb.off + done));
+                if (r <= 0) break;
+                done += (size_t) r;
+                total += (size_t) r;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < std::max(1, std::min<int>(threads, (int) jobs.size())); ++i) th.emplace_back(worker);
+    for (auto & t : th) t.join();
+    return total;
+}
+
+bool stream_mapped(const void * p, size_t len, void * buf, size_t buf_bytes,
+                   const std::function<void(const uint8_t *, size_t, size_t)> & fn, bool direct) {
+    if (!len) return true;
+    int dfd;
+    uint64_t start;
+    {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        Registered * r;
+        if (!find_mapping(p, len, &r)) return false;
+        if (direct) {
+            if (r->dfd == -2) r->dfd = ::open(r->path.c_str(), O_RDONLY | O_DIRECT);   // -1: no direct reads here
+            if (r->dfd < 0) return false;
+            dfd = r->dfd;
+        } else {
+            dfd = r->fd;
+        }
+        start = (uint64_t) ((const uint8_t *) p - r->base);
+    }
+    const uint64_t end = start + len;
+    for (uint64_t pos = start & ~(uint64_t) 4095; pos < end;) {
+        const size_t want = (size_t) std::min<uint64_t>(buf_bytes, ((end + 4095) & ~(uint64_t) 4095) - pos);
+        const ssize_t r = pread(dfd, buf, want, (off_t) pos);
+        if (r <= 0) return false;
+        const uint64_t lo = std::max(pos, start), hi = std::min(pos + (uint64_t) r, end);
+        if (hi > lo) fn((const uint8_t *) buf + (lo - pos), (size_t) (lo - start), (size_t) (hi - lo));
+        if ((size_t) r < want && pos + (uint64_t) r < end) return false;   // a short read before the end
+        pos += (uint64_t) r;
+    }
+    return true;
+}
+
+double resident_share(const void * p, size_t len) {
+    if (!len) return 1.0;
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+    const size_t span = (uintptr_t) p + len - a, pages = (span + 4095) / 4096;
+    std::vector<unsigned char> v(pages);
+    if (mincore((void *) a, span, v.data()) != 0) return 0.0;
+    size_t in = 0;
+    for (unsigned char c : v) in += c & 1;
+    return (double) in / (double) pages;
+}
 
 }  // namespace bnk

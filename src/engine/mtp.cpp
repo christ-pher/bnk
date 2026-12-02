@@ -78,6 +78,7 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     CUDA_CHECK(cudaGetDevice(&dev_));   // the last pipeline stage's GPU (callers may have another one current)
     GgufModel g;
     g.open(path);
+    g.prefetch();
     const Config & c = main.cfg;
     const int E = c.n_embd, HC = c.hc_dim(), W = kMaxWindow;
 

@@ -53,7 +53,7 @@ class Engine:
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
         self.started_at = time.time()
         threading.Thread(target=self._read_out, args=(proc, ready, served), daemon=True).start()
-        err = threading.Thread(target=self._read_err, args=(proc, ready, log), daemon=True)
+        err = threading.Thread(target=self._read_err, args=(proc, ready, log, served), daemon=True)
         err.start()
         if not ready.wait(timeout):
             proc.kill()   # else it outlives the server holding both GPUs and the next start fails in cudaMalloc
@@ -69,6 +69,11 @@ class Engine:
                 code = proc.wait()
             err.join(timeout=5)
             raise EngineError(f"the engine exited during startup (code {code}):\n" + "\n".join(list(self.log_tail)[-20:]))
+        msg = f"bnk: ready after {time.time() - self.started_at:.1f} s"
+        self.log_tail.append(msg)
+        if log is not subprocess.DEVNULL:
+            log.write((msg + "\n").encode())
+            log.flush()
 
     def _restart(self, proc):
         """The engine died while serving (e.g. it exits when the GPU context is lost): start a new one. Parked
@@ -85,9 +90,13 @@ class Engine:
                 self.log_tail.append(f"bnk: engine restart failed: {e}")
                 time.sleep(10)
 
-    def _read_err(self, proc, ready, log):
+    def _read_err(self, proc, ready, log, served=None):
+        t0 = self.started_at
         for line in iter(proc.stderr.readline, b""):
             s = line.decode("utf-8", errors="replace").rstrip()
+            if served is not None and not served.is_set() and log is not subprocess.DEVNULL:
+                # the load's timeline in the engine log: seconds since the engine started, until it is ready
+                line = f"[{time.time() - t0:6.1f} s] ".encode() + line
             self.log_tail.append(s)
             if "the GPU context is lost" in s:   # exiting: no new requests to it
                 ready.clear()

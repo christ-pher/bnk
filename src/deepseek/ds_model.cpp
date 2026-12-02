@@ -282,6 +282,7 @@ DsModel::~DsModel() {
 void DsModel::load(const std::string & path, const std::string & engram_path, bool verbose, int first, int end, bool embd,
                    bool head, int extra0) {
     gguf.open(path);
+    gguf.prefetch({"_exps"});   // the weights uploaded below (the experts: ExpertStore)
     ds = load_ds_config(gguf);
     const DsConfig & c = ds;
     l0 = first;

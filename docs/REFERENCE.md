@@ -30,6 +30,7 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 | `BNK_DRAFT_VOCAB=` | draft over the whole vocabulary (e.g. for chats in non-Latin scripts) |
 | `BNK_MODELS`, `BNK_MTP` | a models folder (instead of the Hugging Face cache) and the MTP layer (`setup.sh` and `models.sh` save them to `bnk.env`) |
 | `BNK_API_KEY` | require keys, with this one accepted as an admin key besides the ones in `~/.cache/bnk/security.json` (Security page, `python -m serve.security`; `docs/SECURITY.md`) |
+| `BNK_FAST_READ=0`, `BNK_KEEP_CACHE=0/1` | load through the file mappings as before (no read-ahead, no direct reads) / force the expert files out of (0) or into (1) the page cache at load (default: kept when RAM allows; `docs/COLD-START.md`) |
 | `BNK_MAX_BODY_MB=64` | the largest request body (images included); larger ones are refused with 413 |
 | `BNK_CPU_PIN=1`, `BNK_CPU_CHUNKS=3` | pin the CPU expert workers to cores / split their work dynamically (no measurable gain on this machine, so off by default) |
 | `BNK_DS_ADAPT=4`, `BNK_DS_ADAPT_SWAPS=8` | DeepSeek: the adaptive expert exchange, every N decode forwards up to M exchanges in flight a GPU (`0` keeps the placement from the start static); `BNK_COUNTS_CAP=268435456` caps the routing-counts file (halved past it, so the ranking follows the recent workload) |

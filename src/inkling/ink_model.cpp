@@ -135,6 +135,7 @@ InkModel::~InkModel() {
 
 void InkModel::load(const std::string & path, bool verbose, int tp_n, int tp_rank) {
     gguf.open(path);
+    gguf.prefetch();
     const std::string arch = gguf.get_str("general.architecture");
     if (arch != "inkling2_loop") throw std::runtime_error("inkling: unsupported architecture '" + arch + "'");
     auto k = [&](const char * s) { return arch + "." + s; };

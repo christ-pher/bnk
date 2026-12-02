@@ -1,4 +1,5 @@
 // Decode-window GEMV kernels: dp4a over unpacked quant formats, and a float path.
+#include "core/pinned.h"
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -580,7 +581,7 @@ QMat upload_matrix(const void * host, int type, int64_t rows, int64_t cols, size
     const int64_t need = (type == QT_IQ4_NL || type == QT_Q8_0 || type == QT_NVFP4_16 || type == QT_MXFP4) ? 32 : (type == QT_Q2_0 || type == QT_NVFP4) ? 64 : 256;
     if (repack && r_supported(type) && cols % need == 0) {
         const RLayout L = r_layout(type, cols);
-        std::vector<uint8_t> buf(L.row_bytes * rows);
+        LoadScratch buf(L.row_bytes * rows);   // reused, page-locked: no zero-fill, DMA-speed copy
         r_repack(L, (const uint8_t *) host, row_bytes, rows, buf.data());
         if (cudaMalloc(&d, buf.size()) != cudaSuccess) throw std::runtime_error("cudaMalloc failed");
         cudaMemcpy(d, buf.data(), buf.size(), cudaMemcpyHostToDevice);

@@ -1,8 +1,11 @@
 #include "kernels/rfmt.h"
 #include "kernels/rfmt_impl.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace bnk {
 
@@ -51,7 +54,16 @@ RLayout r_layout(int fmt, int64_t cols) {
 }
 
 void r_repack(const RLayout & L, const uint8_t * src, size_t src_rb, int64_t nrows, uint8_t * dst) {
-    for (int64_t r = 0; r < nrows; ++r) rfmt_repack_row(L, src + r * src_rb, dst + r * L.row_bytes);
+    // rows are independent: a large matrix (a model's load repacks GiBs, one thread ran at ~0.6 GiB/s) on threads
+    const size_t bytes = (size_t) nrows * L.row_bytes;
+    const int nt = bytes < (32u << 20) ? 1 : (int) std::min<size_t>(16, std::max(1u, std::thread::hardware_concurrency() / 2));
+    auto run = [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) rfmt_repack_row(L, src + r * src_rb, dst + r * L.row_bytes);
+    };
+    if (nt <= 1) return run(0, nrows);
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; ++i) th.emplace_back(run, nrows * i / nt, nrows * (i + 1) / nt);
+    for (auto & t : th) t.join();
 }
 
 }  // namespace bnk

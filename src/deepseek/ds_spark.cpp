@@ -40,6 +40,7 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
     st_ = st;
     CUDA_CHECK(cudaGetDevice(&dev_));
     gguf_.open(path);
+    gguf_.prefetch({"_exps"});
     if (gguf_.get_str("general.architecture") != "dflash" || !gguf_.has_key("dflash.hyper_connection.single_pass"))
         throw std::runtime_error(path + " is not a DeepSeek-V4.1 DSpark draft (llama.cpp's DFLASH layout, tools/dspark_gguf.py)");
     const std::string a = "dflash.";

@@ -1,3 +1,4 @@
+#include "core/pinned.h"
 #include "dense/dense_model.h"
 
 #include <algorithm>
@@ -5,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -99,11 +101,21 @@ QMat DenseModel::upload_tensor_raw(const TensorRef & t, bool repack) {
         const auto * tt = ggml_get_type_traits(t.type);
         if (!tt || !tt->to_float) throw std::runtime_error(std::string("unsupported weight format ") + ggml_type_name(t.type) + " in " + t.name);
         const int64_t rows = t.nrows(), cols = t.ne[0];
-        std::vector<float> f((size_t) rows * cols);
-        tt->to_float(t.data, f.data(), rows * cols);
-        const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, cols);
+        const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, cols), srb = t.row_bytes();
         std::vector<uint8_t> q(rb * rows);
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, rows, cols, nullptr);
+        // rows are independent: converted on threads (a drafter's BF16 matrices took ~10 s on one)
+        const int nt = (size_t) rows * cols < (4u << 20) ? 1 : (int) std::min<int64_t>(16, rows);
+        auto conv = [&](int64_t r0, int64_t r1) {
+            std::vector<float> f((size_t) (r1 - r0) * cols);
+            tt->to_float(t.data + (size_t) r0 * srb, f.data(), (r1 - r0) * cols);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data() + (size_t) r0 * rb, 0, r1 - r0, cols, nullptr);
+        };
+        if (nt <= 1) conv(0, rows);
+        else {
+            std::vector<std::thread> th;
+            for (int i = 0; i < nt; ++i) th.emplace_back(conv, rows * i / nt, rows * (i + 1) / nt);
+            for (auto & x : th) x.join();
+        }
         static bool said = false;
         if (!said) {
             fprintf(stderr, "bnk: %s and other formats the kernels do not read become Q8_0 at load (%s ...)\n", ggml_type_name(t.type), t.name.c_str());
@@ -169,25 +181,25 @@ QMat DenseModel::upload(const std::string & name, bool required) {
 }
 
 // the bytes of row ranges of t, concatenated
-static std::vector<uint8_t> gather_rows(const TensorRef & t, const DenseModel::Ranges & rows, int64_t * nrows) {
+// the rows of `rows` of t, concatenated, written to dst (nullptr: only count them); returns the row count
+static int64_t gather_rows(const TensorRef & t, const DenseModel::Ranges & rows, uint8_t * dst) {
     const size_t rb = t.row_bytes();
     int64_t n = 0;
-    for (auto & r : rows) n += r.second - r.first;
-    std::vector<uint8_t> buf((size_t) n * rb);
     size_t off = 0;
     for (auto & r : rows) {
         if (r.first < 0 || r.second > t.nrows() || r.second < r.first) throw std::runtime_error(t.name + ": row slice out of range");
-        memcpy(buf.data() + off, t.data + (size_t) r.first * rb, (size_t) (r.second - r.first) * rb);
+        if (dst) memcpy(dst + off, t.data + (size_t) r.first * rb, (size_t) (r.second - r.first) * rb);
         off += (size_t) (r.second - r.first) * rb;
+        n += r.second - r.first;
     }
-    *nrows = n;
-    return buf;
+    return n;
 }
 
 QMat DenseModel::upload_rows(const std::string & name, const Ranges & rows) {
     const TensorRef & t = gguf.get(name);
-    int64_t n = 0;
-    std::vector<uint8_t> buf = gather_rows(t, rows, &n);
+    const int64_t n = gather_rows(t, rows, nullptr);
+    LoadScratch buf((size_t) n * t.row_bytes());
+    gather_rows(t, rows, buf.data());
     TensorRef tt = t;
     tt.data = buf.data();
     tt.ne[1] = n;
@@ -209,7 +221,7 @@ QMat DenseModel::upload_cols(const std::string & name, const Ranges & cols) {
     }
     const size_t rb = t.row_bytes(), nrb = (size_t) (ncols / blck) * tsz;
     const int64_t nrows = t.nrows();
-    std::vector<uint8_t> buf((size_t) nrows * nrb);
+    LoadScratch buf((size_t) nrows * nrb);
     for (int64_t r = 0; r < nrows; ++r) {
         size_t off = 0;
         for (auto & c : cols) {
@@ -236,9 +248,10 @@ QMat DenseModel::upload_rows2(const std::string & na, const std::string & nb, co
         b = upload_rows(nb, rb);
         return QMat{};
     }
-    int64_t n1 = 0, n2 = 0;
-    std::vector<uint8_t> b1 = gather_rows(ta, ra, &n1), b2 = gather_rows(tb, rb, &n2);
-    b1.insert(b1.end(), b2.begin(), b2.end());
+    const int64_t n1 = gather_rows(ta, ra, nullptr), n2 = gather_rows(tb, rb, nullptr);
+    LoadScratch b1((size_t) (n1 + n2) * ta.row_bytes());   // both slices, one after the other
+    gather_rows(ta, ra, b1.data());
+    gather_rows(tb, rb, b1.data() + (size_t) n1 * ta.row_bytes());
     TensorRef tt = ta;
     tt.name = na + "|" + nb;
     tt.data = b1.data();
@@ -259,7 +272,7 @@ bool DenseModel::stack(const std::string & na, const std::string & nb, QMat & a,
     if (!ta || !tb || ta->type != tb->type || ta->ne[0] != tb->ne[0] || ta->row_bytes() != tb->row_bytes()) return false;
     if (global_scale(na) != global_scale(nb)) return false;   // one stacked matrix has one global scale
     if (!a.valid() || !b.valid()) return false;
-    std::vector<uint8_t> buf((size_t) (ta->nrows() + tb->nrows()) * ta->row_bytes());
+    LoadScratch buf((size_t) (ta->nrows() + tb->nrows()) * ta->row_bytes());
     memcpy(buf.data(), ta->data, (size_t) ta->nrows() * ta->row_bytes());
     memcpy(buf.data() + (size_t) ta->nrows() * ta->row_bytes(), tb->data, (size_t) tb->nrows() * tb->row_bytes());
     for (QMat * m : {&a, &b})   // the separate uploads go: the stacked one replaces them
@@ -540,6 +553,7 @@ int DenseModel::load_lora(const std::string & path, float user_scale, bool verbo
 void DenseModel::load(const std::string & path, bool verbose, int first, int end, bool embd, bool head, bool want_mtp,
                       int tpn, int tpr) {
     gguf.open(path);
+    gguf.prefetch();
     cfg = load_dense_config(gguf);
     const Config & c = cfg;
     tp_n = tpn;

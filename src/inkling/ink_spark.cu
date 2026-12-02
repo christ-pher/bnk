@@ -278,6 +278,7 @@ void InkSpark::load(const std::string & path, const QMat & tok_embd, int n_vocab
     if (slots < 1 || slots > kMaxSlots) throw std::runtime_error("inkspark: slots out of range");
     n_slots_ = slots;
     gguf_.open(path);
+    gguf_.prefetch();
     if (gguf_.get_str("general.architecture") != "dflash" || !gguf_.get_bool("dflash.has_markov_context", false))
         throw std::runtime_error("inkspark: " + path + " is not an Inkling DSpark drafter (dflash with a Markov context)");
     st_ = st;

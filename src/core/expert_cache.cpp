@@ -1,4 +1,5 @@
 #include "core/expert_cache.h"
+#include "core/gguf_model.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -146,6 +147,18 @@ void ExpertCache::fill(int il, const std::vector<int> & slots, const std::vector
     const size_t grb = ggml_row_size((ggml_type) L.gate_type, c.n_embd), drb = ggml_row_size((ggml_type) L.down_type, c.n_ff_exp);
     std::vector<uint8_t *> dst(slots.size());
     for (size_t i = 0; i < slots.size(); ++i) dst[i] = layer_base_[il] + (size_t) slots[i] * sb_[il];
+    // VRAM-only experts are read from the mapping, which is MADV_RANDOM (4 KiB faults, no readahead: DeepSeek's cold
+    // start spent ~400 s here): read their file ranges into the page cache in bulk first
+    if (fast_read()) {
+        std::vector<std::pair<const void *, size_t>> ranges;
+        for (int e : experts)
+            if (!st_->blob(il, e)) {
+                ranges.push_back({L.gate_src + (size_t) e * L.gate_bytes, L.gate_bytes});
+                ranges.push_back({L.up_src + (size_t) e * L.up_bytes, L.up_bytes});
+                ranges.push_back({L.down_src + (size_t) e * L.down_bytes, L.down_bytes});
+            }
+        if (!ranges.empty()) prefetch_mapped(ranges, 8);
+    }
     for (size_t i0 = 0; i0 < dst.size(); i0 += stage_n_) {
         const int n = (int) std::min<size_t>(stage_n_, dst.size() - i0);
         for (int j = 0; j < n; ++j) {
