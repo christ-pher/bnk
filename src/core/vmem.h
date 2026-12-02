@@ -17,6 +17,8 @@ namespace bnk {
 
 // Allocation granularity of physical VRAM (2 MiB on Volta).
 size_t vmem_granularity();
+// the piece size for buffers that borrow gigabytes at a time (BNK_VMEM_PIECE_MIB, default 64; 2 = one granule)
+size_t vmem_bulk_piece();
 inline size_t vmem_round(size_t b) {
     const size_t g = vmem_granularity();
     return (b + g - 1) / g * g;
@@ -54,13 +56,19 @@ public:
     ~ElasticBuf();
     // reserves `max_bytes` of address space (nothing mapped yet); reclaim_on_oom: when the driver is out of memory
     // although the budget agreed, re-sync the budget and reclaim from the cache once more (not for the cache itself)
-    void reserve(size_t max_bytes, VramBudget * budget, const char * name, bool reclaim_on_oom = true);
+    // piece_bytes: the physical allocation size (0: the granularity). Each cuMemCreate / cuMemMap / cuMemSetAccess /
+    // cuMemUnmap / cuMemRelease costs per piece (~0.2 ms a 2 MiB piece on these V100s, all five together), so buffers
+    // that grow and shrink by gigabytes at a time (the prompt path's) use bigger pieces. A shrink then keeps the
+    // piece it lands in: mapped() may stay above the size asked for.
+    void reserve(size_t max_bytes, VramBudget * budget, const char * name, bool reclaim_on_oom = true, size_t piece_bytes = 0);
     // maps [0, bytes) (rounded up to the granularity); throws when the budget cannot cover it
     void ensure(size_t bytes);
     // unmaps everything past `bytes` (rounded up)
     void shrink_to(size_t bytes);
     void * ptr() const { return (void *) va_; }
     size_t mapped() const { return mapped_; }
+    // what mapped() would be after shrink_to(bytes): the end of the last piece that starts below it
+    size_t mapped_after_shrink(size_t bytes) const;
     size_t reserved() const { return reserved_; }
     template <typename T> T * as() const { return (T *) va_; }
 
@@ -70,6 +78,7 @@ private:
     VramBudget * budget_ = nullptr;
     std::string name_;
     bool reclaim_on_oom_ = true;
+    size_t piece_ = 0;
     bool map_pieces(size_t from, size_t to);
     struct Piece { size_t off, size; CUmemGenericAllocationHandle h; };
     std::vector<Piece> pieces_;

@@ -172,7 +172,7 @@ void Engine::prefill_staging_alloc() {
     size_t worst = 0;
     for (int il = l0_; il < l1_; ++il) worst = std::max(worst, (size_t) c.n_expert * store_->blob_bytes(il));
     for (int i = 0; i < 2; ++i) {
-        pf_stage_b_[i].reserve(worst, &budget_, "expert staging");
+        pf_stage_b_[i].reserve(worst, &budget_, "expert staging", true, vmem_bulk_piece());
         pf_.stage[i] = pf_stage_b_[i].as<uint8_t>();
     }
     pf_.stage_bytes = 0;

@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -39,6 +40,15 @@ size_t vmem_granularity() {
         cu_check(cuMemGetAllocationGranularity(&g, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED), "granularity");
     }
     return g;
+}
+
+size_t vmem_bulk_piece() {
+    static const size_t b = [] {
+        const char * e = getenv("BNK_VMEM_PIECE_MIB");
+        const size_t mib = e ? (size_t) atoi(e) : 64;
+        return vmem_round(std::max<size_t>(mib, 1) << 20);
+    }();
+    return b;
 }
 
 void VramBudget::sync() {
@@ -95,8 +105,9 @@ ElasticBuf::~ElasticBuf() {
     if (va_) cuMemAddressFree(va_, reserved_);
 }
 
-void ElasticBuf::reserve(size_t max_bytes, VramBudget * budget, const char * name, bool reclaim_on_oom) {
+void ElasticBuf::reserve(size_t max_bytes, VramBudget * budget, const char * name, bool reclaim_on_oom, size_t piece_bytes) {
     budget_ = budget;
+    piece_ = piece_bytes ? vmem_round(piece_bytes) : vmem_granularity();
     name_ = name;
     reclaim_on_oom_ = reclaim_on_oom;
     reserved_ = vmem_round(max_bytes ? max_bytes : 1);
@@ -129,10 +140,11 @@ void ElasticBuf::ensure(size_t bytes) {
     if (budget_) budget_->charge(need);
 }
 
-// one physical allocation per granule, so any shrink lands on a piece boundary and keeps what is below it.
+// one physical allocation per piece (a granule unless reserve() set bigger ones; the last piece of a call is cut to
+// fit), so a shrink lands on a piece boundary and keeps what is below it.
 // Out of memory: unmaps what this call mapped and returns false (any other failure throws).
 bool ElasticBuf::map_pieces(size_t from, size_t to) {
-    const size_t g = vmem_granularity();
+    const size_t g = piece_ ? piece_ : vmem_granularity();
     CUmemAllocationProp p = prop_for_device();
     const size_t n0 = pieces_.size();
     auto unwind = [&] {
@@ -143,24 +155,34 @@ bool ElasticBuf::map_pieces(size_t from, size_t to) {
             cuMemRelease(pc.h);
         }
     };
-    for (size_t off = from; off < to; off += g) {
-        Piece pc{off, g, 0};
-        const CUresult r = cuMemCreate(&pc.h, g, &p, 0);
+    for (size_t off = from; off < to;) {
+        const size_t sz = std::min(g, to - off);   // to - off is a multiple of the granularity
+        Piece pc{off, sz, 0};
+        const CUresult r = cuMemCreate(&pc.h, sz, &p, 0);
         if (r == CUDA_ERROR_OUT_OF_MEMORY) {
             unwind();
             return false;
         }
         if (r != CUDA_SUCCESS) unwind();
         cu_check(r, "create");
-        const CUresult m = cuMemMap(va_ + off, g, 0, pc.h, 0);
+        const CUresult m = cuMemMap(va_ + off, sz, 0, pc.h, 0);
         if (m != CUDA_SUCCESS) {
             cuMemRelease(pc.h);
             unwind();
             cu_check(m, "map");
         }
         pieces_.push_back(pc);
+        off += sz;
     }
     return true;
+}
+
+size_t ElasticBuf::mapped_after_shrink(size_t bytes) const {
+    bytes = vmem_round(bytes);
+    if (bytes >= mapped_) return mapped_;
+    for (size_t i = pieces_.size(); i-- > 0;)
+        if (pieces_[i].off < bytes) return pieces_[i].off + pieces_[i].size;
+    return 0;
 }
 
 void ElasticBuf::shrink_to(size_t bytes) {
@@ -174,7 +196,7 @@ void ElasticBuf::shrink_to(size_t bytes) {
         cuMemRelease(pc.h);
         if (budget_) budget_->refund(pc.size);
     }
-    mapped_ = bytes;
+    mapped_ = pieces_.empty() ? 0 : pieces_.back().off + pieces_.back().size;   // >= bytes with bigger pieces
 }
 
 }  // namespace bnk

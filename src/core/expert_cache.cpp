@@ -620,7 +620,10 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
     for (int l = 0; l < n_layer_; ++l) {
         sb_[l] = slot_bytes(m, l);
         if (!owns(l)) continue;
-        layer_buf_[l].reserve((size_t) n_expert_ * sb_[l], vb, "expert cache", false);
+        // pieces of BNK_CACHE_PIECE_MIB (default 16): a prompt borrows and gives back gigabytes of the cache, and the
+        // VMM calls cost per piece (2 MiB pieces: ~0.5 s a GPU per borrow and give-back of 4.5 GiB)
+        static const size_t cache_piece = (size_t) std::max(2, env_int("BNK_CACHE_PIECE_MIB", 16)) << 20;
+        layer_buf_[l].reserve((size_t) n_expert_ * sb_[l], vb, "expert cache", false, cache_piece);
         layer_buf_[l].ensure(slot_expert_[l].size() * sb_[l]);
         layer_base_[l] = layer_buf_[l].as<uint8_t>();
         std::vector<int> sl, ex;
@@ -686,7 +689,7 @@ size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
     std::vector<int> cut(L, 0);
     auto freed_of = [&](int l) {
         const size_t n = slot_expert_[l].size() - cut[l];
-        return layer_buf_[l].mapped() - vmem_round(n * sb_[l]);
+        return layer_buf_[l].mapped() - layer_buf_[l].mapped_after_shrink(n * sb_[l]);   // whole pieces only
     };
     size_t freed = 0;
     while (freed < need) {
@@ -743,7 +746,17 @@ size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
     return done;
 }
 
-size_t ExpertCache::grow(size_t avail, cudaStream_t s) {
+// the VRAM one more slot after n costs a layer: none while it falls inside pieces already mapped (a shrink keeps the
+// piece it lands in)
+size_t ExpertCache::slot_add(int l, size_t n) const {
+    const size_t end = vmem_round((n + 1) * sb_[l]), base = std::max(vmem_round(n * sb_[l]), layer_buf_[l].mapped());
+    return end > base ? end - base : 0;
+}
+
+size_t ExpertCache::grow(size_t avail, cudaStream_t s) { return grow_impl(avail, s, false); }
+size_t ExpertCache::grow_async(size_t avail, cudaStream_t s) { return grow_impl(avail, s, true); }
+
+size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
     finish_pending(s, true);
     const int L = n_layer_;
     // per layer: its non-resident experts, hottest first
@@ -762,7 +775,7 @@ size_t ExpertCache::grow(size_t avail, cudaStream_t s) {
         for (int l = 0; l < L; ++l) {
             if (take[l] >= (int) cand[l].size()) continue;
             const size_t n = slot_expert_[l].size() + take[l];
-            const size_t add = vmem_round((n + 1) * sb_[l]) - std::max(vmem_round(n * sb_[l]), layer_buf_[l].mapped());
+            const size_t add = slot_add(l, n);
             if (used + add > avail) continue;
             const float v = -cand[l][take[l]].first;
             if (bl < 0 || v > bv) {
@@ -772,7 +785,7 @@ size_t ExpertCache::grow(size_t avail, cudaStream_t s) {
         }
         if (bl < 0) break;
         const size_t n = slot_expert_[bl].size() + take[bl];
-        used += vmem_round((n + 1) * sb_[bl]) - std::max(vmem_round(n * sb_[bl]), layer_buf_[bl].mapped());
+        used += slot_add(bl, n);
         take[bl]++;
     }
     size_t done = 0;
@@ -783,6 +796,11 @@ size_t ExpertCache::grow(size_t avail, cudaStream_t s) {
         layer_buf_[l].ensure((size_t) (n0 + take[l]) * sb_[l]);
         done += layer_buf_[l].mapped() - before;
         std::vector<int> sl, ex;
+        if (async) {   // empty slots: fill_empty() picks their experts when it copies
+            for (int i = 0; i < take[l]; ++i) slot_expert_[l].push_back(-1);
+            empty_slots_ = true;
+            continue;
+        }
         for (int i = 0; i < take[l]; ++i) {
             const int e = cand[l][i].second;
             slot_expert_[l].push_back(e);
@@ -799,6 +817,57 @@ size_t ExpertCache::grow(size_t avail, cudaStream_t s) {
     if (getenv("BNK_VMEM_LOG") && done)
         fprintf(stderr, "bnk: expert cache grew by %.2f GiB to %d experts\n", done / 1073741824.0, resident_);
     return done;
+}
+
+int ExpertCache::fill_empty(cudaStream_t s, int max_fills) {
+    if (!empty_slots_) return 0;
+    adapt_init(max_fills);
+    finish_pending(s, false);
+    if (!pending_.empty()) return 0;
+    // every empty slot with the hottest non-resident expert of its layer, hottest pairs first across layers
+    struct C { float v; int il, slot, e; };
+    std::vector<C> cands;
+    for (int l = l0_; l < l1_; ++l) {
+        std::vector<int> empties;
+        for (int sl = 0; sl < (int) slot_expert_[l].size(); ++sl)
+            if (slot_expert_[l][sl] < 0) empties.push_back(sl);
+        if (empties.empty()) continue;
+        std::vector<std::pair<float, int>> out;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) l * n_expert_ + e;
+            if (slot_of_host_[i] < 0 && !busy_[i] && st_->blob(l, e)) out.push_back({-value(l, e), e});
+        }
+        const size_t k = std::min(empties.size(), out.size());
+        std::partial_sort(out.begin(), out.begin() + k, out.end());
+        for (size_t j = 0; j < k; ++j) cands.push_back({-out[j].first, l, empties[j], out[j].second});
+    }
+    if (cands.empty()) {
+        empty_slots_ = false;
+        return 0;
+    }
+    std::sort(cands.begin(), cands.end(), [](const C & a, const C & b) { return a.v > b.v; });
+    const Config & cf = m_->cfg;
+    int started = 0;
+    for (const C & c : cands) {
+        if (started >= max_fills || started >= swap_n_) break;
+        const LayerWeights & L = m_->layers[c.il];
+        const size_t bb = st_->blob_bytes(c.il);
+        uint8_t * stg = swap_stage_ + (size_t) started * stage_bytes_;
+        CUDA_CHECK(cudaMemcpyAsync(stg, st_->blob(c.il, c.e), bb, cudaMemcpyHostToDevice, copy_));
+        uint8_t * dst = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
+        CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + started, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
+        moe_repack_blobs(stg, bb, swap_ptrs_ + started, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
+                         ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
+                         ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+        Pending p{c.il, c.slot, c.e, true, nullptr};
+        CUDA_CHECK(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventRecord(p.done, copy_));
+        pending_.push_back(p);
+        slot_expert_[c.il][c.slot] = c.e;
+        busy_[(size_t) c.il * n_expert_ + c.e] = 1;
+        ++started;
+    }
+    return started;
 }
 
 void ExpertCache::reserve_spare(int il, int n) {

@@ -480,11 +480,11 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     pf_big_ = std::max(opt.prefill_chunk, opt.prefill_chunk_max);
     if (opt.prefill_chunk > 0) {
         prefill_alloc(pf_big_);
-        pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers");
+        pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers", true, vmem_bulk_piece());
         // layer-major groups: the group's residual rows (mapped only while a read uses them) and its chunks' parameters
         pf_group_tokens_ = std::max(0, env_int("BNK_PF_GROUP_TOKENS", 16384));
         if (pf_group_tokens_ > 0) {
-            pf_group_.reserve((size_t) pf_group_tokens_ * HC * 4, &budget_, "prompt groups");
+            pf_group_.reserve((size_t) pf_group_tokens_ * HC * 4, &budget_, "prompt groups", true, vmem_bulk_piece());
             CUDA_CHECK(cudaHostAlloc((void **) &h_gpar_, kMaxGroupChunks * sizeof(WinParams), cudaHostAllocDefault));
             CUDA_CHECK(cudaMalloc(&d_gpar_, kMaxGroupChunks * sizeof(WinParams)));
         }
@@ -723,7 +723,13 @@ void Engine::rebalance_here() {
         const size_t cap = (size_t) (opt_.expert_cache_gib * 1073741824.0);
         room = std::min(room, cap > cache_.bytes() ? cap - cache_.bytes() : 0);
     }
-    if (room > 0) cache_.grow(room, st_);
+    // BNK_GROW_ASYNC=0: fill the slots before returning (the turn waits ~0.3 s a GiB); by default they are filled a
+    // batch per decode forward (Engine::forward, fill_empty)
+    static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0;
+    if (room > 0) {
+        if (grow_async) cache_.grow_async(room, st_);
+        else cache_.grow(room, st_);
+    }
 }
 
 int Engine::checkpoints() const {
@@ -1761,7 +1767,9 @@ void Engine::fwd_end() {
         if (spec_) w.q->spec_T = w.T;
         else w.q->pending_T = w.commit ? 0 : w.T;
     }
-    if (opt_.adapt_every > 0 && ++fwd_count_ % opt_.adapt_every == 0) cache_.adapt(counts_, st_, opt_.adapt_swaps);
+    // slots a prompt gave back (grow_async) are filled first, a batch a forward; the adaptive swaps wait for them
+    if (cache_.has_empty()) cache_.fill_empty(st_, std::max(1, opt_.adapt_swaps));
+    else if (opt_.adapt_every > 0 && ++fwd_count_ % opt_.adapt_every == 0) cache_.adapt(counts_, st_, opt_.adapt_swaps);
 }
 
 // The MTP layer's K/V for rows just processed: each row pairs with the token after it; the last row waits
@@ -1859,6 +1867,8 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         if (is_image_id(tokens[k - 1])) img_end = k;
     if (img_end && (opt_.prefill_chunk <= 0 || !images_)) throw std::runtime_error("images need the prompt path and a vision encoder (--mmproj)");
     size_t i = 0;
+    static const bool pf_timing = getenv("BNK_PF_TIMING") != nullptr;   // a line per read: setup, read, give-back
+    const double pt0 = now_ms();
     ensure_ctx(pos() + (int) tokens.size() + kMaxWindow);
     // the chunk layout for this read, borrowing VRAM from the expert cache meanwhile: a short turn keeps the
     // small layout and stage; longer reads get bigger chunks and a stage that holds a whole layer's outside experts.
@@ -1902,6 +1912,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
             if (opt_.prefill_selective) s->pf_.prefetch_used.assign(model_.cfg.n_layer, {});
         }
     }
+    const double pt1 = now_ms();
     Engine * t = tail();
     // several stages: chunk k+1 on the first stage while the worker runs chunk k through the others
     static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
@@ -2053,6 +2064,9 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     const double r0 = now_ms();
     rebalance();
     last_rebalance_ms = now_ms() - r0;
+    if (pf_timing)
+        fprintf(stderr, "bnk: read %zu tokens: setup %.0f ms, read %.0f ms, give-back %.0f ms, cache %.2f GiB\n", tokens.size(),
+                pt1 - pt0, r0 - pt1, last_rebalance_ms, cache_.bytes() / 1073741824.0);
 }
 
 int Engine::argmax(int t) {

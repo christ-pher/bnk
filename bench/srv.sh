@@ -9,7 +9,7 @@ start) shift; name=$1; shift
   [[ -f $D/srv.pgid ]] && { echo "a server is recorded in srv.pgid: stop it first"; exit 1; }
   [[ -n $(listener) ]] && { echo "port 8091 is taken"; exit 1; }
   mkdir -p $D/logs; log=$D/logs/srv-$(date +%H%M%S)-$name.log
-  (cd /opt/engines/bnk-ceilings && exec setsid ./run.sh "$name" --port 8091 "$@" > "$log" 2>&1 < /dev/null) &
+  (cd ${SRV_DIR:-/opt/engines/bnk-ceilings} && exec setsid ./run.sh "$name" --port 8091 "$@" > "$log" 2>&1 < /dev/null) &
   launcher=$!
   for i in $(seq 900); do
     p=$(listener)

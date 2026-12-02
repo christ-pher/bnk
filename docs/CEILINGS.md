@@ -77,3 +77,33 @@ Together 1.75x at 2,048 tokens (672 -> 384 ms; 33 -> 19 us per expert-token), 1.
 24 threads: gate/up 238 ms, down 140 ms; ~12 GMAC/s a core at 24 threads, 16-19 at 12 (the per-block float
 accumulation that bit-exactness keeps). End-to-end effect: short turns (< 512 tokens, the CPU/PCIe split path) and
 decode windows with shared experts; to be measured through the server.
+
+### 2026-12-02: Q8_0, a bigger expert cache between prompts (in progress)
+
+Greedy decode A/B through the server (`bench/ab.sh`: 8 prompts x 512 tokens, temperature 0; then the agent turns):
+
+| run | cache (GPU 0 / 1) | decode median | CPU misses | cold ~8K | +~250 | +~2.6K |
+|---|---|---:|---:|---:|---:|---:|
+| ctl-1 (master) | 37.4% / 35.5% | 62.5 | 17.8% | 13.4 s | 1.38 s | 7.99 s |
+| `--prefill-small 512 --stage-small-mib 256` | 44.6% / 42.2% | 69.7 | 12.5% | 15.6 s | 1.20 s | 11.1 s |
+| ctl-2 (master) | | 58.8 | 20.3% | 13.3 s | 1.33 s | 7.94 s |
+| + 64 MiB prompt-buffer pieces + async give-back | 44.6% / 42.3% | 67.5 | 16.3% | 13.0 s | 1.26 s | 8.98 s |
+| + 16 MiB cache pieces | 44.6% / 42.2% | 70.2 | 15.9% | 12.8 s | 1.27 s | 8.41 s |
+| ctl-3 (master) | 37.3% / 35.3% | 66.9 | 18.1% | 12.3 s | 1.45 s | 7.85 s |
+
+The small buffers alone (2026-10-16 rejected them on FP4-Local: +1.6% decode at a 7.9% miss rate) buy Q8_0 a
+fifth more experts and decode, but a read of 512+ tokens paid it back with interest (`BNK_PF_TIMING=1`, a line a
+read in the engine log): **setup 1.0-1.3 s** (borrowing ~4.5 GiB a GPU back from the cache) and **give-back
+1.9-2.5 s** (the cache refilled before the turn ends). Both are VRAM bookkeeping, not the read:
+
+* CUDA VMM calls cost per piece, not per byte (`scratchpad vmm.cu`, 4.5 GiB): 2 MiB pieces create 60 / map 3 /
+  set-access 207 / unmap 110 / release 97 ms; 16 MiB pieces 8 / 0 / 25 / 13 / 15; 64 MiB 2 / 0 / 6 / 3 / 6.
+  `ElasticBuf::reserve(..., piece_bytes)`: the prompt staging, buffers and groups in 64 MiB pieces
+  (`BNK_VMEM_PIECE_MIB`), the expert cache's layers in 16 MiB (`BNK_CACHE_PIECE_MIB`; its shrink plans with
+  `mapped_after_shrink`, whole pieces only; a slot inside a kept piece costs nothing to grow back).
+* The give-back no longer waits for the copies (`ExpertCache::grow_async`, `BNK_GROW_ASYNC=0` restores): the slots
+  are mapped empty and `fill_empty` fills up to 16 a decode forward on the copy stream (hottest by the adaptive
+  score), the adaptive swaps resuming after.
+
+Setup 1,020 -> 480 -> 270 ms, give-back 1,950 -> 600 -> 236 ms (2.6K follow-up). The controls spread 58.8-66.9
+tok/s, so 8 greedy prompts are not enough to call the decode gain: a paired 16-prompt run follows.
