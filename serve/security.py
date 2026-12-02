@@ -19,6 +19,9 @@ key exists (revoking the key ends its sessions). The file is re-read whenever it
     python -m serve.security status | enable | disable | list | logout-all
     python -m serve.security new-key NAME [--role admin|user]
     python -m serve.security revoke ID
+    python -m serve.security proxies [ADDR ...]
+
+The whole guide, lockout recovery included: docs/SECURITY.md
 """
 from __future__ import annotations
 
@@ -369,14 +372,19 @@ def main():
     ap = argparse.ArgumentParser(prog="python -m serve.security", description=__doc__.split("\n\n")[0])
     ap.add_argument("--cache-dir", default=os.environ.get("BNK_CACHE_DIR", "~/.cache/bnk"))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("status", "enable", "disable", "list", "logout-all"):
-        sub.add_parser(c)
+    ap.epilog = "Changes reach a running server at once (it re-reads the file). Full guide: docs/SECURITY.md"
+    for c, h in (("status", "show whether keys are required, the keys, signed-in browsers and proxies"),
+                 ("list", "the same as status"),
+                 ("enable", "require keys (needs an admin key, or --api-key on the server)"),
+                 ("disable", "stop requiring keys: the way back in when locked out"),
+                 ("logout-all", "sign every browser out of the dashboard")):
+        sub.add_parser(c, help=h)
     px = sub.add_parser("proxies", help="set the trusted reverse proxies (none given: trust none)")
-    px.add_argument("addr", nargs="*")
-    n = sub.add_parser("new-key")
+    px.add_argument("addr", nargs="*", help="addresses or networks, e.g. 127.0.0.1 ::1 10.0.0.0/8")
+    n = sub.add_parser("new-key", help="make a key and print it once (admin unless --role user)")
     n.add_argument("name")
     n.add_argument("--role", choices=ROLES, default="admin")
-    r = sub.add_parser("revoke")
+    r = sub.add_parser("revoke", help="delete a key (its id from status) and its dashboard sign-ins")
     r.add_argument("id")
     a = ap.parse_args()
     sec = Security(Path(a.cache_dir).expanduser() / "security.json")

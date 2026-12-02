@@ -52,7 +52,7 @@ export function SignIn() {
               {busy ? "Signing in…" : "Sign in"}
             </Button>
             <p className="text-xs text-muted-foreground">
-              Locked out? On the server: <code className="font-mono">python -m serve.security new-key NAME</code>
+              Locked out? On the server: <code className="font-mono">.venv/bin/python -m serve.security new-key me</code> (docs/SECURITY.md)
             </p>
           </form>
         </CardContent>

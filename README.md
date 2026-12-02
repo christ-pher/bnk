@@ -132,18 +132,12 @@ level, translated to each model's own scale; `"chat_template_kwargs": {"enable_t
 Every conversation keeps its state between turns (on the GPU, or parked in host RAM), so a follow-up turn reads
 only its new tokens, and a long prompt being read does not freeze the others.
 
-**API keys.** Off by default. The dashboard's Security page turns the key requirement on or off, makes and revokes
-keys (admin: the dashboard and everything; user: the API at `/v1` only, for sharing; only hashes are stored) and sets the browser origins CORS allows. Clients send
-`Authorization: Bearer <key>` or `x-api-key`; the dashboard signs in with a key once. Locked out:
-`python -m serve.security disable` (or `new-key NAME`) on the server, which takes effect without a restart.
-`BNK_API_KEY=...` forces keys on, with that key accepted as an admin key.
-
-**Behind a reverse proxy** (Cloudflare Tunnel, nginx, Caddy): list the proxy's address under Reverse proxy on the
-Security page (loopback is there by default, for `cloudflared` on this machine). The server then believes the
-proxy's forwarding headers: the visitor's address (`CF-Connecting-IP`, `X-Real-IP`, `X-Forwarded-For`), so failed
-keys lock out only their sender; `X-Forwarded-Proto`, so the dashboard's cookie is `Secure` over https; and
-`X-Forwarded-Host`, for a proxy that rewrites `Host`. Through Cloudflare, stream long answers (`"stream": true`):
-a request that sends nothing for 100 s gets Cloudflare's 524, and streams carry a ping every 15 s.
+**API keys.** Off by default. The dashboard's **Security** page turns the key requirement on and off and makes
+keys: **admin** (the dashboard and everything) and **user** (the API at `/v1` only, for sharing). Clients send
+`Authorization: Bearer <key>` or `x-api-key`; the dashboard signs in with an admin key once. Locked out:
+`.venv/bin/python -m serve.security new-key me` (or `disable`) on the server, live without a restart. Behind
+Cloudflare Tunnel or another reverse proxy, failed keys lock out only their sender. The whole guide, lockout
+recovery and Cloudflare setup included: **`docs/SECURITY.md`**.
 
 Every option, environment variable, the config format, the engine's command line and the benchmark tools:
 `docs/REFERENCE.md`.
