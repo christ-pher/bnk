@@ -74,6 +74,12 @@ The 27B's cold start is the warm one plus reading its 27 GiB file once (~8 s at 
 same routing counts restored before each run: the counts are learned while serving and move the VRAM/CPU split of
 the experts, which changes the numerics late in a long answer on any build).
 
-What would take more: a restart that reuses the experts' RAM copy instead of rebuilding it (keep the arena in
-shared memory across engine restarts; costs its RAM while the server is down), and filling the VRAM cache straight
-from the files when every expert is resident (IQ3_S), which would make the RAM copy unnecessary there.
+**Not built: keeping the experts' RAM copy across restarts.** The arena could live in `/dev/shm` and be mapped
+again by the next engine, but this host's shared memory has no huge pages (`shmem_enabled` = never, no hugetlb
+reservation), and page-locking 4 KiB pages is slow. Measured on 8 GiB: mapping a kept copy 1.06 s, page-locking it
+2.10 s (anonymous huge-page memory: 0.23 s). For Q8_0's 120 GiB that is ~47 s against the 36 s of reading the files,
+and the CPU experts would run on 4 KiB pages. It pays only with huge pages for shared memory on the host (e.g.
+`shmem_enabled` = advise and `/dev/shm` mounted `huge=advise`, a Proxmox host setting).
+
+Also left: filling the VRAM cache straight from the files when every expert is resident (IQ3_S on two V100s), which
+would make the RAM copy unnecessary there.
