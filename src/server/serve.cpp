@@ -288,8 +288,12 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             }
         }
         const Active * sh = shown ? shown : (active.empty() ? nullptr : active.front().get());
+        // the request being admitted (its prompt read) is not in `active` yet, but it is served: the Python side
+        // gives up on a request after a minute of active == 0, so a read longer than that (Q8_0: ~85K+ tokens) was
+        // dropped as lost while the engine was still reading it
+        const bool admitting = shown && std::none_of(active.begin(), active.end(), [&](const auto & a) { return a.get() == shown; });
         std::string line = telemetry_json(eng, sh ? sh->gen->stats : no_stats, tot, sh ? sh->cur : idle, sum,
-                                          (int) active.size(), model_name);
+                                          (int) active.size() + (admitting ? 1 : 0), model_name);
         {
             std::lock_guard<std::mutex> lk(snap_mu);
             snapshot = line;
