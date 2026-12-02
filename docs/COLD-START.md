@@ -58,7 +58,7 @@ restart right after a start. Old = master (`BNK_FAST_READ=0` measures the same).
 | Flash-Next Q8_0 | 609 | **87** | 120 | **73** |
 | DeepSeek V4.1 Flash ds-xs | 566 | **79** | 324 | **63** |
 | Inkling 2 Mini Q8_K_XL | 292 | **40** | 33 | 33 |
-| Qwen3.8-27B Q8_0 | 424 | **~35** | 69 | **23** |
+| Qwen3.8-27B Q8_0 | 424 | **32** | 69 | **23** |
 
 Where the time goes now (warm):
 
