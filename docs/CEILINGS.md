@@ -186,3 +186,26 @@ engine. Second engine's log: `engine-<config>-gpu1.log`. Measured through one se
 | two agents together (3 runs) | 103.7 | 140.2 / 139.2 / 143.5 (**+35-38%**) |
 | two agents' cold ~8K reads at once | one after the other | 4.5 / 5.1 s, in parallel |
 | their follow-ups (+30 .. +2.9K tokens) | | 0.59-1.95 s: each stays on its engine |
+
+### 2026-12-02: DeepSeek's CPU experts are capped by other load on the host, not by the IQ2 dot
+
+`build/bench_ds_cpu` (layer 3, IQ2_XXS, decode shape: 3 experts a call) before anything else: 0.29 ms an expert,
+31 GB/s, cold and warm alike (compute-bound, as recorded). Thread scaling of the same pool: 1 thread 2.9 GB/s, 2 5.7,
+4 10.3, 8 21.9, **12 31.3, 24 31.8**: linear up to ~12, then flat. `build/bench_iq2xxs` (new: real rows, one token,
+every variant checked bit for bit against ggml's `vec_dot`):
+
+| one core, rows in cache | ns per 256-weight block | |
+|---|---:|---|
+| ggml `vec_dot` (AVX2) | 21.6 | 3.05 GB/s |
+| signs computed in registers (no sign table) | 27.6 | bit-identical, slower |
+| the same, 2 rows sharing the activation loads | 29.0 | bit-identical, slower |
+| 4 rows | 31.6 | bit-identical, slower |
+
+Plain threads (no pool) over 180 MB of rows from DRAM: 1 3.0 GB/s, 6 17.2, 12 31.5, 18 28.0, 24 33.1 (pinned to
+CPUs 0..N-1: worse, 6 threads 10.4). A pure streaming read reaches 102 GB/s from 24 threads, so this is not memory.
+**The host is busy**: sampled from /proc/stat with nothing of ours running, ~10 CPUs' worth of other guests' work
+(load average 8-9; 9.5-10.4 CPUs busy in five 5-second samples) sits on 8-11 of the 24 physical cores. A
+compute-bound pool of 24 threads shares those cores; the plateau is the cores it gets. With an idle host the dot's
+per-core speed predicts ~60 GB/s (24 x ~2.6), about twice today's, i.e. roughly 10 of the ~20 ms of CPU experts in a
+DeepSeek token (~+25-35% decode, estimated). The kernel itself stays: none of the exact variants beat ggml's.
+Needs the host side (which guests, their CPU affinity), outside this repository.
