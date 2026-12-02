@@ -273,6 +273,7 @@ void VisionEncoder::load(const std::string & path, int device, VramBudget * budg
     budget_ = budget;
     const double t0 = now_ms();
     gguf_.open(path);
+    gguf_.prefetch();
     // the projector's key: clip.projector_type (most converters), clip.vision.projector_type (newer mmproj files)
     const std::string proj = gguf_.get_str("clip.projector_type", gguf_.get_str("clip.vision.projector_type"));
     if (proj == "deepseek41v") {

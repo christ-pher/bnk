@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -53,6 +54,10 @@ public:
     const std::vector<std::string> & shard_paths() const { return paths_; }
     gguf_context * meta() const { return ctx_.empty() ? nullptr : ctx_[0]; }
 
+    // Reads every tensor whose name contains none of `skip` into the page cache ahead of its use (prefetch_mapped);
+    // a no-op with BNK_FAST_READ=0. Returns the bytes read.
+    size_t prefetch(const std::vector<std::string> & skip = {}, int threads = 8) const;
+
     // Advise the kernel about a byte range (MADV_WILLNEED / MADV_SEQUENTIAL ...).
     void advise(const TensorRef & t, int advice) const;
 
@@ -66,5 +71,26 @@ private:
 };
 
 std::string ggml_type_str(ggml_type t);
+
+// ---- fast reads of mapped shards (docs/COLD-START.md)
+// The mappings are MADV_RANDOM (the PLE table and lookups read scattered rows), so a page fault reads 4 KiB without
+// readahead: touching a cold range through the mapping runs at ~85 MB/s. These read the files themselves instead.
+
+// Pulls the byte ranges (pointers into any open GgufModel's mapping) into the page cache with parallel large reads,
+// so the mapping's later page faults hit memory. Ranges outside every mapping are skipped. Returns the bytes read.
+size_t prefetch_mapped(const std::vector<std::pair<const void *, size_t>> & ranges, int threads = 8);
+
+// Streams [p, p + len) of a mapped shard to `fn(data, offset in the range, n)` in order, read with O_DIRECT (no page
+// cache: nothing to evict afterwards, ~3.3 GB/s on NVMe) through `buf` (4096-aligned, `buf_bytes` a multiple of
+// 4096). False when `p` is not in a mapping or the file refuses direct reads: copy from the mapping instead.
+// `direct` false: ordinary reads through the page cache instead, which keep the file there for the next start.
+bool stream_mapped(const void * p, size_t len, void * buf, size_t buf_bytes,
+                   const std::function<void(const uint8_t *, size_t, size_t)> & fn, bool direct = true);
+
+// The share of [p, p + len) in the page cache now (mincore), 0..1.
+double resident_share(const void * p, size_t len);
+
+// BNK_FAST_READ=0 turns the fast readers off (the loads read through the mappings as before).
+bool fast_read();
 
 }  // namespace bnk

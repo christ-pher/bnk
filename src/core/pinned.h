@@ -12,4 +12,21 @@ void * pin_host(size_t bytes);
 // frees a pin_host buffer of that size
 void unpin_host(void * p, size_t bytes);
 
+// Scratch for loading weights (gathered rows, repacked matrices): page-locked buffers reused from one matrix to the
+// next, so a load neither zero-fills nor page-faults a fresh buffer per matrix, and copies to the GPU at DMA speed.
+// The pool frees itself a few seconds after its last use; when it cannot pin, a plain allocation stands in.
+class LoadScratch {
+public:
+    explicit LoadScratch(size_t bytes);
+    ~LoadScratch();
+    LoadScratch(const LoadScratch &) = delete;
+    LoadScratch & operator=(const LoadScratch &) = delete;
+    unsigned char * data() const { return p_; }
+    size_t size() const { return n_; }
+private:
+    unsigned char * p_ = nullptr;
+    size_t n_ = 0;
+    int slot_ = -1;   // -1: a plain allocation of its own
+};
+
 }  // namespace bnk

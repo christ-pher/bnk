@@ -240,6 +240,7 @@ Model::~Model() {
 void Model::load(const std::string & path, bool verbose, const std::string & ple_path, int first, int end, bool embd,
                  bool head) {
     gguf.open(path);
+    gguf.prefetch({"_exps", "per_layer_token_embd"});   // the weights uploaded below (experts: ExpertStore; PLE: locked)
     cfg = load_config(gguf);
     const Config & c = cfg;
     l0 = first;
@@ -351,7 +352,10 @@ void Model::load(const std::string & path, bool verbose, const std::string & ple
             const size_t pg = 4096;
             const uintptr_t a = (uintptr_t) ple_table->data & ~(pg - 1);
             const size_t len = (uintptr_t) ple_table->data + ple_table->nbytes - a;
-            madvise((void *) a, len, MADV_WILLNEED);
+            // the mapping is MADV_RANDOM, so locking a cold table faults it in 4 KiB at a time (~85 MB/s, 5 minutes
+            // for 27 GiB): read the file into the page cache with large parallel reads first (~3 GB/s)
+            if (fast_read()) prefetch_mapped({{(const void *) a, len}}, 8);
+            else madvise((void *) a, len, MADV_WILLNEED);
             const bool locked = mlock((const void *) a, len) == 0;
             if (!locked) {   // populate by touching one byte per page (readahead does the rest)
                 volatile uint8_t sink = 0;

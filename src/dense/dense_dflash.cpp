@@ -54,6 +54,7 @@ void DenseDFlash::load(const std::string & path, const DenseModel & main, int sl
     main_ = &main;
     if (!main.output.valid() || !main.tok_embd.valid()) throw std::runtime_error("dflash: needs the target's head and token table on its GPU");
     w_.gguf.open(path);
+    w_.gguf.prefetch();
     const GgufModel & g = w_.gguf;
     E = (int) g.get_u64("dflash2.hidden_size");
     FF = (int) g.get_u64("dflash2.intermediate_size");
@@ -143,6 +144,7 @@ void DenseDFlash::load(const std::string & path, const DenseModel & main, int sl
         for (auto & e : ev_to_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         DeviceScope dp(pdev_);
         pw_.gguf.open(path);
+        pw_.gguf.prefetch();
         pt_.gguf.open(main.gguf.shard_paths().at(0));
         players_.resize(NL);
         for (int l = 0; l < NL; ++l) {
