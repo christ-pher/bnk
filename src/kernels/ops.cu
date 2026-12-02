@@ -905,8 +905,15 @@ void topk_rows(const float * x, int T, int n, int K, int32_t * ids, float * vals
     auto & sc = scratch[dev & 15];
     const size_t need = (size_t) T * G * K * 8;
     if (need > sc.second) {
+        // the scratch is per thread and device, so a thread's first call on a device can come inside a capture (the
+        // 27B's DFlash2 head on the peer GPU: every request failed with "topk_rows: scratch" and lost the context).
+        // cudaMalloc is not a stream operation: relaxed capture mode lets it run there (never freed, see above)
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        cudaThreadExchangeStreamCaptureMode(&mode);
         const size_t bytes = std::max(need, (size_t) 8 << 20);
-        if (cudaMalloc(&sc.first, bytes) != cudaSuccess) throw std::runtime_error("topk_rows: scratch");
+        const cudaError_t e = cudaMalloc(&sc.first, bytes);
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("topk_rows: scratch (") + cudaGetErrorString(e) + ")");
         sc.second = bytes;
     }
     int32_t * cid = (int32_t *) sc.first;
