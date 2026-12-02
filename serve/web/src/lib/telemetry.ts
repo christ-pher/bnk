@@ -5,6 +5,8 @@
 // (every tracked conversation, whenever one changes) and `log`.
 import { useEffect, useState, useSyncExternalStore } from "react"
 
+import { refreshAuth, signedIn } from "@/lib/auth"
+
 export type Phase = "idle" | "prefill" | "decode"
 
 export interface Peak {
@@ -293,7 +295,15 @@ function connect() {
     set({ conn: "down" })
     if (es?.readyState === EventSource.CLOSED) {
       clearTimeout(retry)
-      retry = window.setTimeout(connect, 2000)
+      // refused (keys now required, the key revoked, signed out)? the sign-in screen takes over, and the stream
+      // starts again once the views mount after signing in
+      void refreshAuth().then(() => {
+        if (signedIn()) retry = window.setTimeout(connect, 2000)
+        else {
+          es?.close()
+          es = null
+        }
+      })
     }
   }
 }
@@ -316,7 +326,7 @@ export function useLayerWindow(seconds: number | null): { routed: number[]; miss
     let alive = true
     const load = () =>
       fetch(`/api/layers?window=${seconds ?? "life"}`)
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then((j) => alive && setW(j))
         .catch(() => {})
     load()

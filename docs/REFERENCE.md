@@ -29,7 +29,8 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 | `BNK_VISION=0`, `BNK_IMAGE_MAX_TOKENS=4096`, `BNK_IMAGE_URLS=0` | serve text only (no vision encoder) / the largest image in tokens (Qwen: one per 32x32 pixels; DeepSeek: at most 1,024 cells, its own cap) / refuse image URLs (data URLs only) |
 | `BNK_DRAFT_VOCAB=` | draft over the whole vocabulary (e.g. for chats in non-Latin scripts) |
 | `BNK_MODELS`, `BNK_MTP` | a models folder (instead of the Hugging Face cache) and the MTP layer (`setup.sh` and `models.sh` save them to `bnk.env`) |
-| `BNK_API_KEY` | require this key from API clients |
+| `BNK_API_KEY` | require keys, with this one accepted as an admin key besides the ones in `~/.cache/bnk/security.json` (Security page, `python -m serve.security`; `docs/SECURITY.md`) |
+| `BNK_MAX_BODY_MB=64` | the largest request body (images included); larger ones are refused with 413 |
 | `BNK_CPU_PIN=1`, `BNK_CPU_CHUNKS=3` | pin the CPU expert workers to cores / split their work dynamically (no measurable gain on this machine, so off by default) |
 | `BNK_DS_ADAPT=4`, `BNK_DS_ADAPT_SWAPS=8` | DeepSeek: the adaptive expert exchange, every N decode forwards up to M exchanges in flight a GPU (`0` keeps the placement from the start static); `BNK_COUNTS_CAP=268435456` caps the routing-counts file (halved past it, so the ranking follows the recent workload) |
 | `BNK_DS_SPARK_ROUND_MS=40`, `BNK_DS_SPARK_ROW_MS=10`, `BNK_DS_SPARK_PMIN=0` | DeepSeek's DSpark drafter (`docs/DSPARK.md`): the schedule's plain-round and verify-row costs, and a floor on a draft's survival probability; `BNK_DS_SPARK_TRACE=1` prints every drafted position |

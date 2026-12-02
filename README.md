@@ -130,7 +130,14 @@ level, translated to each model's own scale; `"chat_template_kwargs": {"enable_t
 
 **Several agents at once.** Up to `--slots` conversations decode together in one batch; more wait their turn.
 Every conversation keeps its state between turns (on the GPU, or parked in host RAM), so a follow-up turn reads
-only its new tokens, and a long prompt being read does not freeze the others. `BNK_API_KEY=...` requires a key.
+only its new tokens, and a long prompt being read does not freeze the others.
+
+**API keys.** Off by default. The dashboard's **Security** page turns the key requirement on and off and makes
+keys: **admin** (the dashboard and everything) and **user** (the API at `/v1` only, for sharing). Clients send
+`Authorization: Bearer <key>` or `x-api-key`; the dashboard signs in with an admin key once. Locked out:
+`.venv/bin/python -m serve.security new-key me` (or `disable`) on the server, live without a restart. Behind
+Cloudflare Tunnel or another reverse proxy, failed keys lock out only their sender. The whole guide, lockout
+recovery and Cloudflare setup included: **`docs/SECURITY.md`**.
 
 Every option, environment variable, the config format, the engine's command line and the benchmark tools:
 `docs/REFERENCE.md`.

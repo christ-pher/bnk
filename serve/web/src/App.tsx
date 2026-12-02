@@ -1,8 +1,9 @@
-import { BarChart3, Cpu, Gauge, LayoutDashboard, ListOrdered, MessageSquare, MessagesSquare, Moon, ScrollText, Sun, Zap } from "lucide-react"
+import { BarChart3, Cpu, Gauge, LayoutDashboard, ListOrdered, Lock, MessageSquare, MessagesSquare, Moon, ScrollText, Shield, Sun, Zap } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import { ChatSheet, type ChatSettings, type Msg } from "@/components/chat/chat-sheet"
 import { CopyRow } from "@/components/dash/copy-row"
+import { SignIn } from "@/components/dash/sign-in"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -22,6 +23,7 @@ import {
 } from "@/components/ui/sidebar"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { useAuth } from "@/lib/auth"
 import { fmt } from "@/lib/format"
 import { RANGES, useTelemetry, useUptime, type Range } from "@/lib/telemetry"
 import { ConversationsPage } from "@/pages/conversations"
@@ -30,6 +32,7 @@ import { LogsPage } from "@/pages/logs"
 import { OverviewPage } from "@/pages/overview"
 import { PerformancePage } from "@/pages/performance"
 import { RequestsPage } from "@/pages/requests"
+import { SecurityPage } from "@/pages/security"
 import { SystemPage } from "@/pages/system"
 import { UsagePage } from "@/pages/usage"
 
@@ -42,6 +45,7 @@ const PAGES = [
   { id: "requests", title: "Requests", icon: ListOrdered, ranged: false },
   { id: "usage", title: "Usage", icon: BarChart3, ranged: false },
   { id: "logs", title: "Logs", icon: ScrollText, ranged: false },
+  { id: "security", title: "Security", icon: Shield, ranged: false },
 ] as const
 type PageId = (typeof PAGES)[number]["id"]
 
@@ -66,7 +70,15 @@ function pageFromHash(): PageId {
   return (PAGES.find((p) => p.id === h)?.id ?? "overview") as PageId
 }
 
+// the dashboard, or the sign-in screen while the server requires a key this browser has not given
 export default function App() {
+  const { status, failed } = useAuth()
+  if (status?.active && !status.authenticated) return <SignIn />
+  if (!status && !failed) return null // a moment: the server says whether keys are required
+  return <Dashboard />
+}
+
+function Dashboard() {
   const [page, setPage] = useState<PageId>(pageFromHash)
   const [range, setRange] = useState<Range>(() => store("bnk.range", "5m" as Range))
   const [dark, setDark] = useState<boolean>(() => store("bnk.dark", true))
@@ -127,6 +139,7 @@ export default function App() {
             {page === "requests" && <RequestsPage />}
             {page === "usage" && <UsagePage />}
             {page === "logs" && <LogsPage />}
+            {page === "security" && <SecurityPage />}
           </main>
         </SidebarInset>
         <ChatSheet open={chatOpen} onOpenChange={setChatOpen} messages={messages} setMessages={setMessages} settings={settings} setSettings={setSettings} />
@@ -140,6 +153,7 @@ function AppSidebar({ page }: { page: PageId }) {
   const live = useTelemetry((s) => s.live)
   const uptime = useUptime()
   const origin = window.location.origin
+  const keys = useAuth().status?.active
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -180,6 +194,10 @@ function AppSidebar({ page }: { page: PageId }) {
           <CopyRow label="OpenAI API" value={`${origin}/v1`} />
           <CopyRow label="Claude API" value={origin} />
           <CopyRow label="Model" value={model} />
+          <a href="#security" className="flex items-center gap-1.5 hover:text-foreground">
+            <Lock className="size-3" />
+            {keys ? "API key required" : "No API key required"}
+          </a>
         </div>
         <div className="grid gap-1 rounded-lg border p-3 text-xs text-muted-foreground">
           <div className="flex justify-between"><span>Context</span><span className="tabular text-foreground">{fmt.ctx(live?.n_ctx)}</span></div>
