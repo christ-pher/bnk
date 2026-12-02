@@ -21,6 +21,18 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-02, v0.6.11: cold starts 5-15x faster, API keys and a Security page** (`docs/COLD-START.md`,
+  `docs/SECURITY.md`):
+  * **Cold starts:** every load step read the model files through `MADV_RANDOM` mappings (4 KiB faults, ~85 MB/s
+    from a cold page cache) and the experts' copy paged the files out after itself. Now read ahead in parallel
+    16 MiB reads, experts read from the files (direct when RAM is short, kept in the page cache when not), dense
+    uploads through reused pinned scratch on threads. Ready after, cold / restart: IQ3_S 449 -> 54 / 66 -> 31 s,
+    Q8_0 609 -> 87 / 120 -> 73, DeepSeek 566 -> 79 / 324 -> 63, Inkling 292 -> 40 / 33, 27B 424 -> 32 / 69 -> 23.
+    Outputs byte-identical. The engine log carries a load timeline.
+  * **Fix:** every 27B request failed with `topk_rows: scratch` (an allocation inside a CUDA graph capture).
+  * **API keys:** off by default; admin and user (API-only) keys, a dashboard sign-in with server-side sessions,
+    trusted reverse proxies (Cloudflare Tunnel), CORS origins, request limits; `python -m serve.security` recovers a
+    lockout. The usage heat map fills its card at any width.
 * **2026-12-02, v0.6.10: prompt reads for Flash-Next Q8 and DeepSeek, a README and quick start that work**
   (`docs/PREFILL-V2.md`):
   * **Flash-Next layer-major groups:** a long read with most experts outside VRAM goes through each layer 16K
