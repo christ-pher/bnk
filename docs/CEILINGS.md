@@ -165,3 +165,11 @@ Inkling's decode is bound by its ~1,274 dependent kernels and 96 peer exchanges 
 Two engines would need a front end that pins each conversation to one of them (today's server drives one engine),
 and each conversation's context is bounded by one card (~128K with the drafter; 262K does not fit beside the
 weights). One agent loses ~11%. Not built: a serving decision for the user.
+
+### 2026-12-02: IQ3_S smoke test found a grow bug (fixed)
+
+IQ3_S keeps every expert in VRAM (100% of a stage). A grow that ran while slots left empty by `grow_async` were
+still unfilled planned new slots for the same non-resident experts on top of them, and a full layer asked for more
+slots than it has experts: `expert cache: ... bytes exceed the reservation` on the next prompt. `grow_impl` now
+counts empty slots as taken (a layer never plans more than n_expert slots). After the fix (served, temperature 1):
+one conversation 96.3 tok/s, two 155.5 together, 10.9K read 2,402 tok/s, a 39.5K needle read at 2,935 tok/s, 3/3.

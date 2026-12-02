@@ -785,7 +785,9 @@ size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
         int bl = -1;
         float bv = 0.f;
         for (int l = 0; l < L; ++l) {
-            if (take[l] >= (int) cand[l].size()) continue;
+            // room for one more slot: empty slots (left by grow_async, still to be filled) already stand for
+            // non-resident experts, so a layer never plans more slots than it has experts
+            if (take[l] >= (int) cand[l].size() || (int) slot_expert_[l].size() + take[l] >= n_expert_) continue;
             const size_t n = slot_expert_[l].size() + take[l];
             const size_t add = slot_add(l, n);
             if (used + add > avail) continue;
