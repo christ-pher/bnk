@@ -563,6 +563,7 @@ private:
     // per-layer GPU timestamps and CPU expert times (tools/batch_sim.py reads it)
     FILE * route_log_ = nullptr;
     DevBuf<int32_t> route_dev_;          // [n_layer][kMaxWindow * k]
+    std::string rebalance_detail_;     // BNK_PF_TIMING: the last give-back's parts, per GPU
     std::vector<float> cpu_us_;          // this forward's CPU expert time per layer
     void write_route_log(int T, int pos0, bool commit_all, double t0, double t1);
     DevBuf<float> pred_logits_, pred_w_;

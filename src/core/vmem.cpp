@@ -1,6 +1,9 @@
 #include "core/vmem.h"
 
+#include <chrono>
 #include <cstdio>
+#include <string>
+#include <vector>
 #include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
@@ -10,6 +13,23 @@
 namespace bnk {
 
 namespace {
+
+// BNK_PF_TIMING: time spent in the VMM calls per buffer name, printed and reset by vmem_timing_report()
+struct VmemTimes { double room = 0, map = 0, access = 0, clear = 0, unmap = 0; int calls = 0; };
+std::vector<std::pair<std::string, VmemTimes>> & vmem_times() {
+    static std::vector<std::pair<std::string, VmemTimes>> t;
+    return t;
+}
+VmemTimes & vmem_t(const std::string & name) {
+    for (auto & p : vmem_times()) if (p.first == name) return p.second;
+    vmem_times().push_back({name, {}});
+    return vmem_times().back().second;
+}
+bool vmem_timing() {
+    static const bool on = getenv("BNK_PF_TIMING") != nullptr;
+    return on;
+}
+double vnow() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 void cu_check(CUresult r, const char * what) {
     if (r != CUDA_SUCCESS) {
@@ -42,10 +62,24 @@ size_t vmem_granularity() {
     return g;
 }
 
+std::string vmem_timing_report() {
+    std::string r;
+    char b[200];
+    for (auto & p : vmem_times()) {
+        const VmemTimes & t = p.second;
+        if (!t.calls) continue;
+        snprintf(b, sizeof b, "%s%s x%d: room %.0f map %.0f access %.0f clear %.0f unmap %.0f", r.empty() ? "" : "; ", p.first.c_str(),
+                 t.calls, t.room, t.map, t.access, t.clear, t.unmap);
+        r += b;
+        p.second = VmemTimes{};
+    }
+    return r;
+}
+
 size_t vmem_bulk_piece() {
     static const size_t b = [] {
         const char * e = getenv("BNK_VMEM_PIECE_MIB");
-        const size_t mib = e ? (size_t) atoi(e) : 64;
+        const size_t mib = e ? (size_t) atoi(e) : 16;
         return vmem_round(std::max<size_t>(mib, 1) << 20);
     }();
     return b;
@@ -59,12 +93,40 @@ void VramBudget::sync() {
     }
     last_driver_free_ = f;
     // below the reserve, the limit drops under what is used: the deficit is owed back by the cache
-    const size_t limit = used_ + f > reserve_ ? used_ + f - reserve_ : 0;
+    const size_t limit = used_ + pooled_ + f > reserve_ ? used_ + pooled_ + f - reserve_ : 0;
     static const bool log = getenv("BNK_VRAM_LOG") != nullptr;
     if (log && limit != limit_)
         fprintf(stderr, "bnk: VRAM budget sync: limit %+lld MiB (used %zu MiB, driver free %zu MiB)\n",
                 ((long long) limit - (long long) limit_) / 1048576, used_ >> 20, f >> 20);
     limit_ = limit;
+}
+
+void VramBudget::pool_put(CUmemGenericAllocationHandle h, size_t size) {
+    static const bool on = !getenv("BNK_VMEM_POOL") || atoi(getenv("BNK_VMEM_POOL")) != 0;
+    if (!on || !pool_open_) {
+        cuMemRelease(h);
+        return;
+    }
+    pool_.push_back({size, h});
+    pooled_ += size;
+}
+
+bool VramBudget::pool_take(size_t size, CUmemGenericAllocationHandle * h) {
+    for (size_t i = pool_.size(); i-- > 0;)
+        if (pool_[i].first == size) {
+            *h = pool_[i].second;
+            pool_.erase(pool_.begin() + i);
+            pooled_ -= size;
+            return true;
+        }
+    return false;
+}
+
+void VramBudget::drain_pool() {
+    for (auto & p : pool_) cuMemRelease(p.second);
+    pool_.clear();
+    pooled_ = 0;
+    pool_open_ = false;
 }
 
 bool VramBudget::make_room(size_t bytes) {
@@ -122,9 +184,12 @@ void ElasticBuf::ensure(size_t bytes) {
     if (bytes <= mapped_) return;
     if (bytes > reserved_) throw std::runtime_error(name_ + ": " + std::to_string(bytes) + " bytes exceed the reservation");
     const size_t need = bytes - mapped_;
+    const bool tm = vmem_timing();
+    const double e0 = tm ? vnow() : 0;
     if (budget_ && !budget_->make_room(need))
         throw std::runtime_error(name_ + ": not enough VRAM for " + std::to_string(need >> 20) + " MiB more (" +
                                  budget_->describe() + ")");
+    const double e1 = tm ? vnow() : 0;
     if (!map_pieces(mapped_, bytes)) {
         // the budget agreed but the driver is out of memory: something allocated outside the budget since it was
         // last synced. Sync, reclaim the shortfall from the cache, and try once more.
@@ -134,8 +199,14 @@ void ElasticBuf::ensure(size_t bytes) {
     CUmemAccessDesc acc = {};
     acc.location = prop_for_device().location;
     acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const double e2 = tm ? vnow() : 0;
     cu_check(cuMemSetAccess(va_ + mapped_, need, &acc, 1), "access");
+    const double e3 = tm ? vnow() : 0;
     cu_check(cuMemsetD8(va_ + mapped_, 0, need), "clear");
+    if (tm) {
+        VmemTimes & t = vmem_t(name_);
+        t.room += e1 - e0; t.map += e2 - e1; t.access += e3 - e2; t.clear += vnow() - e3; ++t.calls;
+    }
     mapped_ = bytes;
     if (budget_) budget_->charge(need);
 }
@@ -158,7 +229,7 @@ bool ElasticBuf::map_pieces(size_t from, size_t to) {
     for (size_t off = from; off < to;) {
         const size_t sz = std::min(g, to - off);   // to - off is a multiple of the granularity
         Piece pc{off, sz, 0};
-        const CUresult r = cuMemCreate(&pc.h, sz, &p, 0);
+        const CUresult r = budget_ && budget_->pool_take(sz, &pc.h) ? CUDA_SUCCESS : cuMemCreate(&pc.h, sz, &p, 0);
         if (r == CUDA_ERROR_OUT_OF_MEMORY) {
             unwind();
             return false;
@@ -188,15 +259,21 @@ size_t ElasticBuf::mapped_after_shrink(size_t bytes) const {
 void ElasticBuf::shrink_to(size_t bytes) {
     bytes = vmem_round(bytes);
     if (bytes >= mapped_) return;
+    const double u0 = vmem_timing() ? vnow() : 0;
     cuCtxSynchronize();  // the GPU may still be reading these pages
     while (!pieces_.empty() && pieces_.back().off >= bytes) {
         const Piece pc = pieces_.back();
         pieces_.pop_back();
         cuMemUnmap(va_ + pc.off, pc.size);
-        cuMemRelease(pc.h);
-        if (budget_) budget_->refund(pc.size);
+        if (budget_) {
+            budget_->refund(pc.size);
+            budget_->pool_put(pc.h, pc.size);
+        } else {
+            cuMemRelease(pc.h);
+        }
     }
     mapped_ = pieces_.empty() ? 0 : pieces_.back().off + pieces_.back().size;   // >= bytes with bigger pieces
+    if (vmem_timing()) vmem_t(name_).unmap += vnow() - u0;
 }
 
 }  // namespace bnk

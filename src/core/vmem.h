@@ -17,8 +17,11 @@ namespace bnk {
 
 // Allocation granularity of physical VRAM (2 MiB on Volta).
 size_t vmem_granularity();
-// the piece size for buffers that borrow gigabytes at a time (BNK_VMEM_PIECE_MIB, default 64; 2 = one granule)
+// the piece size for buffers that borrow gigabytes at a time (BNK_VMEM_PIECE_MIB, default 16, the expert cache's
+// piece too, so the two trade physical pieces through the budget's pool; 2 = one granule)
 size_t vmem_bulk_piece();
+// BNK_PF_TIMING: the VMM time per buffer name since the last report ("" when off)
+std::string vmem_timing_report();
 inline size_t vmem_round(size_t b) {
     const size_t g = vmem_granularity();
     return (b + g - 1) / g * g;
@@ -44,10 +47,21 @@ public:
     std::string describe() const;
     void charge(size_t bytes) { used_ += bytes; }
     void refund(size_t bytes) { used_ -= bytes < used_ ? bytes : used_; }
+    // Physical pieces unmapped while a borrow or a give-back is under way stay allocated here, and the next buffer to
+    // grow maps them again: cuMemCreate on memory another buffer just released costs ~18 ms a GiB on these V100s
+    // (the driver clears it), a remap nothing. The pool is the budget's own memory (it counts as free in the limit)
+    // and is released by drain_pool() at the end of each borrow and give-back, so nothing outside the budget ever
+    // waits on it. BNK_VMEM_POOL=0: release pieces at once.
+    void begin_pool() { pool_open_ = true; }   // pieces unmapped from now on are kept for reuse
+    void pool_put(CUmemGenericAllocationHandle h, size_t size);
+    bool pool_take(size_t size, CUmemGenericAllocationHandle * h);
+    void drain_pool();   // releases what is kept and closes the window
+    size_t pooled() const { return pooled_; }
 
 private:
-    size_t limit_ = 0, used_ = 0, reserve_ = 0, last_reclaimed_ = 0, last_driver_free_ = 0;
-    bool reclaiming_ = false;
+    size_t limit_ = 0, used_ = 0, reserve_ = 0, last_reclaimed_ = 0, last_driver_free_ = 0, pooled_ = 0;
+    bool reclaiming_ = false, pool_open_ = false;
+    std::vector<std::pair<size_t, CUmemGenericAllocationHandle>> pool_;
     friend class ElasticBuf;
 };
 

@@ -675,7 +675,10 @@ MoeLayerDesc ExpertCache::desc_cold(int il, int g) const {
 }
 
 size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
+    static const bool tm = getenv("BNK_PF_TIMING") != nullptr;
+    const double t0 = tm ? now_ms() : 0;
     finish_pending(s, true);
+    const double t1 = tm ? now_ms() : 0;
     const int L = n_layer_;
     // per layer: its slots, coldest first (empty slots before any expert)
     std::vector<std::vector<std::pair<float, int>>> order(L);
@@ -733,14 +736,19 @@ size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
         }
         slot_expert_[l].resize(nn);
     }
+    const double t2 = tm ? now_ms() : 0;
     CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_, slot_of_host_.data(), slot_of_host_.size() * 4, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
+    const double t3 = tm ? now_ms() : 0;
     size_t done = 0;
     for (int l = 0; l < L; ++l) {
         const size_t before = layer_buf_[l].mapped();
         layer_buf_[l].shrink_to(slot_expert_[l].size() * sb_[l]);
         done += before - layer_buf_[l].mapped();
     }
+    if (tm)
+        fprintf(stderr, "bnk: cache shrink %.2f GiB: pending %.0f, plan+moves %.0f, slot table %.0f, unmap %.0f ms\n",
+                done / 1073741824.0, t1 - t0, t2 - t1, t3 - t2, now_ms() - t3);
     if (getenv("BNK_VMEM_LOG"))
         fprintf(stderr, "bnk: expert cache shrank by %.2f GiB to %d experts\n", done / 1073741824.0, resident_);
     return done;
@@ -757,7 +765,10 @@ size_t ExpertCache::grow(size_t avail, cudaStream_t s) { return grow_impl(avail,
 size_t ExpertCache::grow_async(size_t avail, cudaStream_t s) { return grow_impl(avail, s, true); }
 
 size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
+    static const bool tm = getenv("BNK_PF_TIMING") != nullptr;
+    const double g0 = tm ? now_ms() : 0;
     finish_pending(s, true);
+    const double g1 = tm ? now_ms() : 0;
     const int L = n_layer_;
     // per layer: its non-resident experts, hottest first
     std::vector<std::vector<std::pair<float, int>>> cand(L);
@@ -767,6 +778,7 @@ size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
                 cand[l].push_back({-value(l, e), e});
         std::sort(cand[l].begin(), cand[l].end());
     }
+    const double g2 = tm ? now_ms() : 0;
     std::vector<int> take(L, 0);
     size_t used = 0;
     for (;;) {
@@ -814,6 +826,9 @@ size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
     }
     CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_, slot_of_host_.data(), slot_of_host_.size() * 4, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
+    if (tm)
+        fprintf(stderr, "bnk: cache grow %.2f GiB: pending %.0f, candidates %.0f, plan+map+fill+table %.0f ms\n", done / 1073741824.0,
+                g1 - g0, g2 - g1, now_ms() - g2);
     if (getenv("BNK_VMEM_LOG") && done)
         fprintf(stderr, "bnk: expert cache grew by %.2f GiB to %d experts\n", done / 1073741824.0, resident_);
     return done;

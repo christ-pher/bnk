@@ -708,10 +708,13 @@ void Engine::rebalance() {
 
 void Engine::rebalance_here() {
     DeviceScope ds(dev_);
+    const double b0 = now_ms();
+    budget_.begin_pool();   // the buffers' pieces go straight back into the cache's slots
     if (pf_base_ > 0) {
         prefill_layout(pf_small_);
         prefill_staging_shrink();
     }
+    const double b1 = now_ms();
     // a window's worth past the position, as ensure_ctx keeps: the first drafts (Generator::start) write the
     // drafter's K/V at pos, pos + 1 ... before any forward maps more (one cell of headroom wrote past the mapping)
     const int keep = std::min(opt_.max_ctx, std::max(kCtxBaseline, (pos() + kMaxWindow + kCtxStep - 1) / kCtxStep * kCtxStep));
@@ -726,10 +729,16 @@ void Engine::rebalance_here() {
     // BNK_GROW_ASYNC=0: fill the slots before returning (the turn waits ~0.3 s a GiB); by default they are filled a
     // batch per decode forward (Engine::forward, fill_empty)
     static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0;
+    const double b2 = now_ms();
     if (room > 0) {
         if (grow_async) cache_.grow_async(room, st_);
         else cache_.grow(room, st_);
     }
+    budget_.drain_pool();
+    char d[96];
+    snprintf(d, sizeof d, "%sGPU %d: buffers %.0f, context+sync %.0f, cache %.0f", head_ == this ? "" : "; ", dev_, b1 - b0, b2 - b1,
+             now_ms() - b2);
+    head_->rebalance_detail_ = (head_ == this ? std::string() : head_->rebalance_detail_) + d;
 }
 
 int Engine::checkpoints() const {
@@ -1869,12 +1878,16 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     size_t i = 0;
     static const bool pf_timing = getenv("BNK_PF_TIMING") != nullptr;   // a line per read: setup, read, give-back
     const double pt0 = now_ms();
+    double pt_lay = pt0;
     ensure_ctx(pos() + (int) tokens.size() + kMaxWindow);
+    const double pt_ctx = now_ms();
     // the chunk layout for this read, borrowing VRAM from the expert cache meanwhile: a short turn keeps the
     // small layout and stage; longer reads get bigger chunks and a stage that holds a whole layer's outside experts.
     // Every stage reads the same chunks: the largest layout all of them fit.
     const int n = (int) tokens.size();
     if (pf_base_ > 0) {
+        // the cache's pieces freed for this read's buffers are mapped again rather than created anew (VramBudget pool)
+        for (Engine * s = this; s; s = s->next_.get()) s->budget_.begin_pool();
         int want = (pf_big_ > pf_base_ && n >= 2 * pf_base_) ? pf_big_ : n > pf_small_ ? pf_base_ : pf_small_;
         // several GPUs: the pipeline is full only from the second chunk on, so a read in few big chunks leaves the
         // GPUs taking turns. Smaller chunks for shorter reads, bigger ones (more efficient per token) for long ones
@@ -1905,11 +1918,16 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         }
         if (lay < want && opt_.verbose)
             fprintf(stderr, "bnk: VRAM is short: reading this prompt in chunks of %d tokens (not %d)\n", lay, want);
+        pt_lay = now_ms();
         for (Engine * s = this; s; s = s->next_.get()) {
             DeviceScope d2(s->dev_);
             s->pf_full_ = n >= opt_.stage_full_min || std::min(lay, n) >= opt_.prefetch_min;
             s->staging_fit();
             if (opt_.prefill_selective) s->pf_.prefetch_used.assign(model_.cfg.n_layer, {});
+        }
+        for (Engine * s = this; s; s = s->next_.get()) {
+            DeviceScope d2(s->dev_);
+            s->budget_.drain_pool();
         }
     }
     const double pt1 = now_ms();
@@ -2065,8 +2083,10 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     rebalance();
     last_rebalance_ms = now_ms() - r0;
     if (pf_timing)
-        fprintf(stderr, "bnk: read %zu tokens: setup %.0f ms, read %.0f ms, give-back %.0f ms, cache %.2f GiB\n", tokens.size(),
-                pt1 - pt0, r0 - pt1, last_rebalance_ms, cache_.bytes() / 1073741824.0);
+        fprintf(stderr, "bnk: read %zu tokens: setup %.0f ms (context %.0f, layout %.0f, staging %.0f), read %.0f ms, give-back %.0f ms "
+                        "(%s), cache %.2f GiB\n", tokens.size(), pt1 - pt0, pt_ctx - pt0, pt_lay - pt_ctx, pt1 - pt_lay, r0 - pt1,
+                last_rebalance_ms, rebalance_detail_.c_str(), cache_.bytes() / 1073741824.0);
+    if (pf_timing) fprintf(stderr, "bnk:   VMM (both GPUs, ms): %s\n", vmem_timing_report().c_str());
 }
 
 int Engine::argmax(int t) {
