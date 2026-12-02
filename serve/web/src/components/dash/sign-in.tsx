@@ -29,7 +29,7 @@ export function SignIn() {
             <Zap className="size-4" />
           </div>
           <CardTitle>Sign in to bnk</CardTitle>
-          <CardDescription>This server requires an API key. Paste one to open the dashboard.</CardDescription>
+          <CardDescription>This server requires a key. Paste an admin key to open the dashboard.</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="grid gap-3">

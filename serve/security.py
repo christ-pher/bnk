@@ -3,8 +3,8 @@
     enabled   whether /v1 and /api require a key (the dashboard's Security page toggles it); --api-key / BNK_API_KEY
               force it on, with that key accepted as an admin key besides the stored ones
     keys      {id, name, role, prefix, hash, created, last_used}: only the SHA-256 of a key is stored, the key itself
-              is shown once, when it is made. role "admin" may also manage security; "user" may use the API and
-              view the dashboard
+              is shown once, when it is made. role "admin": everything (the dashboard, its data, security);
+              "user": the API (/v1) only, never the dashboard
     origins   the browser origins CORS lets call the API ("*": any)
     proxies   reverse proxies (addresses or networks) whose forwarding headers are believed: the client's address
               (CF-Connecting-IP, X-Real-IP, X-Forwarded-For), and the public scheme and host the browser used

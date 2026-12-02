@@ -210,7 +210,8 @@ function KeysCard({ s, busy, post }: { s: Settings; busy: boolean; post: (p: str
         <CardTitle>API keys</CardTitle>
         <CardDescription>
           Only a hash of each key is kept on the server, so a key is shown once, when you make it. <span className="font-medium">Admin</span> keys
-          can also change these settings; <span className="font-medium">user</span> keys can use the API and view the dashboard.
+          open this dashboard and change these settings; <span className="font-medium">user</span> keys reach the API (<code className="font-mono">/v1</code>) only,
+          never the dashboard: give those to other people.
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">

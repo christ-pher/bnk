@@ -677,8 +677,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": {"message": msg, "type": "auth" if code in (401, 403) else "rate_limit"}}, extra)
         return False
 
-    def _gate(self, admin: bool = False) -> bool:
-        """Whether this /v1 or /api request may go on; it is answered (401/403/429) when not."""
+    def _gate(self, admin: bool = False, dashboard: bool = False) -> bool:
+        """Whether this /v1 or /api request may go on; it is answered (401/403/429) when not. `dashboard`: the
+        dashboard's data (/api), admin keys only - user keys are for the API (/v1) alone."""
         sec = S.security
         self.caller = None
         if not sec.active():
@@ -697,8 +698,8 @@ class Handler(BaseHTTPRequestHandler):
         # the session cookie rides along on its own: anything it does beyond reading must come from the dashboard
         if how == "session" and (self.command != "GET" or admin) and not self._from_dashboard():
             return self._deny(403, "cross-site request refused")
-        if admin and rec.get("role") != "admin":
-            return self._deny(403, "this needs an admin key")
+        if (admin or dashboard) and rec.get("role") != "admin":
+            return self._deny(403, "this needs an admin key" if admin else "user keys are for the API (/v1) only")
         self.caller = rec
         return True
 
@@ -837,7 +838,7 @@ class Handler(BaseHTTPRequestHandler):
         if not (path.startswith("/v1/") or path.startswith("/api/")):
             # the dashboard: files of the build, and index.html for anything else (client-side routes)
             return self._static(path.lstrip("/") or "index.html")
-        if not self._gate(admin=path.startswith("/api/security")):
+        if not self._gate(admin=path.startswith("/api/security"), dashboard=path.startswith("/api/")):
             return
         if path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": S.model_id, "object": "model", "created": now(),
@@ -885,6 +886,8 @@ class Handler(BaseHTTPRequestHandler):
         if rec is None:
             S.security.failed(addr)
             return self._deny(401, "invalid key")
+        if rec.get("role") != "admin":   # the dashboard is the owner's: user keys reach the API only
+            return self._deny(403, "this key is for the API only: sign in with an admin key")
         token = S.security.issue_session(rec["id"])
         return self._json(200, {"ok": True, "role": rec["role"], "name": rec["name"]},
                           [self._session_cookie(token, SESSION_S)])
@@ -997,7 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/api/auth/login", "/api/auth/logout"):
                 return self._login() if path.endswith("login") else self._logout()
-            if not self._gate(admin=path.startswith("/api/security")):
+            if not self._gate(admin=path.startswith("/api/security"), dashboard=path.startswith("/api/")):
                 return
             # a browser page posting anything but JSON (a form, text/plain) skips the CORS preflight: refuse it
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
