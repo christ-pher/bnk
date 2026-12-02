@@ -150,3 +150,18 @@ after the read: alone on the server, every read longer than a minute reported 0.
   the synchronous give-back regardless.
 * DeepSeek ds-xs, paired greedy A/B (16 prompts, master and branch alternating twice): branch/master 1.004 (master
   vs master 1.017): unchanged.
+
+### 2026-12-02: Inkling, one engine per GPU against tensor parallel (measured; needs a decision)
+
+Inkling's decode is bound by its ~1,274 dependent kernels and 96 peer exchanges a token, not by its weights
+(2.9 ms of HBM a token on two cards vs ~10 ms measured), so tensor parallel buys little over one card:
+
+| | tensor parallel (inkling, 262K x 2 slots) | one engine per GPU (`BNK_INK_TP=0 --gpus N`, 64K x 1 slot) |
+|---|---:|---:|
+| greedy decode, 16 prompts (median) | 101.3 tok/s | 84.3 (0.83x) |
+| served, temperature 1, one agent | 86.7 | ~77 (two engines decoding at once: 76.7 / 76.1) |
+| served, two agents together | 103.7 | **~153 (+47%)** |
+
+Two engines would need a front end that pins each conversation to one of them (today's server drives one engine),
+and each conversation's context is bounded by one card (~128K with the drafter; 262K does not fit beside the
+weights). One agent loses ~11%. Not built: a serving decision for the user.

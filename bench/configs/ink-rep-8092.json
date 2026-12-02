@@ -1,0 +1,1 @@
+{"name": "ink-rep-8092", "base_url": "http://127.0.0.1:8092", "model": "Inkling-2-Mini", "temperature": 1.0, "extra_body": {"seed": 1}, "concurrency": 1, "prefill_lengths": []}
