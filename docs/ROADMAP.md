@@ -21,6 +21,18 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-02, v0.6.10: prompt reads for Flash-Next Q8 and DeepSeek, a README and quick start that work**
+  (`docs/PREFILL-V2.md`):
+  * **Flash-Next layer-major groups:** a long read with most experts outside VRAM goes through each layer 16K
+    tokens at a time, the layer's experts staged once for the group instead of once a chunk (a 64K Q8 read had
+    copied 1,386 GB, 94% of it again). Q8 cold 4K 392 -> 495, 16K 815 -> 1,001, 64K 958 -> 1,606 tok/s; IQ3_S on
+    one V100 16K 1,173 -> 1,455; two-GPU IQ3_S unchanged. Cold logits bit-identical.
+  * **DeepSeek's prompt helper borrows its VRAM** and is on in `ds-xs`: GPU 1's cost 1.68 -> 0.25 GiB at the same
+    read speed, cold 19K 1,233 -> 1,441, 84K 1,002 -> 1,347 tok/s.
+  * **The tensor-core expert kernel:** three variants measured (wide tiles, loop interchange, persistent blocks),
+    all slower; unchanged, the measurements recorded.
+  * **README** rewritten around each model's best numbers and a quick start; `./quickstart.sh` (tested from a
+    fresh clone); `setup.sh` no longer stops silently at its last step on a fresh clone.
 * **2026-12-01, v0.6.8: your own configs, and two contributed fixes**:
   * **`configs/local/`** (ignored by git): overrides merged over a shipped config, or models of your own
     (`./models.sh add` writes there), so pulling an update no longer conflicts with local edits; shipped configs carry
