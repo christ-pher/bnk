@@ -235,7 +235,7 @@ void Engine::pf_ple(int il, int N) {
     const size_t rb = tab.row_bytes();
     // host: the n-gram rows of the chunk
     const double t0 = now_ms();
-    const int pos0 = pos() - N;
+    const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
     for (int t = 0; t < N; ++t) {
         const int ps = pos0 + t;
         int64_t ctx[8];
@@ -301,7 +301,7 @@ void Engine::pf_attn(int il, int N) {
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     auto & p = pf_;
-    const int pos0 = pos() - N;
+    const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
         qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
@@ -461,7 +461,7 @@ void Engine::pf_moe(int il, int N) {
         for (int e = 0; e < c.n_expert; ++e)
             if (p.stage_idx[il][e] >= 0) transfers[e] = cnt[e] && !on_cpu[e] ? '+' : '-';
         fprintf(stderr, "prefill experts gpu=%d layer=%d pos=%d tokens=%d bytes_per_expert=%zu cpu_pairs=%zu staged=%s\n",
-                dev_, il, pos() - N, N, blob, cpu_tasks.size(), transfers.c_str());
+                dev_, il, pf_pos0_ >= 0 ? pf_pos0_ : pos() - N, N, blob, cpu_tasks.size(), transfers.c_str());
     }
 
     // the experts on the GPU. Resident experts are R-layout cache slots; staged ones the host store's ggml blobs.
@@ -704,6 +704,93 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
     last_T = 1;
     pf_ms_ += now_ms() - t0;
     pf_tokens_ += N;
+}
+
+// This stage's part of a group of chunks (sizes[c] tokens each, in order), layer-major: each layer's non-resident
+// experts are staged once (the whole layer, one layer ahead) and every chunk of the group runs through the layer
+// before the next one. Per chunk: its own residual rows (pf_group_), its parameters (d_gpar_[c]) and first
+// position (pf_pos0_); the KV cache, the recurrent states and the n-gram history advance chunk by chunk within a
+// layer, exactly as the chunk-major order leaves them. No images (group_wanted checks).
+void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> & sizes, int buf) {
+    DeviceScope ds(dev_);
+    const double t0 = now_ms();
+    join_commit_here();
+    const Config & c = model_.cfg;
+    const int E = c.n_embd, HC = c.hc_dim(), G = (int) sizes.size();
+    auto & p = pf_;
+    if (G < 1 || G > kMaxGroupChunks) throw std::runtime_error("prefill_group: bad group");
+    if (cur_->pending_T) throw std::runtime_error("prefill_group: a verify window is pending");
+    std::vector<int> off(G + 1, 0);
+    for (int i = 0; i < G; ++i) {
+        if (sizes[i] < 1 || sizes[i] > pf_max_) throw std::runtime_error("prefill_group: bad chunk size");
+        off[i + 1] = off[i] + sizes[i];
+    }
+    const int total = off[G];
+    if (total > pf_group_tokens_) throw std::runtime_error("prefill_group: group too large");
+    if (pos() + total > opt_.max_ctx) throw std::runtime_error("context full");
+    // the rows first (they may take VRAM from the expert cache), then the staging sized for the cache as it is
+    pf_group_.ensure((size_t) total * HC * 4);
+    staging_fit();
+    if (!pf_full_) throw std::runtime_error("prefill_group: needs whole-layer staging");
+    float * gres = pf_group_.as<float>();
+    const int base = pos();
+    cur_->history.insert(cur_->history.end(), tokens, tokens + total);
+    for (int i = 0; i < G; ++i) h_gpar_[i] = WinParams{base + off[i], sizes[i], ++seq_, 0};
+    CUDA_CHECK(cudaMemcpyAsync(d_gpar_, h_gpar_, (size_t) G * sizeof(WinParams), cudaMemcpyHostToDevice, st_));
+    float * const res0 = p.res.p;
+    WinParams * const par0 = d_par_;
+    auto use = [&](int i) {   // chunk i current: its rows, parameters and position
+        p.res.p = gres + (size_t) off[i] * HC;
+        d_par_ = d_gpar_ + i;
+        pf_pos0_ = base + off[i];
+    };
+    try {
+        if (first()) {
+            for (int i = 0; i < G; ++i) {
+                use(i);
+                CUDA_CHECK(cudaMemcpyAsync(p.tok.p, tokens + off[i], (size_t) sizes[i] * 4, cudaMemcpyHostToDevice, st_));
+                dequant_gather(model_.tok_embd, p.tok, sizes[i], p.x, st_);
+                hc_init(p.x, p.res, sizes[i], c.hc, E, st_);
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(gres, pf_gxfer_in_[buf], (size_t) total * HC * 4, cudaMemcpyHostToDevice, st_));
+        }
+        p.prefetch = true;
+        pf_stage_layer(l0_);
+        for (int il = l0_; il < l1_; ++il) {
+            const LayerWeights & L = model_.layers[il];
+            if (il + 1 < l1_) pf_stage_layer(il + 1);
+            for (int i = 0; i < G; ++i) {
+                use(i);
+                const int N = sizes[i];
+                if (il == c.ple_layer) pf_ple(il, N);
+                pf_hc_pre(L.hc_attn, N, true);
+                if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
+                hc_combine(p.res, p.out, p.inj, N, c.hc, E, st_);
+                pf_hc_pre(L.hc_ffn, N, true);
+                pf_moe(il, N);
+                hc_combine(p.res, p.moe, p.inj, N, c.hc, E, st_);
+            }
+        }
+    } catch (...) {
+        p.res.p = res0;
+        d_par_ = par0;
+        pf_pos0_ = -1;
+        throw;
+    }
+    p.res.p = res0;
+    d_par_ = par0;
+    pf_pos0_ = -1;
+    if (last_) {   // the head on the group's last token
+        CUDA_CHECK(cudaMemcpyAsync(res_.p, gres + (size_t) (total - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
+        head(1);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(pf_gxfer_out_[buf], gres, (size_t) total * HC * 4, cudaMemcpyDeviceToHost, st_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    last_T = 1;
+    pf_ms_ += now_ms() - t0;
+    pf_tokens_ += total;
 }
 
 void Engine::inject_images(int pos0, int N) {

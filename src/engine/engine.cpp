@@ -104,6 +104,10 @@ Engine::~Engine() {
         if (b) cudaFreeHost(b);
     for (float * b : pf_xfer_in_)
         if (b) cudaFreeHost(b);
+    for (float * b : pf_gxfer_in_)
+        if (b) cudaFreeHost(b);
+    if (h_gpar_) cudaFreeHost(h_gpar_);
+    if (d_gpar_) cudaFree(d_gpar_);
     if (ev_out_) cudaEventDestroy(ev_out_);
     if (ev_t0_) cudaEventDestroy(ev_t0_);
     if (ev_t1_) cudaEventDestroy(ev_t1_);
@@ -477,6 +481,13 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     if (opt.prefill_chunk > 0) {
         prefill_alloc(pf_big_);
         pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers");
+        // layer-major groups: the group's residual rows (mapped only while a read uses them) and its chunks' parameters
+        pf_group_tokens_ = std::max(0, env_int("BNK_PF_GROUP_TOKENS", 16384));
+        if (pf_group_tokens_ > 0) {
+            pf_group_.reserve((size_t) pf_group_tokens_ * HC * 4, &budget_, "prompt groups");
+            CUDA_CHECK(cudaHostAlloc((void **) &h_gpar_, kMaxGroupChunks * sizeof(WinParams), cudaHostAllocDefault));
+            CUDA_CHECK(cudaMalloc(&d_gpar_, kMaxGroupChunks * sizeof(WinParams)));
+        }
     }
 
     // Everything elastic draws on one budget: what is free now, less a reserve for cuBLAS and graph workspaces.
@@ -1804,6 +1815,40 @@ void Engine::sync_positions(const std::vector<int32_t> & tokens) {
     }
 }
 
+// Whether a read from tokens[from] goes in layer-major groups: groups on (BNK_PF_GROUP_TOKENS > 0 on every stage),
+// whole-layer staging on every stage, some stage with non-resident experts (else nothing is staged twice: IQ3_S
+// keeps every expert in VRAM), and no image in it (image rows enter through the chunk path)
+bool Engine::group_wanted(const std::vector<int32_t> & tokens, size_t from) const {
+    // groups trade the GPUs' overlap (a group is handed on whole) for fewer copies, so they pay only when a large
+    // share of the experts is outside VRAM: Q8 on two V100s (64K: 958 -> 1,607 tok/s), not IQ3_S, which keeps all
+    // but a few (64K: 2,948 -> 2,353 with groups). BNK_PF_GROUP_MIN_OUTSIDE: the share of a stage's experts
+    static const double min_out = env_double("BNK_PF_GROUP_MIN_OUTSIDE", 0.5);
+    double worst = 0;
+    for (const Engine * s = this; s; s = s->next_.get()) {
+        if (s->pf_group_tokens_ <= 0 || !s->pf_full_ || s->pf_group_tokens_ < 2 * opt_.prefill_min) return false;
+        int64_t out = 0, all = 0;
+        for (int il = s->l0_; il < s->l1_; ++il) { out += s->cache_.unmapped(il); all += model_.cfg.n_expert; }
+        worst = std::max(worst, all ? (double) out / all : 0.0);
+    }
+    if (opt_.verbose) fprintf(stderr, "bnk: prompt read: %.0f%% of a stage's experts outside VRAM: %s\n", 100 * worst,
+                              worst >= min_out ? "layer-major groups" : "chunk by chunk");
+    if (worst < min_out) return false;
+    for (size_t k = from; k < tokens.size(); ++k)
+        if (is_image_id(tokens[k])) return false;
+    return true;
+}
+
+void Engine::group_xfer_ensure() {
+    const size_t bytes = (size_t) pf_group_tokens_ * model_.cfg.hc_dim() * 4;
+    for (Engine * s = this; s && s->next_; s = s->next_.get()) {
+        Engine * n = s->next_.get();
+        for (int b = 0; b < 2; ++b) {
+            if (!n->pf_gxfer_in_[b]) CUDA_CHECK(cudaHostAlloc((void **) &n->pf_gxfer_in_[b], bytes, cudaHostAllocPortable));
+            s->pf_gxfer_out_[b] = n->pf_gxfer_in_[b];
+        }
+    }
+}
+
 void Engine::prefill(const std::vector<int32_t> & tokens) {
     DeviceScope ds(dev_);
     join_commit();
@@ -1873,6 +1918,26 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         const int parts = std::max(min_parts, (n + pf_max_ - 1) / pf_max_);
         chunk = std::max(opt_.prefill_min, (n + parts - 1) / parts);
     }
+    // layer-major groups of chunks when the read streams whole layers of non-resident experts (docs/
+    // FLASH-NEXT-PREFILL-PLAN.md: a 64K Q8 read copied 1,386 GB, 94% of it an expert already copied for an earlier
+    // chunk at the same layer): up to pf_group_tokens_ tokens a group, each layer's experts staged once for it
+    const bool grouping = pf_max_ > 0 && group_wanted(tokens, i);
+    if (grouping) group_xfer_ensure();
+    const int HCg = model_.cfg.hc_dim();
+    // the next group's chunk sizes from token i: chunks of `ch` while at least prefill_min tokens remain
+    auto group_sizes = [&](size_t from, int ch) {
+        std::vector<int> sz;
+        size_t acc = 0;
+        while (sz.size() < (size_t) kMaxGroupChunks && from + acc < tokens.size()) {
+            const size_t left = tokens.size() - from - acc;
+            if ((int) left < opt_.prefill_min) break;
+            const int N = (int) std::min<size_t>(ch, left);
+            if ((int) (acc + N) > pf_group_tokens_) break;
+            sz.push_back(N);
+            acc += N;
+        }
+        return sz;
+    };
     size_t handed = 0;     // tokens given to the later stages so far
     bool posted = false;   // a chunk is with the worker (its progress not reported yet)
     int buf = 0;
@@ -1895,6 +1960,44 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         const size_t left = tokens.size() - i;
         const int pos0 = pos();
         const bool chunked = (int) left >= opt_.prefill_min || i < img_end;
+        if (grouping && pf_max_ > 0 && chunked && i >= img_end) {
+            const std::vector<int> sizes = group_sizes(i, next_ && pipe ? chunk : pf_max_);
+            if (sizes.size() >= 2) {
+                int total = 0;
+                for (int N : sizes) total += N;
+                const int32_t * tk = tokens.data() + i;
+                const double c0 = now_ms();
+                if (next_ && pipe) {
+                    prefill_group_here(tk, sizes, buf);
+                    worker_->wait();
+                    if (posted && on_prefill_progress) on_prefill_progress(handed, tokens.size());
+                    const int b = buf;
+                    worker_->post([this, t, tk, sizes, total, pos0, b, c0, HCg]() {
+                        for (Engine * s = next_.get(); s; s = s->next_.get()) s->prefill_group_here(tk, sizes, b);
+                        for (int o = 0, k = 0; k < (int) sizes.size(); o += sizes[k++])
+                            t->mtp_feed(t->pf_group_.as<float>() + (size_t) o * HCg, tk + o, sizes[k], pos0 + o);
+                        std::lock_guard<std::mutex> lk(stats_mu_);
+                        pstats.ms += now_ms() - c0;
+                        pstats.tokens += total;
+                        pstats.chunks += (int64_t) sizes.size();
+                    });
+                    posted = true;
+                    buf ^= 1;
+                } else {
+                    drain();
+                    for (Engine * s = this; s; s = s->next_.get()) s->prefill_group_here(tk, sizes, 0);
+                    for (int o = 0, k = 0; k < (int) sizes.size(); o += sizes[k++])
+                        t->mtp_feed(t->pf_group_.as<float>() + (size_t) o * HCg, tk + o, sizes[k], pos0 + o);
+                    pstats.ms += now_ms() - c0;
+                    pstats.tokens += total;
+                    pstats.chunks += (int64_t) sizes.size();
+                }
+                i += total;
+                handed = i;
+                if (!(next_ && pipe) && on_prefill_progress) on_prefill_progress(i, tokens.size());
+                continue;
+            }
+        }
         if (pf_max_ > 0 && chunked && next_ && pipe) {
             const int N = (int) std::min<size_t>(chunk, left);
             const int32_t * tk = tokens.data() + i;
@@ -1942,6 +2045,11 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     // the first token's logits are the last stage's last rows: other conversations decoded between the chunks may
     // have run through the first stages after this read's last chunk did
     for (Engine * s = this; s; s = s->next_.get()) s->last_T = t->last_T;
+    if (grouping)   // the group rows' VRAM back to the expert cache
+        for (Engine * s = this; s; s = s->next_.get()) {
+            DeviceScope d2(s->dev_);
+            s->pf_group_.shrink_to(0);
+        }
     const double r0 = now_ms();
     rebalance();
     last_rebalance_ms = now_ms() - r0;

@@ -81,10 +81,23 @@ struct DsModel {
     int x0 = -1;   // the prompt-only layers [x0, l0) (-1: none)
     ~DsModel();
 
+    // The prompt-only layers' weights kept in pinned host memory between long prompts (docs/PREFILL-V2.md, item 3):
+    // park_prompt_layers moves them there (freeing their VRAM; returns the bytes a placement needs),
+    // place_prompt_layers copies them into dev (that many bytes) and points the layers' matrices there,
+    // unplace_prompt_layers leaves the matrices pointing nowhere again
+    size_t park_prompt_layers();
+    void place_prompt_layers(uint8_t * dev, cudaStream_t st);
+    void unplace_prompt_layers();
+    size_t prompt_layer_bytes() const { return px_bytes_; }
+
     // a tensor of another GGUF (the DSpark drafter's) to this device by the same rules (BF16 -> F16 / F32, quantized as is)
     QMat upload_tensor(const TensorRef & t, const std::string & name);
 
 private:
+    std::vector<QMat *> px_mats_;      // the prompt-only layers' matrices
+    std::vector<size_t> px_off_;       // each one's offset in the parked blob
+    uint8_t * px_host_ = nullptr;      // pinned
+    size_t px_bytes_ = 0;
     std::vector<void *> device_allocs_;
     std::vector<void *> host_allocs_;
     QMat upload(const std::string & name, bool required = true);

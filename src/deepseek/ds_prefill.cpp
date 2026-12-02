@@ -184,11 +184,11 @@ void DsEngine::prefill_alloc(int N, int G) {
     }
     // GEMM workspace: the largest matrix dequantized at once, and a chunk x the widest input
     size_t maxw = 0;
-    for (int il = pf_l0(); il < l1_; ++il) {
+    for (int il = help_elastic_ ? l0_ : pf_l0(); il < l1_; ++il) {   // (an elastic helper's larger weights go by row ranges)
         const DsLayer & L = model_.layers[il];
         for (const QMat * m : {&L.q_a, &L.q_b, &L.kv, &L.o_b, &L.sh_gu, &L.sh_gate, &L.sh_up, &L.sh_down, &L.eg_wkv, &L.comp_kv,
                                &L.comp_gate, &L.idx_q_b, &L.idx_proj})
-            if (m->valid()) maxw = std::max(maxw, (size_t) m->rows * m->cols);
+            if (m->valid() || m->rows > 0) maxw = std::max(maxw, (size_t) m->rows * m->cols);   // (an elastic helper's are parked: no data, the shape stays)
         maxw = std::max(maxw, (size_t) OL * (H * D / OG));
     }
     const int64_t maxk = std::max<int64_t>({(int64_t) E, (int64_t) QL, (int64_t) H * D / OG, (int64_t) OG * OL, (int64_t) Fx,
@@ -1090,7 +1090,14 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         };
         // the prompt helper: its mirror takes the conversation so far before the skipped groups (BNK_DS_PF_HELP)
         static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
-        const bool help = cut && n >= (size_t) help_min && hand_ >= 0 && helper();
+        bool help = cut && n >= (size_t) help_min && hand_ >= 0 && helper();
+        if (help) help = helper()->help_acquire(pos() + (int) n + kMaxWindow);   // (an elastic helper borrows VRAM now)
+        bool helped = help;   // the helper's VRAM to give back
+        auto release = [&]() {
+            if (!helped) return;
+            helped = false;
+            helper()->help_release();
+        };
         try {
             if (help) help_sync(true, pos());
             // the skipped rows [0, cut) first, then the rest while at least prefill_min of it is left
@@ -1105,6 +1112,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                         if (on_prefill_progress) on_prefill_progress(handed, n);
                     }
                     help_sync(false, pos());
+                    release();
                 }
                 const size_t end = skip ? cut : n, min_left = skip ? 1 : (size_t) std::max(1, opt_.prefill_min);
                 const size_t group = group_of(end - i);
@@ -1139,8 +1147,10 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             }
         } catch (...) {
             settle();
+            try { release(); } catch (...) {}
             throw;
         }
+        release();
         last_T = 1;
     }
     for (; i < n; i += kMaxWindow) {

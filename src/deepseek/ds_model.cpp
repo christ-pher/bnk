@@ -1,5 +1,6 @@
 #include "deepseek/ds_model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -201,6 +202,62 @@ bool DsModel::stack(const std::string & na, const std::string & nb, QMat & a, QM
     return true;
 }
 
+size_t DsModel::park_prompt_layers() {
+    if (x0 < 0 || px_host_) return px_bytes_;
+    // every matrix of the layers; a stacked one's halves (qmat_rows views) lie inside another matrix's allocation
+    struct M { QMat * m; uintptr_t p; size_t n; };
+    std::vector<M> ms;
+    for (int il = x0; il < l0; ++il) {
+        DsLayer & L = layers[il];
+        for (QMat * m : {&L.attn_norm, &L.ffn_norm, &L.sinks, &L.q_a, &L.q_a_norm, &L.q_b, &L.kv, &L.kv_norm, &L.o_a, &L.o_b,
+                         &L.comp_kv, &L.comp_gate, &L.comp_norm, &L.idx_k, &L.idx_k_norm, &L.idx_q_b, &L.idx_proj,
+                         &L.hc_attn_fn, &L.hc_attn_base, &L.hc_attn_scale, &L.hc_ffn_fn, &L.hc_ffn_base, &L.hc_ffn_scale,
+                         &L.eg_wkv, &L.eg_gate, &L.router, &L.probs_b, &L.sh_gate, &L.sh_up, &L.sh_down, &L.sh_gu})
+            if (m->data) ms.push_back(M{m, (uintptr_t) m->data, (size_t) m->row_bytes * (size_t) m->rows});
+    }
+    std::sort(ms.begin(), ms.end(), [](const M & a, const M & b) { return a.p != b.p ? a.p < b.p : a.n > b.n; });
+    // the allocations (roots): a matrix not inside the root before it; each root at a 256-byte offset of the blob
+    std::vector<std::pair<uintptr_t, size_t>> roots;   // device pointer, bytes
+    std::vector<size_t> root_off;
+    size_t total = 0;
+    px_mats_.clear();
+    px_off_.clear();
+    for (const M & x : ms) {
+        if (roots.empty() || x.p >= roots.back().first + roots.back().second) {
+            roots.push_back({x.p, x.n});
+            total = (total + 255) / 256 * 256;
+            root_off.push_back(total);
+            total += x.n;
+        }
+        px_mats_.push_back(x.m);
+        px_off_.push_back(root_off.back() + (x.p - roots.back().first));
+    }
+    CUDA_CHECK(cudaHostAlloc((void **) &px_host_, std::max<size_t>(total, 256), cudaHostAllocPortable));
+    for (size_t r = 0; r < roots.size(); ++r) {
+        CUDA_CHECK(cudaMemcpy(px_host_ + root_off[r], (const void *) roots[r].first, roots[r].second, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < device_allocs_.size(); ++i)
+            if ((uintptr_t) device_allocs_[i] == roots[r].first) {
+                cudaFree(device_allocs_[i]);
+                device_allocs_.erase(device_allocs_.begin() + (long) i);
+                break;
+            }
+        vram_dense_bytes -= roots[r].second;
+    }
+    px_bytes_ = total;
+    unplace_prompt_layers();
+    return px_bytes_;
+}
+
+void DsModel::place_prompt_layers(uint8_t * dev, cudaStream_t st) {
+    if (!px_host_) return;
+    CUDA_CHECK(cudaMemcpyAsync(dev, px_host_, px_bytes_, cudaMemcpyHostToDevice, st));
+    for (size_t i = 0; i < px_mats_.size(); ++i) px_mats_[i]->data = dev + px_off_[i];
+}
+
+void DsModel::unplace_prompt_layers() {
+    for (QMat * m : px_mats_) m->data = nullptr;
+}
+
 void DsModel::expert_src(int il) {
     const std::string b = "blk." + std::to_string(il) + ".";
     const TensorRef & g = gguf.get(b + "ffn_gate_exps.weight");
@@ -219,6 +276,7 @@ void DsModel::expert_src(int il) {
 DsModel::~DsModel() {
     for (void * p : device_allocs_) cudaFree(p);
     for (void * p : host_allocs_) cudaFreeHost(p);
+    if (px_host_) cudaFreeHost(px_host_);
 }
 
 void DsModel::load(const std::string & path, const std::string & engram_path, bool verbose, int first, int end, bool embd,

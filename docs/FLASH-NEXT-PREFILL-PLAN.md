@@ -144,3 +144,31 @@ With the same six preceding cases and starting cache rankings, the Q8 reference 
 The IQ3_S 64K final run matched both logit vectors from the resident-routing experiment, which used the original MTP cache feed, as well as the independent cache-only experiment. The IQ3_S final process peaked at 31,726 and 31,100 MiB on the GPUs and 81.87 GiB RSS. These are sampled peaks from that run.
 
 Retain the cache-only MTP change for both quants. Retain selective staging as an explicit Q8 option and the larger chunks as a separate documented override. The resident planner had no repeatable gain and was removed from the worktree. The full tests are specific to these two V100s, the fixed corpus, and the tested model builds. Raw timing logs, Nsight captures, logits, binary hashes, and the benchmark inputs are under `/tmp/bnk-prefill-goal.5ftysF` on the benchmark VM.
+
+## Layer-major groups (2026-12-01, branch prefill-v2)
+
+The repeated copies above have one cause: a long read went chunk by chunk through all 48 layers, and with whole-layer
+staging every chunk copied each layer's non-resident experts again. `Engine::prefill_group_here` (prefill.cpp) takes
+a group of chunks (up to `BNK_PF_GROUP_TOKENS`, default 16,384 tokens) through each of a stage's layers in turn: the
+layer's non-resident experts are staged once (one layer ahead, as before) and every chunk of the group runs against
+them. Per chunk it keeps its own residual rows (`pf_group_`, an elastic arena on the VRAM budget, given back after
+the read), its own parameters (`d_gpar_[c]`) and first position (`pf_pos0_`, for the n-gram rows and the attention);
+the KV cache, the recurrent states and the n-gram history advance chunk by chunk within a layer, exactly as before.
+Stages hand a group on whole (pinned rows `pf_gxfer_*`, allocated at first use), so the two GPUs overlap group by
+group instead of chunk by chunk. Groups run only when at least half of a stage's experts are outside VRAM
+(`BNK_PF_GROUP_MIN_OUTSIDE=0.5`): IQ3_S keeps nearly all of them and loses the overlap for nothing.
+
+| `bnk pbench`, cold reads | chunk by chunk | groups |
+|---|---:|---:|
+| Q8, two V100s, 4K | 392 tok/s | **495** |
+| Q8, 16K | 815 | **1,001-1,013** |
+| Q8, 64K | 951-958 | **1,606** (32K groups: 1,595; 8K: 1,355) |
+| IQ3_S, one V100 (58% outside), 16K | 1,173 | **1,455** |
+| IQ3_S, two V100s, 64K (3% outside: no groups) | 2,948 | 2,942 |
+
+Served (Q8, a 38K-token prompt read while a short request arrives 3 s later): the read 844 -> 1,212 tok/s, the short
+request done in 31 s instead of 44.5 (other conversations decode between groups, not chunks, but the read ends
+sooner). Exact: the cold read's first logits are bit-identical with and without groups (Q8 16K and 64K, IQ3_S 64K on
+two GPUs, 16K on one). A follow-up read after the cold one drifted (KL 0.005, same top token): the group rows borrow
+VRAM from the expert cache, so the follow-up meets a slightly different resident set (CPU and GPU experts round
+differently). Images in a read keep the chunk path.

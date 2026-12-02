@@ -148,6 +148,18 @@ private:
     DsEngine * helper() { for (DsEngine * s = this; s; s = s->next_.get()) if (s->pl0_ >= 0) return s; return nullptr; }
     // the mirror's state for positions [0, n): from the first stage (before the skipped groups) / back to it (after)
     void help_sync(bool to_helper, int n);
+    // Elastic helper (BNK_DS_PF_HELP_ELASTIC, default on; docs/PREFILL-V2.md item 3): the helper's weights wait in
+    // pinned host memory and its mirror holds no VRAM between long prompts, so decode keeps the expert cache it
+    // would have without a helper. help_acquire (the helper stage, before a read's skipped groups) borrows the
+    // weights' and the mirror's VRAM from the budget's headroom (false: not enough now, the read runs without the
+    // helper); help_release gives it back after the skipped groups.
+    bool help_elastic_ = false, help_on_ = true;
+    ElasticBuf help_arena_;
+    const void * help_seq_ = nullptr;   // the conversation the helper reads for (its mirror maps; the others' do not)
+    bool help_acquire(int cells);
+    void help_release();
+    // the layers whose context map_ctx maps: an elastic helper's mirror only for the conversation it reads for
+    int ctx_l0() const { return !help_elastic_ ? pf_l0() : help_on_ && (const void *) cur_ == help_seq_ ? pf_l0() : l0_; }
     void load_stage(const std::string & path, const EngineOptions & opt);
     void init_cache(const Ranking & rank);
     // the residual rows (hc * E floats) and the pending pre-mix (hc floats) per row between stages: pinned host

@@ -97,9 +97,20 @@ void Gemm::raw(const half * W, int M, int K, const half * X, int64_t ldx, int N,
 }
 
 void Gemm::run_h(const QMat & W, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate) {
-    if ((size_t) W.rows * W.cols > wcap_) throw std::runtime_error("gemm: weight larger than the workspace");
-    dequant_rows_f16(W, 0, W.rows, w16_, st_);
-    raw(w16_, (int) W.rows, (int) W.cols, X, ldx, N, Y, ldy, accumulate ? 1.f : 0.f);
+    if ((size_t) W.rows * W.cols <= wcap_) {
+        dequant_rows_f16(W, 0, W.rows, w16_, st_);
+        raw(w16_, (int) W.rows, (int) W.cols, X, ldx, N, Y, ldy, accumulate ? 1.f : 0.f);
+        return;
+    }
+    // a weight larger than the workspace (a DeepSeek prompt helper's layers, sized out of it): by row ranges, each
+    // dequantized in turn into the workspace and multiplied into its columns of Y
+    const int64_t step = (int64_t) (wcap_ / (size_t) W.cols) / 64 * 64;
+    if (step < 64) throw std::runtime_error("gemm: weight larger than the workspace");
+    for (int64_t r0 = 0; r0 < W.rows; r0 += step) {
+        const int n = (int) std::min<int64_t>(step, W.rows - r0);
+        dequant_rows_f16(W, r0, n, w16_, st_);
+        raw(w16_, n, (int) W.cols, X, ldx, N, Y + r0, ldy, accumulate ? 1.f : 0.f);
+    }
 }
 
 void Gemm::run(const QMat & W, const float * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate) {
