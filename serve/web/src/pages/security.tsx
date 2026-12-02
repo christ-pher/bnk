@@ -30,6 +30,8 @@ interface Settings {
   active: boolean
   keys: Key[]
   origins: string[]
+  proxies: string[]
+  request: { peer: string; client: string; proxied: boolean; https: boolean }
 }
 
 const when = (t: number | null) =>
@@ -156,6 +158,8 @@ export function SecurityPage() {
       <KeysCard s={s} busy={busy} post={post} />
 
       <OriginsCard key={s.origins.join(" ")} s={s} busy={busy} post={post} />
+
+      <ProxiesCard key={s.proxies.join(" ")} s={s} busy={busy} post={post} />
 
       <Card>
         <CardHeader>
@@ -337,6 +341,50 @@ function OriginsCard({ s, busy, post }: { s: Settings; busy: boolean; post: (p: 
           <Button size="sm" disabled={!changed || busy} onClick={() => void post("/api/security/origins", { origins: lines })}>
             Save
           </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function ProxiesCard({ s, busy, post }: { s: Settings; busy: boolean; post: (p: string, b: unknown) => Promise<unknown> }) {
+  const [text, setText] = useState(s.proxies.join("\n")) // remounted (key) when the saved list changes
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean)
+  const changed = lines.join("\n") !== s.proxies.join("\n")
+  const r = s.request
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Reverse proxy</CardTitle>
+        <CardDescription>
+          Proxies in front of the server (Cloudflare Tunnel, nginx, Caddy), by address or network, one per line. Their word is taken for the visitor's
+          address, so a bad key locks out only its own sender, and for https and the public hostname. Loopback covers a proxy on this machine
+          (cloudflared). List only proxies you run: anything listed can claim any visitor address.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-2">
+        <Textarea rows={3} className="font-mono text-xs" value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} placeholder="127.0.0.1" />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">
+            This page:{" "}
+            {r.proxied ? (
+              <>
+                via proxy <span className="font-mono">{r.peer}</span> for <span className="font-mono">{r.client}</span>, {r.https ? "https" : "http"}
+              </>
+            ) : (
+              <>
+                directly from <span className="font-mono">{r.peer}</span>
+              </>
+            )}
+          </p>
+          <div className="flex gap-2">
+            <Button variant="ghost" size="sm" disabled={!changed || busy} onClick={() => setText(s.proxies.join("\n"))}>
+              Reset
+            </Button>
+            <Button size="sm" disabled={!changed || busy} onClick={() => void post("/api/security/proxies", { proxies: lines })}>
+              Save
+            </Button>
+          </div>
         </div>
       </CardContent>
     </Card>

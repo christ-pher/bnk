@@ -6,6 +6,9 @@
               is shown once, when it is made. role "admin" may also manage security; "user" may use the API and
               view the dashboard
     origins   the browser origins CORS lets call the API ("*": any)
+    proxies   reverse proxies (addresses or networks) whose forwarding headers are believed: the client's address
+              (CF-Connecting-IP, X-Real-IP, X-Forwarded-For), and the public scheme and host the browser used
+              (X-Forwarded-Proto/Host). Loopback by default, for cloudflared or nginx on this machine
     secret    signs the dashboard's session cookies (rotating it signs every browser out)
 
 API clients send `Authorization: Bearer <key>` or `x-api-key: <key>`. The dashboard signs in with a key once and
@@ -21,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -37,6 +41,12 @@ FAIL_WINDOW_S = 300.0           # failed sign-ins / bad keys per client address 
 FAIL_LIMIT = 20                 # ... beyond this many in the window answer 429 until it passes
 MAX_NAME = 64
 MAX_ORIGINS = 32
+DEFAULT_PROXIES = ["127.0.0.1", "::1"]
+
+
+def parse_proxy(p: str):
+    """An address or network; ValueError for anything else."""
+    return ipaddress.ip_network(p.strip(), strict=False)
 
 
 def _hash(key: str) -> str:
@@ -74,7 +84,8 @@ class Security:
 
     # ---- the file
     def _defaults(self) -> dict:
-        return {"enabled": False, "keys": [], "origins": ["*"], "secret": _b64(secrets.token_bytes(32))}
+        return {"enabled": False, "keys": [], "origins": ["*"], "proxies": list(DEFAULT_PROXIES),
+                "secret": _b64(secrets.token_bytes(32))}
 
     def _load(self, force: bool = False):
         try:
@@ -96,6 +107,13 @@ class Security:
                 data["enabled"] = True
         data["keys"] = [k for k in data["keys"] if isinstance(k, dict) and k.get("hash") and k.get("id")]
         data["origins"] = [o for o in data["origins"] if isinstance(o, str) and valid_origin(o)] or ["*"]
+        nets = []
+        for p in data["proxies"] if isinstance(data["proxies"], list) else []:
+            try:
+                nets.append(parse_proxy(str(p)))
+            except ValueError:
+                pass
+        self._proxy_nets = nets
         self._data = data
         self._mtime = m
         if m is None or not isinstance(data.get("secret"), str) or len(data["secret"]) < 32:
@@ -149,6 +167,17 @@ class Security:
             self._fresh()
             return list(self._data["origins"])
 
+    def trusted_proxy(self, addr: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        with self.lock:
+            self._fresh()
+            return any(ip in n for n in self._proxy_nets)
+
     def public(self) -> dict:
         """What the Security page shows: never a key or its hash, nor the session secret."""
         with self.lock:
@@ -156,7 +185,7 @@ class Security:
             keys = [{f: k.get(f) for f in ("id", "name", "role", "prefix", "created", "last_used")}
                     for k in self._data["keys"]]
             return {"enabled": bool(self._data["enabled"]), "forced": self.forced, "active": self.active(),
-                    "keys": keys, "origins": list(self._data["origins"])}
+                    "keys": keys, "origins": list(self._data["origins"]), "proxies": list(self._data["proxies"])}
 
     # ---- keys
     def check_key(self, key: str) -> dict | None:
@@ -234,6 +263,28 @@ class Security:
             self._data["origins"] = clean or ["*"]
             self._save()
 
+    def set_proxies(self, proxies: list[str]):
+        if not isinstance(proxies, list) or len(proxies) > MAX_ORIGINS:
+            raise ValueError(f"proxies: a list of at most {MAX_ORIGINS}")
+        clean = []
+        for p in proxies:
+            p = str(p).strip()
+            if not p:
+                continue
+            try:
+                n = parse_proxy(p)
+            except ValueError:
+                raise ValueError(f"not an address or network: {p!r} (e.g. 127.0.0.1, 10.0.0.0/8)") from None
+            if n.prefixlen == 0:
+                raise ValueError("trusting every address would let any client pick its own address")
+            if p not in clean:
+                clean.append(p)
+        with self.lock:
+            self._load()
+            self._data["proxies"] = clean
+            self._save()
+            self._load(force=True)
+
     def first_admin(self) -> dict | None:
         with self.lock:
             self._fresh()
@@ -292,6 +343,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c in ("status", "enable", "disable", "list", "logout-all"):
         sub.add_parser(c)
+    px = sub.add_parser("proxies", help="set the trusted reverse proxies (none given: trust none)")
+    px.add_argument("addr", nargs="*")
     n = sub.add_parser("new-key")
     n.add_argument("name")
     n.add_argument("--role", choices=ROLES, default="admin")
@@ -304,6 +357,8 @@ def main():
             sec.set_enabled(True)
         elif a.cmd == "disable":
             sec.set_enabled(False)
+        elif a.cmd == "proxies":
+            sec.set_proxies(a.addr)
         elif a.cmd == "logout-all":
             sec.logout_all()
             print("every dashboard session is signed out")
@@ -318,7 +373,8 @@ def main():
         raise SystemExit(f"error: {e.args[0] if e.args else e}")
     p = sec.public()
     print(f"keys required: {'yes' if p['active'] else 'no'}" + (" (forced by --api-key)" if p["forced"] else "")
-          + f"\nCORS origins: {', '.join(p['origins'])}\nfile: {sec.path}")
+          + f"\nCORS origins: {', '.join(p['origins'])}\ntrusted proxies: {', '.join(p['proxies']) or 'none'}"
+          + f"\nfile: {sec.path}")
     for k in p["keys"]:
         used = time.strftime("%Y-%m-%d %H:%M", time.localtime(k["last_used"])) if k["last_used"] else "never"
         print(f"  {k['id']}  {k['prefix']}…  {k['role']:5}  {k['name']}  (last used {used})")

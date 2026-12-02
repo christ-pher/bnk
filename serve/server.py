@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import collections
 import json
 import os
@@ -576,6 +577,14 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
 
 
 # ------------------------------------------------------------------------------------------- HTTP
+def _is_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
 class BodyError(Exception):
     def __init__(self, code: int, msg: str):
         super().__init__(msg)
@@ -609,13 +618,39 @@ class Handler(BaseHTTPRequestHandler):
                 return v
         return ""
 
+    def _proxied(self) -> bool:
+        """The connection comes from a trusted reverse proxy: its forwarding headers are believed."""
+        if not hasattr(self, "_via_proxy"):
+            self._via_proxy = S.security.trusted_proxy(self.client_address[0])
+        return self._via_proxy
+
+    def _addr(self) -> str:
+        """The client's address: the proxy's word for it when the proxy is trusted (else every visitor through
+        Cloudflare would share one address, and one bad key would lock them all out)."""
+        if self._proxied():
+            xff = [x.strip() for x in (self.headers.get("X-Forwarded-For") or "").split(",") if x.strip()]
+            for cand in (self.headers.get("CF-Connecting-IP"), self.headers.get("X-Real-IP"), xff[-1] if xff else None):
+                if cand and _is_ip(cand.strip()):
+                    return cand.strip()
+        return self.client_address[0]
+
+    def _https(self) -> bool:
+        if not self._proxied():
+            return False
+        if (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https":
+            return True
+        return '"https"' in (self.headers.get("CF-Visitor") or "")
+
     def _same_origin(self) -> bool:
-        """The browser's Origin, when it sends one, is this server: no other site's page made the request."""
+        """The browser's Origin, when it sends one, is this server: no other site's page made the request.
+        Behind a trusted proxy the public name counts too (X-Forwarded-Host: a proxy that rewrites Host)."""
         o = self.headers.get("Origin")
         if o is None:
             return True
-        host = self.headers.get("Host", "")
-        return bool(host) and o in (f"http://{host}", f"https://{host}")
+        hosts = {self.headers.get("Host", "")}
+        if self._proxied() and self.headers.get("X-Forwarded-Host"):
+            hosts.add(self.headers["X-Forwarded-Host"].split(",")[0].strip())
+        return any(h and o in (f"http://{h}", f"https://{h}") for h in hosts)
 
     def _from_dashboard(self) -> bool:
         # the custom header makes a cross-site browser request preflight, which these routes never pass
@@ -650,7 +685,7 @@ class Handler(BaseHTTPRequestHandler):
             if admin and not self._from_dashboard():
                 return self._deny(403, "security settings are changed from the dashboard")
             return True
-        addr = self.client_address[0]
+        addr = self._addr()
         if sec.blocked(addr):
             return self._deny(429, "too many failed attempts: wait a few minutes", [("Retry-After", "300")])
         rec, how, sent = self._who()
@@ -668,7 +703,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _session_cookie(self, token: str, max_age: int) -> tuple[str, str]:
-        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else ""
+        secure = "; Secure" if self._https() else ""   # over https (via the proxy) the cookie never goes out in clear
         return ("Set-Cookie", f"{SESSION_COOKIE}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}")
 
     # ---- helpers
@@ -824,8 +859,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": {"message": "window: seconds, or life"}})
             return self._json(200, S.telemetry.layer_window(sec))
         if path == "/api/security":
-            return self._json(200, S.security.public())
+            return self._json(200, self._security_view())
         return self._json(404, {"error": {"message": "not found"}})
+
+    def _security_view(self) -> dict:
+        return {**S.security.public(), "request": {"peer": self.client_address[0], "client": self._addr(),
+                                                   "proxied": self._proxied(), "https": self._https()}}
 
     def _auth_status(self) -> dict:
         active = S.security.active()
@@ -838,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
         """The dashboard trades a key for a session cookie (HttpOnly: page scripts never see the key again)."""
         if not self._from_dashboard():
             return self._deny(403, "sign in from the dashboard")
-        addr = self.client_address[0]
+        addr = self._addr()
         if S.security.blocked(addr):
             return self._deny(429, "too many failed attempts: wait a few minutes", [("Retry-After", "300")])
         body = self._body()
@@ -864,7 +903,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"key": rec, "secret": key})
             if path == "/api/security/keys/revoke":
                 sec.revoke(str(body.get("id", "")))
-                return self._json(200, sec.public())
+                return self._json(200, self._security_view())
             if path == "/api/security/enabled":
                 on = body.get("enabled")
                 if not isinstance(on, bool):
@@ -877,14 +916,17 @@ class Handler(BaseHTTPRequestHandler):
                     kid = first["id"] if first else ("cli" if sec.forced else None)
                     if kid:
                         extra.append(self._session_cookie(sec.issue_session(kid), SESSION_S))
-                return self._json(200, sec.public(), extra)
+                return self._json(200, self._security_view(), extra)
+            if path == "/api/security/proxies":
+                sec.set_proxies(body.get("proxies"))
+                return self._json(200, self._security_view())
             if path == "/api/security/origins":
                 sec.set_origins(body.get("origins"))
-                return self._json(200, sec.public())
+                return self._json(200, self._security_view())
             if path == "/api/security/logout-all":
                 sec.logout_all()   # this browser signs in again at once, others must use a key
                 extra = [self._session_cookie(sec.issue_session(self.caller["id"]), SESSION_S)] if self.caller else []
-                return self._json(200, sec.public(), extra)
+                return self._json(200, self._security_view(), extra)
         except ValueError as e:
             return self._json(400, {"error": {"message": str(e)}})
         except KeyError as e:
