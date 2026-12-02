@@ -1318,8 +1318,9 @@ def main():
         publish = S.engine.on_log
 
         def on_log(line: str):
-            if not S.engine.ready.is_set():   # the engine's load progress, until it is ready
-                print(f"  {line}", flush=True)
+            if not S.engine.ready.is_set():   # the engine's load progress, until it is ready, timed from its start
+                t0 = S.engine.started_at
+                print(f"  [{time.time() - t0:6.1f} s] {line}" if t0 else f"  {line}", flush=True)
             publish(line)
         S.engine.on_log = on_log
     def on_restart(code):
@@ -1331,7 +1332,7 @@ def main():
     S.engine.start()
     S.convs.slots = S.engine.slots()
     info = S.engine.info
-    print(f"bnk: ready - {info.get('model')} | context {info.get('n_ctx')} | MTP {'on' if info.get('mtp') else 'off'}"
+    print(f"bnk: ready after {time.time() - S.engine.started_at:.1f} s - {info.get('model')} | context {info.get('n_ctx')} | MTP {'on' if info.get('mtp') else 'off'}"
           f" | loop guards: thinking {'on' if args.think_guard else 'off'}, answer {'on' if args.content_guard else 'off'}"
           f" | tokenizer {S.tok.backend}", flush=True)
     d = S.defaults
