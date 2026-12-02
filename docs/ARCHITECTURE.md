@@ -13,7 +13,7 @@ The design of bnk's first engine (`src/engine`, Qwen3.8-Flash-Next: `qwen4exp`),
                  └──────┬───────────────────────────────▲──────────────────┘
                misses   │ mapped-memory mailbox          │ PCIe streaming (prompts)
                         ▼                                │
-                 ┌─────────── host: 128 GB RAM, 24 threads ───────────────┐
+                 ┌─────────── host: 192 GB RAM, 24 threads ───────────────┐
                  │ every expert, page-locked · AVX2 expert kernels         │
                  │ parked conversations (pinned)                           │
                  └─────────────────────────────────────────────────────────┘
