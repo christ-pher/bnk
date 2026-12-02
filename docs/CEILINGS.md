@@ -78,7 +78,7 @@ Together 1.75x at 2,048 tokens (672 -> 384 ms; 33 -> 19 us per expert-token), 1.
 accumulation that bit-exactness keeps). End-to-end effect: short turns (< 512 tokens, the CPU/PCIe split path) and
 decode windows with shared experts; to be measured through the server.
 
-### 2026-12-02: Q8_0, a bigger expert cache between prompts (in progress)
+### 2026-12-02: Q8_0, a bigger expert cache between prompts (kept: in the flash-q8 config)
 
 Greedy decode A/B through the server (`bench/ab.sh`: 8 prompts x 512 tokens, temperature 0; then the agent turns):
 
@@ -107,3 +107,26 @@ read in the engine log): **setup 1.0-1.3 s** (borrowing ~4.5 GiB a GPU back from
 
 Setup 1,020 -> 480 -> 270 ms, give-back 1,950 -> 600 -> 236 ms (2.6K follow-up). The controls spread 58.8-66.9
 tok/s, so 8 greedy prompts are not enough to call the decode gain: a paired 16-prompt run follows.
+
+Then the physical-piece pool (`VramBudget::begin_pool` / `drain_pool`): `cuMemCreate` on memory another buffer had
+just released cost 161 ms (staging) and 140 ms (cache) a read, against 2-8 ms on fresh memory: the driver clears
+released memory (~18 ms a GiB). Within a read's setup and its give-back the unmapped pieces are mapped again by the
+next buffer (the prompt buffers now use the cache's 16 MiB pieces), and the pool is released at the end of each,
+so nothing outside the budget (Plex) ever waits on it. Setup 270 -> 104 ms, give-back 236 -> 95 ms.
+
+**Paired A/B, final** (16 greedy prompts x 512 tokens, master and the branch alternating twice: m, c, m, c; per-prompt
+ratios; `bench/ledger.jsonl` m2-A .. c2-B):
+
+| | master | branch | |
+|---|---:|---:|---|
+| decode, per-prompt geometric mean | | | **+12.8%**, faster on 16/16 (min +3.2%, max +19.7%); master vs master 0.997, branch vs branch 0.978 |
+| CPU misses (median) | 21.9 / 18.9% | 16.9 / 15.9% | |
+| cold ~7-8K read | 13.38 s | 12.32 s | -8.0% |
+| +~40 tokens | 0.59 s | 0.56 s | -5.9% |
+| +~250 tokens | 1.81 s | 1.31 s | -27.5% (CPU pool kernels, more residency) |
+| +~800 tokens | 2.85 s | 2.96 s | +3.7% (this row swung 2.5-6.9 s between master runs) |
+| +~2.6K tokens | 7.97 s | 8.16 s | +2.4% |
+
+**Served** (skill `bench.py`, temperature 1, seed 1; the same harness as the baseline above): one conversation
+56.6 -> **64.0 tok/s** (+13%), two together 83.4 -> **96.9** (+16%), cold reads 2.8K 261 -> 302 tok/s, 10.9K 821 ->
+868, 43K 1,388 -> 1,433; a 66K-token document's three needles found (3/3), its read at 1,485 tok/s.

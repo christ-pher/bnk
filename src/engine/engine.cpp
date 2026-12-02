@@ -728,7 +728,9 @@ void Engine::rebalance_here() {
     }
     // BNK_GROW_ASYNC=0: fill the slots before returning (the turn waits ~0.3 s a GiB); by default they are filled a
     // batch per decode forward (Engine::forward, fill_empty)
-    static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0;
+    // a static cache (--adapt-every 0, the exactness tools' setting) keeps the synchronous fill: its residency then depends
+    // only on the requests, not on how many decode forwards ran since
+    static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0 && opt_.adapt_every > 0;
     const double b2 = now_ms();
     if (room > 0) {
         if (grow_async) cache_.grow_async(room, st_);
