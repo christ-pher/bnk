@@ -605,6 +605,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""       # no Python version in the Server header
     timeout = 120          # a client that stalls mid-request (headers, body) is dropped; streams write well within it
     _no_cors = False       # sign-in and security routes: the dashboard's own origin only
+    _sid = None            # the dashboard session this request came with (set by _who)
 
     def log_message(self, fmt, *a):
         if S.args.verbose or S.args.log_level == "debug":
@@ -669,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
             return S.security.check_key(key), "key", True
         tok = self._cookie(SESSION_COOKIE)
         if tok:
-            rec = S.security.check_session(tok)
+            rec, self._sid = S.security.check_session(tok)
             return rec, ("session" if rec else ""), False   # an expired cookie is not an attack
         return None, "", False
 
@@ -702,6 +703,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(403, "this needs an admin key" if admin else "user keys are for the API (/v1) only")
         self.caller = rec
         return True
+
+    def _new_session(self, kid: str) -> tuple[str, str]:
+        """A sign-in for this browser: the record on the server, the cookie in the answer."""
+        token = S.security.issue_session(kid, self._addr(), self.headers.get("User-Agent") or "")
+        return self._session_cookie(token, SESSION_S)
 
     def _session_cookie(self, token: str, max_age: int) -> tuple[str, str]:
         secure = "; Secure" if self._https() else ""   # over https (via the proxy) the cookie never goes out in clear
@@ -807,6 +813,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self) -> str:
         path = self.path.split("?")[0]
         self._no_cors = path.startswith(("/api/security", "/api/auth"))
+        self._sid = None   # a kept-alive connection serves several requests
         return path
 
     def do_OPTIONS(self):
@@ -864,7 +871,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": {"message": "not found"}})
 
     def _security_view(self) -> dict:
-        return {**S.security.public(), "request": {"peer": self.client_address[0], "client": self._addr(),
+        view = S.security.public()
+        for x in view["sessions"]:
+            x["current"] = x["id"] == self._sid
+        return {**view, "request": {"peer": self.client_address[0], "client": self._addr(),
                                                    "proxied": self._proxied(), "https": self._https()}}
 
     def _auth_status(self) -> dict:
@@ -888,13 +898,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(401, "invalid key")
         if rec.get("role") != "admin":   # the dashboard is the owner's: user keys reach the API only
             return self._deny(403, "this key is for the API only: sign in with an admin key")
-        token = S.security.issue_session(rec["id"])
-        return self._json(200, {"ok": True, "role": rec["role"], "name": rec["name"]},
-                          [self._session_cookie(token, SESSION_S)])
+        return self._json(200, {"ok": True, "role": rec["role"], "name": rec["name"]}, [self._new_session(rec["id"])])
 
     def _logout(self):
         if not self._from_dashboard():
             return self._deny(403, "sign out from the dashboard")
+        tok = self._cookie(SESSION_COOKIE)
+        if tok:   # the record goes, so a copy of this cookie stops working too
+            _, sid = S.security.check_session(tok)
+            if sid:
+                S.security.end_session(sid)
         return self._json(200, {"ok": True}, [self._session_cookie("", 0)])
 
     def _security_post(self, path: str, body: dict):
@@ -918,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                     first = sec.first_admin()
                     kid = first["id"] if first else ("cli" if sec.forced else None)
                     if kid:
-                        extra.append(self._session_cookie(sec.issue_session(kid), SESSION_S))
+                        extra.append(self._new_session(kid))
                 return self._json(200, self._security_view(), extra)
             if path == "/api/security/proxies":
                 sec.set_proxies(body.get("proxies"))
@@ -927,9 +940,12 @@ class Handler(BaseHTTPRequestHandler):
                 sec.set_origins(body.get("origins"))
                 return self._json(200, self._security_view())
             if path == "/api/security/logout-all":
-                sec.logout_all()   # this browser signs in again at once, others must use a key
-                extra = [self._session_cookie(sec.issue_session(self.caller["id"]), SESSION_S)] if self.caller else []
-                return self._json(200, self._security_view(), extra)
+                sec.logout_all(keep=self._sid)   # every browser but this one
+                return self._json(200, self._security_view())
+            if path == "/api/security/sessions/revoke":
+                if not sec.end_session(str(body.get("id", ""))):
+                    raise KeyError("no such session")
+                return self._json(200, self._security_view())
         except ValueError as e:
             return self._json(400, {"error": {"message": str(e)}})
         except KeyError as e:

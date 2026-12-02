@@ -9,11 +9,12 @@
     proxies   reverse proxies (addresses or networks) whose forwarding headers are believed: the client's address
               (CF-Connecting-IP, X-Real-IP, X-Forwarded-For), and the public scheme and host the browser used
               (X-Forwarded-Proto/Host). Loopback by default, for cloudflared or nginx on this machine
-    secret    signs the dashboard's session cookies (rotating it signs every browser out)
+    sessions  the dashboard's signed-in browsers: {id, hash, key_id, created, expires, last_seen, ip, agent}, the
+              cookie's SHA-256 only. Signing out deletes the record, so a copied cookie dies with it
 
 API clients send `Authorization: Bearer <key>` or `x-api-key: <key>`. The dashboard signs in with a key once and
-then holds an HttpOnly, SameSite=Strict session cookie, signed here and tied to that key: revoking the key ends its
-sessions. The file is re-read whenever it changes, so the command line below works on a running server:
+then holds an HttpOnly, SameSite=Strict session cookie: a random token, valid only while its record is here and its
+key exists (revoking the key ends its sessions). The file is re-read whenever it changes, so the command line below works on a running server:
 
     python -m serve.security status | enable | disable | list | logout-all
     python -m serve.security new-key NAME [--role admin|user]
@@ -21,7 +22,6 @@ sessions. The file is re-read whenever it changes, so the command line below wor
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import ipaddress
@@ -41,6 +41,8 @@ FAIL_WINDOW_S = 300.0           # failed sign-ins / bad keys per client address 
 FAIL_LIMIT = 20                 # ... beyond this many in the window answer 429 until it passes
 MAX_NAME = 64
 MAX_ORIGINS = 32
+MAX_SESSIONS = 50               # past this, the least recently seen sign-in is dropped
+SESSION_FIELDS = ("id", "key_id", "created", "expires", "last_seen", "ip", "agent")
 DEFAULT_PROXIES = ["127.0.0.1", "::1"]
 
 
@@ -51,14 +53,6 @@ def parse_proxy(p: str):
 
 def _hash(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
-
-
-def _b64(b: bytes) -> str:
-    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-
-
-def _unb64(s: str) -> bytes:
-    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
 def valid_origin(o: str) -> bool:
@@ -84,8 +78,7 @@ class Security:
 
     # ---- the file
     def _defaults(self) -> dict:
-        return {"enabled": False, "keys": [], "origins": ["*"], "proxies": list(DEFAULT_PROXIES),
-                "secret": _b64(secrets.token_bytes(32))}
+        return {"enabled": False, "keys": [], "origins": ["*"], "proxies": list(DEFAULT_PROXIES), "sessions": []}
 
     def _load(self, force: bool = False):
         try:
@@ -106,6 +99,8 @@ class Security:
                     return
                 data["enabled"] = True
         data["keys"] = [k for k in data["keys"] if isinstance(k, dict) and k.get("hash") and k.get("id")]
+        data["sessions"] = [x for x in data["sessions"] if isinstance(x, dict) and x.get("hash") and x.get("id")
+                            and isinstance(x.get("expires"), int)] if isinstance(data["sessions"], list) else []
         data["origins"] = [o for o in data["origins"] if isinstance(o, str) and valid_origin(o)] or ["*"]
         nets = []
         for p in data["proxies"] if isinstance(data["proxies"], list) else []:
@@ -116,12 +111,10 @@ class Security:
         self._proxy_nets = nets
         self._data = data
         self._mtime = m
-        if m is None or not isinstance(data.get("secret"), str) or len(data["secret"]) < 32:
-            if not isinstance(data.get("secret"), str) or len(data["secret"]) < 32:
-                data["secret"] = self._defaults()["secret"]
-            self._save()
 
     def _save(self):
+        now = time.time()
+        self._data["sessions"] = [x for x in self._data["sessions"] if x["expires"] > now]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".security-", suffix=".json")
         try:
@@ -179,13 +172,20 @@ class Security:
             return any(ip in n for n in self._proxy_nets)
 
     def public(self) -> dict:
-        """What the Security page shows: never a key or its hash, nor the session secret."""
+        """What the Security page shows: never a key, a cookie, or their hashes."""
         with self.lock:
             self._fresh()
             keys = [{f: k.get(f) for f in ("id", "name", "role", "prefix", "created", "last_used")}
                     for k in self._data["keys"]]
+            now = time.time()
+            sessions = []
+            for x in sorted(self._data["sessions"], key=lambda x: -(x.get("last_seen") or 0)):
+                k = self._by_id(x["key_id"])
+                if k is not None and x["expires"] > now:
+                    sessions.append({**{f: x.get(f) for f in SESSION_FIELDS}, "key_name": k["name"]})
             return {"enabled": bool(self._data["enabled"]), "forced": self.forced, "active": self.active(),
-                    "keys": keys, "origins": list(self._data["origins"]), "proxies": list(self._data["proxies"])}
+                    "keys": keys, "origins": list(self._data["origins"]), "proxies": list(self._data["proxies"]),
+                    "sessions": sessions}
 
     # ---- keys
     def check_key(self, key: str) -> dict | None:
@@ -236,6 +236,7 @@ class Security:
                 raise ValueError("this is the last admin key: turn the key requirement off first, or make another "
                                  "admin key")
             keys.remove(k)
+            self._data["sessions"] = [x for x in self._data["sessions"] if x["key_id"] != kid]
             self._save()
 
     def set_enabled(self, on: bool):
@@ -290,33 +291,60 @@ class Security:
             self._fresh()
             return next((k for k in self._data["keys"] if k["role"] == "admin"), None)
 
-    def logout_all(self):
+    # ---- dashboard sessions: a random cookie token, its hash kept here
+    def issue_session(self, kid: str, ip: str = "", agent: str = "") -> str:
+        token = "s-" + secrets.token_urlsafe(32)
+        now = int(time.time())
         with self.lock:
             self._load()
-            self._data["secret"] = self._defaults()["secret"]
+            ss = self._data["sessions"]
+            ss.append({"id": secrets.token_hex(6), "hash": _hash(token), "key_id": kid, "created": now,
+                       "expires": now + SESSION_S, "last_seen": now, "ip": str(ip)[:64],
+                       "agent": " ".join(str(agent).split())[:200]})
+            if len(ss) > MAX_SESSIONS:
+                ss.sort(key=lambda x: x.get("last_seen") or 0)
+                del ss[:len(ss) - MAX_SESSIONS]
             self._save()
+        return token
 
-    # ---- dashboard sessions: <key id>.<expiry>.<hmac>, signed with the file's secret
-    def _sign(self, msg: str) -> str:
-        return _b64(hmac.new(_unb64(self._data["secret"]), msg.encode(), hashlib.sha256).digest())
-
-    def issue_session(self, kid: str) -> str:
+    def check_session(self, token: str) -> tuple[dict | None, str | None]:
+        """(the session's key record, the session id), or (None, None)."""
+        if not token or len(token) > 256:
+            return None, None
+        h = _hash(token)
         with self.lock:
             self._fresh()
-            msg = f"{kid}.{int(time.time()) + SESSION_S}"
-            return f"{msg}.{self._sign(msg)}"
+            found = None
+            for x in self._data["sessions"]:
+                if hmac.compare_digest(h, x["hash"]) and found is None:
+                    found = x
+            if found is None or found["expires"] < time.time():
+                return None, None
+            k = self._by_id(found["key_id"])   # a revoked key's sessions end with it
+            if k is None:
+                return None, None
+            now = int(time.time())
+            if now - (found.get("last_seen") or 0) > 60:
+                found["last_seen"] = now
+                self._dirty_used = True
+            return k, found["id"]
 
-    def check_session(self, token: str) -> dict | None:
-        if not token or len(token) > 256 or token.count(".") != 2:
-            return None
-        kid, exp, sig = token.split(".")
+    def end_session(self, sid: str) -> bool:
         with self.lock:
-            self._fresh()
-            if not hmac.compare_digest(sig, self._sign(f"{kid}.{exp}")):
-                return None
-            if not exp.isdigit() or int(exp) < time.time():
-                return None
-            return self._by_id(kid)   # a revoked key's sessions end with it
+            self._load()
+            n = len(self._data["sessions"])
+            self._data["sessions"] = [x for x in self._data["sessions"] if x["id"] != sid]
+            if len(self._data["sessions"]) == n:
+                return False
+            self._save()
+            return True
+
+    def logout_all(self, keep: str | None = None):
+        """Ends every session but `keep` (the browser asking, which stays signed in)."""
+        with self.lock:
+            self._load()
+            self._data["sessions"] = [x for x in self._data["sessions"] if keep and x["id"] == keep]
+            self._save()
 
     # ---- brute-force brake, per client address
     def blocked(self, addr: str) -> bool:
@@ -361,7 +389,7 @@ def main():
             sec.set_proxies(a.addr)
         elif a.cmd == "logout-all":
             sec.logout_all()
-            print("every dashboard session is signed out")
+            print("every dashboard browser is signed out")
         elif a.cmd == "new-key":
             rec, key = sec.create_key(a.name, a.role)
             print(f"{rec['id']}  {rec['name']} ({rec['role']})\n{key}\n(shown once: store it now)")
@@ -375,6 +403,9 @@ def main():
     print(f"keys required: {'yes' if p['active'] else 'no'}" + (" (forced by --api-key)" if p["forced"] else "")
           + f"\nCORS origins: {', '.join(p['origins'])}\ntrusted proxies: {', '.join(p['proxies']) or 'none'}"
           + f"\nfile: {sec.path}")
+    for x in p["sessions"]:
+        seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(x["last_seen"]))
+        print(f"  session {x['id']}  {x['key_name']}  {x['ip']}  last seen {seen}  {x['agent'][:60]}")
     for k in p["keys"]:
         used = time.strftime("%Y-%m-%d %H:%M", time.localtime(k["last_used"])) if k["last_used"] else "never"
         print(f"  {k['id']}  {k['prefix']}…  {k['role']:5}  {k['name']}  (last used {used})")

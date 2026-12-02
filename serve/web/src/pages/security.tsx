@@ -32,6 +32,24 @@ interface Settings {
   origins: string[]
   proxies: string[]
   request: { peer: string; client: string; proxied: boolean; https: boolean }
+  sessions: Session[]
+}
+interface Session {
+  id: string
+  key_name: string
+  created: number
+  expires: number
+  last_seen: number
+  ip: string
+  agent: string
+  current: boolean
+}
+
+// "Firefox on Windows" from a User-Agent, else the raw string
+function device(ua: string) {
+  const b = /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : null
+  const o = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : null
+  return b ? `${b}${o ? ` on ${o}` : ""}` : ua || "Unknown browser"
 }
 
 const when = (t: number | null) =>
@@ -161,28 +179,7 @@ export function SecurityPage() {
 
       <ProxiesCard key={s.proxies.join(" ")} s={s} busy={busy} post={post} />
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Dashboard sessions</CardTitle>
-          <CardDescription>
-            A browser stays signed in for 30 days, or until the key it signed in with is revoked. Sign every browser out at once (this one stays
-            signed in).
-          </CardDescription>
-          <CardAction>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={async () => {
-                if (window.confirm("Sign every other browser out of the dashboard?")) await post("/api/security/logout-all", {})
-              }}
-            >
-              <LogOut />
-              Sign out everywhere
-            </Button>
-          </CardAction>
-        </CardHeader>
-      </Card>
+      <SessionsCard s={s} busy={busy} post={post} />
     </div>
   )
 }
@@ -387,6 +384,86 @@ function ProxiesCard({ s, busy, post }: { s: Settings; busy: boolean; post: (p: 
             </Button>
           </div>
         </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function SessionsCard({ s, busy, post }: { s: Settings; busy: boolean; post: (p: string, b: unknown) => Promise<unknown> }) {
+  const others = s.sessions.filter((x) => !x.current).length
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Signed-in browsers</CardTitle>
+        <CardDescription>
+          Each browser that signed in to this dashboard, for up to 30 days. Ending one (or signing out there) stops its cookie on the server, so a
+          copied cookie stops working too.
+        </CardDescription>
+        <CardAction>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || others === 0}
+            onClick={async () => {
+              if (window.confirm("Sign every other browser out of the dashboard?")) await post("/api/security/logout-all", {})
+            }}
+          >
+            <LogOut />
+            Sign out everywhere else
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        {s.sessions.length === 0 ? (
+          <p className="text-sm text-muted-foreground">{s.active ? "No browser is signed in." : "Nobody signs in while keys are not required."}</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Browser</TableHead>
+                  <TableHead>Address</TableHead>
+                  <TableHead>Key</TableHead>
+                  <TableHead>Signed in</TableHead>
+                  <TableHead>Last seen</TableHead>
+                  <TableHead className="w-12" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {s.sessions.map((x) => (
+                  <TableRow key={x.id}>
+                    <TableCell>
+                      <div className="flex items-center gap-2 font-medium" title={x.agent}>
+                        {device(x.agent)}
+                        {x.current && <Badge variant="secondary">this browser</Badge>}
+                      </div>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">{x.ip}</TableCell>
+                    <TableCell className="text-xs">{x.key_name}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{when(x.created)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{when(x.last_seen)}</TableCell>
+                    <TableCell>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-muted-foreground hover:text-destructive"
+                        disabled={busy}
+                        title={x.current ? "Sign this browser out" : "End this sign-in"}
+                        aria-label={`End the sign-in of ${device(x.agent)}`}
+                        onClick={async () => {
+                          if (x.current) return void signOut()
+                          if (window.confirm(`Sign out ${device(x.agent)} (${x.ip})?`)) await post("/api/security/sessions/revoke", { id: x.id })
+                        }}
+                      >
+                        <LogOut />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
       </CardContent>
     </Card>
   )
