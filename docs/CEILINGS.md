@@ -130,3 +130,23 @@ ratios; `bench/ledger.jsonl` m2-A .. c2-B):
 **Served** (skill `bench.py`, temperature 1, seed 1; the same harness as the baseline above): one conversation
 56.6 -> **64.0 tok/s** (+13%), two together 83.4 -> **96.9** (+16%), cold reads 2.8K 261 -> 302 tok/s, 10.9K 821 ->
 868, 43K 1,388 -> 1,433; a 66K-token document's three needles found (3/3), its read at 1,485 tok/s.
+
+### 2026-12-02: BUG (on master too): a prompt read longer than a minute was dropped as "lost"
+
+The long-context gate (`bench.py --long`, a ~128K and a ~250K document with three needles) failed on the branch and
+on master alike: `serve.engine.EngineError: the engine is idle but never answered this request (it was lost)` after
+65 s, while the engine was still reading. The Python side gives up on a request after 60 s of telemetry with
+`active == 0`, and the request being admitted (its prompt read inside `Generator::start`) is only added to `active`
+after the read: alone on the server, every read longer than a minute reported 0. On Q8_0 that is any prompt over
+~85K tokens. `serve.cpp`'s telemetry now counts the request being admitted. After the fix: 128,089 tokens read in
+75 s (1,707 tok/s), 3/3 needles, decode 43 tok/s at that depth; 246,230 tokens in 147 s (1,673 tok/s), 3/3, decode
+47.8 tok/s.
+
+### 2026-12-02: checks
+
+* `tools/serve_check.py` (Q8_0, three 4.3-4.9K prompts, MTP): PASS (identical alone and together).
+* `tools/park_check.py` (Q8_0): PASS with 1 and 3 slots. With `--cache-gib 20` it fails on master as well
+  (pre-existing; GPU and CPU experts round differently, residency differs between the runs); a static cache keeps
+  the synchronous give-back regardless.
+* DeepSeek ds-xs, paired greedy A/B (16 prompts, master and branch alternating twice): branch/master 1.004 (master
+  vs master 1.017): unchanged.
