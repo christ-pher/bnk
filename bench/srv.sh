@@ -2,14 +2,14 @@
 # srv.sh start NAME [run.sh args...] | stop
 # One test server at a time on port 8091. Stop kills only the process group of the process listening on 8091
 # (recorded at start), never by name.
-D=/opt/engines/bnk-ceilings/bench
+D="$(cd "$(dirname "$0")" && pwd)"
 listener() { ss -ltnpH "sport = :8091" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2; }
 case "$1" in
 start) shift; name=$1; shift
   [[ -f $D/srv.pgid ]] && { echo "a server is recorded in srv.pgid: stop it first"; exit 1; }
   [[ -n $(listener) ]] && { echo "port 8091 is taken"; exit 1; }
   mkdir -p $D/logs; log=$D/logs/srv-$(date +%H%M%S)-$name.log
-  (cd ${SRV_DIR:-/opt/engines/bnk-ceilings} && exec setsid ./run.sh "$name" --port 8091 "$@" > "$log" 2>&1 < /dev/null) &
+  (cd ${SRV_DIR:-$D/..} && exec setsid ./run.sh "$name" --port 8091 "$@" > "$log" 2>&1 < /dev/null) &
   launcher=$!
   for i in $(seq 900); do
     p=$(listener)

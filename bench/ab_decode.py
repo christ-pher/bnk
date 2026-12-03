@@ -2,7 +2,9 @@
 # Greedy decode A/B through the server: 8 fixed prompts x 512 tokens (temperature 0: identical tokens, so identical
 # drafting, across variants); the median tok/s from the server's own per-request line, its CPU miss %, then the
 # follow-up turns (followup.py). Appends one JSON line to ledger.jsonl.
+import os
 import json, re, statistics, subprocess, sys, time, urllib.request
+HERE = os.path.dirname(os.path.abspath(__file__))   # bench/ ; the repo is its parent
 name, log = sys.argv[1], sys.argv[2]
 base = "http://127.0.0.1:8091"
 model = json.load(urllib.request.urlopen(base + "/v1/models"))["data"][0]["id"]
@@ -42,9 +44,9 @@ for p in P:   # one request at a time: its server line is the last "✓" line on
     mm = re.search(r"([\d.]+)% CPU misses", l); miss.append(float(mm[1]) if mm else None)
     mt = re.search(r"([\d.]+) tok/round", l); tpr.append(float(mt[1]) if mt else None)
 med = lambda v: statistics.median([x for x in v if x is not None])
-fu = subprocess.run([sys.executable, "/opt/engines/bnk-ceilings/bench/followup.py"], capture_output=True, text=True).stdout
+fu = subprocess.run([sys.executable, os.path.join(HERE, "followup.py")], capture_output=True, text=True).stdout
 res = {"name": name, "time": time.strftime("%H:%M:%S"), "decode_median": med(tps), "decode": tps,
        "miss_median": med(miss), "miss": miss, "tok_round": med(tpr), "tok_rounds": tpr,
        "followup": re.findall(r"ttft +([\d.]+) s", fu)}
 print(json.dumps(res)); print(fu)
-open("/opt/engines/bnk-ceilings/bench/ledger.jsonl", "a").write(json.dumps(res) + "\n")
+open(os.path.join(HERE, "ledger.jsonl"), "a").write(json.dumps(res) + "\n")

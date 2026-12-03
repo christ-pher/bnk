@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Agent-style follow-up turns: a cold ~10K prefix, then turns that append N new tokens; prints the server's TTFT.
+import os
 import json, sys, time, urllib.request, random
+HERE = os.path.dirname(os.path.abspath(__file__))   # bench/ ; the repo is its parent
 base = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8091"
 model = json.load(urllib.request.urlopen(base + "/v1/models"))["data"][0]["id"]
 import glob, os
-TEXT = "".join(open(f, errors="replace").read() for f in sorted(glob.glob("/opt/engines/bnk-ceilings/docs/*.md")) +
-               sorted(glob.glob("/opt/engines/bnk-ceilings/src/engine/*.cpp")))
+TEXT = "".join(open(f, errors="replace").read() for f in sorted(glob.glob(os.path.join(HERE, "..", "docs", "*.md"))) +
+               sorted(glob.glob(os.path.join(HERE, "..", "src", "engine", "*.cpp"))))
 pos = [random.Random(os.getpid()).randrange(len(TEXT) // 2)]
 def words(n):   # ~n tokens of real text (docs and C++), consecutive slices
     a = pos[0]; pos[0] += int(n * 3.6); return TEXT[a:pos[0]]
