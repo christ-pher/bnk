@@ -1,0 +1,1 @@
+{"name": "27b-prof", "base_url": "http://127.0.0.1:8091", "model": "Qwen3.8-27B", "temperature": 1.0, "concurrency": 1, "prefill_lengths": [97000]}
