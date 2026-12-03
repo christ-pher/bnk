@@ -253,8 +253,10 @@ def sampling_from(body: dict) -> dict:
     return p
 
 
-def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], thinking: bool, emit, tools=None):
-    """Drives one engine request. `emit(kind, text)` receives reasoning/content pieces as they decode.
+def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], thinking: bool, emit, tools=None,
+        key: dict | None = None):
+    """Drives one engine request. `emit(kind, text)` receives reasoning/content pieces as they decode. `key`: the
+    caller's API key record, for the usage counts per key (None: no key).
     Returns (content, reasoning, tool_calls, finish_reason, usage, timings).
 
     Thinking-loop guard: while the model reasons, its tokens go through a ThinkingLoopGuard. When it reports a
@@ -341,7 +343,7 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                 S.convs.status(cid, "generating", rid)
                 if not first_prefill:   # the prompt's own read (not a resumed slice's): it may set the record
                     S.telemetry.prompt_read(len(prompt_ids) - (ev.get("reused") or 0), ev.get("ms") or 0)
-                    S.usage.add(requests=1, input=len(prompt_ids), cached=min(ev.get("reused") or 0, len(prompt_ids)))
+                    S.usage.add(key=key, requests=1, input=len(prompt_ids), cached=min(ev.get("reused") or 0, len(prompt_ids)))
                 first_prefill = first_prefill or ev
                 slice_t0 = time.time()
                 with S.lock:
@@ -356,7 +358,7 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                     continue
                 generated.extend(ev["ids"])
                 tail.extend(ev["ids"])
-                S.usage.add(output=len(ev["ids"]))
+                S.usage.add(key=key, output=len(ev["ids"]))
                 S.convs.produced(cid, len(ev["ids"]))
                 piece = dec.feed(ev["ids"])
                 with S.lock:
@@ -734,6 +736,14 @@ class Handler(BaseHTTPRequestHandler):
         self.caller = rec
         return True
 
+    def _usage_key(self) -> dict | None:
+        """The API key this request's tokens count under on the Usage page: the key that passed the gate, or, with
+        the key requirement off, a valid key the client sent anyway (None: no key)."""
+        rec = getattr(self, "caller", None)
+        if rec is None and not S.security.active() and self._credentials():
+            rec = S.security.check_key(self._credentials())
+        return {"id": rec.get("id"), "name": rec.get("name")} if rec else None
+
     def _new_session(self, kid: str) -> tuple[str, str]:
         """A sign-in for this browser: the record on the server, the cookie in the answer."""
         token = S.security.issue_session(kid, self._addr(), self.headers.get("User-Agent") or "")
@@ -885,7 +895,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stream":
             return self._stream()
         if path == "/api/usage":
-            return self._json(200, S.usage.report())
+            rep = S.usage.report()
+            # each key's state now: its role and prefix while it exists, revoked once it is gone
+            live = {k["id"]: k for k in S.security.public()["keys"]}
+            if S.security.forced:
+                live["cli"] = {"role": "admin", "prefix": ""}
+            for k in rep["keys"]:
+                cur = live.get(k["key_id"])
+                k["role"], k["prefix"] = (cur or {}).get("role"), (cur or {}).get("prefix")
+                k["revoked"] = bool(k["key_id"]) and cur is None
+            return self._json(200, rep)
         if path == "/api/layers":
             q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)
             w = q.get("window", "life")
@@ -1099,7 +1118,7 @@ class Handler(BaseHTTPRequestHandler):
         model = S.model_id
         if not body.get("stream"):
             content, reasoning, calls, finish, usage, timings = run(prompt, params, max_tokens, stops, thinking,
-                                                                    lambda k, t: None, tools=body.get("tools"))
+                                                                    lambda k, t: None, tools=body.get("tools"), key=self._usage_key())
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
             if reasoning:
                 msg["reasoning_content"] = reasoning
@@ -1120,7 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
             self._sse({**base, "choices": [{"index": 0, "delta": {key: txt}, "finish_reason": None}]})
 
         content, reasoning, calls, finish, usage, timings = run(prompt, params, max_tokens, stops, thinking, emit,
-                                                                tools=body.get("tools"))
+                                                                tools=body.get("tools"), key=self._usage_key())
         if calls:
             self._sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [
                 {"index": i, **c} for i, c in enumerate(calls)]}, "finish_reason": None}]})
@@ -1142,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
         params = sampling_from(body)
         cid = "cmpl-" + uuid.uuid4().hex[:24]
         if not body.get("stream"):
-            content, _, _, finish, usage, timings = run(ids, params, max_tokens, stops, False, lambda k, t: None)
+            content, _, _, finish, usage, timings = run(ids, params, max_tokens, stops, False, lambda k, t: None, key=self._usage_key())
             return self._json(200, {"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
                                     "choices": [{"index": 0, "text": content, "finish_reason": finish}],
                                     "usage": usage, "timings": timings})
@@ -1153,7 +1172,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse({"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
                            "choices": [{"index": 0, "text": txt, "finish_reason": None}]})
 
-        _, _, _, finish, usage, _ = run(ids, params, max_tokens, stops, False, emit)
+        _, _, _, finish, usage, _ = run(ids, params, max_tokens, stops, False, emit, key=self._usage_key())
         self._sse({"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
                    "choices": [{"index": 0, "text": "", "finish_reason": finish}], "usage": usage})
         self._write(b"data: [DONE]\n\n")
@@ -1243,7 +1262,7 @@ class Handler(BaseHTTPRequestHandler):
         stop_map = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
         if not body.get("stream"):
             content, reasoning, calls, finish, usage, _ = run(prompt, params, max_tokens, stops, thinking,
-                                                              lambda k, t: None, tools=body.get("tools"))
+                                                              lambda k, t: None, tools=body.get("tools"), key=self._usage_key())
             return self._json(200, {"id": mid, "type": "message", "role": "assistant", "model": S.model_id,
                                     "content": to_blocks(content, reasoning, calls),
                                     "stop_reason": stop_map.get(finish, "end_turn"), "stop_sequence": None,
@@ -1272,7 +1291,7 @@ class Handler(BaseHTTPRequestHandler):
             self._sse({"type": "content_block_delta", "index": st["idx"], "delta": delta}, "content_block_delta")
 
         content, reasoning, calls, finish, usage, _ = run(prompt, params, max_tokens, stops, thinking, emit,
-                                                          tools=body.get("tools"))
+                                                          tools=body.get("tools"), key=self._usage_key())
         if st["kind"] is not None:
             self._sse({"type": "content_block_stop", "index": st["idx"]}, "content_block_stop")
         for c in calls:

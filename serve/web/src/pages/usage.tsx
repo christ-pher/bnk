@@ -30,10 +30,23 @@ interface ModelRow extends Counts {
 interface Day extends Counts {
   day: string
   models: Record<string, Counts>
+  keys?: Record<string, Counts> // per API key id ("" = no key)
+}
+interface KeyRow extends Counts {
+  key_id: string // "" = requests without a key, "cli" = --api-key
+  name: string
+  today: Counts
+  last30: Counts
+  first: string
+  last: string
+  role: string | null
+  prefix: string | null
+  revoked: boolean
 }
 interface Report {
   total: Counts
   models: ModelRow[]
+  keys?: KeyRow[]
   daily: Day[]
   today: string
   current: string
@@ -73,6 +86,7 @@ export function UsagePage() {
   const { report, error } = useUsage()
   const [metric, setMetric] = useState<Metric>("total")
   const [model, setModel] = useState<string>("all")
+  const [key, setKey] = useState<string>("all")
 
   if (!report)
     return (
@@ -143,7 +157,7 @@ export function UsagePage() {
           <CardDescription>The last year, one square per day (local time of the server)</CardDescription>
           {/* the filters go under the title on a narrow card, beside it on a wide one */}
           <CardAction className="col-span-2 col-start-1 row-span-1 row-start-3 mt-2 flex flex-wrap items-center gap-2 justify-self-start @3xl/card-header:col-span-1 @3xl/card-header:col-start-2 @3xl/card-header:row-span-2 @3xl/card-header:row-start-1 @3xl/card-header:mt-0 @3xl/card-header:justify-self-end">
-            <Select value={model} onValueChange={setModel}>
+            <Select value={key !== "all" ? "all" : model} onValueChange={setModel} disabled={key !== "all"}>
               <SelectTrigger size="sm" className="w-44">
                 <SelectValue />
               </SelectTrigger>
@@ -154,6 +168,19 @@ export function UsagePage() {
                 ))}
               </SelectContent>
             </Select>
+            {(report.keys?.length ?? 0) > 0 && (
+              <Select value={key} onValueChange={setKey}>
+                <SelectTrigger size="sm" className="w-40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All API keys</SelectItem>
+                  {report.keys!.map((k) => (
+                    <SelectItem key={k.key_id || "none"} value={k.key_id || "none"}>{keyLabel(k)}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
             <ToggleGroup type="single" variant="outline" size="sm" value={metric} onValueChange={(v) => v && setMetric(v as Metric)}>
               {(Object.keys(METRICS) as Metric[]).map((k) => (
                 <ToggleGroupItem key={k} value={k} className="px-2.5">{METRICS[k].label}</ToggleGroupItem>
@@ -162,7 +189,7 @@ export function UsagePage() {
           </CardAction>
         </CardHeader>
         <CardContent>
-          <Heatmap report={report} metric={metric} model={model} />
+          <Heatmap report={report} metric={metric} model={model} apiKey={key} />
         </CardContent>
       </Card>
 
@@ -229,7 +256,89 @@ export function UsagePage() {
           )}
         </CardContent>
       </Card>
+
+      <KeysCard report={report} grand={grand} />
     </div>
+  )
+}
+
+function keyLabel(k: KeyRow) {
+  if (k.key_id === "") return "No key"
+  return k.name || k.key_id
+}
+
+function KeysCard({ report, grand }: { report: Report; grand: number }) {
+  const keys = report.keys ?? []
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>By API key</CardTitle>
+        <CardDescription>
+          Tokens per key over every model (a dashboard chat counts under the key it signed in with); counted since
+          this table was added
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {keys.length === 0 ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyTitle>No usage by key yet</EmptyTitle>
+              <EmptyDescription>Counts start with the next request.</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : (
+          <Table className="tabular">
+            <TableHeader>
+              <TableRow>
+                <TableHead>Key</TableHead>
+                <TableHead className="text-right">Requests</TableHead>
+                <TableHead className="text-right">Input</TableHead>
+                <TableHead className="text-right">Reused</TableHead>
+                <TableHead className="text-right">Output</TableHead>
+                <TableHead className="text-right">Total</TableHead>
+                <TableHead className="text-right">Today</TableHead>
+                <TableHead className="text-right">30 days</TableHead>
+                <TableHead className="w-40">Share</TableHead>
+                <TableHead>Last used</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {keys.map((k) => {
+                const tot = k.input + k.output
+                return (
+                  <TableRow key={k.key_id || "none"}>
+                    <TableCell>
+                      <div className={`flex items-center gap-2 font-medium ${k.key_id === "" ? "text-muted-foreground" : ""}`}>
+                        {keyLabel(k)}
+                        {k.role && <Badge variant="outline">{k.role}</Badge>}
+                        {k.revoked && <Badge variant="destructive">revoked</Badge>}
+                      </div>
+                      {k.prefix && <div className="text-xs text-muted-foreground">{k.prefix}…</div>}
+                    </TableCell>
+                    <TableCell className="text-right">{fmt.n(k.requests)}</TableCell>
+                    <TableCell className="text-right">{fmt.n(k.input)}</TableCell>
+                    <TableCell className="text-right text-muted-foreground">{fmt.pct(k.input ? k.cached / k.input : null)}</TableCell>
+                    <TableCell className="text-right">{fmt.n(k.output)}</TableCell>
+                    <TableCell className="text-right font-medium">{fmt.n(tot)}</TableCell>
+                    <TableCell className="text-right">{fmt.compact(k.today.input + k.today.output)}</TableCell>
+                    <TableCell className="text-right">{fmt.compact(k.last30.input + k.last30.output)}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                          <div className="h-full rounded-full bg-chart-1" style={{ width: `${grand ? (tot / grand) * 100 : 0}%` }} />
+                        </div>
+                        <span className="w-10 text-right text-xs text-muted-foreground">{fmt.pct(grand ? tot / grand : null)}</span>
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{fmtDay(k.last)}</TableCell>
+                  </TableRow>
+                )
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
@@ -254,12 +363,17 @@ function useWidth<T extends HTMLElement>() {
   return [ref, width] as const
 }
 
-function Heatmap({ report, metric, model }: { report: Report; metric: Metric; model: string }) {
+function Heatmap({ report, metric, model, apiKey }: { report: Report; metric: Metric; model: string; apiKey: string }) {
   const of = METRICS[metric].of
   const { weeks, months, cuts, yearTotal, active } = useMemo(() => {
     const byDay = new Map(report.daily.map((d) => [d.day, d]))
     const value = (d?: Day) => {
       if (!d) return 0
+      if (apiKey !== "all") {
+        // a key's days are counted over every model (the key table has no per-day split by model)
+        const c = d.keys?.[apiKey === "none" ? "" : apiKey]
+        return c ? of(c) : 0
+      }
       if (model === "all") return of(d)
       const c = d.models[model]
       return c ? of(c) : 0
@@ -286,7 +400,7 @@ function Heatmap({ report, metric, model }: { report: Report; metric: Metric; mo
     const vals = weeks.flat().filter((c) => !c.future && c.v > 0).map((c) => c.v).sort((a, b) => a - b)
     const q = (p: number) => vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] ?? 0
     return { weeks, months, cuts: [q(0.25), q(0.5), q(0.75)], yearTotal: vals.reduce((a, b) => a + b, 0), active: vals.length }
-  }, [report, of, model])
+  }, [report, of, model, apiKey])
 
   const level = (v: number) => (v <= 0 ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4)
 
@@ -314,7 +428,7 @@ function Heatmap({ report, metric, model }: { report: Report; metric: Metric; mo
               )
             })}
             {Array.from({ length: 7 }, (_, row) => (
-              <Row key={row} row={row} weeks={shown} level={level} metric={metric} model={model} today={report.today} />
+              <Row key={row} row={row} weeks={shown} level={level} metric={metric} model={apiKey !== "all" ? "all" : model} apiKey={apiKey} today={report.today} />
             ))}
           </div>
         )}
@@ -337,12 +451,13 @@ function Heatmap({ report, metric, model }: { report: Report; metric: Metric; mo
 
 type Cell = { day: string; date: Date; v: number; d?: Day; future: boolean }
 
-function Row({ row, weeks, level, metric, model, today }: {
+function Row({ row, weeks, level, metric, model, apiKey, today }: {
   row: number
   weeks: Cell[][]
   level: (v: number) => number
   metric: Metric
   model: string
+  apiKey: string
   today: string
 }) {
   return (
@@ -357,7 +472,7 @@ function Row({ row, weeks, level, metric, model, today }: {
               <div className={`aspect-square w-full rounded-[2px] ${LEVELS[level(c.v)]} ${c.day === today ? "ring-1 ring-foreground/40" : ""}`} />
             </TooltipTrigger>
             <TooltipContent>
-              <DayTip c={c} metric={metric} model={model} />
+              <DayTip c={c} metric={metric} model={model} apiKey={apiKey} />
             </TooltipContent>
           </Tooltip>
         )
@@ -366,8 +481,26 @@ function Row({ row, weeks, level, metric, model, today }: {
   )
 }
 
-function DayTip({ c, metric, model }: { c: { date: Date; v: number; d?: Day }; metric: Metric; model: string }) {
+function DayTip({ c, metric, model, apiKey }: { c: { date: Date; v: number; d?: Day }; metric: Metric; model: string; apiKey: string }) {
   const title = c.date.toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" })
+  if (apiKey !== "all") {
+    const k = c.d?.keys?.[apiKey === "none" ? "" : apiKey]
+    return (
+      <div className="tabular">
+        <div className="font-medium">{title}</div>
+        <div>
+          {k && c.v > 0 ? (
+            <>
+              {fmt.n(c.v)} {METRICS[metric].label.toLowerCase()} tokens · {fmt.n(k.input)} in · {fmt.n(k.output)} out ·{" "}
+              {fmt.n(k.requests)} req
+            </>
+          ) : (
+            "No tokens with this key"
+          )}
+        </div>
+      </div>
+    )
+  }
   if (!c.d || c.v === 0)
     return (
       <div className="tabular">
