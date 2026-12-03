@@ -280,10 +280,12 @@ class EnginePair:
     parallel over two V100s gains only ~20% over one card; two engines, one per card, serve two conversations at once
     at nearly the full single-card speed each (measured: two agents 104 -> ~153 tok/s together, one agent 87 -> ~77;
     docs/CEILINGS.md). Each conversation goes to the engine that already holds the longest prefix of its prompt (its
-    K/V and snapshots live there), else to the less busy engine, so an agent's later turns reuse its context."""
+    K/V and snapshots live there) while that engine has a free slot, else to a free engine (two benchmarks with one
+    system prompt used to queue on one GPU while the other idled), so an agent's later turns reuse its context."""
 
-    AFFINITY_MIN = 1024   # a shared prefix this long keeps a conversation on its engine, even if it has to wait
+    AFFINITY_MIN = 1024   # a shared prefix this long keeps a conversation on its engine while it has a free slot
     HISTORY = 8           # prompts remembered per engine
+    TURN_SLACK = 32       # a later turn may differ from the earlier prompt's last tokens (template, stripped thinking)
 
     def __init__(self, engines: list[Engine]):
         self.engines = engines
@@ -376,17 +378,19 @@ class EnginePair:
         return i
 
     def pick(self, prompt: list[int]) -> int:
+        """The engine for a request: the one holding the longest prefix of its prompt (>= AFFINITY_MIN) if it has a
+        free slot; else a free engine (the longest prefix first, then the less loaded: re-reading the prompt there
+        beats waiting behind another conversation); else, all full, the affinity engine or the least loaded."""
         with self.lock:
-            best, best_len = 0, -1
-            for k, rec in enumerate(self.recent):
-                for p in rec:
-                    c = self._common(prompt, p)
-                    if c > best_len:
-                        best, best_len = k, c
-            if best_len >= self.AFFINITY_MIN:
+            n = len(self.engines)
+            match = [max((self._common(prompt, p) for p in rec), default=0) for rec in self.recent]
+            load = [self.busy[k] + self.engines[k].waiters() for k in range(n)]
+            free = [self.busy[k] < self.engines[k].slots() for k in range(n)]
+            best = max(range(n), key=lambda k: (match[k], -load[k], -k))
+            if match[best] >= self.AFFINITY_MIN and (free[best] or not any(free)):
                 return best
-            load = [self.busy[k] + self.engines[k].waiters() for k in range(len(self.engines))]
-            return min(range(len(self.engines)), key=lambda k: (load[k], k))
+            pool = [k for k in range(n) if free[k]] or list(range(n))
+            return min(pool, key=lambda k: (load[k], -match[k], k))
 
     def generate(self, prompt: list[int], params: dict, on_start=None):
         k = self.pick(prompt)
@@ -395,8 +399,9 @@ class EnginePair:
             self.recent[k].append(list(prompt))
             for j, rec in enumerate(self.recent):   # the conversation now lives on k
                 if j != k:
-                    for p in list(rec):
-                        if self._common(prompt, p) >= self.AFFINITY_MIN:
+                    for p in list(rec):   # only this conversation's earlier turns (a prompt it extends), not
+                        # other conversations sharing a system prompt / tool list with it
+                        if self._common(prompt, p) >= max(self.AFFINITY_MIN, len(p) - self.TURN_SLACK):
                             rec.remove(p)
 
         mine = []   # this request's ids (a retry after an engine restart gets a new one)
