@@ -67,6 +67,9 @@ public:
     // starts up to `max_fills` copies into empty slots (none while earlier swaps are still in flight); returns how many
     int fill_empty(cudaStream_t s, int max_fills);
     bool has_empty() const { return empty_slots_; }
+    // how hot expert e of layer il is (the adaptive routing frequency, the initial ranking breaking ties): the prompt
+    // path's CPU share takes a layer's coldest outside experts
+    float heat(int il, int e) const { return value(il, e); }
     // experts of layer il that are resident (slots may also be empty after a grow, until filled)
     int resident(int il) const { return resident_l_[il]; }
     // experts of layer il without a mapped slot right now (also those whose swap into a slot is still in flight:
