@@ -191,6 +191,50 @@ void Engine::pf_stage_layer(int il) {
     const auto * used = p.prefetch_used.empty() ? nullptr : &p.prefetch_used[il];
     for (int e = 0; e < c.n_expert; ++e)
         if (cache_.slot_of(il, e) < 0 && (!used || used->empty() || (*used)[e])) list.push_back(e);
+    // BNK_PF_CPU_SHARE: the CPU pool takes this fraction of the layer's outside experts, the coldest by routing
+    // frequency (they get the fewest tokens, which the CPU computes cheaply), while the copy engine streams the rest:
+    // the two work in parallel, so the layer's PCIe time shrinks by the share
+    // The share is sized per pass (BNK_PF_CPU_US > 0, the default): each outside expert's expected tokens in this pass
+    // (its share of the layer's routing frequency x the pass's tokens x k), coldest first, go to the CPU while their
+    // expected CPU time stays under the copy time of the experts still streamed. A fixed fraction helped one-chunk
+    // follow-ups (+2.5K: ~+10%) and hurt multi-chunk groups: a group copies each expert once for all its tokens while
+    // the CPU's cost grows with every token. BNK_PF_CPU_SHARE caps the fraction (adaptive) or sets it (BNK_PF_CPU_US=0).
+    static const double share = env_double("BNK_PF_CPU_SHARE", 0.0);
+    static const double cpu_us = env_double("BNK_PF_CPU_US", 20.0);
+    if (p.cpu_set.size() != (size_t) c.n_layer) p.cpu_set.assign(c.n_layer, {});
+    std::vector<char> & cs = p.cpu_set[il];
+    cs.assign(c.n_expert, 0);
+    // only short passes (BNK_PF_CPU_MAX_CHUNKS, default 2): in a layer-major group the host runs each chunk's CPU part
+    // before it queues the next chunk, so the CPU time adds to the group's instead of hiding under the copies:
+    // 2-chunk follow-ups (~2.6K) gained 11-18%, 4-chunk cold reads (~8K) lost 8-23%
+    static const int max_chunks = env_int("BNK_PF_CPU_MAX_CHUNKS", 2);
+    if (share > 0 && !list.empty() && pf_pass_chunks_ <= max_chunks) {
+        const int cap = std::min((int) list.size(), (int) (list.size() * share + 0.5));
+        std::vector<int> by_heat(list);
+        std::sort(by_heat.begin(), by_heat.end(), [&](int a, int b) { return cache_.heat(il, a) < cache_.heat(il, b); });
+        int n_cpu = cap;
+        if (cpu_us > 0 && pf_pass_tokens_ > 0) {
+            double tot = 0;
+            for (int e = 0; e < c.n_expert; ++e) tot += std::max(0.f, cache_.heat(il, e));
+            const double routed = (double) pf_pass_tokens_ * c.n_expert_used;
+            const double copy_ms = store_->blob_bytes(il) / 13.0e6;   // an expert over PCIe 3.0 (13 GB/s), ms
+            double cpu_ms = 0;
+            n_cpu = 0;
+            while (n_cpu < cap) {
+                const int e = by_heat[n_cpu];
+                const double frac = tot > 0 ? std::max(0.f, cache_.heat(il, e)) / tot : 1.0 / c.n_expert;
+                const double add = frac * routed * cpu_us / 1000.0;
+                if (cpu_ms + add > ((double) list.size() - n_cpu - 1) * copy_ms) break;
+                cpu_ms += add;
+                ++n_cpu;
+            }
+        }
+        for (int i = 0; i < n_cpu; ++i) cs[by_heat[i]] = 1;
+        std::vector<int> keep;
+        for (int e : list)
+            if (!cs[e]) keep.push_back(e);
+        list.swap(keep);
+    }
     pf_stage_list(il, list);
 }
 
@@ -430,9 +474,14 @@ void Engine::pf_moe(int il, int N) {
             used[e] = cnt[e] != 0;
             const int idx = p.stage_idx[il][e];
             staging_offset = std::max(staging_offset, idx + 1);
-            if (idx < 0 && used[e] && cache_.slot_of(il, e) < 0) staged.push_back(e);
+            const bool cpu = !p.cpu_set.empty() && !p.cpu_set[il].empty() && p.cpu_set[il][e];
+            if (idx < 0 && used[e] && cache_.slot_of(il, e) < 0 && !cpu) staged.push_back(e);
         }
     }
+    // the prefetch's CPU share: used experts left out of the stage go to the pool
+    if (p.prefetch && !p.cpu_set.empty() && !p.cpu_set[il].empty())
+        for (int e = 0; e < c.n_expert; ++e)
+            if (cnt[e] && p.cpu_set[il][e] && cache_.slot_of(il, e) < 0 && p.stage_idx[il][e] < 0) on_cpu[e] = 1;
     std::vector<int> fill(off.begin(), off.end() - 1);
     std::vector<ExpertTask> cpu_tasks;
     for (int i = 0; i < P; ++i) {
@@ -682,6 +731,8 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
         CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_in_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
     }
     p.prefetch = pf_full_ && N >= opt_.prefetch_min;   // a whole layer ahead needs the full stage
+    pf_pass_tokens_ = N;
+    pf_pass_chunks_ = 1;
     if (p.prefetch) pf_stage_layer(l0_);
     for (int il = l0_; il < l1_; ++il) {
         const LayerWeights & L = model_.layers[il];
@@ -731,6 +782,8 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
     // the rows first (they may take VRAM from the expert cache), then the staging sized for the cache as it is
     pf_group_.ensure((size_t) total * HC * 4);
     staging_fit();
+    pf_pass_tokens_ = total;   // every expert staged once for the group's tokens (the CPU share's sizing)
+    pf_pass_chunks_ = G;
     if (!pf_full_) throw std::runtime_error("prefill_group: needs whole-layer staging");
     float * gres = pf_group_.as<float>();
     const int base = pos();

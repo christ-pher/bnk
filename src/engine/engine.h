@@ -572,6 +572,8 @@ private:
     size_t prefill_carve(int N, bool dry_only);
     void map_ctx(int cells);
     int pf_small_ = 0, pf_base_ = 0, pf_big_ = 0;   // chunk layouts: between prompts, normal, long prompts
+    int pf_pass_tokens_ = 0;   // tokens of the prompt pass being staged (a chunk, or a layer-major group)
+    int pf_pass_chunks_ = 1;   // its chunks (the CPU share takes short passes only: BNK_PF_CPU_MAX_CHUNKS)
     bool cache_ready_ = false;
     static constexpr int kCtxStep = 8192, kCtxBaseline = 16384;
     void prefill_staging_ensure(bool full);
@@ -589,6 +591,7 @@ private:
         uint8_t * stage[2] = {nullptr, nullptr};  // non-resident experts of a layer, streamed over PCIe
         size_t stage_bytes = 0;
         std::vector<std::vector<int>> stage_idx;   // [layer][expert] -> index in the stage (-1: resident)
+        std::vector<std::vector<char>> cpu_set;    // [layer][expert]: left to the CPU pool (BNK_PF_CPU_SHARE), not staged
         std::vector<std::vector<char>> prefetch_used;   // experts routed by the previous chunk, per layer
         cudaStream_t copy = nullptr;
         cudaEvent_t copied[2] = {nullptr, nullptr}, used[2] = {nullptr, nullptr}, xready = nullptr;
