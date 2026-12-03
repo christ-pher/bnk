@@ -204,7 +204,11 @@ void Engine::pf_stage_layer(int il) {
     if (p.cpu_set.size() != (size_t) c.n_layer) p.cpu_set.assign(c.n_layer, {});
     std::vector<char> & cs = p.cpu_set[il];
     cs.assign(c.n_expert, 0);
-    if (share > 0 && !list.empty()) {
+    // only short passes (BNK_PF_CPU_MAX_CHUNKS, default 2): in a layer-major group the host runs each chunk's CPU part
+    // before it queues the next chunk, so the CPU time adds to the group's instead of hiding under the copies:
+    // 2-chunk follow-ups (~2.6K) gained 11-18%, 4-chunk cold reads (~8K) lost 8-23%
+    static const int max_chunks = env_int("BNK_PF_CPU_MAX_CHUNKS", 2);
+    if (share > 0 && !list.empty() && pf_pass_chunks_ <= max_chunks) {
         const int cap = std::min((int) list.size(), (int) (list.size() * share + 0.5));
         std::vector<int> by_heat(list);
         std::sort(by_heat.begin(), by_heat.end(), [&](int a, int b) { return cache_.heat(il, a) < cache_.heat(il, b); });
@@ -728,6 +732,7 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
     }
     p.prefetch = pf_full_ && N >= opt_.prefetch_min;   // a whole layer ahead needs the full stage
     pf_pass_tokens_ = N;
+    pf_pass_chunks_ = 1;
     if (p.prefetch) pf_stage_layer(l0_);
     for (int il = l0_; il < l1_; ++il) {
         const LayerWeights & L = model_.layers[il];
@@ -778,6 +783,7 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
     pf_group_.ensure((size_t) total * HC * 4);
     staging_fit();
     pf_pass_tokens_ = total;   // every expert staged once for the group's tokens (the CPU share's sizing)
+    pf_pass_chunks_ = G;
     if (!pf_full_) throw std::runtime_error("prefill_group: needs whole-layer staging");
     float * gres = pf_group_.as<float>();
     const int base = pos();

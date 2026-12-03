@@ -36,5 +36,8 @@
     "--stage-small-mib",
     "256"
   ],
-  "notes": "Qwen3.8-Flash-Next Q8_0 (Unsloth): near-lossless, 128 GB of experts of which ~44% fit in the two V100s' VRAM; the rest are computed on the CPU (decode) or streamed over PCIe (prompts of 512+ tokens). Between prompts the prompt path keeps only a 512-token layout and 256 MiB of staging (--prefill-small / --stage-small-mib), so decode gets ~4.6 GiB more expert cache a GPU: decode +12.8% (greedy, 16 prompts paired against the defaults), CPU misses ~20% -> ~16%; a longer read borrows the rest and gives it back without waiting (docs/CEILINGS.md)."
+  "notes": "Qwen3.8-Flash-Next Q8_0 (Unsloth): near-lossless, 128 GB of experts of which ~44% fit in the two V100s' VRAM; the rest are computed on the CPU (decode) or streamed over PCIe (prompts of 512+ tokens). Between prompts the prompt path keeps only a 512-token layout and 256 MiB of staging (--prefill-small / --stage-small-mib), so decode gets ~4.6 GiB more expert cache a GPU: decode +12.8% (greedy, 16 prompts paired against the defaults), CPU misses ~20% -> ~16%; a longer read borrows the rest and gives it back without waiting (docs/CEILINGS.md). Prompt reads of up to two chunks hand the CPU pool up to 40% of a layer's outside experts (the coldest, sized per pass: BNK_PF_CPU_SHARE in engine_env) while the copy engine streams the rest: ~2.5K-token follow-ups -15% (docs/PP-OVERLAP.md).",
+  "engine_env": {
+    "BNK_PF_CPU_SHARE": "0.4"
+  }
 }

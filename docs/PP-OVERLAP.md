@@ -22,3 +22,22 @@ the other: ~6.2 s of copies in a 2.6K follow-up's ~8 s (docs/CEILINGS.md). Two i
 expert once for all its tokens while the CPU's cost grows with every token, and the host blocks on each chunk's CPU
 part before queuing the next chunk. So the share is sized per pass (`BNK_PF_CPU_US`, default 20 us an expert-token):
 coldest first while the expected CPU time stays under the copy time left.
+
+## Sized per pass, then limited to short passes
+
+* Sized per pass alone (cap 0.4, `BNK_PF_CPU_US` 20): +2.5K ~+8%, cold ~8K still -15% (4 passes each vs 4 controls).
+* **Short passes only** (`BNK_PF_CPU_MAX_CHUNKS`, default 2: a ~2.6K follow-up is a 2-chunk group, a cold ~8K read 4).
+  Paired (`bench/followup.py` with `FOLLOWUP_SEED` 1-8, the same texts for every leg; control / share / control /
+  share; `bench/pair_followup.py`):
+
+| turn | control | share 0.4 | time ratio | control vs control |
+|---|---:|---:|---|---:|
+| cold ~8K | 12.67 s | 11.86 s | 0.938 (6/8) | 0.956 |
+| +~40 | 0.57 s | 0.57 s | 1.000 | 1.002 |
+| +~250 | 1.34 s | 1.34 s | 1.002 | 1.000 |
+| +~800 | 2.96 s | 2.95 s | 0.999 | 0.994 |
+| **+~2.5K** | **8.22 s** | **6.99 s** | **0.850 (8/8)** | 1.000 |
+
+Kept, in the flash-q8 config (`engine_env` `BNK_PF_CPU_SHARE=0.4`); the engine default stays off (IQ3_S and the
+other configs keep nearly every expert in VRAM). Reads under ~1K tokens take the older per-expert CPU/PCIe split and
+are unchanged.
