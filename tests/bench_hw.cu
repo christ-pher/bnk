@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <vector>
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
   fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); exit(1); } } while (0)
@@ -72,6 +74,44 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(peer)); CK(cudaFree(p)); CK(cudaSetDevice(dev));
   } else {
     printf("peer copy       n/a\n");
+  }
+
+  // zero-copy: a kernel reading pinned, mapped host memory directly over PCIe (what a GPU computing an expert from the
+  // host store would see), and the same while the other GPU runs a device-memory read (does one disturb the other?)
+  {
+    const size_t zb = 512ull << 20;
+    void * hz; CK(cudaHostAlloc(&hz, zb, cudaHostAllocMapped | cudaHostAllocPortable));
+    memset(hz, 1, zb);
+    void * dz; CK(cudaHostGetDevicePointer(&dz, hz, 0));
+    for (int bpsm : {1, 2, 4}) {
+      ms = time_ms([&] { read_sum<<<pr.multiProcessorCount * bpsm, 1024>>>((const int4*)dz, zb / 16, o); }, 5);
+      printf("zero-copy read  %7.1f GB/s (%d blocks/SM)\n", zb / ms / 1e6, bpsm);
+    }
+    if (can) {
+      // the other GPU's device-memory stream, alone and while this GPU reads host memory
+      int other = dev == 0 ? 1 : 0;
+      CK(cudaSetDevice(other));
+      char * ob; int * oo; CK(cudaMalloc(&ob, bytes)); CK(cudaMalloc(&oo, 4));
+      cudaStream_t so; CK(cudaStreamCreate(&so));
+      cudaDeviceProp po; CK(cudaGetDeviceProperties(&po, other));
+      auto other_read = [&] { for (int i = 0; i < 10; ++i) read_sum<<<po.multiProcessorCount * 4, 1024, 0, so>>>((const int4*)ob, bytes / 16, oo); };
+      other_read(); CK(cudaStreamSynchronize(so));
+      double t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      other_read(); CK(cudaStreamSynchronize(so));
+      double alone = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+      CK(cudaSetDevice(dev));
+      cudaStream_t sz; CK(cudaStreamCreate(&sz));
+      for (int i = 0; i < 40; ++i) read_sum<<<pr.multiProcessorCount * 2, 1024, 0, sz>>>((const int4*)dz, zb / 16, o);
+      CK(cudaSetDevice(other));
+      t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      other_read(); CK(cudaStreamSynchronize(so));
+      double busy = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+      CK(cudaSetDevice(dev)); CK(cudaStreamSynchronize(sz));
+      printf("GPU %d device read: %.1f GB/s alone, %.1f GB/s while GPU %d reads host memory\n", other, 10.0 * bytes / alone / 1e6,
+             10.0 * bytes / busy / 1e6, dev);
+      CK(cudaSetDevice(other)); CK(cudaFree(ob)); CK(cudaFree(oo)); CK(cudaSetDevice(dev));
+    }
+    CK(cudaFreeHost(hz));
   }
 
   // clocks under a sustained read load (~10 s)

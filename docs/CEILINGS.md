@@ -265,3 +265,35 @@ shared-memory queue; 28% of shared wavefronts are bank-conflict replays, mostly 
   bit-identical, but 210 registers (1 block a SM: -15%), or 168 with spills under `__launch_bounds__(192, 2)`
   (-4%). Reverted. The kernel sits at the register limit for two blocks a SM: a faster one has to cut per-warp
   state (O, Q fragments) to take more rows per K/V fragment, a redesign rather than a tweak.
+
+### 2026-12-03: DeepSeek decode, where a token goes (production: DSpark, draft 5)
+
+`bnk run` + Nsight Systems (`--cuda-graph-trace=node`), ds-xs on both GPUs, ~900-token prompt:
+
+* Plain decode 29.0 tok/s, 34.5 ms a token: CPU experts 14.6 ms, the CPU waiting for the GPU (mailbox) 17.4 ms, GPU
+  serial work ~20 ms. Per layer the GPU runs attention, projections and routing, posts the misses (~1.7 a layer) and
+  waits in `moe_reduce_k`; the CPU then computes them: the two take turns, each idle about half the token.
+* With DSpark (the served setup): a verify round ~70 ms for ~2.1 tokens, of which CPU experts ~40 ms (228 missed
+  expert-token pairs a round, ~5.7 a layer) and the GPU waiting for them ~31 ms. Decode attention (`attention_split_k`,
+  a block per token and head, keys one at a time) is ~6.5% of a round (96-106 us a layer at ~1K context).
+
+**Host share (built, measured, off by default):** the GPU computes some of a layer's missed experts straight from the
+page-locked host store over PCIe while the CPU computes the rest (`BNK_DS_HOST_SHARE` = fraction of the layer's
+missed experts, `BNK_DS_HOST_MIN` = only from this many misses). The plan kernel ranks the missed experts by their
+tokens in the window and gives the top ones the slot `2^24 + blob index`; a second `moe_hits` over a ggml-layout
+region whose base is the store's device address computes them; the store mirrors its blob index in mapped memory
+(`ExpertStore::dev_index`, kept in step by assign / release, which run between forwards). Exact: the output follows
+the CPU-only run token for token until GPU rounding moves it (42 of 96 tokens identical, then the same text).
+
+| measured (`BNK_HOST_GPU=1 build/bench_ds_cpu`, layer 3) | |
+|---|---|
+| the hit kernels on one expert in host memory | 0.763 ms (12.0 GB/s, 92% of the link) |
+| a DMA copy of the same blob | 0.699 ms (13.1 GB/s) |
+| the same kernels on a VRAM copy | 0.042 ms |
+| the CPU pool, one expert in a verify window | ~0.2-0.25 ms |
+
+So over PCIe 3.0 the GPU is ~3.5x slower per expert than the CPU pool, and a layer's whole CPU phase in a DSpark round
+is ~1 ms: an expert moved to the GPU only helps where a layer misses >= 5 experts. DSpark rounds: share 0.25 from 3
+misses 57-59 -> 70-79 ms a round (slower); 0.2 from 5 and 0.17 from 6: within the run-to-run spread (rounds swing
+60-75 ms with DSpark's acceptance). Not a gain on this machine; kept off (it would be on PCIe 4.0 or a slower CPU).
+The idle second GPU would add a link but not shorten the 0.76 ms an expert takes.

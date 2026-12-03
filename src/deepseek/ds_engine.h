@@ -211,6 +211,11 @@ private:
     DsModel model_;
     ExpertStore own_store_;
     ExpertStore * store_ = &own_store_;
+    // the host share (docs/CEILINGS.md): BNK_DS_HOST_SHARE (fraction of a layer's missed experts the GPU computes
+    // from the host store over PCIe, 0 = off), BNK_DS_HOST_MIN (only when a layer misses at least this many experts)
+    int host_share256_ = 0, host_min_u_ = 3;
+    HostShare host_share(int il) const;
+    MoeLayerDesc host_desc(int il) const;
     ExpertCache cache_;
     CpuExpertPool own_cpu_;
     CpuExpertPool * cpu_ = &own_cpu_;

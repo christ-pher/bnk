@@ -15,6 +15,9 @@
 #include "cpu/expert_pool.h"
 #include "deepseek/ds_model.h"
 #include "ggml-cpu.h"
+#include "kernels/gemv.h"
+#include "kernels/moe.h"
+#include <cuda_runtime.h>
 
 using namespace bnk;
 
@@ -80,6 +83,50 @@ int main(int argc, char ** argv) {
         printf("%-44s %7.3f ms per call  (%5.1f GB/s of weights, %.3f ms per expert)\n", what, ms, per_call * blob_mb * 1.048576 / ms,
                ms / per_call);
     };
+    // BNK_HOST_GPU=1: the GPU computing experts straight from the page-locked store over PCIe (the host share) vs a DMA
+    // copy of the same bytes, and the same kernels on a VRAM copy (compute alone)
+    if (getenv("BNK_HOST_GPU") && st.dev_base()) {
+        const int F = c.n_ff, Tt = 1;
+        const size_t bb = st.blob_bytes(il);
+        float * dx; cudaMalloc(&dx, (size_t) E * 4); cudaMemcpy(dx, x.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
+        ActQ8 a; a.cols_pad = (E + 31) / 32 * 32; a.T = 1; a.cols = E;
+        cudaMalloc(&a.q, a.cols_pad); cudaMalloc(&a.d, a.cols_pad / 32 * 4); cudaMalloc(&a.s, a.cols_pad / 16 * 2); cudaMalloc(&a.h, a.cols_pad * 2);
+        quantize_act(dx, E, 1, E, a, 0);
+        MoeScratch ms;
+        cudaMalloc(&ms.hits, sizeof(HitList));
+        cudaMalloc(&ms.gu, (size_t) kMaxRouted * kMaxWindow * 2 * F * 4); cudaMalloc(&ms.hq, (size_t) kMaxRouted * kMaxWindow * F);
+        cudaMalloc(&ms.hd, (size_t) kMaxRouted * kMaxWindow * F / 32 * 4); cudaMalloc(&ms.part, (size_t) kMaxRouted * kMaxWindow * E * 4);
+        MoeLayerDesc hd;
+        hd.base = st.dev_base() + st.layer_offset(il); hd.blob = bb; hd.gate_bytes = L.gate_bytes; hd.up_bytes = L.up_bytes;
+        hd.gate_type = L.gate_type; hd.down_type = L.down_type;
+        hd.grow = ggml_row_size((ggml_type) L.gate_type, E); hd.drow = ggml_row_size((ggml_type) L.down_type, F);
+        hd.rlay = 0; hd.slot_lo = 1 << 24; hd.slot_hi = (1 << 24) + (1 << 20);
+        uint8_t * vram; cudaMalloc(&vram, bb * 4);
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        auto timed = [&](auto f) { f(); cudaEventRecord(e0); for (int r = 0; r < 10; ++r) f(); cudaEventRecord(e1); cudaEventSynchronize(e1);
+                                   float ms_; cudaEventElapsedTime(&ms_, e0, e1); return ms_ / 10; };
+        for (int nexp : {1, 2, 4}) {
+            HitList h{};
+            h.n = nexp;
+            const uint8_t * host0 = st.blob(il, 0);
+            for (int i = 0; i < nexp; ++i) {
+                const int ex = i * 7;   // experts 0, 7, 14, 21 of the store (their blob numbers)
+                const int b = (int) ((st.blob(il, ex) - host0) / bb);
+                h.e[i].expert = ex; h.e[i].slot = (1 << 24) + b; h.e[i].mask = 1; h.e[i].w[0] = 1.f;
+            }
+            cudaMemcpy(ms.hits, &h, sizeof(HitList), cudaMemcpyHostToDevice);
+            const float zc = timed([&] { moe_hits(hd, ms, a, Tt, nexp, E, F, 0); });
+            const float dma = timed([&] { for (int i = 0; i < nexp; ++i) cudaMemcpyAsync(vram + i * bb, st.blob(il, h.e[i].expert), bb, cudaMemcpyHostToDevice, 0); });
+            MoeLayerDesc vd = hd; vd.base = vram;
+            HitList hv = h;
+            for (int i = 0; i < nexp; ++i) hv.e[i].slot = (1 << 24) + i;
+            cudaMemcpy(ms.hits, &hv, sizeof(HitList), cudaMemcpyHostToDevice);
+            const float vr = timed([&] { moe_hits(vd, ms, a, Tt, nexp, E, F, 0); });
+            printf("host GPU, %d expert(s): zero-copy kernels %.3f ms (%.1f GB/s) | DMA copy %.3f ms (%.1f GB/s) | kernels on VRAM %.3f ms  (%s)\n",
+                   nexp, zc, nexp * bb / (zc * 1e6), dma, nexp * bb / (dma * 1e6), vr, cudaGetErrorString(cudaGetLastError()));
+        }
+        return 0;
+    }
     char buf[128];
     snprintf(buf, sizeof buf, "T=1, %d experts, cold (decode)", per_call); bench(buf, 1, true, 1);
     snprintf(buf, sizeof buf, "T=1, %d experts, warm (same experts)", per_call); bench(buf, 1, false, 1);

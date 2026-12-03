@@ -68,6 +68,17 @@ struct MoeLayerDesc {
     uint32_t go[5] = {0, 0, 0, 0, 0}, dof[5] = {0, 0, 0, 0, 0};  // R field offsets of gate/up and down rows
 };
 
+// DeepSeek's host share (docs/CEILINGS.md): a few of a layer's missed experts are computed by the GPU straight from the
+// page-locked host store over PCIe, while the CPU pool computes the rest. The plan kernel picks them (the experts
+// with the most tokens of the window first: more tokens cost the CPU more and the GPU nothing), gives them the slot
+// slot0 + their blob index (a slot range only the host region's launch takes) and leaves them out of the mailbox.
+struct HostShare {
+    const int32_t * idx = nullptr;   // this layer's blob index per expert (mapped host memory; null = off)
+    int slot0 = 1 << 24;             // the host region's first slot
+    int share256 = 0;                // experts to the GPU: (missed experts * share256 + 128) / 256 ...
+    int min_u = 3;                   // ... when a layer misses at least this many experts
+};
+
 // Repacks n ggml expert blobs (src, stride src_stride) into R-layout slots (dst pointers device array).
 void moe_repack_blobs(const uint8_t * src, size_t src_stride, uint8_t * const * dst, int n, int F, int E,
                       int gate_type, size_t g_rb, int down_type, size_t d_rb, cudaStream_t st);
@@ -88,7 +99,7 @@ void moe_route_plan(const float * logits, int n_exp, float w_scale, int32_t * id
 // DeepSeek-V4's routing (ds_route) and moe_plan in one launch (T <= 8, n_exp <= 512)
 void moe_route_plan_ds(const float * logits, const float * bias, int n_exp, int k, float scale, bool norm, int32_t * ids,
                        float * w, int T, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg, const float * x, int E,
-                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st);
+                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs = HostShare{});
 // Builds the hit list and the CPU request (mailbox `msg`, host-mapped), then signals seq.
 void moe_plan(const int32_t * ids, const float * w, int T, int k, const MoeLayerDesc & d, MoeScratch & s,
               MoeMsg * msg, const float * x, int E, const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st);

@@ -35,6 +35,7 @@ static size_t meminfo_available() {
 }
 
 ExpertStore::~ExpertStore() {
+    if (idx_map_) cudaFreeHost(idx_map_);
     if (base_) {
         if (pinned_) cudaHostUnregister(base_);
         munmap(base_, total_);
@@ -124,6 +125,7 @@ void ExpertStore::release(int il, int e) {
     const int b = index_[il][e];
     if (b < 0) return;
     index_[il][e] = -1;
+    if (idx_map_) idx_map_[(size_t) il * n_expert_ + e] = -1;
     free_[il].push_back(b);
 }
 
@@ -241,6 +243,23 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     const double t1 = now_ms();
     pinned_ = cudaHostRegister(base_, total_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
     if (!pinned_) cudaGetLastError();
+    // the arena's device address and a mapped mirror of the blob index, for GPUs that read experts from here
+    n_expert_ = c.n_expert;
+    if (pinned_) {
+        void * dp = nullptr, * ip = nullptr, * dip = nullptr;
+        if (cudaHostGetDevicePointer(&dp, base_, 0) == cudaSuccess &&
+            cudaHostAlloc(&ip, sizeof(int32_t) * c.n_layer * c.n_expert, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dip, ip, 0) == cudaSuccess) {
+            dev_base_ = (const uint8_t *) dp;
+            idx_map_ = (int32_t *) ip;
+            dev_idx_ = (const int32_t *) dip;
+            for (int il = 0; il < c.n_layer; ++il)
+                for (int e = 0; e < c.n_expert; ++e) idx_map_[(size_t) il * c.n_expert + e] = index_[il][e];
+        } else {
+            cudaGetLastError();
+            if (ip) cudaFreeHost(ip);
+        }
+    }
     if (verbose)
         fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s (copied in %.1f s, %.2f GiB/s, %s), %s\n", n_kept_, total_ / 1073741824.0,
                 spare ? (" with " + std::to_string(spare) + " spare blobs a layer").c_str() : "",
