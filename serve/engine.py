@@ -10,6 +10,8 @@ import threading
 import time
 import uuid
 
+from .telemetry import merge_snapshots
+
 
 class EngineError(RuntimeError):
     pass
@@ -357,7 +359,7 @@ class EnginePair:
         return all(e.alive() for e in self.engines)
 
     def stats(self) -> dict:
-        return self.engines[0].stats()
+        return merge_snapshots([e.stats() for e in self.engines], 0)
 
     def slots(self) -> int:
         return sum(e.slots() for e in self.engines)

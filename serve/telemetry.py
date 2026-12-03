@@ -159,12 +159,50 @@ class CpuSampler:
         return (out[0] if out else 0.0), out[1:]
 
 
+def merge_snapshots(snaps: list[dict], primary: int) -> dict:
+    """The telemetry snapshots of several engines (--ink-split-gpu: one per GPU) as one: work counters, VRAM, slots
+    and conversations summed; the request, phase and context of `primary` (the engine that last worked), so the
+    dashboard follows one conversation instead of alternating between the engines' snapshots."""
+    snaps = [s for s in snaps if s]
+    if len(snaps) <= 1:
+        return dict(snaps[0]) if snaps else {}
+    primary = min(max(primary, 0), len(snaps) - 1)
+    m = dict(snaps[primary])
+    for k in ("active", "slots", "vram_total_mb", "vram_used_mb", "rss_mb", "kv_gb", "parked", "parked_gb",
+              "experts_resident", "expert_cache_gb"):
+        vals = [s.get(k) for s in snaps if isinstance(s.get(k), (int, float))]
+        if vals:
+            m[k] = sum(vals)
+    m["t"] = max(s.get("t", 0) for s in snaps)
+    life = {}
+    for s in snaps:
+        for k, v in (s.get("life") or {}).items():
+            if isinstance(v, (int, float)):
+                life[k] = life.get(k, 0) + v
+    m["life"] = life
+    for k in ("gpus", "stages"):
+        m[k] = [x for s in snaps for x in (s.get(k) or [])]
+    for k in ("layer_routed", "layer_misses"):
+        rows = [s.get(k) for s in snaps if s.get(k)]
+        if rows:
+            m[k] = [sum(v) for v in zip(*rows)]
+    # any engine at work makes the whole busy (the primary is normally that one already)
+    if m.get("phase") == "idle":
+        busy = [s for s in snaps if s.get("phase") not in (None, "idle")]
+        if busy:
+            m["phase"] = busy[0]["phase"]
+    m["split_engines"] = len(snaps)
+    return m
+
+
 class Telemetry:
     HISTORY = 3600  # seconds kept at 1 s
     PEAK_PROMPT_MIN = 1000
 
     def __init__(self):
         self.latest: dict = {}
+        self._src: dict[int, dict] = {}   # one engine per GPU: each engine's last snapshot, merged into `latest`
+        self._primary = 0                 # the engine whose request and context the merge shows
         self.history: collections.deque = collections.deque(maxlen=self.HISTORY)
         self.bus = Broadcast()
         self.gpu = GpuSampler()
@@ -187,10 +225,19 @@ class Telemetry:
         self._avg = {"dec_tokens": 0, "dec_s": 0.0, "pf_tokens": 0, "pf_ms": 0.0}
         threading.Thread(target=self._sampler, daemon=True).start()
 
-    # the engine's telemetry lines arrive here (engine reader thread)
-    def on_engine(self, msg: dict):
+    # the engine's telemetry lines arrive here (engine reader thread); with one engine per GPU each sends its own
+    # (source = its index) and `latest` is their merge
+    def on_engine(self, msg: dict, source: int | None = None):
         with self.lock:
-            self.latest = msg
+            if source is None:
+                self.latest = msg
+            else:
+                self._src[source] = msg
+                if self._primary not in self._src or (msg.get("phase") not in (None, "idle") and
+                                                      self._src[self._primary].get("phase") in (None, "idle")):
+                    self._primary = source   # follow the engine that is working (stay while the current one is)
+                keys = sorted(self._src)
+                self.latest = merge_snapshots([self._src[k] for k in keys], keys.index(self._primary))
         t = time.time()
         if t - self._last_live >= 0.2 or msg.get("phase") == "idle":
             self._last_live = t

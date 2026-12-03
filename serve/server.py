@@ -195,7 +195,7 @@ class State:
                               "--ctx", str(min(args.ctx, args.split_ctx)))
                 log = args.log if not args.log or k == 0 else re.sub(r"(\.log)?$", f"-gpu{k}.log", args.log, count=1)
                 return Engine(args.engine, ea, log_path=log, env={**engine_env, "BNK_INK_TP": "0"},
-                              on_telemetry=self.telemetry.on_engine, on_log=on_log)
+                              on_telemetry=lambda m, k=k: self.telemetry.on_engine(m, source=k), on_log=on_log)
             self.engine = EnginePair([one(0), one(1)])
             print(f"bnk: Inkling split over two GPUs: two engines, one conversation each, context "
                   f"{min(args.ctx, args.split_ctx)} (--ink-split-gpu)", flush=True)
