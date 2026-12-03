@@ -41,3 +41,9 @@ coldest first while the expected CPU time stays under the copy time left.
 Kept, in the flash-q8 config (`engine_env` `BNK_PF_CPU_SHARE=0.4`); the engine default stays off (IQ3_S and the
 other configs keep nearly every expert in VRAM). Reads under ~1K tokens take the older per-expert CPU/PCIe split and
 are unchanged.
+
+**The first read after a start does not gain** (merged build, seed 3's +2.6K follow-up: 8.13 s first after the start,
+7.06 s after three other reads; control ~8.2 s). The coldest-first choice uses the cache's adaptive score (recent
+routing), which is empty until the first forwards fill it; until then the ranking falls back to the long-term counts,
+which match the current text less well, and the CPU gets experts the prompt uses. It is never slower than without
+the share. In agent sessions (reads between decoded turns) the score is warm.
