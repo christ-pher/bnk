@@ -238,3 +238,26 @@ faster; what is left is structural (fewer or cheaper CPU experts), not the sched
 slice / guided alternating twice: 64.2, **70.1**, 66.6, **68.6** tok/s median; paired per prompt **+6.6%** (7/8;
 control vs control 1.013). Two conversations at once, six rounds a leg: 92.6, **90.6**, 87.4, **95.5** tok/s mean
 (+3.4% on the means, within the rounds' spread: no regression).
+
+### 2026-12-03: 27B long-prompt attention (measured, nothing changed yet)
+
+Baseline on the branch (served, temperature 1): one conversation 93.8 tok/s (DFlash2), a 33K read 1,231 tok/s, 128K
+807 tok/s (159 s). Nsight Systems on a cold 64K read (`bnk pbench`, both GPUs, 105 s of kernels): dense GEMMs 44.5%
+(~75 TFLOPS a GPU), **prompt attention `attn_tc_k` 38.2% (~21 TFLOPS a GPU)**, DeltaNet recurrence 7.6%.
+Attention grows with the square of the length: ~16% of a 64K read would go at ~40 TFLOPS, ~25% at 128K, ~35% at 250K.
+
+`build/bench_dense_attn` (new; the 27B's per-GPU shape: 12 query heads, 2 KV heads, D 256, a 4,096-row chunk at the
+end of N keys, random data, output hash): 22.9-24.6 TFLOPS (25.7 on constant data: no rescales). Nsight Compute
+(N 8K): L1/shared "Mem Busy" 75%, compute 35%, issue slots 39%, 168 registers and 38.4 KB of shared a block: 2
+blocks of 6 warps a SM (occupancy 18.75%); stalls led by long scoreboard (global K/V loads) and MIO throttle (the
+shared-memory queue; 28% of shared wavefronts are bank-conflict replays, mostly the V transpose's 2-byte stores).
+
+* **FlashAttention-V100** (1Cat-vLLM `flash-attention-v100`, BSD-3; its D256 forward kernel built unmodified
+  apart from removing the torch includes, after reviewing it: device code only): **9.7 TFLOPS** on the same shape
+  (32-row blocks, 512 threads, 96 KB shared, O accumulated in shared fp32); 9.0 with its low-shared variant. Its
+  advertised 47-71 TFLOPS belong to other paths (the 4,164-line paged kernel with GQA packing and software
+  pipelining; the H3 path is D128 non-causal). Not a base to build from.
+* **Batched tile loads** in bnk's kernel (all of a thread's K loads, then its V loads, issued before the stores):
+  bit-identical, but 210 registers (1 block a SM: -15%), or 168 with spills under `__launch_bounds__(192, 2)`
+  (-4%). Reverted. The kernel sits at the register limit for two blocks a SM: a faster one has to cut per-warp
+  state (O, Q fragments) to take more rows per K/V fragment, a redesign rather than a tweak.
