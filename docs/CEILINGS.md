@@ -233,3 +233,8 @@ output hashes identical. 48 threads (SMT) collapse with the spinning pool (47 th
 The DeepSeek CPU side is at ~40-44 GB/s of a ~54 GB/s practical ceiling for this kernel on this CPU (not 102: the
 IQ2_XXS dot is compute-bound at ~2.2-2.6 GB/s a core from DRAM under all-core load), and no exact kernel variant is
 faster; what is left is structural (fewer or cheaper CPU experts), not the scheduling.
+
+**At temperature 1** (the configs' sampling, fixed seeds; how the models are served): one conversation, 8 prompts,
+slice / guided alternating twice: 64.2, **70.1**, 66.6, **68.6** tok/s median; paired per prompt **+6.6%** (7/8;
+control vs control 1.013). Two conversations at once, six rounds a leg: 92.6, **90.6**, 87.4, **95.5** tok/s mean
+(+3.4% on the means, within the rounds' spread: no regression).
