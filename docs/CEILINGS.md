@@ -37,7 +37,11 @@ these boards' HBM2 runs at 1,107 MHz, so every ceiling is a third higher than fi
    CPU experts, misses, PCIe), then its levers.
 3. Inkling: one engine per GPU (two replicas) against tensor parallel, for one and two agents.
 4. DeepSeek: the CPU IQ2 expert dot (34 GB/s of the 102 measured).
-5. 27B: long-context prompt attention (tensor cores 25% busy at 250K).
+5. 27B: long-context prompt attention. **TODO (parked 2026-12-03 by the user's choice, DeepSeek first)**: a redesigned
+   `attn_tc_k` that keeps less state per warp (O and Q fragments) so each K/V fragment serves more query rows (e.g. 16
+   rows a warp, warp pairs splitting the 256 output columns), aiming at ~40 TFLOPS from ~23. Helps only the 27B's long
+   reads (64K -16%, 128K -25%, 250K -35% est.); 3-5 days. Measure with `build/bench_dense_attn` (output hash).
+   Findings below ("27B long-prompt attention").
 
 Not to repeat (rejected before, see docs/HISTORY.md and the memory of past work): persistent decode kernel,
 Flash-Next tensor parallel, chunk pairs, buffer knobs, CPU share, DMA mailbox lane, signed-grid IQ2 table, SMT pool,
