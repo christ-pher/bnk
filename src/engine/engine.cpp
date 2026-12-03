@@ -353,6 +353,10 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
         store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
         if (!opt.cold_experts.empty()) cold_store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
         cpu_->init(model_, *store_, opt.cpu_threads);
+        // work claimed in shrinking ranges, not one fixed slice a thread: on this EPYC some cores run intermittently
+        // slower under all-core load and a fixed split waits for them (Q8_0 experts, 24 threads: decode-shaped calls
+        // -9..-13%, 256-token prompt windows -22%, results identical; docs/CEILINGS.md). BNK_CPU_CHUNKS=1: one slice.
+        cpu_->set_chunks(8);
     }
 
     const Config & c = model_.cfg;

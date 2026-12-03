@@ -384,6 +384,41 @@ static inline void split(int n, int part, int nparts, int & b, int & e) {
     e = (int) ((int64_t) n * (part + 1) / nparts);
 }
 
+// Work ranges for one phase: a fixed slice per thread (chunks 1), chunks of equal size claimed from a counter, or
+// guided claims (BNK_CPU_GUIDED=1, the default with chunks > 1): each takes the remaining work divided by twice the
+// threads (at least `minc`), so the claims shrink as the phase ends and the threads finish together. A decode call is
+// short (~0.7 ms for three DeepSeek experts) and each phase waits for its last range: with equal chunks that tail cost
+// a fifth of the call. Every row is still computed by the same code, so the results do not depend on the split.
+struct RangeClaim {
+    std::atomic<int> pos{0}, chunk{0};
+    int total = 0, nchunks = 1, nthreads = 1, minc = 16, mode = 0;   // 0 slice, 1 chunks, 2 guided
+    RangeClaim(int total_, int chunks_per_thread, int threads, int minc_) : total(total_), nthreads(threads), minc(minc_) {
+        static const bool guided = !getenv("BNK_CPU_GUIDED") || atoi(getenv("BNK_CPU_GUIDED")) != 0;
+        mode = chunks_per_thread <= 1 ? 0 : guided ? 2 : 1;
+        nchunks = std::max(1, std::min(total, chunks_per_thread * threads));
+    }
+    // the next range of `part` (first: whether this is its first call); false when the phase has no more work
+    bool next(int part, int nparts, bool first, int & b, int & e) {
+        if (mode == 0) {
+            if (!first) return false;
+            split(total, part, nparts, b, e);
+            return b < e;
+        }
+        if (mode == 1) {
+            const int c = chunk.fetch_add(1);
+            if (c >= nchunks) return false;
+            split(total, c, nchunks, b, e);
+            return true;
+        }
+        const int cur = pos.load(std::memory_order_relaxed);
+        const int take = std::max(minc, (total - cur) / (2 * nthreads));
+        b = pos.fetch_add(take);
+        if (b >= total) return false;
+        e = std::min(total, b + take);
+        return true;
+    }
+};
+
 void CpuExpertPool::run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out) {
     run(*m_, *st_, il, T, x, tasks, out);
 }
@@ -461,13 +496,10 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
     // phase 1: the gate/up rows of every expert group, split evenly
     const int R = ng * 2 * F;
     // work is cut into chunks_per_thread x threads ranges claimed from a counter (1: one fixed slice each)
-    const int nchunk1 = std::max(1, std::min(R, chunks_per_thread_ * pool_->size()));
-    std::atomic<int> next1{0};
+    RangeClaim claim1(R, chunks_per_thread_, pool_->size(), 16);
     pool_->run([&](int part, int nparts) {
-      for (int c = chunks_per_thread_ > 1 ? next1.fetch_add(1) : part; c < (chunks_per_thread_ > 1 ? nchunk1 : nparts);
-           c = chunks_per_thread_ > 1 ? next1.fetch_add(1) : nparts) {
-        int b, e;
-        split(R, c, chunks_per_thread_ > 1 ? nchunk1 : nparts, b, e);
+      int b, e;
+      for (bool first = true; claim1.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> ysv;
         thread_local std::vector<float> valsv;
         ysv.resize(nt);
@@ -517,13 +549,10 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
     const double tp1 = now_ms();
     // phase 2: output rows, split evenly; each row decodes every group's down row once, then each token sums its
     // experts in task order (the same order a one-token window uses, so speculation reproduces plain decoding)
-    const int nchunk2 = std::max(1, std::min(E, chunks_per_thread_ * pool_->size()));
-    std::atomic<int> next2{0};
+    RangeClaim claim2(E, chunks_per_thread_, pool_->size(), 16);
     pool_->run([&](int part, int nparts) {
-      for (int c = chunks_per_thread_ > 1 ? next2.fetch_add(1) : part; c < (chunks_per_thread_ > 1 ? nchunk2 : nparts);
-           c = chunks_per_thread_ > 1 ? next2.fetch_add(1) : nparts) {
-        int b, e;
-        split(E, c, chunks_per_thread_ > 1 ? nchunk2 : nparts, b, e);
+      int b, e;
+      for (bool first = true; claim2.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> hsv;
         thread_local std::vector<float> valsv, tvv;
         hsv.resize(nt);

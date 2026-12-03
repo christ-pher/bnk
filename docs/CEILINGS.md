@@ -187,12 +187,11 @@ engine. Second engine's log: `engine-<config>-gpu1.log`. Measured through one se
 | two agents' cold ~8K reads at once | one after the other | 4.5 / 5.1 s, in parallel |
 | their follow-ups (+30 .. +2.9K tokens) | | 0.59-1.95 s: each stays on its engine |
 
-### 2026-12-02: DeepSeek's CPU experts are capped by other load on the host, not by the IQ2 dot
+### 2026-12-02: DeepSeek's CPU experts: what limits the pool (corrected)
 
-`build/bench_ds_cpu` (layer 3, IQ2_XXS, decode shape: 3 experts a call) before anything else: 0.29 ms an expert,
-31 GB/s, cold and warm alike (compute-bound, as recorded). Thread scaling of the same pool: 1 thread 2.9 GB/s, 2 5.7,
-4 10.3, 8 21.9, **12 31.3, 24 31.8**: linear up to ~12, then flat. `build/bench_iq2xxs` (new: real rows, one token,
-every variant checked bit for bit against ggml's `vec_dot`):
+`build/bench_ds_cpu` (layer 3, IQ2_XXS, decode shape: 3 experts a call, one fixed slice a thread): 0.29 ms an
+expert, 31 GB/s; threads 1 2.9 GB/s, 2 5.7, 4 10.3, 8 21.9, 12 31.3, 24 31.8: linear to ~12, then flat.
+`build/bench_iq2xxs` (new: real rows, one token, every variant checked bit for bit against ggml's `vec_dot`):
 
 | one core, rows in cache | ns per 256-weight block | |
 |---|---:|---|
@@ -200,12 +199,37 @@ every variant checked bit for bit against ggml's `vec_dot`):
 | signs computed in registers (no sign table) | 27.6 | bit-identical, slower |
 | the same, 2 rows sharing the activation loads | 29.0 | bit-identical, slower |
 | 4 rows | 31.6 | bit-identical, slower |
+| ggml's kernel + software prefetch (512 B - 8 KiB ahead) | | bit-identical, no change from DRAM |
 
-Plain threads (no pool) over 180 MB of rows from DRAM: 1 3.0 GB/s, 6 17.2, 12 31.5, 18 28.0, 24 33.1 (pinned to
-CPUs 0..N-1: worse, 6 threads 10.4). A pure streaming read reaches 102 GB/s from 24 threads, so this is not memory.
-**The host is busy**: sampled from /proc/stat with nothing of ours running, ~10 CPUs' worth of other guests' work
-(load average 8-9; 9.5-10.4 CPUs busy in five 5-second samples) sits on 8-11 of the 24 physical cores. A
-compute-bound pool of 24 threads shares those cores; the plateau is the cores it gets. With an idle host the dot's
-per-core speed predicts ~60 GB/s (24 x ~2.6), about twice today's, i.e. roughly 10 of the ~20 ms of CPU experts in a
-DeepSeek token (~+25-35% decode, estimated). The kernel itself stays: none of the exact variants beat ggml's.
-Needs the host side (which guests, their CPU affinity), outside this repository.
+**A first reading was wrong**: `/proc/stat` and the load average inside this LXC come from lxcfs and showed ~10
+"busy" CPUs; the container's own cgroup used 3% of a CPU, there were no D-state tasks and CPU pressure was zero, and
+the user confirmed the host idle (the LXC has all 48 threads; a CPU limit would not help). Measured instead:
+
+* Topology as reported: CPU k's SMT sibling is k + 24 (a throughput-bound pair test halves only that pair).
+* Clocks hold: 24 cores of a throughput-bound loop sustain 84-100% of one core alone over 8 s (~3.1 GHz each), but
+  individual cores dip intermittently under all-core load.
+* The kernel from DRAM, plain threads (no pool), 24 threads over 850 MB: one fixed slice each 40.6 GB/s, the median
+  thread at full speed but a few stragglers taking 1.7x as long; ranges claimed dynamically 51.2 (64 rows) / 53.9
+  GB/s (512 rows). Page size makes no difference (4 KiB vs THP: 40.3 / 40.9).
+
+So on this CPU the kernel sustains ~54 GB/s from DRAM when the work is balanced; a fixed split waits for the
+slowest cores. The DeepSeek engine already claims 8 chunks a thread (40 GB/s at the decode shape); **guided claims**
+(`RangeClaim`, `BNK_CPU_GUIDED`, default on: each claim takes the remaining work / (2 x threads), at least 16 rows)
+end each phase together: decode-shaped calls 0.67 -> 0.63 ms (~42 -> ~44 GB/s, noisy), the 4-token verify shape -4%.
+What is left to ~54 GB/s is per-call cost (a decode call is ~0.6 ms: three dispatches, every thread restarting its
+stream). Flash-Next's pool used one fixed slice a thread; with 8 guided chunks (`set_chunks(8)` as DeepSeek) its Q8_0
+experts: decode-shaped layers -9..-13% (8 misses 525 -> 464 us), 256-token prompt windows 54.6 -> 42.7 ms (-22%),
+output hashes identical. 48 threads (SMT) collapse with the spinning pool (47 threads: 2 GB/s).
+
+
+**End to end** (paired greedy A/B, 16 prompts, alternating twice, same binary):
+
+* Flash-Next Q8_0, 8 guided chunks vs one slice a thread (`BNK_CPU_CHUNKS=1`): decode **+7.5%**, faster on 16/16
+  (control vs control 0.965, candidate vs candidate 0.988); CPU misses and agent turns unchanged. Kept: on top of the
+  cache work above.
+* DeepSeek, guided vs equal chunks (`BNK_CPU_GUIDED=0`): 0.998 (9/16; control vs control 0.992): no change end to end:
+  its CPU experts partly overlap GPU work, so the shorter calls do not shorten the token. Kept (neutral there).
+
+The DeepSeek CPU side is at ~40-44 GB/s of a ~54 GB/s practical ceiling for this kernel on this CPU (not 102: the
+IQ2_XXS dot is compute-bound at ~2.2-2.6 GB/s a core from DRAM under all-core load), and no exact kernel variant is
+faster; what is left is structural (fewer or cheaper CPU experts), not the scheduling.
