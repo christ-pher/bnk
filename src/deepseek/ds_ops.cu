@@ -601,6 +601,7 @@ __global__ void __launch_bounds__(256) attention_k1(const float * __restrict__ q
 // Small windows: a block per (token, head), its 8 warps each taking every 8th key (one key at a time as above), the
 // eight partial softmax states merged through shared memory. One key at a time with 8 blocks for a token kept 8 SMs
 // busy for 0.5 ms per layer; this keeps 512.
+template <bool ILP>
 __global__ void __launch_bounds__(256) attention_split_k(const float * __restrict__ q, const half * __restrict__ ring,
                                                          const half * __restrict__ comp, const int32_t * __restrict__ idx,
                                                          int k_sel, const float * __restrict__ sinks, float * out, int H, int W,
@@ -620,6 +621,61 @@ __global__ void __launch_bounds__(256) attention_split_k(const float * __restric
     const int p_first = blk ? max(p_lo, *pos0p - W) : pos - min(W, pos + 1) + 1;
     const int n_win = blk ? *pos0p + blk - p_first : min(W, pos + 1);
     const int n_keys = n_win + (idx ? k_sel : 0);
+    // BNK_DS_ATTN_ILP (default on): KB keys a step per warp: their row loads, dots and warp reductions are independent,
+    // then one online-softmax update for the KB scores (one max, one correction). The one-key loop below paid a load,
+    // a five-shuffle reduction and two exponentials of latency per key (96-106 us a layer at ~1K context).
+    constexpr int KB = 4;
+    if (ILP) {
+        for (int key0 = w * KB; key0 < n_keys; key0 += NW * KB) {
+            float sd[KB], kfv[KB][16];
+            bool ok[KB];
+#pragma unroll
+            for (int b = 0; b < KB; ++b) {
+                const int key = key0 + b;
+                const half * row = nullptr;
+                if (key < n_win) {
+                    const int p = p_first + key;
+                    row = ring + (int64_t) (origin >= 0 ? p - origin : p % kDsRing) * D;
+                } else if (key < n_keys) {
+                    const int c = idx[(int64_t) t * k_sel + (key - n_win)];
+                    if (c >= 0) row = comp + (int64_t) c * D;
+                }
+                ok[b] = row != nullptr;
+                float dot = 0.f;
+                if (ok[b]) {
+                    const uint4 * rp = (const uint4 *) (row + lane * 16);
+                    const uint4 r0 = rp[0], r1 = rp[1];
+                    const half2 * h0 = (const half2 *) &r0, * h1 = (const half2 *) &r1;
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) {
+                        const float2 a = __half22float2(h0[d]), c2 = __half22float2(h1[d]);
+                        kfv[b][2 * d] = a.x; kfv[b][2 * d + 1] = a.y; kfv[b][8 + 2 * d] = c2.x; kfv[b][8 + 2 * d + 1] = c2.y;
+                    }
+#pragma unroll
+                    for (int d = 0; d < 16; ++d) dot += qv[d] * kfv[b][d];
+                }
+                sd[b] = dot;
+            }
+#pragma unroll
+            for (int b = 0; b < KB; ++b) sd[b] = warp_sum(sd[b]);
+            float mx = m;
+#pragma unroll
+            for (int b = 0; b < KB; ++b) if (ok[b]) mx = fmaxf(mx, sd[b]);
+            const float corr = __expf(m - mx);
+            l *= corr;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) acc[d] *= corr;
+#pragma unroll
+            for (int b = 0; b < KB; ++b) {
+                if (!ok[b]) continue;
+                const float p = __expf(sd[b] - mx);
+                l += p;
+#pragma unroll
+                for (int d = 0; d < 16; ++d) acc[d] += p * kfv[b][d];
+            }
+            m = mx;
+        }
+    } else
     for (int key = w; key < n_keys; key += NW) {
         const half * row;
         if (key < n_win) {
@@ -892,6 +948,11 @@ __global__ void __launch_bounds__(kTcThreads, 1) attention_tc_k(const float * __
     }
 }
 // the kernel's dynamic shared memory above 48 KB: allowed once per device
+static bool ds_attn_ilp() {
+    static const bool on = env_int("BNK_DS_ATTN_ILP", 1) != 0;
+    return on;
+}
+
 template <bool Int8 = false>
 static void attention_tc_ready() {
     static bool done[16] = {};
@@ -905,7 +966,8 @@ static void attention_tc_ready() {
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
                         const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo) {
     if (D != 512 || T > 16) throw std::runtime_error("ds_attention_block: D must be 512 and T at most 16");
-    attention_split_k<<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
+    if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
+    else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
 }
 
 void ds_attention(const float * q, const half * ring, const half * comp, const int32_t * idx, int k_sel,
@@ -914,7 +976,8 @@ void ds_attention(const float * q, const half * ring, const half * comp, const i
     if (D != 512 || H % 8) throw std::runtime_error("ds_attention: D must be 512 and H a multiple of 8");
     static const bool split_off = env_int("BNK_DS_ATTN_SPLIT", 1) == 0;
     if (T <= 16 && !split_off) {
-        attention_split_k<<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
+        if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
+        else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
         return;
     }
     static const bool tc = env_int("BNK_DS_ATTN_TC", 1) != 0;

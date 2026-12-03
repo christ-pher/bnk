@@ -214,6 +214,21 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     cpu_->init(model_.ev, *store_, opt.cpu_threads, true);
     for (DsEngine * st = this; st; st = st->next_.get()) st->pull_init();
     cpu_->set_chunks(8);
+    {
+        const double share = env_double("BNK_DS_HOST_SHARE", 0.0);
+        const int min_u = env_int("BNK_DS_HOST_MIN", 3);
+        if (share > 0 && !store_->dev_base()) {
+            if (opt.verbose) fprintf(stderr, "bnk: host share off: the expert store is not page-locked and mapped\n");
+        } else if (share > 0) {
+            for (DsEngine * st = this; st; st = st->next_.get()) {   // every stage (they share the head's store)
+                st->host_share256_ = (int) (share * 256 + 0.5);
+                st->host_min_u_ = min_u;
+            }
+            if (opt.verbose)
+                fprintf(stderr, "bnk: host share: the GPUs compute %.0f%% of a layer's missed experts (from %d misses) from host memory\n",
+                        share * 100, min_u);
+        }
+    }
     if (env_int("BNK_DS_LOOKUP", 1) != 0) lookup_drafter_ = std::make_unique<LookupOnlyDrafter>();
     if (pf_max_ > 0 && next_) {   // two transfer buffers for overlapping groups
         for (int b = 0; b < 2; ++b) {
@@ -960,7 +975,7 @@ void DsEngine::moe(int il, int T) {
     gemv(L.router, nullptr, xn_, E, T, rlogits_, c.n_expert, false, st_);
     if (T <= 8 && c.n_expert <= 512)
         moe_route_plan_ds(rlogits_, F(L.probs_b), c.n_expert, k, c.route_scale, c.route_norm, rids_, rw_, T, d, moes_, msg(il), xn_, E,
-                          &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_);
+                          &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_, host_share(il));
     else {
         ds_route(rlogits_, F(L.probs_b), T, c.n_expert, k, c.route_scale, c.route_norm, rids_, rw_, st_);
         moe_plan(rids_, rw_, T, k, d, moes_, msg(il), xn_, E, &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_);
@@ -1007,6 +1022,7 @@ void DsEngine::moe(int il, int T) {
     quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
     gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
     moe_hits(d, moes_, act_, T, k, E, Fx, st_);   // (a pulled expert sits in a spare slot of the same region)
+    if (host_share256_ > 0) moe_hits(host_desc(il), moes_, act_, T, k, E, Fx, st_);   // the host share, over PCIe
     moe_reduce(moes_, msg(il), shared_out_, ones_, moe_out_, T, k, E, st_, &d_par_->seq, false);
     if (pull_P_ && il > l0_)
         ds_pull_restore(pull_staged_.p + (size_t) il * pull_P_, pull_P_, const_cast<int32_t *>(d.slot_of), cache_.spare_slot(il, 0),
@@ -1022,6 +1038,35 @@ void DsEngine::moe(int il, int T) {
         for (int t = 0; t < T; ++t) { fprintf(stderr, " ["); for (int j = 0; j < k; ++j) fprintf(stderr, "%d ", ids[t * k + j]); fprintf(stderr, "]"); }
         fprintf(stderr, " misses %d\n", msg(il)->n_miss);
     }
+}
+
+HostShare DsEngine::host_share(int il) const {
+    HostShare hs;
+    if (host_share256_ <= 0) return hs;
+    hs.idx = store_->dev_index(il);
+    hs.share256 = host_share256_;
+    hs.min_u = host_min_u_;
+    return hs;
+}
+
+// the layer's experts in the host store as a ggml-layout region the hit kernels can read over PCIe
+MoeLayerDesc DsEngine::host_desc(int il) const {
+    const LayerWeights & L = model_.ev.layers[il];
+    const DsConfig & c = model_.ds;
+    MoeLayerDesc hd;
+    hd.slot_of = cache_.desc(il).slot_of;
+    hd.base = store_->dev_base() + store_->layer_offset(il);
+    hd.blob = store_->blob_bytes(il);
+    hd.gate_bytes = L.gate_bytes;
+    hd.up_bytes = L.up_bytes;
+    hd.gate_type = L.gate_type;
+    hd.down_type = L.down_type;
+    hd.grow = ggml_row_size((ggml_type) L.gate_type, c.n_embd);
+    hd.drow = ggml_row_size((ggml_type) L.down_type, c.n_ff);
+    hd.rlay = 0;
+    hd.slot_lo = HostShare{}.slot0;
+    hd.slot_hi = HostShare{}.slot0 + (1 << 20);
+    return hd;
 }
 
 void DsEngine::head(int T) {

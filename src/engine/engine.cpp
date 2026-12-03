@@ -353,6 +353,10 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
         store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
         if (!opt.cold_experts.empty()) cold_store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
         cpu_->init(model_, *store_, opt.cpu_threads);
+        // work claimed in shrinking ranges, not one fixed slice a thread: on this EPYC some cores run intermittently
+        // slower under all-core load and a fixed split waits for them (Q8_0 experts, 24 threads: decode-shaped calls
+        // -9..-13%, 256-token prompt windows -22%, results identical; docs/CEILINGS.md). BNK_CPU_CHUNKS=1: one slice.
+        cpu_->set_chunks(8);
     }
 
     const Config & c = model_.cfg;
@@ -480,11 +484,11 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     pf_big_ = std::max(opt.prefill_chunk, opt.prefill_chunk_max);
     if (opt.prefill_chunk > 0) {
         prefill_alloc(pf_big_);
-        pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers");
+        pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers", true, vmem_bulk_piece());
         // layer-major groups: the group's residual rows (mapped only while a read uses them) and its chunks' parameters
         pf_group_tokens_ = std::max(0, env_int("BNK_PF_GROUP_TOKENS", 16384));
         if (pf_group_tokens_ > 0) {
-            pf_group_.reserve((size_t) pf_group_tokens_ * HC * 4, &budget_, "prompt groups");
+            pf_group_.reserve((size_t) pf_group_tokens_ * HC * 4, &budget_, "prompt groups", true, vmem_bulk_piece());
             CUDA_CHECK(cudaHostAlloc((void **) &h_gpar_, kMaxGroupChunks * sizeof(WinParams), cudaHostAllocDefault));
             CUDA_CHECK(cudaMalloc(&d_gpar_, kMaxGroupChunks * sizeof(WinParams)));
         }
@@ -708,10 +712,13 @@ void Engine::rebalance() {
 
 void Engine::rebalance_here() {
     DeviceScope ds(dev_);
+    const double b0 = now_ms();
+    budget_.begin_pool();   // the buffers' pieces go straight back into the cache's slots
     if (pf_base_ > 0) {
         prefill_layout(pf_small_);
         prefill_staging_shrink();
     }
+    const double b1 = now_ms();
     // a window's worth past the position, as ensure_ctx keeps: the first drafts (Generator::start) write the
     // drafter's K/V at pos, pos + 1 ... before any forward maps more (one cell of headroom wrote past the mapping)
     const int keep = std::min(opt_.max_ctx, std::max(kCtxBaseline, (pos() + kMaxWindow + kCtxStep - 1) / kCtxStep * kCtxStep));
@@ -723,7 +730,21 @@ void Engine::rebalance_here() {
         const size_t cap = (size_t) (opt_.expert_cache_gib * 1073741824.0);
         room = std::min(room, cap > cache_.bytes() ? cap - cache_.bytes() : 0);
     }
-    if (room > 0) cache_.grow(room, st_);
+    // BNK_GROW_ASYNC=0: fill the slots before returning (the turn waits ~0.3 s a GiB); by default they are filled a
+    // batch per decode forward (Engine::forward, fill_empty)
+    // a static cache (--adapt-every 0, the exactness tools' setting) keeps the synchronous fill: its residency then depends
+    // only on the requests, not on how many decode forwards ran since
+    static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0 && opt_.adapt_every > 0;
+    const double b2 = now_ms();
+    if (room > 0) {
+        if (grow_async) cache_.grow_async(room, st_);
+        else cache_.grow(room, st_);
+    }
+    budget_.drain_pool();
+    char d[96];
+    snprintf(d, sizeof d, "%sGPU %d: buffers %.0f, context+sync %.0f, cache %.0f", head_ == this ? "" : "; ", dev_, b1 - b0, b2 - b1,
+             now_ms() - b2);
+    head_->rebalance_detail_ = (head_ == this ? std::string() : head_->rebalance_detail_) + d;
 }
 
 int Engine::checkpoints() const {
@@ -1761,7 +1782,9 @@ void Engine::fwd_end() {
         if (spec_) w.q->spec_T = w.T;
         else w.q->pending_T = w.commit ? 0 : w.T;
     }
-    if (opt_.adapt_every > 0 && ++fwd_count_ % opt_.adapt_every == 0) cache_.adapt(counts_, st_, opt_.adapt_swaps);
+    // slots a prompt gave back (grow_async) are filled first, a batch a forward; the adaptive swaps wait for them
+    if (cache_.has_empty()) cache_.fill_empty(st_, std::max(1, opt_.adapt_swaps));
+    else if (opt_.adapt_every > 0 && ++fwd_count_ % opt_.adapt_every == 0) cache_.adapt(counts_, st_, opt_.adapt_swaps);
 }
 
 // The MTP layer's K/V for rows just processed: each row pairs with the token after it; the last row waits
@@ -1859,12 +1882,18 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         if (is_image_id(tokens[k - 1])) img_end = k;
     if (img_end && (opt_.prefill_chunk <= 0 || !images_)) throw std::runtime_error("images need the prompt path and a vision encoder (--mmproj)");
     size_t i = 0;
+    static const bool pf_timing = getenv("BNK_PF_TIMING") != nullptr;   // a line per read: setup, read, give-back
+    const double pt0 = now_ms();
+    double pt_lay = pt0;
     ensure_ctx(pos() + (int) tokens.size() + kMaxWindow);
+    const double pt_ctx = now_ms();
     // the chunk layout for this read, borrowing VRAM from the expert cache meanwhile: a short turn keeps the
     // small layout and stage; longer reads get bigger chunks and a stage that holds a whole layer's outside experts.
     // Every stage reads the same chunks: the largest layout all of them fit.
     const int n = (int) tokens.size();
     if (pf_base_ > 0) {
+        // the cache's pieces freed for this read's buffers are mapped again rather than created anew (VramBudget pool)
+        for (Engine * s = this; s; s = s->next_.get()) s->budget_.begin_pool();
         int want = (pf_big_ > pf_base_ && n >= 2 * pf_base_) ? pf_big_ : n > pf_small_ ? pf_base_ : pf_small_;
         // several GPUs: the pipeline is full only from the second chunk on, so a read in few big chunks leaves the
         // GPUs taking turns. Smaller chunks for shorter reads, bigger ones (more efficient per token) for long ones
@@ -1895,13 +1924,19 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         }
         if (lay < want && opt_.verbose)
             fprintf(stderr, "bnk: VRAM is short: reading this prompt in chunks of %d tokens (not %d)\n", lay, want);
+        pt_lay = now_ms();
         for (Engine * s = this; s; s = s->next_.get()) {
             DeviceScope d2(s->dev_);
             s->pf_full_ = n >= opt_.stage_full_min || std::min(lay, n) >= opt_.prefetch_min;
             s->staging_fit();
             if (opt_.prefill_selective) s->pf_.prefetch_used.assign(model_.cfg.n_layer, {});
         }
+        for (Engine * s = this; s; s = s->next_.get()) {
+            DeviceScope d2(s->dev_);
+            s->budget_.drain_pool();
+        }
     }
+    const double pt1 = now_ms();
     Engine * t = tail();
     // several stages: chunk k+1 on the first stage while the worker runs chunk k through the others
     static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
@@ -2053,6 +2088,11 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     const double r0 = now_ms();
     rebalance();
     last_rebalance_ms = now_ms() - r0;
+    if (pf_timing)
+        fprintf(stderr, "bnk: read %zu tokens: setup %.0f ms (context %.0f, layout %.0f, staging %.0f), read %.0f ms, give-back %.0f ms "
+                        "(%s), cache %.2f GiB\n", tokens.size(), pt1 - pt0, pt_ctx - pt0, pt_lay - pt_ctx, pt1 - pt_lay, r0 - pt1,
+                last_rebalance_ms, rebalance_detail_.c_str(), cache_.bytes() / 1073741824.0);
+    if (pf_timing) fprintf(stderr, "bnk:   VMM (both GPUs, ms): %s\n", vmem_timing_report().c_str());
 }
 
 int Engine::argmax(int t) {

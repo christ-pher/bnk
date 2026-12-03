@@ -510,6 +510,27 @@ void nvfp4_rows(const block_nvfp4 * x, int nb, const block_q8_0 * const * y, flo
     for (int t = 0; t < NT; ++t) s[t] = hsum8(acc[t]);
 }
 
+// ---------------------------------------------------------------------------------------------- Q8_0 x Q8_0
+// ggml's AVX2 kernel with the weight block's load and |w| hoisted out of the token loop: one accumulator, d = dw * dy,
+// fmadd per block, then the same horizontal sum, so each token's result is bit-identical to vec_dot.
+template <int NT>
+void q8_0_rows(const block_q8_0 * x, int nb, const block_q8_0 * const * y, float * s) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i w = _mm256_loadu_si256((const __m256i *) x[ib].qs);
+        const __m256i aw = _mm256_sign_epi8(w, w);
+        const float dw = fp16(x[ib].d);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i a = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y[t][ib].qs), w);
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, a), ones);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * fp16(y[t][ib].d)), _mm256_cvtepi32_ps(p), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) s[t] = hsum8(acc[t]);
+}
+
 template <typename BX, typename BY, void (*K1)(const BX *, int, const BY * const *, float *),
           void (*K2)(const BX *, int, const BY * const *, float *), void (*K3)(const BX *, int, const BY * const *, float *),
           void (*K4)(const BX *, int, const BY * const *, float *)>
@@ -529,6 +550,12 @@ void dispatch(const void * row, int nb, const void * const * y, int T, float * s
 
 }  // namespace
 
+// BNK_CPU_MDOT_Q8=0: Q8_0 experts through ggml's one-token dot (the multi-token kernel is bit-identical to it)
+static bool q8_mdot_on() {
+    static const bool on = !getenv("BNK_CPU_MDOT_Q8") || atoi(getenv("BNK_CPU_MDOT_Q8")) != 0;
+    return on;
+}
+
 int mdot_min_tokens(int type) {
     // BNK_CPU_MDOT1=1: every supported format from one token; IQ2_XXS's table rows (xxs_ct_on) are the one-token kernel
     // of choice anyway (ggml's dot builds grid and signs separately)
@@ -541,7 +568,8 @@ int mdot_min_tokens(int type) {
 bool mdot_supported(int type) {
     return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
-           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4;
+           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4 ||
+           (type == GGML_TYPE_Q8_0 && q8_mdot_on());
 }
 
 void mdot(int type, int n, const void * row, const void * const * y, int T, float * s) {
@@ -575,6 +603,9 @@ void mdot(int type, int n, const void * row, const void * const * y, int T, floa
             break;
         case GGML_TYPE_NVFP4:
             dispatch<block_nvfp4, block_q8_0, nvfp4_rows<1>, nvfp4_rows<2>, nvfp4_rows<3>, nvfp4_rows<4>>(row, n / QK_NVFP4, y, T, s);
+            break;
+        case GGML_TYPE_Q8_0:
+            dispatch<block_q8_0, block_q8_0, q8_0_rows<1>, q8_0_rows<2>, q8_0_rows<3>, q8_0_rows<4>>(row, n / QK8_0, y, T, s);
             break;
         default: break;
     }

@@ -39,7 +39,15 @@ public:
     // the exchange's bookkeeping (one thread at a time, never while the pool or a prefill reads the layer)
     int take_blob(int il);                 // a free blob number of layer il, -1 when none
     uint8_t * blob_mut(int il, int b) { return base_ + layer_off_[il] + (size_t) b * blob_[il]; }
-    void assign(int il, int e, int b) { index_[il][e] = b; }   // expert e now has the host copy in blob b
+    void assign(int il, int e, int b) {   // expert e now has the host copy in blob b
+        index_[il][e] = b;
+        if (idx_map_) idx_map_[(size_t) il * n_expert_ + e] = b;
+    }
+    // GPUs computing experts straight from this arena over PCIe (DeepSeek's host share, docs/CEILINGS.md): the arena's
+    // device address (null unless it is page-locked and mapped) and each layer's blob index table in mapped host memory,
+    // kept in step with assign / release (which run between forwards, never while a forward reads it)
+    const uint8_t * dev_base() const { return dev_base_; }
+    const int32_t * dev_index(int il) const { return dev_idx_ ? dev_idx_ + (size_t) il * n_expert_ : nullptr; }
     void release(int il, int e);           // expert e's blob back to the free list: no host copy afterwards
     int spare(int il) const { return free_.empty() ? 0 : (int) free_[il].size(); }
 
@@ -51,6 +59,10 @@ private:
     std::vector<size_t> layer_off_, blob_;
     std::vector<std::vector<int>> index_;
     std::vector<std::vector<int>> free_;   // per layer: blob numbers no expert owns
+    int n_expert_ = 0;
+    int32_t * idx_map_ = nullptr;          // mapped host mirror of index_ [n_layer][n_expert]
+    const int32_t * dev_idx_ = nullptr;
+    const uint8_t * dev_base_ = nullptr;
 };
 
 // the CPU experts' SwiGLU clamp (DeepSeek-V4: up to [-limit, limit], gate to <= limit), 0 = none

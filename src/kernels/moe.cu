@@ -29,7 +29,7 @@ void bump_seq(uint32_t * seq, cudaStream_t st) { bump_seq_k<<<1, 1, 0, st>>>(seq
 __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float * w, int T, int k,
                                                          const int32_t * slot_of, HitList * hits, MoeMsg * msg,
                                                          const float * x, int E, const uint32_t * seq,
-                                                         uint32_t * counts) {
+                                                         uint32_t * counts, HostShare hs = HostShare{}) {
     __shared__ int s_e[kMaxRouted], s_sl[kMaxRouted];
     __shared__ int s_first[kMaxRouted], s_miss[kMaxRouted];
     __shared__ unsigned s_mask[kMaxRouted];
@@ -40,7 +40,7 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
     const int e = valid ? ids[j] : -1;
     const int t = valid ? j / k : 0;
     const float wt = valid ? w[j] : 0.f;
-    const int sl = valid ? slot_of[e] : -1;
+    int sl = valid ? slot_of[e] : -1;
     if (valid && counts) atomicAdd(&counts[e], 1u);
     if (in) {
         s_e[j] = e;
@@ -48,6 +48,49 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
         s_mask[j] = 0;
     }
     __syncthreads();
+    // the host share: rank the missed experts by their pairs in the window, the top ones become hits in the host
+    // region (every loop below is O(n) per thread, in parallel: this kernel is on the CPU's critical path)
+    if (hs.idx && hs.share256 > 0) {
+        __shared__ int s_cnt[kMaxRouted], s_hslot[kMaxRouted];
+        __shared__ int s_u;
+        if (j == 0) s_u = 0;
+        __syncthreads();
+        const bool miss = valid && sl < 0;
+        bool firstm = miss;
+        int cnt = 0;
+        if (miss) {
+            for (int q = 0; q < n; ++q)
+                if (s_e[q] == e) {
+                    ++cnt;
+                    if (q < j) firstm = false;
+                }
+        }
+        if (in) { s_cnt[j] = firstm ? cnt : 0; s_hslot[j] = -1; }
+        if (firstm) atomicAdd(&s_u, 1);
+        __syncthreads();
+        const int u = s_u;
+        const int h = u >= hs.min_u ? min(u, (u * hs.share256 + 128) >> 8) : 0;
+        if (firstm && h > 0) {
+            int rank = 0;   // more pairs first, earlier pairs break ties
+            for (int q = 0; q < n; ++q) {
+                const int c = s_cnt[q];
+                if (c > cnt || (c == cnt && c > 0 && q < j)) ++rank;
+            }
+            if (rank < h) {
+                const int b = hs.idx[e];
+                if (b >= 0) s_hslot[j] = hs.slot0 + b;
+            }
+        }
+        __syncthreads();
+        if (miss && h > 0) {   // every pair of a chosen expert takes its slot
+            int q = 0;
+            while (s_e[q] != e) ++q;   // the expert's first pair (a miss: all its pairs are)
+            if (s_hslot[q] >= 0) sl = s_hslot[q];
+        }
+        __syncthreads();
+        if (in) s_sl[j] = sl;
+        __syncthreads();
+    }
     // is this pair its expert's first hit?
     bool first = valid && sl >= 0;
     for (int q = 0; first && q < j; ++q) first = s_e[q] != e;
@@ -154,22 +197,23 @@ void moe_route_plan(const float * logits, int n_exp, float w_scale, int32_t * id
 __global__ void __launch_bounds__(256) moe_route_plan_ds_k(const float * logits, const float * bias, int n_exp, int k,
                                                            float scale, int norm, int32_t * ids, float * w, int T,
                                                            const int32_t * slot_of, HitList * hits, MoeMsg * msg,
-                                                           const float * x, int E, const uint32_t * seq, uint32_t * counts) {
+                                                           const float * x, int E, const uint32_t * seq, uint32_t * counts,
+                                                           HostShare hs) {
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (t < T) ds_route_warp(logits, bias, n_exp, k, scale, norm, ids, w, t, lane);
     __syncthreads();   // the ids / weights (global, this block's writes) for the plan
-    moe_plan_body(ids, w, T, k, slot_of, hits, msg, x, E, seq, counts);
+    moe_plan_body(ids, w, T, k, slot_of, hits, msg, x, E, seq, counts, hs);
 }
 
 void moe_route_plan_ds(const float * logits, const float * bias, int n_exp, int k, float scale, bool norm, int32_t * ids,
                        float * w, int T, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg, const float * x, int E,
-                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st) {
+                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs) {
     if (T * k > kMaxRouted || T > 8 || k > 32 || n_exp > 512) {
         fprintf(stderr, "moe_route_plan_ds: unsupported shape\n");
         abort();
     }
     moe_route_plan_ds_k<<<1, 256, 0, st>>>(logits, bias, n_exp, k, scale, norm ? 1 : 0, ids, w, T, d.slot_of, s.hits, msg, x, E,
-                                           seq, counts_layer);
+                                           seq, counts_layer, hs);
 }
 
 void moe_plan(const int32_t * ids, const float * w, int T, int k, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg,

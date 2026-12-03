@@ -1,6 +1,8 @@
 // CPU expert kernels on this machine: ggml vec_dot speed per format and the pool's latency for a few experts.
 //   bench_cpu_experts MODEL.gguf [threads]   (BNK_PLE_GGUF=FILE for a model stored without its PLE table)
 #include <cstdio>
+#include <cstring>
+#include <algorithm>
 #include <random>
 #include <vector>
 
@@ -73,6 +75,37 @@ int main(int argc, char ** argv) {
             printf("cold pool %2d threads: %d expert-token pairs over a 4-token window: %.1f us/layer\n", threads, nexp,
                    tot / reps * 1000);
         }
+    }
+    // prompt-shaped: BNK_PROMPT_TOKENS=N (window of N tokens, top-k random over all experts, every pair on the CPU):
+    // wall time per layer and per (expert, token) pair, the prompt path's CPU cost model input
+    if (const int N = getenv("BNK_PROMPT_TOKENS") ? atoi(getenv("BNK_PROMPT_TOKENS")) : 0; N > 0) {
+        const int k = c.n_expert_used;
+        std::vector<float> xs((size_t) N * E), outs((size_t) N * E);
+        for (auto & v : xs) v = nd(rng);
+        std::mt19937 r3(11);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int il : {2, 20, 40}) {
+                std::vector<ExpertTask> tasks;
+                for (int t = 0; t < N; ++t) {
+                    std::vector<int> picked;
+                    while ((int) picked.size() < k) {
+                        const int e = (int) (r3() % c.n_expert);
+                        if (std::find(picked.begin(), picked.end(), e) == picked.end()) picked.push_back(e);
+                    }
+                    for (int j = 0; j < k; ++j) tasks.push_back({t, j, picked[j], 0.1f});
+                }
+                const double t0 = now_ms();
+                pool.run(il, N, xs.data(), tasks, outs.data());
+                const double dt = now_ms() - t0;
+                uint64_t h = 1469598103934665603ull;   // FNV-1a over the output bits: variants must match exactly
+                for (float v : outs) { uint32_t u; memcpy(&u, &v, 4); h = (h ^ u) * 1099511628211ull; }
+                printf("hash %016llx  ", (unsigned long long) h);
+                printf("prompt %5d tokens layer %2d (%s/%s), %d threads: %.1f ms, %.2f us per expert-token, %.1f GB/s of blobs\n",
+                       N, il, ggml_type_name((ggml_type) m.layers[il].gate_type), ggml_type_name((ggml_type) m.layers[il].down_type),
+                       threads, dt, dt * 1000 / tasks.size(), st.blob_bytes(il) * (double) c.n_expert / (dt * 1e6));
+            }
+        }
+        return 0;
     }
     if (getenv("BNK_COLD_ONLY")) return 0;
     for (int nexp : {1, 2, 4, 10}) {

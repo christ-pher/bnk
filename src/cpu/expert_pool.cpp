@@ -16,6 +16,7 @@
 #include "core/util.h"
 #include "cpu/kernels.h"
 #include "cpu/mdot.h"
+#include "core/util.h"
 #include "ggml-cpu.h"
 
 namespace bnk {
@@ -34,6 +35,7 @@ static size_t meminfo_available() {
 }
 
 ExpertStore::~ExpertStore() {
+    if (idx_map_) cudaFreeHost(idx_map_);
     if (base_) {
         if (pinned_) cudaHostUnregister(base_);
         munmap(base_, total_);
@@ -123,6 +125,7 @@ void ExpertStore::release(int il, int e) {
     const int b = index_[il][e];
     if (b < 0) return;
     index_[il][e] = -1;
+    if (idx_map_) idx_map_[(size_t) il * n_expert_ + e] = -1;
     free_[il].push_back(b);
 }
 
@@ -240,6 +243,23 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     const double t1 = now_ms();
     pinned_ = cudaHostRegister(base_, total_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
     if (!pinned_) cudaGetLastError();
+    // the arena's device address and a mapped mirror of the blob index, for GPUs that read experts from here
+    n_expert_ = c.n_expert;
+    if (pinned_) {
+        void * dp = nullptr, * ip = nullptr, * dip = nullptr;
+        if (cudaHostGetDevicePointer(&dp, base_, 0) == cudaSuccess &&
+            cudaHostAlloc(&ip, sizeof(int32_t) * c.n_layer * c.n_expert, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dip, ip, 0) == cudaSuccess) {
+            dev_base_ = (const uint8_t *) dp;
+            idx_map_ = (int32_t *) ip;
+            dev_idx_ = (const int32_t *) dip;
+            for (int il = 0; il < c.n_layer; ++il)
+                for (int e = 0; e < c.n_expert; ++e) idx_map_[(size_t) il * c.n_expert + e] = index_[il][e];
+        } else {
+            cudaGetLastError();
+            if (ip) cudaFreeHost(ip);
+        }
+    }
     if (verbose)
         fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s (copied in %.1f s, %.2f GiB/s, %s), %s\n", n_kept_, total_ / 1073741824.0,
                 spare ? (" with " + std::to_string(spare) + " spare blobs a layer").c_str() : "",
@@ -383,6 +403,41 @@ static inline void split(int n, int part, int nparts, int & b, int & e) {
     e = (int) ((int64_t) n * (part + 1) / nparts);
 }
 
+// Work ranges for one phase: a fixed slice per thread (chunks 1), chunks of equal size claimed from a counter, or
+// guided claims (BNK_CPU_GUIDED=1, the default with chunks > 1): each takes the remaining work divided by twice the
+// threads (at least `minc`), so the claims shrink as the phase ends and the threads finish together. A decode call is
+// short (~0.7 ms for three DeepSeek experts) and each phase waits for its last range: with equal chunks that tail cost
+// a fifth of the call. Every row is still computed by the same code, so the results do not depend on the split.
+struct RangeClaim {
+    std::atomic<int> pos{0}, chunk{0};
+    int total = 0, nchunks = 1, nthreads = 1, minc = 16, mode = 0;   // 0 slice, 1 chunks, 2 guided
+    RangeClaim(int total_, int chunks_per_thread, int threads, int minc_) : total(total_), nthreads(threads), minc(minc_) {
+        static const bool guided = !getenv("BNK_CPU_GUIDED") || atoi(getenv("BNK_CPU_GUIDED")) != 0;
+        mode = chunks_per_thread <= 1 ? 0 : guided ? 2 : 1;
+        nchunks = std::max(1, std::min(total, chunks_per_thread * threads));
+    }
+    // the next range of `part` (first: whether this is its first call); false when the phase has no more work
+    bool next(int part, int nparts, bool first, int & b, int & e) {
+        if (mode == 0) {
+            if (!first) return false;
+            split(total, part, nparts, b, e);
+            return b < e;
+        }
+        if (mode == 1) {
+            const int c = chunk.fetch_add(1);
+            if (c >= nchunks) return false;
+            split(total, c, nchunks, b, e);
+            return true;
+        }
+        const int cur = pos.load(std::memory_order_relaxed);
+        const int take = std::max(minc, (total - cur) / (2 * nthreads));
+        b = pos.fetch_add(take);
+        if (b >= total) return false;
+        e = std::min(total, b + take);
+        return true;
+    }
+};
+
 void CpuExpertPool::run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out) {
     run(*m_, *st_, il, T, x, tasks, out);
 }
@@ -427,6 +482,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         gidx[i] = g;
     }
     const int ng = (int) groups_.size();
+    static const bool prof_on = getenv("BNK_POOL_PROF") != nullptr;
+    const double tg1 = now_ms();
 
     gu_.resize((size_t) nt * 2 * F);
     hq_.resize(hrow * nt + 64);
@@ -454,16 +511,14 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         if (e > b) memset(out + (size_t) b * E, 0, sizeof(float) * (size_t) (e - b) * E);
     });
 
+    const double tq = now_ms();
     // phase 1: the gate/up rows of every expert group, split evenly
     const int R = ng * 2 * F;
     // work is cut into chunks_per_thread x threads ranges claimed from a counter (1: one fixed slice each)
-    const int nchunk1 = std::max(1, std::min(R, chunks_per_thread_ * pool_->size()));
-    std::atomic<int> next1{0};
+    RangeClaim claim1(R, chunks_per_thread_, pool_->size(), 16);
     pool_->run([&](int part, int nparts) {
-      for (int c = chunks_per_thread_ > 1 ? next1.fetch_add(1) : part; c < (chunks_per_thread_ > 1 ? nchunk1 : nparts);
-           c = chunks_per_thread_ > 1 ? next1.fetch_add(1) : nparts) {
-        int b, e;
-        split(R, c, chunks_per_thread_ > 1 ? nchunk1 : nparts, b, e);
+      int b, e;
+      for (bool first = true; claim1.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> ysv;
         thread_local std::vector<float> valsv;
         ysv.resize(nt);
@@ -510,15 +565,13 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
       }
     });
 
+    const double tp1 = now_ms();
     // phase 2: output rows, split evenly; each row decodes every group's down row once, then each token sums its
     // experts in task order (the same order a one-token window uses, so speculation reproduces plain decoding)
-    const int nchunk2 = std::max(1, std::min(E, chunks_per_thread_ * pool_->size()));
-    std::atomic<int> next2{0};
+    RangeClaim claim2(E, chunks_per_thread_, pool_->size(), 16);
     pool_->run([&](int part, int nparts) {
-      for (int c = chunks_per_thread_ > 1 ? next2.fetch_add(1) : part; c < (chunks_per_thread_ > 1 ? nchunk2 : nparts);
-           c = chunks_per_thread_ > 1 ? next2.fetch_add(1) : nparts) {
-        int b, e;
-        split(E, c, chunks_per_thread_ > 1 ? nchunk2 : nparts, b, e);
+      int b, e;
+      for (bool first = true; claim2.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> hsv;
         thread_local std::vector<float> valsv, tvv;
         hsv.resize(nt);
@@ -527,6 +580,45 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         const void ** hs = hsv.data();
         float * vals = valsv.data();
         float * tv = tvv.data();
+        // Blocked over output rows when many tasks share the layer (prompt windows): each group's activation rows
+        // are read once per block of rows instead of once per row (at 2,048 tokens the activations are ~14 MB, far
+        // beyond L2, and the row-at-a-time loop streamed them from DRAM for every one of the E rows). The products
+        // and the per-token sums are the same operations in the same order, so the output is bit-identical.
+        // BNK_CPU_DOWN_BLOCK: rows per block (0 = the row-at-a-time loop), used from BNK_CPU_DOWN_BLOCK_MIN tasks.
+        static const int rb_cfg = (int) env_double("BNK_CPU_DOWN_BLOCK", 16);
+        static const int rb_min = (int) env_double("BNK_CPU_DOWN_BLOCK_MIN", 64);
+        if (rb_cfg > 1 && nt >= rb_min) {
+            thread_local std::vector<float> tvb;
+            tvb.resize((size_t) nt * rb_cfg);
+            for (int r0 = b; r0 < e; r0 += rb_cfg) {
+                const int nr = std::min(rb_cfg, e - r0);
+                for (int gi = 0; gi < ng; ++gi) {
+                    const std::vector<int> & grp = groups_[gi];
+                    const int n = (int) grp.size();
+                    const uint8_t * w0 = st.blob(il, tasks[grp[0]].expert) + L.gate_bytes + L.up_bytes;
+                    for (int k = 0; k < n; ++k) hs[k] = hq_.data() + grp[k] * hrow;
+                    const float sd = L.exp_sdown.empty() ? 1.f : L.exp_sdown[tasks[grp[0]].expert];
+                    for (int rr = 0; rr < nr; ++rr) {
+                        const uint8_t * w = w0 + (size_t) (r0 + rr) * drow;
+                        if (dn_multi && n >= dn_min) {
+                            mdot(L.down_type, F, w, hs, n, vals);
+                        } else if (down_q2) {
+                            for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
+                        } else {
+                            for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                        }
+                        for (int k = 0; k < n; ++k) tvb[(size_t) grp[k] * rb_cfg + rr] = vals[k] * sd;
+                    }
+                }
+                for (int i = 0; i < nt; ++i) {
+                    float * o = out + (size_t) tasks[i].t * E + r0;
+                    const float * t = tvb.data() + (size_t) i * rb_cfg;
+                    const float wi = tasks[i].w;
+                    for (int rr = 0; rr < nr; ++rr) o[rr] += wi * t[rr];
+                }
+            }
+            continue;
+        }
         for (int r = b; r < e; ++r) {
             for (int gi = 0; gi < ng; ++gi) {
                 const std::vector<int> & grp = groups_[gi];
@@ -547,6 +639,7 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         }
       }
     });
+    if (prof_on) fprintf(stderr, "pool prof: nt %d ng %d: group %.2f quant %.2f gate/up %.2f down %.2f ms\n", nt, ng, tg1 - t0, tq - tg1, tp1 - tq, now_ms() - tp1);
     last_ms = now_ms() - t0;
 }
 

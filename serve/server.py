@@ -23,7 +23,7 @@ from pathlib import Path
 from .chat import ChatTemplate, InklingParser, OutputParser, dsml_v41_template, make_parser
 from .console import LEVELS, Console
 from .conversations import Conversations
-from .engine import Engine, EngineError
+from .engine import Engine, EngineError, EnginePair
 from .loop_guard import WRAP_UP, ThinkingLoopGuard, at_clean_boundary, content_guard
 from .telemetry import Telemetry
 from .gguf_meta import read_metadata
@@ -184,9 +184,24 @@ class State:
         ):
             raise ValueError("engine_env must map BNK_ variable names to strings")
         engine_env = {key: value for key, value in engine_env.items() if key not in os.environ}
-        self.engine = Engine(args.engine, eargs, log_path=args.log, env=engine_env,
-                             on_telemetry=self.telemetry.on_engine,
-                             on_log=lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line}))
+        on_log = lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line})   # noqa: E731
+        if args.ink_split_gpu and not self.template.inkling:
+            print("bnk: note: --ink-split-gpu applies to Inkling only; ignored for this model", flush=True)
+        if args.ink_split_gpu and self.template.inkling:
+            # one engine per GPU (EnginePair): each on its own card with one conversation slot and a context one card
+            # holds beside the weights and the drafter (--split-ctx; docs/CEILINGS.md has the trade)
+            def one(k):
+                ea = _set_opt(_set_opt(_set_opt(list(eargs), "--gpus", str(k)), "--slots", "1"),
+                              "--ctx", str(min(args.ctx, args.split_ctx)))
+                log = args.log if not args.log or k == 0 else re.sub(r"(\.log)?$", f"-gpu{k}.log", args.log, count=1)
+                return Engine(args.engine, ea, log_path=log, env={**engine_env, "BNK_INK_TP": "0"},
+                              on_telemetry=self.telemetry.on_engine, on_log=on_log)
+            self.engine = EnginePair([one(0), one(1)])
+            print(f"bnk: Inkling split over two GPUs: two engines, one conversation each, context "
+                  f"{min(args.ctx, args.split_ctx)} (--ink-split-gpu)", flush=True)
+        else:
+            self.engine = Engine(args.engine, eargs, log_path=args.log, env=engine_env,
+                                 on_telemetry=self.telemetry.on_engine, on_log=on_log)
         self.convs = Conversations(self.tok, self.im_start, self.telemetry.bus.publish, parking=args.park_gib > 0)
         self.telemetry.decoding = self.convs.decoding
         # token usage across runs and models (the Usage page): per config, else per model id
@@ -194,6 +209,21 @@ class State:
                            Path(args.config).stem if args.config else self.model_id, self.model_id)
         # API keys and the key requirement (the Security page; serve/security.py)
         self.security = Security(Path(args.cache_dir).expanduser() / "security.json", args.api_key)
+
+
+def _set_opt(args: list[str], flag: str, value: str) -> list[str]:
+    """`args` with `flag value` replaced (every occurrence) or appended."""
+    out, i, seen = [], 0, False
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            if not seen:
+                out += [flag, value]
+                seen = True
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out if seen else out + [flag, value]
 
 
 S: State | None = None
@@ -1285,6 +1315,11 @@ def main():
                     help="conversations decoded at once, batched (several agents); 1 = one at a time")
     ap.add_argument("--park-gib", type=float, default=float(os.environ.get("BNK_PARK_GIB", "24")),
                     help="host RAM for parked conversations (several clients taking turns; 0 = off)")
+    ap.add_argument("--ink-split-gpu", action="store_true", default=os.environ.get("BNK_INK_SPLIT_GPU", "0") == "1",
+                    help="Inkling: one engine per GPU instead of tensor parallel over both (two agents ~+47%% together, "
+                         "one ~-11%%, one conversation per GPU, context --split-ctx; BNK_INK_SPLIT_GPU=1)")
+    ap.add_argument("--split-ctx", type=int, default=int(os.environ.get("BNK_INK_SPLIT_CTX", "131072")),
+                    help="the context of each engine with --ink-split-gpu (one GPU holds ~128K beside Inkling's weights)")
     ap.add_argument("--gpus", default=os.environ.get("BNK_GPUS", "all"),
                     help="CUDA devices to run on, e.g. 0,1 (several: the layers are split between them); all = every GPU")
     ap.add_argument("--split", default=os.environ.get("BNK_SPLIT_LAYERS", ""),

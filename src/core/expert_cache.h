@@ -60,6 +60,13 @@ public:
     size_t shrink(size_t need, cudaStream_t s);
     // Takes up to `avail` bytes: new slots for the hottest non-resident experts, filled now. Returns bytes used.
     size_t grow(size_t avail, cudaStream_t s);
+    // grow() without the wait: the new slots are mapped and left empty, and fill_empty() fills them a batch per call
+    // (the copy stream, like the adaptive swaps), hottest experts first. The turn that gave the VRAM back does not
+    // wait for gigabytes of copies; decoding meanwhile treats the empty slots' experts as misses.
+    size_t grow_async(size_t avail, cudaStream_t s);
+    // starts up to `max_fills` copies into empty slots (none while earlier swaps are still in flight); returns how many
+    int fill_empty(cudaStream_t s, int max_fills);
+    bool has_empty() const { return empty_slots_; }
     // experts of layer il that are resident (slots may also be empty after a grow, until filled)
     int resident(int il) const { return resident_l_[il]; }
     // experts of layer il without a mapped slot right now (also those whose swap into a slot is still in flight:
@@ -140,6 +147,9 @@ private:
     uint8_t * swap_stage_ = nullptr;  // adaptive swaps: one stage per in-flight swap
     uint8_t ** swap_ptrs_ = nullptr;
     int swap_n_ = 0;
+    bool empty_slots_ = false;   // grow_async left slots to fill
+    size_t grow_impl(size_t avail, cudaStream_t s, bool async);
+    size_t slot_add(int l, size_t n) const;
     int stage_n_ = 0;
     void fill(int il, const std::vector<int> & slots, const std::vector<int> & experts, cudaStream_t s);
     std::vector<char> busy_;   // [n_layer * n_expert]: expert involved in an in-flight swap

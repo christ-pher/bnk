@@ -27,10 +27,11 @@ AMD EPYC 7402 (24 cores), 192 GB of DDR4, Ubuntu 24.04, CUDA 12.8.
 | Model | Run it | Decode | Prompt reading | Context |
 |---|---|---|---|---|
 | **Inkling 2 Mini** UD-Q8_K_XL | `./run.sh inkling` | **~100 tok/s** code, ~78 prose (served, temperature 1); two agents ~100-105 tok/s together | **2,169 tok/s** at 32K, 1,774 at 120K | 262K |
+| ↳ one engine per GPU | `./run.sh inkling --ink-split-gpu` (or `BNK_INK_SPLIT_GPU=1`) | two agents **~140 tok/s together** (tensor parallel: ~104); one agent ~76 (tensor parallel: ~87) | each agent's prompt read on its own GPU, in parallel | 128K per conversation, one conversation per GPU |
 | ↳ at its native context | `./run.sh inkling-1m` | 27 tok/s at 1M of context | a 998K-token prompt in 27 min (613 tok/s), its needle found | **1,048,576**, replies up to 65,536 tokens |
 | **Qwen3.8-Flash-Next** IQ3_S | `./run.sh iq3_s` | **153 tok/s** at 4K of context, 115 at 64K (greedy); ~106 served | **2,930 tok/s** (64K in 22 s); a follow-up turn starts in **0.5 s** | 256K |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | `./run.sh ud-iq3_xxs` | as IQ3_S (NLL 1-5% lower) | as IQ3_S | 256K |
-| Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | 65 tok/s at 4K, 46 at 64K | **1,606 tok/s** at 64K, 1,001 at 16K (most experts streamed from RAM) | 256K |
+| Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; 56.6 in v0.6.11), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s | 256K |
 | **Qwen3.8-27B** Q8_0 (dense) | `./run.sh qwen27b` | **104 tok/s** (greedy, MTP drafting); 88-91 served | 1,333 tok/s at 3K, 970 at 64K | 256K |
 | **DeepSeek-V4.1-Flash** IQ2_XS | `./run.sh ds-xs` | ~42 tok/s (one agent), code 45-52; two agents 45 tok/s together | **1,441 tok/s** at 19K, 1,347 at 84K; a later turn at 120K of context in 2-6 s | 256K |
 

@@ -1,0 +1,1 @@
+{"name": "t1-slice-A", "base_url": "http://127.0.0.1:8091", "model": "Qwen3.8-Flash-Next-Q8_0", "temperature": 1.0, "extra_body": {"seed": 1}, "concurrency": 2, "prefill_lengths": []}

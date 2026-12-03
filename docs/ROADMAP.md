@@ -21,6 +21,22 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-03, v0.6.12: Flash-Next Q8_0 decode ~+20%, DeepSeek decode +6%, long prompts no longer dropped, Inkling
+  one engine per GPU** (`docs/CEILINGS.md`: ceilings measured against each engine, every change A/B'd paired):
+  * **Q8_0:** the expert cache keeps ~4.6 GiB a GPU more between prompts (a 512-token layout, 256 MiB staging); a
+    longer read borrows the rest back cheaply: VMM pieces of 16 MiB and a physical-piece pool (setup 1,020 -> 104 ms,
+    give-back 1,950 -> 95 ms), the cache refilled during decode (`grow_async`). The CPU expert pool: the down phase
+    blocked over rows and a Q8_0 multi-token dot (bit-identical, 1.75x on 2K-token windows), work claimed in guided
+    ranges (8 chunks a thread). Served at temperature 1, one conversation 56.6 -> ~69 tok/s; ~250-token follow-ups
+    -27%; CPU misses ~20% -> ~16%.
+  * **Fix:** a prompt read longer than a minute (Q8_0: ~85K+ tokens) was dropped as "lost" (telemetry reported the
+    request being read as idle); also on master since 21d86ea. 128K and 246K needle reads 3/3.
+  * **DeepSeek:** decode attention takes 4 keys a step per warp (+6.1% paired with DSpark). Measured and off: the
+    GPU computing missed experts from host RAM over PCIe (`BNK_DS_HOST_SHARE`: 0.76 ms an expert vs ~0.2 on the CPU).
+  * **Inkling:** `--ink-split-gpu` (`BNK_INK_SPLIT_GPU=1`) runs one engine per GPU: two agents ~140 tok/s together
+    instead of ~104, one agent ~76 instead of ~87, 128K a conversation.
+  * Measured and not kept: FlashAttention-V100's D256 kernel for the 27B (9.7 vs bnk's 23-25 TFLOPS), 36 CPU threads
+    for DeepSeek, Nsight Compute around DeepSeek (OOM). Parked: a redesigned 27B prompt attention kernel.
 * **2026-12-02, v0.6.11: cold starts 5-15x faster, API keys and a Security page** (`docs/COLD-START.md`,
   `docs/SECURITY.md`):
   * **Cold starts:** every load step read the model files through `MADV_RANDOM` mappings (4 KiB faults, ~85 MB/s

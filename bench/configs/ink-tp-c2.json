@@ -1,0 +1,1 @@
+{"name": "ink-tp-c2", "base_url": "http://127.0.0.1:8091", "model": "Inkling-2-Mini", "temperature": 1.0, "extra_body": {"seed": 1}, "concurrency": 2, "prefill_lengths": []}

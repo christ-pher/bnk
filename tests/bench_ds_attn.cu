@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <random>
 #include <vector>
+#include <string>
 #include <cuda_fp16.h>
 #include "deepseek/ds_ops.h"
 #include "core/util.h"
@@ -79,7 +80,14 @@ int main(int argc, char ** argv) {
         CUDA_CHECK(cudaStreamSynchronize(st));
         float ms; cudaEventElapsedTime(&ms, e0, e1);
         const double keys = sel ? W + k_sel : W, flops = 2.0 * 2 * T * H * keys * D;
-        printf("T=%d, %s: %.2f ms per call (%.1f TFLOPS)\n", T, pass == 2 ? "window + 512 selected int8" : sel ? "window + 512 selected" : "window only", ms / reps,
+        // BNK_BENCH_ATTN_DUMP=prefix: this pass's output to prefix.<pass> (compare kernels with another run)
+        if (const char * dump = getenv("BNK_BENCH_ATTN_DUMP")) {
+            std::vector<float> values(q.size());
+            CUDA_CHECK(cudaMemcpy(values.data(), d_out, values.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            FILE * f = fopen((std::string(dump) + "." + std::to_string(pass)).c_str(), "wb");
+            if (f) { fwrite(values.data(), 4, values.size(), f); fclose(f); }
+        }
+        printf("T=%d, %s: %.3f ms per call (%.1f TFLOPS)\n", T, pass == 2 ? "window + 512 selected int8" : sel ? "window + 512 selected" : "window only", ms / reps,
                flops / (ms / reps / 1000) / 1e12);
         if (compact && sel) {
             std::vector<float> values(q.size());

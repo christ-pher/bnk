@@ -1,5 +1,7 @@
 {
-  "aliases": ["flash-q8"],
+  "aliases": [
+    "flash-q8"
+  ],
   "source": {
     "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
     "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
@@ -13,8 +15,26 @@
     ],
     "mmproj": "mmproj-BF16.gguf"
   },
-  "sampling": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0 },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
   "thinking_loop_guard": true,
-  "server_args": ["--model-id", "Qwen3.8-Flash-Next-Q8_0", "--slots", "2"],
-  "engine_args": ["--kv8", "0"]
+  "server_args": [
+    "--model-id",
+    "Qwen3.8-Flash-Next-Q8_0",
+    "--slots",
+    "2"
+  ],
+  "engine_args": [
+    "--kv8",
+    "0",
+    "--prefill-small",
+    "512",
+    "--stage-small-mib",
+    "256"
+  ],
+  "notes": "Qwen3.8-Flash-Next Q8_0 (Unsloth): near-lossless, 128 GB of experts of which ~44% fit in the two V100s' VRAM; the rest are computed on the CPU (decode) or streamed over PCIe (prompts of 512+ tokens). Between prompts the prompt path keeps only a 512-token layout and 256 MiB of staging (--prefill-small / --stage-small-mib), so decode gets ~4.6 GiB more expert cache a GPU: decode +12.8% (greedy, 16 prompts paired against the defaults), CPU misses ~20% -> ~16%; a longer read borrows the rest and gives it back without waiting (docs/CEILINGS.md)."
 }
