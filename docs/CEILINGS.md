@@ -304,8 +304,19 @@ The idle second GPU would add a link but not shorten the 0.76 ms an expert takes
    verify-shaped calls, 44 threads collapse): ds-xs with DSpark, 16 greedy prompts, 24 spinning / 36 waiting
    alternating twice: 36.6 / 36.0 / 36.95 / 35.45 tok/s medians, **paired 0.997** (6/16 faster). Rejected: the extra
    threads compete with the engine's own host threads.
-2. **Decode attention** (`attention_split_k`, 96-106 us a layer): 4 keys a step per warp (`BNK_DS_ATTN_ILP`, the
-   rows, dots and warp reductions independent, one online-softmax update for the four): 95.4 -> 81.1 us under
-   Nsight (-15%, far less than the ~70 us hoped): the key-at-a-time latency is not the main cost. Next: Nsight Compute.
+2. **Decode attention** (`attention_split_k`, 96-106 us a layer). Standalone (`BNK_BENCH_ATTN_DECODE=1
+   build/bench_ds_attn T`, 64 heads, D 512, 128-key window + 512 selected rows; `BNK_BENCH_ATTN_DUMP` compares outputs):
+   * 4 keys a step per warp (`BNK_DS_ATTN_ILP`, default on): T=1 77 -> 60 us, T=4 159 -> 130 us; output within
+     2-4e-7 of the old kernel (online-softmax order). **Kept: ds-xs with DSpark, 16 greedy prompts, old / new
+     alternating twice: 35.6 / 37.2 / 34.8 / 37.0 tok/s medians, paired +6.1% (15/16; control vs control 0.992,
+     candidate vs candidate 0.998).** More than the kernel time alone: the DSpark drafter's attention
+     (`ds_attention_block`) runs through the same kernel.
+   * A block per (token, 8 heads, key split) sharing each staged 32-key tile (one key per lane for the scores, no
+     per-key warp reduction): correct (1e-7) but slower (T=1 94 us, T=4 226 us): ~15-19 us a tile at one 49 KB block
+     a SM, dependent load chains unhidden. The current kernel's 512 independent warps a token hide latency better
+     than an 8x cut in key traffic saves. Removed.
+   * The prompt kernel `attention_tc_k` at decode shapes: a flat 0.16 ms (2 x T blocks), better only from T=6.
+   * Nsight Compute around the DeepSeek engine OOM-killed the container (and the session) twice: profile DeepSeek
+     kernels in standalone benches only.
 3. **Mix dots** (`hc_mix_dots_k`, 25 blocks a token, ~17 us twice a layer): 4 chunks a dot (`BNK_DS_MIX_CHUNKS`):
-   17.4 -> 22.6 us, slower: the dots were not the bottleneck (likely the one-thread Sinkhorn finish).
+   17.4 -> 22.6 us, slower: the dots were not the bottleneck (likely the one-thread Sinkhorn finish). Reverted.
