@@ -21,6 +21,11 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-03, v0.6.13: Q8_0 mid-size prompts -15%** (`docs/PP-OVERLAP.md`): prompt passes of up to two chunks
+  (follow-ups to ~4K tokens) hand the CPU pool a layer's coldest outside experts, sized per pass, while the copy engine
+  streams the rest (`BNK_PF_CPU_SHARE` 0.4 in the flash-q8 config). Paired on identical texts: ~2.5K follow-ups
+  8.22 -> 6.99 s (8/8), cold 8K reads and short turns unchanged. Longer groups keep the copy only (the CPU's cost
+  grows with every token while each copy serves the group: cold reads lost 8-23% with a share).
 * **2026-12-03, v0.6.12: Flash-Next Q8_0 decode ~+20%, DeepSeek decode +6%, long prompts no longer dropped, Inkling
   one engine per GPU** (`docs/CEILINGS.md`: ceilings measured against each engine, every change A/B'd paired):
   * **Q8_0:** the expert cache keeps ~4.6 GiB a GPU more between prompts (a 512-token layout, 256 MiB staging); a
