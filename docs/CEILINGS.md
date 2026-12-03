@@ -297,3 +297,15 @@ is ~1 ms: an expert moved to the GPU only helps where a layer misses >= 5 expert
 misses 57-59 -> 70-79 ms a round (slower); 0.2 from 5 and 0.17 from 6: within the run-to-run spread (rounds swing
 60-75 ms with DSpark's acceptance). Not a gain on this machine; kept off (it would be on PCIe 4.0 or a slower CPU).
 The idle second GPU would add a link but not shorten the 0.76 ms an expert takes.
+
+### 2026-12-03: DeepSeek, three smaller items (in progress)
+
+1. **36 CPU threads in wait mode** (`--threads 36`, `BNK_CPU_WAIT=1`; the pool alone: +6% decode-shaped, +10%
+   verify-shaped calls, 44 threads collapse): ds-xs with DSpark, 16 greedy prompts, 24 spinning / 36 waiting
+   alternating twice: 36.6 / 36.0 / 36.95 / 35.45 tok/s medians, **paired 0.997** (6/16 faster). Rejected: the extra
+   threads compete with the engine's own host threads.
+2. **Decode attention** (`attention_split_k`, 96-106 us a layer): 4 keys a step per warp (`BNK_DS_ATTN_ILP`, the
+   rows, dots and warp reductions independent, one online-softmax update for the four): 95.4 -> 81.1 us under
+   Nsight (-15%, far less than the ~70 us hoped): the key-at-a-time latency is not the main cost. Next: Nsight Compute.
+3. **Mix dots** (`hc_mix_dots_k`, 25 blocks a token, ~17 us twice a layer): 4 chunks a dot (`BNK_DS_MIX_CHUNKS`):
+   17.4 -> 22.6 us, slower: the dots were not the bottleneck (likely the one-thread Sinkhorn finish).
