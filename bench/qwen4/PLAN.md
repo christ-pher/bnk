@@ -46,3 +46,30 @@ Forward of 1 row: default 10.53 / 10.53 / 10.57 ms; gate/up 8 lanes 10.48, 4 10.
 
 Decode plateau (three levers within ~2%): per layer ~30 dependent kernels of 2-7 us with ~1 us graph gaps between
 them; F16 GEMVs at ~860-950 GB/s now. Lookahead pipelining (docs/LOOKAHEAD.md) is on by default.
+
+## Prompt processing
+
+Profile, cold 16K (`bnk pdump`, nsys): sparse attention `qsa_attn_prefill_multi_k<1,1>` 923 ms (15.6%, ~6 TFLOPS),
+moe_tc 1.27 s (~26 TFLOPS), dense cuBLAS ~0.97 s (~54 TFLOPS), DeltaNet recurrence 0.54 s, dequant_k<F16> 0.24 s,
+indexer scores 0.21 s.
+
+### E5 sparse prompt attention: 2 query rows a block for 8 heads a KV head -- KEPT
+
+The multi kernel fills 16-row tensor-core tiles with R rows x G heads; it was sized for Flash-Next's G = 12 and
+always called with R = 1, so with Qwen4's G = 8 half of every tile was padding. New variants R = 2 (1 tile),
+R = 4 (2 tiles); R = 8 exceeds a V100 block's shared memory. Default R = 2 when G <= 8 (BNK_QSA_ROWS overrides).
+cold reads, ms (control R=1 / R=2 alternating): 4K 1191 1147 1180 1139 1175; 16K 3408 3235 3398 3237 3423;
+64K 11712 11146 11741 11170 11744 -> +3.3% / +5.2% / +5.1%. Last-row logits vs R=1: KL 4.3e-5, same argmax
+(accumulation order in the tiles).
+
+### E6 hyper-connection projections kept F16 (BNK_HCQ8=none in the Qwen4 configs) -- KEPT (precision, free)
+
+16K read: Q8 5044 / 5044 / 5048 tok/s, F16 5067 / 5046; decode forward of 1 row: Q8 10.53 / 10.54 ms, F16
+10.57 / 10.57. Within noise both ways, so the configs keep Unsloth's BF16 weights (as F16) instead of a load-time
+Q8_0 requantization. (NLL against llama.cpp was within noise either way, E0.)
+
+### E7 cuBLAS reads plain F16 weights in place (no copy into the workspace per GEMM) -- KEPT (bit-identical)
+
+Gemm::run_h copied every weight into its fp16 workspace (dequant_k<F16>), F16 included: 1.0 s of a 64K read.
+Direct (BNK_GEMM_F16_COPY=1: the copy), ms: 4K 1168 1073 1172 1073 1160 (+8.6%); 16K 3246 3116 3236 3129 3263
+(+4.0%); 64K 11154 10720 11190 10739 11181 (+4.1%). Last-row logits bit-identical (cmp).

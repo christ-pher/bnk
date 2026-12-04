@@ -27,5 +27,8 @@
     "--ctx",
     "200000"
   ],
-  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf"
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none"
+  }
 }

@@ -394,8 +394,11 @@ void Engine::pf_attn(int il, int N) {
                 fclose(f);
             }
         }
+        // query rows a block of the sparse prompt attention: 2 when 2 rows' heads fill a 16-row tensor-core tile
+        // (8 heads a KV head, Qwen4-35B-A3B: 16K / 64K reads +5%, bench/qwen4/PLAN.md E5); BNK_QSA_ROWS=1|2|4
+        static const int qsa_rows = env_int("BNK_QSA_ROWS", qsh_.H / qsh_.Hkv <= 8 ? 2 : 1);
         if (!old && ts < N &&
-            !qsa_attention_prefill_multi(1, p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+            !qsa_attention_prefill_multi(qsa_rows, p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                          1.f / sqrtf((float) D), st_))
             qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                   1.f / sqrtf((float) D), st_);

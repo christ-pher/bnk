@@ -1053,10 +1053,18 @@ bool qsa_attention_prefill_multi(int rows, const float * q, const half * kc, con
                                  int t0, int t1, const QsaShape & sh, int pos0, float scale, cudaStream_t s) {
     const int G = sh.H / sh.Hkv;
     if (sh.D != QA_D || sh.top_blocks != 512 || G > 16) return false;
+    // R rows x G heads fill MT tiles of 16: with G = 8 (Qwen4-35B-A3B: 16 heads over 2) R = 2 / 4 / 8 fill 1 / 2 / 4
+    // tiles exactly (R = 8 would need more shared memory than a V100 block has); G = 12 (Flash-Next) fills 12 of 16 at R = 1, 24 of 32 at R = 2, 48 of 48 at R = 4
     switch (rows) {
         case 1: launch_multi<1, 1>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true;
-        case 2: if (2 * G > 32) return false; launch_multi<2, 2>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true;
-        case 4: if (4 * G > 48) return false; launch_multi<4, 3>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true;
+        case 2:
+            if (2 * G <= 16) { launch_multi<2, 1>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true; }
+            if (2 * G > 32) return false;
+            launch_multi<2, 2>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true;
+        case 4:
+            if (4 * G <= 32) { launch_multi<4, 2>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true; }
+            if (4 * G > 48) return false;
+            launch_multi<4, 3>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s); return true;
         default: return false;
     }
 }

@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdint>
 #include "kernels/gemm.h"
 
 #include <stdexcept>
@@ -97,6 +99,14 @@ void Gemm::raw(const half * W, int M, int K, const half * X, int64_t ldx, int N,
 }
 
 void Gemm::run_h(const QMat & W, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate) {
+    // plain row-major fp16 weights (BF16 checkpoints converted at load): cuBLAS reads them where they are, instead
+    // of a copy into the workspace per call (Qwen4-35B-A3B 64K read: 1.0 s of copies; BNK_GEMM_F16_COPY=1: the copy)
+    static const bool copy_f16 = getenv("BNK_GEMM_F16_COPY") != nullptr;
+    if (!copy_f16 && W.type == 1 /* GGML_TYPE_F16 */ && W.layout == 0 && W.scale == 1.f &&
+        W.row_bytes == (size_t) W.cols * 2 && W.cols % 8 == 0 && ((uintptr_t) W.data & 15) == 0) {
+        raw((const half *) W.data, (int) W.rows, (int) W.cols, X, ldx, N, Y, ldy, accumulate ? 1.f : 0.f);
+        return;
+    }
     if ((size_t) W.rows * W.cols <= wcap_) {
         dequant_rows_f16(W, 0, W.rows, w16_, st_);
         raw(w16_, (int) W.rows, (int) W.cols, X, ldx, N, Y, ldy, accumulate ? 1.f : 0.f);
