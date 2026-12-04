@@ -1,7 +1,9 @@
 // GEMV bandwidth on real model matrices: bench_gemv MODEL.gguf [tensor names...]
 // Also the error of each path against fp32 (dequantized weights x fp32 activations), at 8 tokens.
 // BNK_GEMV_MMA_MIN=0: the dp4a kernels only (no tensor cores)
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -78,11 +80,28 @@ int main(int argc, char ** argv) {
             printf(" err8 %.2e |", std::sqrt(num / den));
             cudaFree(dref);
         }
+        // BENCH_COLD=1: cycle through copies of the matrix (>= 64 MB in all) so L2 (6 MB) holds none of it, as in
+        // the engine, where every matrix is read once a token between others
+        std::vector<QMat> copies{W};
+        std::vector<void *> cbufs;
+        if (getenv("BENCH_COLD")) {
+            const size_t bytes = (size_t) W.rows * W.row_bytes;
+            const int nc = (int) std::max<size_t>(1, ((size_t) 64 << 20) / bytes + 1);
+            for (int i = 1; i < nc; ++i) {
+                void * b;
+                CUDA_CHECK(cudaMalloc(&b, bytes));
+                CUDA_CHECK(cudaMemcpy(b, W.data, bytes, cudaMemcpyDeviceToDevice));
+                QMat c = W;
+                c.data = b;
+                copies.push_back(c);
+                cbufs.push_back(b);
+            }
+        }
         for (int T : {1, 2, 3, 4, 5, 8}) {
             for (int w = 0; w < 3; ++w) gemv_auto(W, dx, W.cols, T, dy, W.rows, false, a, 0);
-            const int reps = 50;
+            const int reps = std::max(50, (int) copies.size() * 4);
             cudaEventRecord(e0);
-            for (int r = 0; r < reps; ++r) gemv_auto(W, dx, W.cols, T, dy, W.rows, false, a, 0);
+            for (int r = 0; r < reps; ++r) gemv_auto(copies[r % copies.size()], dx, W.cols, T, dy, W.rows, false, a, 0);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             float ms;
@@ -91,6 +110,7 @@ int main(int argc, char ** argv) {
             printf("  T%d %6.1fus %4.0fGB/s", T, us, t->nbytes / (us * 1e3));
         }
         printf("\n");
+        for (void * b : cbufs) cudaFree(b);
         cudaFree(dw);
     }
     return 0;

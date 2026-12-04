@@ -1,6 +1,7 @@
 // GEMV v2: R-layout quant rows (dp4a) and float rows, LPR lanes per row, optional split-K.
 #include <algorithm>
 #include <cstdio>
+#include <utility>
 #include <cstdlib>
 #include <mma.h>
 
@@ -487,6 +488,137 @@ __global__ void __launch_bounds__(256) gemv_f_k(const uint8_t * __restrict__ W, 
     }
 }
 
+// Float-row GEMV, v2: each warp computes R rows at once (one activation load serves R rows; R independent weight
+// loads in flight a lane), and KS warps of the block split the columns of one row group (small matrices still fill
+// the GPU). A block is 8 warps: 8 / KS row groups of R rows. fp32 accumulation, as gemv_f_k.
+template <int FMT, int NT, int R, int KS>
+__global__ void __launch_bounds__(256) gemv_fx_k(const uint8_t * __restrict__ W, size_t row_bytes, int rows,
+                                                 int nch, const float * __restrict__ x, int64_t ldx, int T,
+                                                 float * __restrict__ y, int64_t ldy, int accumulate, GemvSplit sp) {
+    constexpr int RG = 8 / KS;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int rg = warp / KS, ks = warp % KS;
+    const int r0 = (blockIdx.x * RG + rg) * R;
+    __shared__ float red[KS > 1 ? 8 : 1][R][NT];
+    float acc[R][NT];
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[j][t] = 0.f;
+    const int per = (nch + KS - 1) / KS;
+    const int c_beg = ks * per, c_end = min(nch, c_beg + per);
+    const uint8_t * rowp[R];
+#pragma unroll
+    for (int j = 0; j < R; ++j) rowp[j] = W + (size_t) min(r0 + j, rows - 1) * row_bytes;   // clamped: never stored
+    if (r0 < rows) {
+#pragma unroll 2
+        for (int c = c_beg + lane; c < c_end; c += 32) {
+            float w[R][8];
+#pragma unroll
+            for (int j = 0; j < R; ++j) loadf8<FMT>(rowp[j], (int64_t) c * 8, w[j]);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < T) {
+                    const float4 * xp = (const float4 *) (x + t * ldx + (int64_t) c * 8);
+                    const float4 a = __ldg(xp), b = __ldg(xp + 1);
+#pragma unroll
+                    for (int j = 0; j < R; ++j)
+                        acc[j][t] += w[j][0] * a.x + w[j][1] * a.y + w[j][2] * a.z + w[j][3] * a.w + w[j][4] * b.x +
+                                     w[j][5] * b.y + w[j][6] * b.z + w[j][7] * b.w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc[j][t] += __shfl_xor_sync(0xffffffff, acc[j][t], off);
+    if constexpr (KS > 1) {
+        if (lane == 0) {
+#pragma unroll
+            for (int j = 0; j < R; ++j)
+#pragma unroll
+                for (int t = 0; t < NT; ++t) red[warp][j][t] = acc[j][t];
+        }
+        __syncthreads();
+        // thread i: output (row group, j, t) = i
+        const int i = threadIdx.x;
+        if (i < RG * R * NT) {
+            const int g = i / (R * NT), j = (i / NT) % R, t = i % NT;
+            const int r = (blockIdx.x * RG + g) * R + j;
+            if (t < T && r < rows) {
+                float v = 0.f;
+#pragma unroll
+                for (int k = 0; k < KS; ++k) v += red[g * KS + k][j][t];
+                float * yp = gemv_out(sp, y, ldy, t, r);
+                v *= sp.wscale;
+                *yp = accumulate ? *yp + v : v;
+            }
+        }
+    } else if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < R; ++j) {
+            const int r = r0 + j;
+            if (r >= rows) break;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < T) {
+                    float * yp = gemv_out(sp, y, ldy, t, r);
+                    const float v = acc[j][t] * sp.wscale;
+                    *yp = accumulate ? *yp + v : v;
+                }
+            }
+        }
+    }
+}
+
+template <int FMT, int NT, int R, int KS>
+static void launch_fx(const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy, bool acc,
+                      cudaStream_t s, GemvSplit sp) {
+    const int nch = (int) (W.cols / 8);
+    constexpr int rows_per_block = (8 / KS) * R;
+    const int grid = (int) ((W.rows + rows_per_block - 1) / rows_per_block);
+    gemv_fx_k<FMT, NT, R, KS><<<grid, 256, 0, s>>>((const uint8_t *) W.data, W.row_bytes, (int) W.rows, nch, x, ldx,
+                                                    T, y, ldy, acc ? 1 : 0, sp);
+    check_launch("gemv_fx");
+}
+
+// (R, KS) for a float-row GEMV of this shape; {0, 0}: the v1 kernel. BNK_GEMVF_V2="R,KS" forces one (experiments).
+static std::pair<int, int> fx_shape(const QMat & W, int T) {
+    static const char * f = getenv("BNK_GEMVF_V2");
+    if (f) {
+        int r = 0, k = 0;
+        if (sscanf(f, "%d,%d", &r, &k) == 2) return {r, k};
+    }
+    static const bool off = getenv("BNK_GEMVF_V2_OFF") != nullptr;   // the v1 kernel only (A/B)
+    if (off) return {0, 0};
+    // measured on a V100 with cold L2 (tests/bench_gemv BENCH_COLD=1, Qwen4-35B-A3B's F16 matrices); see
+    // bench/qwen4/PLAN.md E2
+    const int64_t nch = W.cols / 8;
+    if (T == 1) {
+        if (nch >= 256) return W.rows >= 2048 ? std::pair<int, int>{1, 8} : std::pair<int, int>{1, 4};
+        return {0, 0};   // short rows: v1 (one warp a row) is as fast
+    }
+    if (nch >= 256) return W.rows >= 4096 ? std::pair<int, int>{4, 4} : std::pair<int, int>{4, 8};
+    if (nch >= 64) return {4, 2};
+    return {2, 1};
+}
+
+template <int FMT, int NT>
+static bool launch_fx_any(const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy, bool acc,
+                          cudaStream_t s, GemvSplit sp) {
+    if (W.cols % 8 != 0) return false;
+    const auto [r, k] = fx_shape(W, T);
+#define BNK_FX(RR, KK) if (r == RR && k == KK) { launch_fx<FMT, NT, RR, KK>(W, x, ldx, T, y, ldy, acc, s, sp); return true; }
+    BNK_FX(1, 1) BNK_FX(1, 2) BNK_FX(1, 4) BNK_FX(1, 8)
+    BNK_FX(2, 1) BNK_FX(2, 2) BNK_FX(2, 4) BNK_FX(2, 8)
+    BNK_FX(4, 1) BNK_FX(4, 2) BNK_FX(4, 4) BNK_FX(4, 8)
+#undef BNK_FX
+    return false;
+}
+
 template <int FMT, int NT, int LPR, bool SPLITK>
 static void launch_f2(const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy, bool acc,
                       cudaStream_t s, GemvSplit sp) {
@@ -502,8 +634,18 @@ static void launch_f2(const QMat & W, const float * x, int64_t ldx, int T, float
 template <int FMT, int NT>
 static void launch_f1(const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy, bool acc,
                       cudaStream_t s, GemvSplit sp) {
+    if constexpr (FMT == QT_F16) {
+        if (launch_fx_any<FMT, NT>(W, x, ldx, T, y, ldy, acc, s, sp)) return;
+    }
     const int nch = (int) (W.cols / 8);
-    const bool splitk = W.rows * 8 < (int64_t) sm_count2() * 64 && nch >= 256;
+    // BNK_GEMVF_LPR=32|8|4 / BNK_GEMVF_SPLITK=0|1: force a variant (kernel experiments)
+    static const int force_lpr = getenv("BNK_GEMVF_LPR") ? atoi(getenv("BNK_GEMVF_LPR")) : 0;
+    static const int force_sk = getenv("BNK_GEMVF_SPLITK") ? atoi(getenv("BNK_GEMVF_SPLITK")) : -1;
+    if (force_sk == 1 && nch >= 64) return launch_f2<FMT, NT, 32, true>(W, x, ldx, T, y, ldy, acc, s, sp);
+    if (force_lpr == 32) return launch_f2<FMT, NT, 32, false>(W, x, ldx, T, y, ldy, acc, s, sp);
+    if (force_lpr == 8 && nch % 8 == 0) return launch_f2<FMT, NT, 8, false>(W, x, ldx, T, y, ldy, acc, s, sp);
+    if (force_lpr == 4 && nch % 4 == 0) return launch_f2<FMT, NT, 4, false>(W, x, ldx, T, y, ldy, acc, s, sp);
+    const bool splitk = force_sk != 0 && W.rows * 8 < (int64_t) sm_count2() * 64 && nch >= 256;
     if (splitk) launch_f2<FMT, NT, 32, true>(W, x, ldx, T, y, ldy, acc, s, sp);
     else if (nch >= 96 || nch % 32 == 0) launch_f2<FMT, NT, 32, false>(W, x, ldx, T, y, ldy, acc, s, sp);
     else if (nch % 8 == 0 || nch >= 48) launch_f2<FMT, NT, 8, false>(W, x, ldx, T, y, ldy, acc, s, sp);
