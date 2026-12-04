@@ -73,3 +73,23 @@ Q8_0 requantization. (NLL against llama.cpp was within noise either way, E0.)
 Gemm::run_h copied every weight into its fp16 workspace (dequant_k<F16>), F16 included: 1.0 s of a 64K read.
 Direct (BNK_GEMM_F16_COPY=1: the copy), ms: 4K 1168 1073 1172 1073 1160 (+8.6%); 16K 3246 3116 3236 3129 3263
 (+4.0%); 64K 11154 10720 11190 10739 11181 (+4.1%). Last-row logits bit-identical (cmp).
+
+### E8 pipelined short reads: split a one-chunk read so the two GPUs overlap (BNK_PIPE_TARGET, new) -- KEPT
+
+A read of up to 4,096 tokens was one chunk: GPU 1 started when GPU 0 finished (2K cold profile: GPU 1 at +447 ms).
+BNK_PIPE_PARTS=2 was rejected on Flash-Next because each chunk paid its dense weights' dequantization; E7 removed
+that for F16 weights. (The 2K cold profile's ~130 ms of gaps are first-launch module loads, once a process.)
+Warm follow-ups after a 512-token prefix (`pdump`, BNK_SPLIT=512), ms, control / targets:
+1K: unsplit 322.7 323.1 321.2; 512: 286.1 287.5; 768: 283.4 283.4; 1024 (= unsplit) 323.3 321.7.
+2K: unsplit 639.3 639.6 638.5; 512: 494.3 487.8; 768: 507.0 505.3; 1024: 511.5 528.0.
+4K: unsplit 948.5 938.1 936.7; 512: 892.7 886.6; 768: 879.1 878.2; 1024: 852.0 852.2.
+(A first BNK_PIPE_PARTS=4 run at 2K gave 1,201 ms once; target 512 = the same 4 x 512 split gave 494 / 488.)
+8K: unsplit 1784.2 1797.7 1794.8; 1024: 1565.5 1554.4; 2048: 2222.0 (once) 1593.9.
+16K: unsplit 2998.5 3002.0 3001.4; 1024: 2928.8 2932.4; 2048: 2859.7 2846.5.
+Default rule: parts of n / 8 tokens, clamped to [1,024, the usual chunk 4,096], at least 2 (BNK_PIPE_TARGET=0:
+off). First version capped at 2,048 and lost 3% at 64K (10,748-10,764 vs 10,396-10,440 ms); capped at the usual
+chunk, 64K splits as before. Final A/B (off / rule, alternating), ms:
+1K 322.0 284.1 322.5 287.2 321.6 289.5 322.4 (-11%); 2K 625.7 510.6 643.3 511.8 639.4 510.4 639.1 (-20%);
+4K 936.8 847.2 941.5 835.9 937.6 837.1 937.2 (-11%); 8K 1798.3 1555.2 1786.8 1552.5 1798.3 1571.8 1782.0 (-13%);
+16K 3273.4 2869.8 3021.9 2871.5 3011.4 (-4.7%); 64K 10398.8 10419.7 10435.3 10445.9 10408.5 (same split).
+Two single runs were much slower than their repeats (1,201 and 2,222 ms) and did not recur.

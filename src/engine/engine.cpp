@@ -1948,9 +1948,17 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     // 14% with the grouped-GEMM expert path). BNK_PIPE_SPLIT=0 turns the even sizing off, N sets the shortest read.
     static const int split_min = getenv("BNK_PIPE_SPLIT") ? atoi(getenv("BNK_PIPE_SPLIT")) : 256;
     static const int min_parts = getenv("BNK_PIPE_PARTS") ? atoi(getenv("BNK_PIPE_PARTS")) : 1;
+    // Parts of about n / 8 tokens (from 1,024 up to the usual chunk), at least 2, so that a read of one or a few
+    // chunks' worth still overlaps the two stages: with the weights read in place (no per-chunk dequantization)
+    // smaller chunks cost little. Qwen4-35B-A3B warm follow-ups: 1K -11%, 2K -20%, 4K -11%, 8K -13%, 16K -5%;
+    // from 32K on the parts are the usual chunk (2,048 at 64K was 3% slower) (bench/qwen4/PLAN.md E8).
+    // BNK_PIPE_TARGET=T: parts of at most T tokens instead; 0: off (one part per pf_max_ tokens, as before).
+    static const int target = getenv("BNK_PIPE_TARGET") ? atoi(getenv("BNK_PIPE_TARGET")) : -1;
     int chunk = pf_max_;
     if (next_ && pipe && split_min > 0 && pf_max_ > 0 && n >= split_min && n >= 2 * opt_.prefill_min) {
-        const int parts = std::max(min_parts, (n + pf_max_ - 1) / pf_max_);
+        int parts = std::max(min_parts, (n + pf_max_ - 1) / pf_max_);
+        const int tgt = target >= 0 ? target : std::min(pf_max_, std::max(1024, n / 8));
+        if (tgt > 0) parts = std::max({parts, target < 0 ? 2 : 1, (n + tgt - 1) / tgt});
         chunk = std::max(opt_.prefill_min, (n + parts - 1) / parts);
     }
     // layer-major groups of chunks when the read streams whole layers of non-resident experts (docs/
