@@ -171,7 +171,7 @@ Greedy: each conversation's reply together identical to alone (code and prose, 4
 
 ## 2026-12-01: 1M context and the prompt path
 
-**Native context.** The GGUF's `inkling2_loop.context_length` is 1,048,576. `configs/Inkling-2-Mini-UD-Q8_K_XL-1M.json`
+**Native context.** The GGUF's `inkling2_loop.context_length` is 1,048,576. `configs/examples/Inkling-2-Mini-UD-Q8_K_XL-1M.json`
 (`./run.sh inkling-1m`): `--ctx 1048576`, `--max-tokens 65536`, one slot (the 1M K/V cache is 16.2 GiB a GPU), prompt
 chunks of 1,024 (`engine_env`). The DSpark drafter's full-attention layer (4 GiB of cache at 1M, all of it on GPU 0
 before) is now split over both GPUs by KV heads (`BNK_INK_SPARK_FAR`, default on with two GPUs): each GPU holds half

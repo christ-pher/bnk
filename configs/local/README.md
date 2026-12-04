@@ -13,6 +13,9 @@ Files here are yours: git ignores them, so `git pull` never conflicts with them 
   }
   ```
 
+* **Change an example**: the variants in `configs/examples/` work the same way: `configs/local/<example name>.json`
+  is merged over it. To make one of them your own starting point, copy it here under a new name.
+
 * **Add a model of your own**: `./models.sh add REPO` writes `configs/local/<name>.json`, or copy a shipped config
   here under a new name. A config that is later removed from `configs/` keeps working if you copy it here first.
 

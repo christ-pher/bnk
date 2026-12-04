@@ -1,0 +1,21 @@
+# Example configs
+
+Variants of the default configs in `configs/`: other slot layouts and context sizes, the native 1M context, presets
+for one card. They ship with bnk and follow its updates like the defaults, and run by name or alias the same way:
+
+| `./run.sh` | config | what it changes |
+|---|---|---|
+| `qwen4-256k` | Qwen4-35B-A3B-UD-Q8_K_XL-256Kx2 | 2 slots of 262,144 tokens |
+| `qwen4-256k3` | Qwen4-35B-A3B-UD-Q8_K_XL-256Kx3 | 3 slots of 262,144 |
+| `qwen4-196k` | Qwen4-35B-A3B-UD-Q8_K_XL-196Kx4 | 4 slots of 196,608 |
+| `qwen4-128k` | Qwen4-35B-A3B-UD-Q8_K_XL-128Kx6 | 6 slots of 131,072 |
+| `inkling-1m` | Inkling-2-Mini-UD-Q8_K_XL-1M | one slot, the native 1,048,576-token context |
+| `qwen27b-kv8` | Qwen3.8-27B-Q8_0-kv8 | 8-bit KV, four slots |
+| `ds-xs-v100` | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-V100 | a preset tuned for the V100s |
+
+Every Qwen4 layout holds at most 786,432 tokens in all (its KV pool on two 32 GB cards); the default, `qwen4`, is
+one slot of 786,432.
+
+`./run.sh` with no argument lists the defaults first; these are under "More configs...". To change one, put the
+keys you change in `configs/local/<config name>.json` (merged over it), or copy it there under a new name to start
+your own: `configs/local/` is yours, and git never touches it.

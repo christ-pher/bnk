@@ -1,4 +1,6 @@
-"""Manage the models bnk can serve. Every model is a file in configs/ (its settings and where to download it from).
+"""Manage the models bnk can serve. Every model is a file in configs/ (its settings and where to download it from):
+configs/*.json are the defaults, one a model; configs/examples/*.json are variants of them (other slot layouts,
+contexts, cards), run by name like the defaults and offered under "More configs..." in run.sh's picker.
 
 Your own settings go in configs/local/ (git ignores it, so pulling an update never conflicts with them):
   * configs/local/NAME.json with the name of a shipped config is merged over it, key by key: write only what you
@@ -47,6 +49,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 CONFIGS = HERE / "configs"
+EXAMPLES = CONFIGS / "examples"   # shipped variants (other slot layouts, contexts, cards)
 LOCAL = CONFIGS / "local"   # the user's own configs and overrides (ignored by git)
 ENV_FILE = HERE / "bnk.env"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bnk"
@@ -97,9 +100,28 @@ def load_json(p: Path) -> dict:
         raise SystemExit(f"{p.relative_to(HERE)}: not valid JSON ({e})")
 
 
+def shipped() -> dict[str, Path]:
+    """The shipped config files by name: the defaults in configs/, the variants in configs/examples/."""
+    out = {p.stem: p for p in sorted(CONFIGS.glob("*.json"))}
+    for p in sorted(EXAMPLES.glob("*.json")) if EXAMPLES.is_dir() else []:
+        if p.stem in out:
+            raise SystemExit(f"configs/examples/{p.name} has the name of configs/{p.name}: rename one")
+        out[p.stem] = p
+    return out
+
+
+def kind(name: str) -> str:
+    """'default' (configs/), 'example' (configs/examples/), or 'local' (the user's own, configs/local/)."""
+    if (CONFIGS / f"{name}.json").exists():
+        return "default"
+    if (EXAMPLES / f"{name}.json").exists():
+        return "example"
+    return "local"
+
+
 def configs() -> dict[str, dict]:
     """The shipped configs, each with its configs/local/ override merged in, and the user's own models."""
-    out = {p.stem: load_json(p) for p in sorted(CONFIGS.glob("*.json"))}
+    out = {n: load_json(p) for n, p in shipped().items()}
     for p in sorted(LOCAL.glob("*.json")) if LOCAL.is_dir() else []:
         out[p.stem] = merge(out[p.stem], load_json(p)) if p.stem in out else load_json(p)
     return dict(sorted(out.items()))
@@ -249,7 +271,9 @@ def cmd_list(_a) -> int:
         aliases = ", ".join(cfg.get("aliases", []))
         src = cfg.get("source", {})
         mine = (LOCAL / f"{name}.json").exists()
-        tag = ("  [your override: configs/local/]" if (CONFIGS / f"{name}.json").exists() else "  [yours: configs/local/]") if mine else ""
+        k = kind(name)
+        tag = ("  [example]" if k == "example" else "") + (
+            ("  [your override: configs/local/]" if k != "local" else "  [yours: configs/local/]") if mine else "")
         print(f"  {name}" + (f"  ({aliases})" if aliases else "") + tag)
         print(f"      {'downloaded: ' + str(p) if p else 'not downloaded'}")
         if "repo" in src:
@@ -258,9 +282,15 @@ def cmd_list(_a) -> int:
     return 0
 
 
-def cmd_menu(_a) -> int:
+def cmd_menu(a) -> int:
+    """run.sh's picker: one line a model, NAME<tab>status. The defaults and the user's own models; with --examples
+    the shipped variants (configs/examples/). The first alias goes in the status (what to type next time)."""
     for name, cfg in configs().items():
-        print(f"{name}\t{'ready' if locate(name, cfg) else 'not downloaded'}")
+        if (kind(name) == "example") != a.examples:
+            continue
+        al = cfg.get("aliases", [])
+        st = "ready" if locate(name, cfg) else "not downloaded"
+        print(f"{name}\t{st}" + (f"  |  ./run.sh {al[0]}" if al else "") + ("  |  yours" if kind(name) == "local" else ""))
     return 0
 
 
@@ -378,8 +408,9 @@ def cmd_add(a) -> int:
     stem, files = next(iter(groups.items()))
     name = a.name or Path(stem).name
     path = LOCAL / f"{name}.json"   # the user's: git ignores configs/local/
-    if (CONFIGS / f"{name}.json").exists():
-        print(f"configs/{name}.json is a shipped config: pick another --name (or put overrides in {path.relative_to(HERE)})")
+    if name in shipped():
+        print(f"{shipped()[name].relative_to(HERE)} is a shipped config: pick another --name (or put overrides in "
+              f"{path.relative_to(HERE)})")
         return 1
     if path.exists() and not a.force:
         print(f"{path.relative_to(HERE)} already exists (--force replaces it)")
@@ -424,7 +455,9 @@ def main() -> int:
     p = sub.add_parser("resolve", help=argparse.SUPPRESS)
     p.add_argument("choice")
     p.set_defaults(fn=cmd_resolve)
-    sub.add_parser("menu", help=argparse.SUPPRESS).set_defaults(fn=cmd_menu)
+    p = sub.add_parser("menu", help=argparse.SUPPRESS)
+    p.add_argument("--examples", action="store_true")
+    p.set_defaults(fn=cmd_menu)
     a = ap.parse_args()
     return a.fn(a)
 

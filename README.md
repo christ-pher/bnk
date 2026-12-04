@@ -88,11 +88,11 @@ at v0.1; `docs/HISTORY.md`) and 1,455 tok/s on a 16K prompt (IQ3_S, v0.6.10).
 | `./run.sh` | Model | Download | Notes |
 |---|---|---|---|
 | `inkling` | [Inkling 2 Mini UD-Q8_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (Unsloth) | 23 GB | two slots, 262K; drafter and vision encoder in the download (`docs/INKLING-PLAN.md`) |
-| `inkling-1m` | the same files | | one slot, 1,048,576-token context, replies up to 65,536 tokens |
+| `inkling-1m` | the same files (an example config) | | one slot, 1,048,576-token context, replies up to 65,536 tokens |
 | `iq3_s` | [Qwen3.8-Flash-Next GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) (ISTA-DASLab) | 84 GB | the default on one V100; MTP drafter built by `./setup.sh --mtp` |
 | `ud-iq3_xxs` | [Qwen3.8-Flash-Next UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 84 GB | the same size and speed as IQ3_S, NLL 1-5% lower |
 | `flash-q8` | [Qwen3.8-Flash-Next Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 188 GB | near-lossless; most experts in RAM |
-| `qwen4` | [Qwen4-35B-A3B UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Unsloth) | 63 GB | both GPUs, every weight in VRAM, the 22 GB n-gram table in RAM; slot presets `qwen4-256k` (2 x 262,144), `qwen4-256k3` (3 x 262,144), `qwen4-196k` (4 x 196,608), `qwen4-128k` (6 x 131,072); MTP drafter: `.venv/bin/python tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0 --out ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf` (`bench/qwen4/PLAN.md`) |
+| `qwen4` | [Qwen4-35B-A3B UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Unsloth) | 63 GB | both GPUs, every weight in VRAM, the 22 GB n-gram table in RAM; slot presets in `configs/examples/`: `qwen4-256k` (2 x 262,144), `qwen4-256k3` (3 x 262,144), `qwen4-196k` (4 x 196,608), `qwen4-128k` (6 x 131,072); MTP drafter: `.venv/bin/python tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0 --out ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf` (`bench/qwen4/PLAN.md`) |
 | `qwen27b` | [Qwen3.8-27B Q8_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (Unsloth) | 29 GB | dense, tensor parallel (`docs/DENSE.md`); `qwen27b-kv8`: 8-bit KV, four slots |
 | `ds-xs` | [DeepSeek-V4.1-Flash GSQ-RCO IQ2_XS](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (ISTA-DASLab) | 266 GB | with the 111 GB Engram file (`docs/DEEPSEEK.md`); the DSpark drafter is converted once (`docs/DSPARK.md`); `ds-xs-v100`: a tuned preset |
 
@@ -147,8 +147,10 @@ Every option, environment variable, the config format, the engine's command line
 
 ## Your own settings
 
-Each model is a file in `configs/`. **Put your changes in `configs/local/`**, which git ignores: updates never
-conflict with them. A `configs/local/<name>.json` with a shipped config's name holds only the keys you change and is
+Each model's default config is a file in `configs/`; its variants (other slot layouts, longer contexts, presets for
+one card) are in `configs/examples/`, run by name the same way (`./run.sh qwen4-128k`) and offered under "More
+configs..." in `./run.sh`'s picker. **Put your changes in `configs/local/`**, which git ignores: updates never
+conflict with them, and an override there works on a default and on an example alike. A `configs/local/<name>.json` with a shipped config's name holds only the keys you change and is
 merged over it; a new name is a model of your own (`./models.sh add` writes there). For example, a shorter context
 and a lower temperature for Inkling, in `configs/local/Inkling-2-Mini-UD-Q8_K_XL.json`:
 
@@ -159,7 +161,7 @@ and a lower temperature for Inkling, in `configs/local/Inkling-2-Mini-UD-Q8_K_XL
 }
 ```
 
-Details: `configs/local/README.md`. If you edited a file in `configs/` itself before v0.6.8, move your changes into
+Details: `configs/local/README.md`, `configs/examples/README.md`. If you edited a file in `configs/` itself before v0.6.8, move your changes into
 `configs/local/` and run `git checkout configs/` before pulling.
 
 ## How it works
