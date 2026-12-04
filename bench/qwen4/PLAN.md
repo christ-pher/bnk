@@ -155,6 +155,14 @@ end) and writes xn's fp16 copy, and hc_mix writes mixed's (`__float2half`, as f3
 4K 4,207 / 4,214 / 4,030 / 4,226 / 4,149 / 4,263; 16K 5,518 / 5,608 / 5,507 / 5,634 / 5,494 / 5,619; 64K 6,159 /
 6,276 / 6,131 / 6,250 (+1.5-2.5%). BNK_PF_HC_FUSE_OFF=1: the norm's separate passes.
 
+### E13 indexer scores: the pass's block count as the row stride, up to 1024 rows a launch (BNK_QSA_SCORE_ROWS) -- KEPT
+
+qsa_score_tiled_k scored 64 rows a launch into a 64 x max_blocks scratch (max_blocks for the whole context): at
+32K ~128 CTAs. A pass's rows need at most (pos0 + N) / r + 1 blocks, so the same scratch holds 64 x max_blocks /
+that many rows. Same scores (logits identical, 4K / 16K / 64K, ctx 70000 and 262144). pdump ctx 262144, 64 rows /
+new x2: 16K 5,577 / 5,738 / 5,619 / 5,712; 64K 6,275 / 6,351 / 6,259 / 6,338 (+1.3-2.5%); 4K flat (few sparse
+rows). Larger contexts (768K) get more rows a launch.
+
 ## STATUS (2026-12-04)
 
 | metric | baseline (bcb1b2d) | now | ceiling |

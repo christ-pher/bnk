@@ -375,11 +375,18 @@ void Engine::pf_attn(int il, int N) {
         static const bool old = getenv("BNK_QSA_PER64") != nullptr;
         const int ts = std::clamp(qsh_.dense_cells() - pos0, 0, N);   // the first sparse row
         for (int t0 = 0; t0 < ts; t0 += 64) attention_prefill_rows(t0, std::min(ts, t0 + 64));
-        for (int t0 = ts; t0 < N; t0 += 64) {
-            const int t1 = std::min(N, t0 + 64);
+        // The scores scratch holds 64 rows of the whole context's blocks; a row of this pass needs at most
+        // (pos0 + N) / r + 1 of them, so with that as the row stride one launch scores many more rows (64 rows
+        // left the GPU at ~2 CTAs an SM at 32K). Same scores, fewer and fuller launches. BNK_QSA_SCORE_ROWS: the
+        // most rows a launch (64: as before 2026-12-04)
+        static const int max_rows = std::max(64, env_int("BNK_QSA_SCORE_ROWS", 1024)) / 64 * 64;
+        const int stride = old ? max_blocks_ : std::min(max_blocks_, (pos0 + N) / qsh_.ratio + 1);
+        const int rows = old ? 64 : (int) std::clamp<int64_t>((int64_t) 64 * max_blocks_ / stride / 64 * 64, 64, max_rows);
+        for (int t0 = ts; t0 < N; t0 += rows) {
+            const int t1 = std::min(N, t0 + rows);
             int32_t * sel = old ? p.sel.p : p.sel.p + (size_t) (t0 - ts) * qsh_.top_blocks;
             int32_t * nsel = old ? p.nsel.p : p.nsel.p + (t0 - ts);
-            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[il], p.scores, max_blocks_, sel,
+            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[il], p.scores, stride, sel,
                        nsel, t1 - t0, qsh_, &d_par_->pos0, t0, st_);
             if (old)
                 qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
