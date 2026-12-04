@@ -93,3 +93,7 @@ chunk, 64K splits as before. Final A/B (off / rule, alternating), ms:
 4K 936.8 847.2 941.5 835.9 937.6 837.1 937.2 (-11%); 8K 1798.3 1555.2 1786.8 1552.5 1798.3 1571.8 1782.0 (-13%);
 16K 3273.4 2869.8 3021.9 2871.5 3011.4 (-4.7%); 64K 10398.8 10419.7 10435.3 10445.9 10408.5 (same split).
 Two single runs were much slower than their repeats (1,201 and 2,222 ms) and did not recur.
+Gated on F16 dense weights (a quantized model's chunks each pay dequantization: Flash-Next keeps whole chunks).
+Served (bench/read_repeat.py, 20 new 2K reads each, fresh server): rule median 664 ms (max 721), off 713 (max
+782): -7% served (the server also feeds the MTP layer per chunk on the last stage). The occasional 2x `pdump`
+runs (3 of ~40 single-shot processes) did not appear in 40 served reads.

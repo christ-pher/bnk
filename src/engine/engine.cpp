@@ -1957,7 +1957,11 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     int chunk = pf_max_;
     if (next_ && pipe && split_min > 0 && pf_max_ > 0 && n >= split_min && n >= 2 * opt_.prefill_min) {
         int parts = std::max(min_parts, (n + pf_max_ - 1) / pf_max_);
-        const int tgt = target >= 0 ? target : std::min(pf_max_, std::max(1024, n / 8));
+        // (automatic only where the dense weights are F16, read in place: a quantized model's chunks each pay their
+        // dense weights' dequantization, which is why Flash-Next keeps whole chunks)
+        const QMat & w0 = model_.layers[l0_].attn ? model_.layers[l0_].wq : model_.layers[l0_].wqkv;
+        const bool f16_dense = w0.type == 1 /* GGML_TYPE_F16 */ && w0.layout == 0;
+        const int tgt = target >= 0 ? target : f16_dense ? std::min(pf_max_, std::max(1024, n / 8)) : 0;
         if (tgt > 0) parts = std::max({parts, target < 0 ? 2 : 1, (n + tgt - 1) / tgt});
         chunk = std::max(opt_.prefill_min, (n + parts - 1) / parts);
     }
