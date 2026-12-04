@@ -110,6 +110,41 @@ So the pool is 786,432 tokens in all; configs: 768K x1, 256K x2, 256K x3 (new), 
 800,000 exceeds the pool), 128K x6.
 * Decode after a 123K-token prompt: 132.1 tok/s (2.52 tok/round) vs 143 at short context.
 
+## Pass 2 (2026-12-04 afternoon, branch qwen4-perf)
+
+Profile of MTP decode (nsys, `bnk run --mtp`): verify windows are 2-4 rows; the F16 GEMVs at 3-4 rows ran at
+~690 GB/s for 8192 x 2048 (48.5 us at 4 rows vs 35 us at 1 row) and ~600 GB/s for 2048/4096-column matrices.
+Both kernels lose here: the fx kernel's FMA count grows with the rows; the tensor-core kernel (from 4 rows) is
+latency bound (ncu: long-scoreboard stalls, 47% occupancy, DRAM 67%) and reads 2x the weight bytes in fp32
+activations it converts per warp. On fp16 activations with 16 rows a warp it is flat over 1-8 rows
+(tests/bench_gemv, BENCH_F16ACT=1, BENCH_COLD=1):
+
+| matrix | today 3 / 4 rows | fp16 acts, RG 2 |
+|---|---|---|
+| attn_qkv / attn_q 8192x2048 | 43.6 / 48.3 us | 41.6 |
+| attn_gate 4096x2048 | 27.0 / 29.2 | 23.4 |
+| ssm_out / attn_output 2048x4096 | 27.9 / 27.4 | 21.1 |
+| ffn_gate_shexp, attn_k 512x2048 | 7.1 / 7.8 | 6.0 |
+
+Tried and dropped on the way (bench only): loads of 2-4 steps issued together (BNK_GEMV_MMA_U), coalesced fp16
+pieces (the 4 quad pairs on a row's 64 contiguous bytes), two accumulator chains: each within +-2 us.
+
+### E9 fp16 weights on mixact_'s fp16 copy from 3 rows (gemv_mq, BNK_F16ACT_MIN=3; RG 2 from K 2048) -- KEPT
+
+Served ab_decode, ctl / new / ctl / new: 143.15 / **145.35** / 143.0 / **145.2** tok/s (+1.5%); prompts and
+follow-ups unchanged. Greedy text moves (3-row windows round the activations to fp16 now, as 4+ rows already did);
+4+ rows are bit-identical (same rounding, same k order). Off: BNK_F16ACT_MIN=0 BNK_GEMV_MMA_RG=1.
+
+### E10 the same for the fp32-input sites (hc up, ssm_out, wo, sh_down through their quantize passes) -- REJECTED
+
+145.2 / 144.15 / 145.2 / 144.35 tok/s: rounds ~2% faster but 2.27 -> 2.205 tokens a round on the changed greedy
+text; does not beat the controls. Reverted.
+
+### E11 DeltaNet recurrence: the next token's inputs prefetched into registers (BNK_GDN_PF, default on) -- KEPT
+
+gdn_rec4_k at 16K (nsys): 543 -> 383 ms (-29%); prompt logits bit-identical (4K, 16K). pdump 4K 3,986 / 4,065 ->
+4,135 / 4,150 tok/s, 16K 5,413 -> 5,548 / 5,474. 8 warps a block with the prefetch: 461 vs 434 ms, not faster.
+
 ## STATUS (2026-12-04)
 
 | metric | baseline (bcb1b2d) | now | ceiling |

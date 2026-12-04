@@ -392,7 +392,7 @@ __global__ void __launch_bounds__(32) gdn_rec_k(const float * __restrict__ co, i
 // GPU at ~2 warps per SM) and 32-long dependent chains instead of 128; the partial dot products are added through
 // shared memory in a fixed order. 19.4 -> 12.0 us per layer at ~5 rows (8 warps: no faster). BNK_GDN_REC1=1: the
 // one-warp kernel.
-template <int S, int NW>
+template <int S, int NW, bool PF = false>
 __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__ co, int C, const float * __restrict__ g,
                                                   const float * __restrict__ beta, float * __restrict__ state,
                                                   float * __restrict__ out, int T, int nk, int nv, int commit) {
@@ -406,16 +406,44 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
 #pragma unroll
     for (int i = 0; i < R; ++i) col[i] = st[(int64_t) i * S];
     const float scale = rsqrtf((float) S);
+    // PF: the next step's inputs (q, k, v, gate, beta) are loaded into registers while this step computes, so
+    // their latency is off the per-token chain (same arithmetic: bit-identical). Needs blockDim >= S.
+    float pq = 0.f, pk = 0.f, pv = 0.f, pg = 0.f, pb = 0.f;
+    auto load = [&](int t) {
+        const float * row = co + (int64_t) t * C;
+        if (threadIdx.x < S) {
+            pq = row[hk * S + threadIdx.x];
+            pk = row[nk * S + hk * S + threadIdx.x];
+        }
+        pv = row[2 * nk * S + h * S + j];
+        pg = g[t * nv + h];
+        pb = beta[t * nv + h];
+    };
+    if (PF && T > 0) load(0);
     for (int t = 0; t < T; ++t) {
         const float * row = co + (int64_t) t * C;
         __syncthreads();   // the previous step is done with qs / ks / red
-        for (int i = threadIdx.x; i < S; i += blockDim.x) {
-            qs[i] = row[hk * S + i];
-            ks[i] = row[nk * S + hk * S + i];
+        float v, gt, b;
+        if constexpr (PF) {
+            if (threadIdx.x < S) {
+                qs[threadIdx.x] = pq;
+                ks[threadIdx.x] = pk;
+            }
+            v = pv;
+            gt = pg;
+            b = pb;
+            if (t + 1 < T) load(t + 1);
+        } else {
+            for (int i = threadIdx.x; i < S; i += blockDim.x) {
+                qs[i] = row[hk * S + i];
+                ks[i] = row[nk * S + hk * S + i];
+            }
+            v = row[2 * nk * S + h * S + j];
+            gt = g[t * nv + h];
+            b = beta[t * nv + h];
         }
         __syncthreads();
-        const float decay = __expf(g[t * nv + h]);
-        const float b = beta[t * nv + h];
+        const float decay = __expf(gt);
         float kv = 0.f;
 #pragma unroll
         for (int i = 0; i < R; ++i) {
@@ -427,7 +455,6 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
         kv = 0.f;
 #pragma unroll
         for (int q = 0; q < NW; ++q) kv += red[q][lane];
-        const float v = row[2 * nk * S + h * S + j];
         const float delta = (v - kv) * b;
         float o = 0.f;
 #pragma unroll
@@ -456,6 +483,12 @@ void gdn_recurrence(const float * conv_out, int C, const float * g, const float 
     if (S != 128) { fprintf(stderr, "gdn: unsupported state size %d\n", S); abort(); }
     static const bool one = getenv("BNK_GDN_REC1") != nullptr;
     if (one) gdn_rec_k<128><<<dim3(nv, 128 / 32), 32, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    // BNK_GDN_PF=0: the inputs loaded at each step (the kernel before 2026-12-04)
+    static const bool pf = !getenv("BNK_GDN_PF") || atoi(getenv("BNK_GDN_PF")) != 0;
+    static const int nw = getenv("BNK_GDN_NW") ? atoi(getenv("BNK_GDN_NW")) : 4;
+    if (pf && nw == 8) gdn_rec4_k<128, 8, true><<<dim3(nv, 128 / 32), 256, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    else if (pf && nw == 2) gdn_rec4_k<128, 2, true><<<dim3(nv, 128 / 32), 64, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    else if (pf) gdn_rec4_k<128, 4, true><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
     else gdn_rec4_k<128, 4><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
 }
 

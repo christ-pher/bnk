@@ -98,10 +98,17 @@ int main(int argc, char ** argv) {
             }
         }
         for (int T : {1, 2, 3, 4, 5, 8}) {
-            for (int w = 0; w < 3; ++w) gemv_auto(W, dx, W.cols, T, dy, W.rows, false, a, 0);
+            // BENCH_F16ACT=1 (F16 weights): the tensor-core kernel on the fp16 copy of the activations (quantize_act's)
+            const bool f16act = getenv("BENCH_F16ACT") && W.type == 1;
+            if (f16act) { quantize_act(dx, W.cols, T, W.cols, a, 0); CUDA_CHECK(cudaDeviceSynchronize()); }
+            auto run = [&](const QMat & M) {
+                if (f16act) gemv_f16_act(M, a, T, dy, W.rows, false, 0);
+                else gemv_auto(M, dx, W.cols, T, dy, W.rows, false, a, 0);
+            };
+            for (int w = 0; w < 3; ++w) run(W);
             const int reps = std::max(50, (int) copies.size() * 4);
             cudaEventRecord(e0);
-            for (int r = 0; r < reps; ++r) gemv_auto(copies[r % copies.size()], dx, W.cols, T, dy, W.rows, false, a, 0);
+            for (int r = 0; r < reps; ++r) run(copies[r % copies.size()]);
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             float ms;
