@@ -177,19 +177,27 @@ Served, branch (4fe4b7e) against master (78180b0), x2: prompts 2.5K 3,825 / 3,79
 4,590 -> 4,812 / 4,808, 33K 5,310 / 5,296 -> 5,564 / 5,581, 136K 5,297 / 5,283 -> 5,490 / 5,496 tok/s (+3-5%);
 decode 142.9 / 143.0 -> 142.55 / 145.15 (E9's clean A/B: +1.5%).
 
-## STATUS (2026-12-04)
+## STATUS (2026-12-04, after pass 2)
 
-| metric | baseline (bcb1b2d) | now | ceiling |
-|---|---|---|---|
-| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~380 (2.3 tok/round at the 4.75 ms floor) |
-| decode plain, forward of 1 row | 10.81 ms (95.8 tok/s) | 10.53-10.60 ms | 4.75 ms (~210 tok/s) |
-| cold prompt 1.3K / 8.2K / 66K / 136K (prefill_curve) | 2,585 / 3,890 / 5,053 / 4,970 tok/s | 3,287 / 4,606 / 5,457 / 5,331 | ~12K practical |
-| follow-up ~2.5K tokens (followup.py) | 1,791 tok/s | 3,730 | |
+| metric | baseline (bcb1b2d) | v0.6.14 | qwen4-perf | ceiling |
+|---|---|---|---|---|
+| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~145 (+1.5%, E9) | ~380 (2.3 tok/round at 4.75 ms) |
+| cold prompt 2.5K / 8K / 33K / 136K (served) | | 3,812 / 4,583 / 5,303 / 5,290 | 3,929 / 4,810 / 5,573 / 5,493 | ~12K practical |
+| pdump 64K (one read, no server) | | 6,068 | 6,345 | |
 
-Decode is bound by ~30 dependent kernels a layer (2-7 us each, ~1 us apart under graphs) on one GPU at a time,
-not by bytes (46-50% of HBM bandwidth over the forward). Remaining levers, by estimated payoff / cost:
-1. Sparse prompt attention kernel (qsa multi at ~7.6 TFLOPS): ~20 TFLOPS would cut 64K reads ~10%; days.
-2. Chunked DeltaNet recurrence for prompts (gdn_rec4 11% of a 64K read); days.
-3. Expert GEMVs at T=1 (moe_gu ~690 GB/s, moe_down ~560): ~0.5 ms a token at best (~5%); kernel work.
-4. Fusing small decode kernels (norm / hc mix / silu / reduce): ~1 us gap each; earlier persistent-kernel work
-   did not pay (docs/HISTORY.md), so low priority.
+Decode: a forward on one GPU is ~28 kernels a layer, 596 in all, with 233 us of gaps in 6.27 ms (nsys): the
+hops between kernels are ~4%, so fusing small kernels saves their own ramp only (E10: no gain). The time is in
+the F16 GEMVs (42%; at 3-4 rows now ~41.6 us for 8192 x 2048 against 35 us at 1 row, DRAM-latency bound),
+the experts (20%) and ~1.7 ms of small kernels (route plan 12.6 us a layer, norms, mixes, QSA, DeltaNet steps).
+
+Prompts at 64K (nsys, 18.7 GPU-s): expert GEMM moe_tc 28% (~25 TFLOPS), sparse attention 16% + indexer 7% +
+top-k 1.4%, cuBLAS dense 21%, DeltaNet recurrence 9.5%, elementwise ~7%.
+
+Remaining levers, by payoff / cost:
+1. Sparse prompt attention as a block-sparse kernel (iterate key blocks, gather the query rows that chose each):
+   each K/V tile is read once per 16 rows now (R = 4 measured slower: -2.5-4%). ~5-8% at 64K; days.
+2. moe_tc at ~25 TFLOPS of ~60 practical: three variants measured slower on 2026-12-02 (prefill-v2); a fresh
+   look at its tile shape for 256 experts of 512 rows. ~5-9%; days.
+3. Chunked DeltaNet on fp16 tensor cores: ~5% at 64K, but rounds the state inside its products (precision trade;
+   in fp32 it does not pay, see E14).
+4. Decode: a fused per-layer expert path (gate/up/act/down) and route plan trimming: ~2-3%; a day.
