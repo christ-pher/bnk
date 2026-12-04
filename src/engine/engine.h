@@ -320,7 +320,7 @@ private:
     // the VRAM budget shared by the expert cache, the context (KV) and the prompt path
     VramBudget budget_;
     void enqueue_forward(int T);
-    void layer_forward(int il, int T);
+    void layer_forward(int il, int T, bool last_step);
     void hc_pre(const HcWeights & w, int T, bool want_inject);
     void ple_gather();
     void ple(int il, int T);
@@ -515,6 +515,15 @@ private:
     std::vector<uint32_t> saved_counts_;
     uint8_t * mail_ = nullptr;  // host-mapped mailboxes, one per layer
     size_t mail_stride_ = 0;
+    // The layer loop (BNK_LOOP passes over the BNK_LOOP_LAYERS blocks, docs/LOOP.md): a repeated layer keeps its
+    // weights and experts (indexed by layer) but has state of its own each pass (K/V, indexer keys, DeltaNet state,
+    // its CPU mailbox): state slots n_layer.. for the extra passes. Without a loop every slot is its layer.
+    int n_state_ = 0;                          // n_layer + the extra passes' layers
+    std::vector<int> phys_;                    // state slot -> its layer
+    std::vector<std::pair<int, int>> steps_;   // this stage's forward in order: (layer, state slot)
+    std::vector<int> states_;                  // this stage's state slots
+    int si_ = 0;                               // the state slot of the layer being run
+    void plan_loop(bool verbose);
     MoeMsg * msg(int il) const { return (MoeMsg *) (mail_ + (size_t) il * mail_stride_); }
     std::vector<ExpertTask> tasks_;
     // per-layer recurrent state
@@ -613,10 +622,10 @@ private:
 // (here so that park.cpp can use it as well)
 template <typename F> void Engine::each_state(F && f) {
     const Config & c = model_.cfg;
-    for (int il = l0_; il < l1_; ++il)
-        if (!c.is_attn(il)) {
-            f(cur_->conv_buf[il].p, cur_->conv_buf[il].n);
-            f(cur_->ssm_state[il].p, cur_->ssm_state[il].n);
+    for (int s : states_)
+        if (!c.is_attn(phys_[s])) {
+            f(cur_->conv_buf[s].p, cur_->conv_buf[s].n);
+            f(cur_->ssm_state[s].p, cur_->ssm_state[s].n);
         }
     if (cur_->ple_hist.p) f(cur_->ple_hist.p, cur_->ple_hist.n);
     if (cur_->mtp_R) f(cur_->mtp_R, (size_t) c.hc_dim());

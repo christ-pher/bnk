@@ -1,0 +1,37 @@
+{
+  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with the layer loop (docs/LOOP.md): layers 20-23 (one DeltaNet x3 + sparse-attention block, the middle of the model) run 2 times in all with their own weights; each extra pass has its own K/V and DeltaNet state. Experimental: whether it helps is being measured (bench/qwen4/LOOP.md). 44 layer steps a token. One slot of 524,288 (the loop's extra K/V on GPU 1 leaves ~620K tokens in all for x2).",
+  "aliases": [
+    "qwen4-loop2-512k"
+  ],
+  "variant": "loop 20-23 x2 (experimental), 1 slot, 524,288",
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "1",
+    "--ctx",
+    "524288"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none",
+    "BNK_LOOP": "2",
+    "BNK_LOOP_LAYERS": "20-23"
+  }
+}

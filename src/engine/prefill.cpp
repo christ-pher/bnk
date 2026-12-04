@@ -329,7 +329,7 @@ void Engine::pf_gdn(int il, int N) {
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, C = c.conv_channels(), K = c.ssm_conv, S = c.ssm_state, nv = c.ssm_vheads;
     auto & p = pf_;
-    CUDA_CHECK(cudaMemcpyAsync(p.conv.p, cur_->conv_buf[il].p, (size_t) (K - 1) * C * 4, cudaMemcpyDeviceToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(p.conv.p, cur_->conv_buf[si_].p, (size_t) (K - 1) * C * 4, cudaMemcpyDeviceToDevice, st_));
     if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
     pf_mixed_h_ = false;
     gemm_.run_h(L.wqkv, gemm_.xbuf(), E, N, p.conv.p + (size_t) (K - 1) * C, C);
@@ -338,10 +338,10 @@ void Engine::pf_gdn(int il, int N) {
     gemm_.run_h(L.ssm_alpha, gemm_.xbuf(), E, N, p.g, nv);
     gdn_conv(p.conv, F(L.ssm_conv1d), p.co, N, C, K, st_);
     gdn_prep(p.co, N, C, c.ssm_groups, nv, S, p.g, p.b, F(L.ssm_dt), F(L.ssm_a), c.rms_eps, st_);
-    gdn_recurrence(p.co, C, p.g, p.b, cur_->ssm_state[il], p.o, N, c.ssm_groups, nv, S, N, st_);
+    gdn_recurrence(p.co, C, p.g, p.b, cur_->ssm_state[si_], p.o, N, c.ssm_groups, nv, S, N, st_);
     gated_rmsnorm(p.o, p.z, F(L.ssm_norm), p.n, N, nv, S, c.rms_eps, st_);
     gemm_.run(L.ssm_out, p.n, nv * S, N, p.out, E);
-    CUDA_CHECK(cudaMemcpyAsync(cur_->conv_buf[il].p, p.conv.p + (size_t) N * C, (size_t) (K - 1) * C * 4,
+    CUDA_CHECK(cudaMemcpyAsync(cur_->conv_buf[si_].p, p.conv.p + (size_t) N * C, (size_t) (K - 1) * C * 4,
                                cudaMemcpyDeviceToDevice, st_));
 }
 
@@ -353,7 +353,7 @@ void Engine::pf_attn(int il, int N) {
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
-        qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
+        qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
                               1.f / sqrtf((float) D), st_);
     };
     if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
@@ -362,14 +362,14 @@ void Engine::pf_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
     const MRope mr = mrope_of(cur_);
-    attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[il], cur_->vc[il], N, H, Hkv, D, c.n_rot, c.rope_base,
+    attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[si_], cur_->vc[si_], N, H, Hkv, D, c.n_rot, c.rope_base,
               &d_par_->pos0, c.rms_eps, st_, mr);
-    if (cur_->kraw[il].p) {
+    if (cur_->kraw[si_].p) {
         gemm_.run_h(L.idx_k, gemm_.xbuf(), E, N, p.ik, c.idx_dim);
         gemm_.run_h(L.idx_q, gemm_.xbuf(), E, N, p.iq, c.idx_heads * c.idx_dim);
-        qsa_store_keys(p.ik, cur_->kraw[il], N, c.idx_dim, &d_par_->pos0, st_);
+        qsa_store_keys(p.ik, cur_->kraw[si_], N, c.idx_dim, &d_par_->pos0, st_);
         qsa_queries(p.iq, F(L.idx_q_norm), N, qsh_, &d_par_->pos0, st_, mr);
-        qsa_pool(cur_->kraw[il], F(L.idx_k_norm), cur_->pooled[il], N, qsh_, &d_par_->pos0, st_, mr);
+        qsa_pool(cur_->kraw[si_], F(L.idx_k_norm), cur_->pooled[si_], N, qsh_, &d_par_->pos0, st_, mr);
         // Rows up to the dense limit attend to everything; the others select blocks (64 rows at a time bound the
         // score scratch) and then attend in one launch, each block a row (BNK_QSA_PER64: per 64 rows, as before).
         static const bool old = getenv("BNK_QSA_PER64") != nullptr;
@@ -386,10 +386,10 @@ void Engine::pf_attn(int il, int N) {
             const int t1 = std::min(N, t0 + rows);
             int32_t * sel = old ? p.sel.p : p.sel.p + (size_t) (t0 - ts) * qsh_.top_blocks;
             int32_t * nsel = old ? p.nsel.p : p.nsel.p + (t0 - ts);
-            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[il], p.scores, stride, sel,
+            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[si_], p.scores, stride, sel,
                        nsel, t1 - t0, qsh_, &d_par_->pos0, t0, st_);
             if (old)
-                qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
+                qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
                                       1.f / sqrtf((float) D), st_);
             static const char * dsel = getenv("BNK_DUMP_SEL");
             if (dsel && il == env_int("BNK_DUMP_SEL_LAYER", 3)) {
@@ -411,12 +411,12 @@ void Engine::pf_attn(int il, int N) {
         // (8 heads a KV head, Qwen4-35B-A3B: 16K / 64K reads +5%, bench/qwen4/PLAN.md E5); BNK_QSA_ROWS=1|2|4
         static const int qsa_rows = env_int("BNK_QSA_ROWS", qsh_.H / qsh_.Hkv <= 8 ? 2 : 1);
         if (!old && ts < N &&
-            !qsa_attention_prefill_multi(qsa_rows, p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+            !qsa_attention_prefill_multi(qsa_rows, p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                          1.f / sqrtf((float) D), st_))
-            qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+            qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                   1.f / sqrtf((float) D), st_);
     } else {
-        attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+        attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
     }
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
 }
@@ -752,10 +752,13 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
     pf_pass_chunks_ = 1;
     if (p.prefetch) pf_stage_layer(l0_);
     const float * pend = nullptr;   // the last block's output, not yet combined into res
-    for (int il = l0_; il < l1_; ++il) {
+    for (size_t k = 0; k < steps_.size(); ++k) {
+        const int il = steps_[k].first;
+        si_ = steps_[k].second;
         const LayerWeights & L = model_.layers[il];
-        if (p.prefetch && il + 1 < l1_) pf_stage_layer(il + 1);
-        if (il == c.ple_layer) {   // the PLE reads and adds to res: the pending combine first
+        // the next step's experts (a repeated pass's layer was staged for its first pass already, or is next)
+        if (p.prefetch && k + 1 < steps_.size() && steps_[k + 1].first != il) pf_stage_layer(steps_[k + 1].first);
+        if (il == c.ple_layer && si_ == il) {   // the PLE reads and adds to res: the pending combine first
             if (pend) hc_combine(p.res, pend, p.inj, N, c.hc, E, st_);
             pend = nullptr;
             pf_ple(il, N);
@@ -766,6 +769,7 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
         pf_moe(il, N);
         pend = p.moe;   // combined in the next layer's first norm
     }
+    si_ = 0;
     if (pend) hc_combine(p.res, pend, p.inj, N, c.hc, E, st_);
     if (last_) {   // the head on the last token, through the decode buffers (row 0)
         CUDA_CHECK(cudaMemcpyAsync(res_.p, p.res.p + (size_t) (N - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
@@ -832,13 +836,15 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
         }
         p.prefetch = true;
         pf_stage_layer(l0_);
-        for (int il = l0_; il < l1_; ++il) {
+        for (size_t k = 0; k < steps_.size(); ++k) {
+            const int il = steps_[k].first;
+            si_ = steps_[k].second;
             const LayerWeights & L = model_.layers[il];
-            if (il + 1 < l1_) pf_stage_layer(il + 1);
+            if (k + 1 < steps_.size() && steps_[k + 1].first != il) pf_stage_layer(steps_[k + 1].first);
             for (int i = 0; i < G; ++i) {
                 use(i);
                 const int N = sizes[i];
-                if (il == c.ple_layer) pf_ple(il, N);
+                if (il == c.ple_layer && si_ == il) pf_ple(il, N);
                 pf_hc_pre(L.hc_attn, N, true);
                 if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
                 pf_hc_pre(L.hc_ffn, N, true, p.out);   // (the groups share p.moe / p.inj: the MoE's combine stays)

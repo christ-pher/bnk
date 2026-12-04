@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the bnk server.
 #   ./run.sh                     # no model arg on a terminal: pick a model (configs/, configs/local/, configs/examples/)
-#   ./run.sh [NAME|ALIAS|PATH-to-first-shard.gguf] [--port 8080] [--ctx 262144] [--no-mtp] [server options...]
+#   ./run.sh [NAME|ALIAS|PATH-to-first-shard.gguf] [--port 8080] [--ctx 262144] [--no-mtp] [--loop N] [--loop-layers 20-23] [server options...]
 #   Models are configs/<name>.json (your own settings: configs/local/, see tools/models.py); ./models.sh lists,
 #   adds and downloads them.
 #   BNK_DRAFT_VOCAB= (empty) drafts over the whole vocabulary, e.g. for non-English chats
@@ -120,6 +120,9 @@ MTP="$MTP_DEFAULT"; EXTRA=(); NO_MTP=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-mtp) MTP=""; NO_MTP=1; shift ;;
+    # the layer loop (main engine, docs/LOOP.md): run a block of layers N times in all; which layers (default 20-23)
+    --loop) export BNK_LOOP="$2"; shift 2 ;;
+    --loop-layers) export BNK_LOOP_LAYERS="$2"; shift 2 ;;
     *) EXTRA+=("$1"); shift ;;
   esac
 done

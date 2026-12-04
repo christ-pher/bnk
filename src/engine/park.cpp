@@ -43,14 +43,14 @@ template <typename F> void Engine::each_ctx(int cells, F && f) { each_ctx_of(*cu
 
 template <typename F> void Engine::each_ctx_of(Seq & q, int cells, F && f) {
     const Config & c = model_.cfg;
-    for (int il = 0; il < c.n_layer; ++il) {
+    for (int il = 0; il < (int) q.kc.size(); ++il) {   // (il: a state slot; the layer loop adds slots)
         if (!q.kc[il].p) continue;
         const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
         f((void *) q.kc[il].p, kv);
         f((void *) q.vc[il].p, kv);
         if (q.kraw[il].p) {
             f((void *) q.kraw[il].p, (size_t) cells * c.idx_dim * sizeof(half));
-            f((void *) q.pooled[il].p, (size_t) (cells / c.compress_ratio[il] + 1) * c.idx_dim * sizeof(float));
+            f((void *) q.pooled[il].p, (size_t) (cells / c.compress_ratio[phys_[il]] + 1) * c.idx_dim * sizeof(float));
         }
     }
     if (mtp_.loaded()) mtp_.each_ctx_of(slot_of(&q), cells, f);
