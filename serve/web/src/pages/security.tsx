@@ -154,7 +154,7 @@ export function SecurityPage() {
         <CardContent className="grid gap-2 text-sm text-muted-foreground">
           {s.forced && (
             <p>
-              Forced on by <code className="font-mono">--api-key</code> / <code className="font-mono">BNK_API_KEY</code> on the server's command line;
+              Forced on by <code className="font-mono">--api-key</code> / <code className="font-mono">BNK_SERVER_API_KEY</code> on the server's command line;
               that key works as an admin key besides the ones below.
             </p>
           )}

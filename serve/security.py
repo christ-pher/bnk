@@ -1,6 +1,6 @@
 """API keys and access control for the HTTP server, kept in <cache-dir>/security.json (mode 0600).
 
-    enabled   whether /v1 and /api require a key (the dashboard's Security page toggles it); --api-key / BNK_API_KEY
+    enabled   whether /v1 and /api require a key (the dashboard's Security page toggles it); --api-key / BNK_SERVER_API_KEY
               force it on, with that key accepted as an admin key besides the stored ones
     keys      {id, name, role, prefix, hash, created, last_used}: only the SHA-256 of a key is stored, the key itself
               is shown once, when it is made. role "admin": everything (the dashboard, its data, security);

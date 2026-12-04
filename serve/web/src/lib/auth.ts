@@ -7,7 +7,7 @@ export interface AuthStatus {
   authenticated: boolean // this browser may use it
   role: "admin" | "user" | null
   name: string | null // the key this browser signed in with
-  forced: boolean // --api-key / BNK_API_KEY on the server's command line
+  forced: boolean // --api-key / BNK_SERVER_API_KEY on the server's command line
 }
 
 let status: AuthStatus | null = null

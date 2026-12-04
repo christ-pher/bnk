@@ -27,7 +27,7 @@ can reach the port can use the API and the dashboard, as before. Everything live
 
 Turning it off again is the same switch (it asks first), or `python -m serve.security disable`.
 
-The server's command line can also force keys on: `--api-key KEY` or `BNK_API_KEY=KEY` (e.g. in `bnk.env`). That
+The server's command line can also force keys on: `--api-key KEY` or `BNK_SERVER_API_KEY=KEY` (e.g. in `bnk.env`). That
 key then works as an admin key beside the stored ones, and the Security page's switch is locked on. Only removing
 the option and restarting turns it off.
 
@@ -120,7 +120,7 @@ Which problem, which fix:
 | Revoked or misconfigured everything | `disable`, fix it on the Security page, switch keys back on |
 | A browser you no longer trust is signed in | `logout-all`, or end that sign-in on the Security page |
 | `429 too many failed attempts` | 20 wrong keys in 5 minutes from one address block it for 5 minutes. The counter is in the server's memory, not the file: wait, or restart the server. Behind a proxy, check that the proxy is trusted, else every visitor shares its address |
-| `disable` did not open the server | keys are forced by `--api-key` / `BNK_API_KEY`: use that key (it is an admin key), or remove the option and restart |
+| `disable` did not open the server | keys are forced by `--api-key` / `BNK_SERVER_API_KEY`: use that key (it is an admin key), or remove the option and restart |
 | `security.json` damaged or not valid JSON | a running server keeps its last good settings; one starting with a damaged file fails closed (keys required, no key valid). Fix the file, or delete it to start over with keys off and no keys (then make keys again) |
 | Server started with another `--cache-dir` | pass the same `--cache-dir` to the commands |
 
@@ -206,7 +206,7 @@ server is reachable from anywhere you do not trust.
 
 | Setting | Default | |
 |---|---|---|
-| `--api-key` / `BNK_API_KEY` | none | forces keys on; this key is an admin key |
+| `--api-key` / `BNK_SERVER_API_KEY` | none | forces keys on; this key is an admin key. `BNK_API_KEY` is not read by the server (before v0.6.15 it was): keep a client's key there |
 | `BNK_MAX_BODY_MB` | 64 | the largest request body (images included) |
 | `--cache-dir` | `~/.cache/bnk` | where `security.json` lives (pass the same to `python -m serve.security`) |
 

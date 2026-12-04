@@ -1333,7 +1333,8 @@ def main():
     ap.add_argument("--engine", default=str(ROOT.parent / "build" / "bnk"))
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--api-key", default=os.environ.get("BNK_API_KEY", ""))
+    # BNK_API_KEY is a client-side variable (the key a client sends); the server never reads it as an admin key
+    ap.add_argument("--api-key", default=os.environ.get("BNK_SERVER_API_KEY", ""))
     ap.add_argument("--max-tokens", type=int, default=8192, help="default completion budget")
     ap.add_argument("--slice", type=float, default=float(os.environ.get("BNK_SLICE_S", "10")),
                     help="seconds a request generates before giving its turn to waiting ones (0 = never)")
