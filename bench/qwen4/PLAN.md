@@ -209,3 +209,11 @@ Remaining levers, by payoff / cost:
 * 128Kx6: six 123K needles at once, all FOUND (22.4 s reads; 23.2 before); peak 30.7 / 31.7 GB (unchanged).
 * 384Kx2 (replaces 256Kx2, 2026-12-04): two 385K-token needles at once, both FOUND (88 s reads); peak 30.2 /
   31.5 GB.
+
+## Possible later: full precision (BF16 -> F16), not started
+
+Routed experts 35.8 -> 66.0 GB, head 0.54 -> 1.03 GB (attention / DeltaNet / shared experts / hyper-connections
+are BF16 in UD-Q8_K_XL already; the n-gram table 22 -> 42 GB in RAM, or keep Q8_0). ~71 GB for the GPUs against
+~58 usable: 13-15 GB of experts in RAM, context 128-256K. Estimated decode ~70-90 tok/s with MTP, prompts
+~3-4K tok/s at length. First step if wanted: KL of Q8_K_XL against BF16 on the llama.cpp CPU reference. Needs
+~71 GB free (47 GB on 2026-12-04).

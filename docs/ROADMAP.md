@@ -28,6 +28,11 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
   (activations rounded to fp16, as 4+ rows already were). Served 8K 4,583 -> 4,810, 136K 5,290 -> 5,493 tok/s.
   Next (notes, not started): a block-sparse prompt attention kernel (~5-8% at 64K), moe_tc tiles (~5-9%), chunked
   DeltaNet (pays only on fp16 tensor cores: a precision trade).
+  Possible later (not started, user's choice to stay on Q8): **Qwen4 at full precision** (BF16 -> F16): the routed
+  experts 35.8 -> 66.0 GB and the head 0.54 -> 1.03 GB (the rest of UD-Q8_K_XL is BF16 already); ~71 GB on the GPUs
+  against ~58 usable, so 13-15 GB of experts in RAM (placed by routing counts) and 128-256K of context. Estimates:
+  decode ~70-90 tok/s with MTP (143 now; ceiling 210 -> 160), prompts ~3-4K tok/s at length; Q8_0 experts are
+  usually ~0.001 KL from BF16, so measure first (llama.cpp CPU reference, BF16 vs Q8_K_XL). Needs ~71 GB of disk.
 * **2026-12-04, v0.6.14: Qwen4-35B-A3B** (`bench/qwen4/PLAN.md`, `THEORY.md`): Unsloth UD-Q8_K_XL on the Flash-Next
   engine (fused tensors split at load, the Qwen4 template, an MTP drafter built from the checkpoint with Q8_0 experts).
   NLL against llama.cpp within bnk's own noise. Greedy decode with MTP 139.8 -> 143.1 tok/s (ceiling ~210 plain);
