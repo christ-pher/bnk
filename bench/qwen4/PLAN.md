@@ -97,3 +97,32 @@ Gated on F16 dense weights (a quantized model's chunks each pay dequantization: 
 Served (bench/read_repeat.py, 20 new 2K reads each, fresh server): rule median 664 ms (max 721), off 713 (max
 782): -7% served (the server also feeds the MTP layer per chunk on the last stage). The occasional 2x `pdump`
 runs (3 of ~40 single-shot processes) did not appear in 40 served reads.
+
+## Memory and stability gates (served, final build)
+
+Idle after load: GPU 0 ~21.1-21.4 GB, GPU 1 ~20.6-20.7 GB (every expert resident; K/V mapped as used,
+12 KiB a token on each GPU). bench/needle.py (a vault code at depth D, greedy, thinking off):
+* 768K config: 392,727 tokens depth 0.5 FOUND (read 92.9 s); 767,556 tokens depth 0.3 FOUND (240.6 s) and depth
+  0.9 FOUND (247.6 s); peak 29.9 / 31.3 GB of 32.5.
+* 128Kx6: six 123K-token needles at once, all FOUND (reads 23.2 s each, one after another; 143 s for all six);
+  peak 30.7 / 31.7 GB.
+So the pool is 786,432 tokens in all; configs: 768K x1, 256K x2, 256K x3 (new), 196,608 x4 (was 200,000 x4:
+800,000 exceeds the pool), 128K x6.
+* Decode after a 123K-token prompt: 132.1 tok/s (2.52 tok/round) vs 143 at short context.
+
+## STATUS (2026-12-04)
+
+| metric | baseline (bcb1b2d) | now | ceiling |
+|---|---|---|---|
+| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~380 (2.3 tok/round at the 4.75 ms floor) |
+| decode plain, forward of 1 row | 10.81 ms (95.8 tok/s) | 10.53-10.60 ms | 4.75 ms (~210 tok/s) |
+| cold prompt 1.3K / 8.2K / 66K / 136K (prefill_curve) | 2,585 / 3,890 / 5,053 / 4,970 tok/s | 3,287 / 4,606 / 5,457 / 5,331 | ~12K practical |
+| follow-up ~2.5K tokens (followup.py) | 1,791 tok/s | 3,730 | |
+
+Decode is bound by ~30 dependent kernels a layer (2-7 us each, ~1 us apart under graphs) on one GPU at a time,
+not by bytes (46-50% of HBM bandwidth over the forward). Remaining levers, by estimated payoff / cost:
+1. Sparse prompt attention kernel (qsa multi at ~7.6 TFLOPS): ~20 TFLOPS would cut 64K reads ~10%; days.
+2. Chunked DeltaNet recurrence for prompts (gdn_rec4 11% of a 64K read); days.
+3. Expert GEMVs at T=1 (moe_gu ~690 GB/s, moe_down ~560): ~0.5 ms a token at best (~5%); kernel work.
+4. Fusing small decode kernels (norm / hc mix / silu / reduce): ~1 us gap each; earlier persistent-kernel work
+   did not pay (docs/HISTORY.md), so low priority.
