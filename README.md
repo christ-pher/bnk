@@ -32,6 +32,7 @@ AMD EPYC 7402 (24 cores), 192 GB of DDR4, Ubuntu 24.04, CUDA 12.8.
 | **Qwen3.8-Flash-Next** IQ3_S | `./run.sh iq3_s` | **153 tok/s** at 4K of context, 115 at 64K (greedy); ~106 served | **2,930 tok/s** (64K in 22 s); a follow-up turn starts in **0.5 s** | 256K |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | `./run.sh ud-iq3_xxs` | as IQ3_S (NLL 1-5% lower) | as IQ3_S | 256K |
 | Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; 56.6 in v0.6.11), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s, ~2.5K in 7.0 s | 256K |
+| **Qwen4-35B-A3B** UD-Q8_K_XL | `./run.sh qwen4` | **143 tok/s** (greedy, MTP drafting); 132 at 123K of context | **3,287 tok/s** at 1.3K, 4,606 at 8K, 5,457 at 66K, 5,331 at 136K; a ~2.5K follow-up at 3,730 tok/s | **786,432** (one slot; or 2-3 x 262K, 4 x 196K, 6 x 128K) |
 | **Qwen3.8-27B** Q8_0 (dense) | `./run.sh qwen27b` | **104 tok/s** (greedy, MTP drafting); 88-91 served | 1,333 tok/s at 3K, 970 at 64K | 256K |
 | **DeepSeek-V4.1-Flash** IQ2_XS | `./run.sh ds-xs` | ~42 tok/s (one agent), code 45-52; two agents 45 tok/s together | **1,441 tok/s** at 19K, 1,347 at 84K; a later turn at 120K of context in 2-6 s | 256K |
 
@@ -91,6 +92,7 @@ at v0.1; `docs/HISTORY.md`) and 1,455 tok/s on a 16K prompt (IQ3_S, v0.6.10).
 | `iq3_s` | [Qwen3.8-Flash-Next GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) (ISTA-DASLab) | 84 GB | the default on one V100; MTP drafter built by `./setup.sh --mtp` |
 | `ud-iq3_xxs` | [Qwen3.8-Flash-Next UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 84 GB | the same size and speed as IQ3_S, NLL 1-5% lower |
 | `flash-q8` | [Qwen3.8-Flash-Next Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 188 GB | near-lossless; most experts in RAM |
+| `qwen4` | [Qwen4-35B-A3B UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Unsloth) | 63 GB | both GPUs, every weight in VRAM, the 22 GB n-gram table in RAM; slot presets `qwen4-256k` (2 x 262,144), `qwen4-256k3` (3 x 262,144), `qwen4-196k` (4 x 196,608), `qwen4-128k` (6 x 131,072); MTP drafter: `.venv/bin/python tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0 --out ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf` (`bench/qwen4/PLAN.md`) |
 | `qwen27b` | [Qwen3.8-27B Q8_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (Unsloth) | 29 GB | dense, tensor parallel (`docs/DENSE.md`); `qwen27b-kv8`: 8-bit KV, four slots |
 | `ds-xs` | [DeepSeek-V4.1-Flash GSQ-RCO IQ2_XS](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (ISTA-DASLab) | 266 GB | with the 111 GB Engram file (`docs/DEEPSEEK.md`); the DSpark drafter is converted once (`docs/DSPARK.md`); `ds-xs-v100`: a tuned preset |
 
