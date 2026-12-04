@@ -1,0 +1,128 @@
+# Qwen4-35B-A3B hill-climb log (branch qwen4)
+
+Rules: one change at a time; control, candidate, control; medians of >= 6 samples; accept only if the candidate
+beats both controls and regresses nothing by more than ~3%. Lossless only (no requantizing; precision first).
+
+## 2026-12-04 baseline (bcb1b2d, config qwen4-256k, test server :8091)
+
+* Greedy decode, bench/ab_decode.py (16 prompts x 512 tokens): MTP 139.8 tok/s median (2.27 tok/round),
+  no MTP 95.75 (95-98). (A first "no MTP" run was MTP after all: run.sh let the config's drafter override
+  --no-mtp; fixed in bcb1b2d.)
+* Cold prompts, bench/prefill_curve.py: 1.3K 2,585 tok/s, 2.5K 3,250, 4.3K 3,638, 8.2K 3,890, 17.6K 4,456,
+  33K 4,890, 66K 5,053, 136K 4,970.
+* Follow-up turns (followup.py): ~1,790 tok/s on +735 / +2,379 tokens.
+* Correctness: llama.cpp CPU over 2,047 tokens NLL 2.1674 vs bnk 2.1636; KL 0.020, same top-1 93.1%;
+  bnk vs itself (window 1 vs 5) KL 0.019, 92.8%: at the noise floor.
+
+## Experiments
+
+### E1 MTP draft length x cutoff (temperature 1.0, seeds fixed, 8 prompts x 384, thinking off) -- REJECTED (flat)
+
+Control 3/0.5: 143.6, 143.9, 143.6, 143.9, 143.7, 143.6. Candidates: 1/0.5 144.2, 2/0.5 143.8, 4/0.5 144.7,
+5/0.5 140.3, 2/0.0 143.2, 3/0.0 145.7 (mean 140.8), 4/0.0 135.2 (worse), 3/0.8 147.4 (+2.6%, one prompt),
+4/0.8 146.1, 6/0.8 143.9. Within noise: acceptance saturates at ~2.3 tokens a round while each extra row costs
+verify work. Keep the engine default (3 / 0.5). The lever is the cost of a verified row (E2+).
+
+### E2 F16 GEMV v2 (gemv_fx_k: R rows a warp, KS warps split the columns, uncapped grid) -- KEPT (small)
+
+tests/bench_gemv BENCH_COLD=1 (new: cycles >= 64 MB of copies so L2 holds nothing), Qwen4's F16 matrices, v1 ->
+best v2 (R,KS): qkv 8192x2048 T1 39.2 -> 35.1 us (1,8), T4 59.3 -> 46.5 (4,4); gate 4096x2048 T1 22.2 -> 19.5;
+ssm_out 2048x4096 T1 20.8 -> 19.5, T4 49.6 -> 29.7 (4,8); shared-expert down T4 9.2 -> 7.0 (4,2); hc up (256
+columns) unchanged at T1. Same error vs fp32 (~1e-7). In the engine T >= 4 goes to the tensor-core path
+(mma_min_tokens 4), which stays faster: forward of 4 rows mma 16.3 ms vs v2 17.3; 8 rows 22.0 vs 25.3. So v2 runs
+for 1-3 rows. Fixed-token forward (bnk nll, BNK_NLL_T=1, 644 windows): v1 10.81 / 10.81 ms, v2 10.61 / 10.60
+(-1.9%). Kept (BNK_GEMVF_V2_OFF=1 restores v1). Plain greedy run 95.0/95.2 -> 95.7/96.0 tok/s.
+
+### E3 route plan: an 8-values-a-lane variant for <= 256 experts -- KEPT (tiny, identical results)
+
+tests/bench_moe_plan (new): T=1 9.45 -> 8.88 us a launch, T=4 13.05 -> 12.38. The mailbox in host memory costs
+~1.4 us of it (device memory: 8.07 / 11.68), but the CPU service loop waits on every layer's seq_req, so it stays.
+In the engine the plan kernel shares the SMs with the shared expert's stream (12.1 us median there).
+
+### E4 expert kernels' lanes a row (BNK_MOE_LPR gate/up, BNK_MOE_DLPR down, new) -- REJECTED (flat)
+
+Forward of 1 row: default 10.53 / 10.53 / 10.57 ms; gate/up 8 lanes 10.48, 4 10.82, 32 10.52; down 8 10.51,
+16 10.55. moe_gu_r_k runs at ~690 GB/s and moe_down_r_k ~560 GB/s at T=1, but not because of the row split.
+
+Decode plateau (three levers within ~2%): per layer ~30 dependent kernels of 2-7 us with ~1 us graph gaps between
+them; F16 GEMVs at ~860-950 GB/s now. Lookahead pipelining (docs/LOOKAHEAD.md) is on by default.
+
+## Prompt processing
+
+Profile, cold 16K (`bnk pdump`, nsys): sparse attention `qsa_attn_prefill_multi_k<1,1>` 923 ms (15.6%, ~6 TFLOPS),
+moe_tc 1.27 s (~26 TFLOPS), dense cuBLAS ~0.97 s (~54 TFLOPS), DeltaNet recurrence 0.54 s, dequant_k<F16> 0.24 s,
+indexer scores 0.21 s.
+
+### E5 sparse prompt attention: 2 query rows a block for 8 heads a KV head -- KEPT
+
+The multi kernel fills 16-row tensor-core tiles with R rows x G heads; it was sized for Flash-Next's G = 12 and
+always called with R = 1, so with Qwen4's G = 8 half of every tile was padding. New variants R = 2 (1 tile),
+R = 4 (2 tiles); R = 8 exceeds a V100 block's shared memory. Default R = 2 when G <= 8 (BNK_QSA_ROWS overrides).
+cold reads, ms (control R=1 / R=2 alternating): 4K 1191 1147 1180 1139 1175; 16K 3408 3235 3398 3237 3423;
+64K 11712 11146 11741 11170 11744 -> +3.3% / +5.2% / +5.1%. Last-row logits vs R=1: KL 4.3e-5, same argmax
+(accumulation order in the tiles).
+
+### E6 hyper-connection projections kept F16 (BNK_HCQ8=none in the Qwen4 configs) -- KEPT (precision, free)
+
+16K read: Q8 5044 / 5044 / 5048 tok/s, F16 5067 / 5046; decode forward of 1 row: Q8 10.53 / 10.54 ms, F16
+10.57 / 10.57. Within noise both ways, so the configs keep Unsloth's BF16 weights (as F16) instead of a load-time
+Q8_0 requantization. (NLL against llama.cpp was within noise either way, E0.)
+
+### E7 cuBLAS reads plain F16 weights in place (no copy into the workspace per GEMM) -- KEPT (bit-identical)
+
+Gemm::run_h copied every weight into its fp16 workspace (dequant_k<F16>), F16 included: 1.0 s of a 64K read.
+Direct (BNK_GEMM_F16_COPY=1: the copy), ms: 4K 1168 1073 1172 1073 1160 (+8.6%); 16K 3246 3116 3236 3129 3263
+(+4.0%); 64K 11154 10720 11190 10739 11181 (+4.1%). Last-row logits bit-identical (cmp).
+
+### E8 pipelined short reads: split a one-chunk read so the two GPUs overlap (BNK_PIPE_TARGET, new) -- KEPT
+
+A read of up to 4,096 tokens was one chunk: GPU 1 started when GPU 0 finished (2K cold profile: GPU 1 at +447 ms).
+BNK_PIPE_PARTS=2 was rejected on Flash-Next because each chunk paid its dense weights' dequantization; E7 removed
+that for F16 weights. (The 2K cold profile's ~130 ms of gaps are first-launch module loads, once a process.)
+Warm follow-ups after a 512-token prefix (`pdump`, BNK_SPLIT=512), ms, control / targets:
+1K: unsplit 322.7 323.1 321.2; 512: 286.1 287.5; 768: 283.4 283.4; 1024 (= unsplit) 323.3 321.7.
+2K: unsplit 639.3 639.6 638.5; 512: 494.3 487.8; 768: 507.0 505.3; 1024: 511.5 528.0.
+4K: unsplit 948.5 938.1 936.7; 512: 892.7 886.6; 768: 879.1 878.2; 1024: 852.0 852.2.
+(A first BNK_PIPE_PARTS=4 run at 2K gave 1,201 ms once; target 512 = the same 4 x 512 split gave 494 / 488.)
+8K: unsplit 1784.2 1797.7 1794.8; 1024: 1565.5 1554.4; 2048: 2222.0 (once) 1593.9.
+16K: unsplit 2998.5 3002.0 3001.4; 1024: 2928.8 2932.4; 2048: 2859.7 2846.5.
+Default rule: parts of n / 8 tokens, clamped to [1,024, the usual chunk 4,096], at least 2 (BNK_PIPE_TARGET=0:
+off). First version capped at 2,048 and lost 3% at 64K (10,748-10,764 vs 10,396-10,440 ms); capped at the usual
+chunk, 64K splits as before. Final A/B (off / rule, alternating), ms:
+1K 322.0 284.1 322.5 287.2 321.6 289.5 322.4 (-11%); 2K 625.7 510.6 643.3 511.8 639.4 510.4 639.1 (-20%);
+4K 936.8 847.2 941.5 835.9 937.6 837.1 937.2 (-11%); 8K 1798.3 1555.2 1786.8 1552.5 1798.3 1571.8 1782.0 (-13%);
+16K 3273.4 2869.8 3021.9 2871.5 3011.4 (-4.7%); 64K 10398.8 10419.7 10435.3 10445.9 10408.5 (same split).
+Two single runs were much slower than their repeats (1,201 and 2,222 ms) and did not recur.
+Gated on F16 dense weights (a quantized model's chunks each pay dequantization: Flash-Next keeps whole chunks).
+Served (bench/read_repeat.py, 20 new 2K reads each, fresh server): rule median 664 ms (max 721), off 713 (max
+782): -7% served (the server also feeds the MTP layer per chunk on the last stage). The occasional 2x `pdump`
+runs (3 of ~40 single-shot processes) did not appear in 40 served reads.
+
+## Memory and stability gates (served, final build)
+
+Idle after load: GPU 0 ~21.1-21.4 GB, GPU 1 ~20.6-20.7 GB (every expert resident; K/V mapped as used,
+12 KiB a token on each GPU). bench/needle.py (a vault code at depth D, greedy, thinking off):
+* 768K config: 392,727 tokens depth 0.5 FOUND (read 92.9 s); 767,556 tokens depth 0.3 FOUND (240.6 s) and depth
+  0.9 FOUND (247.6 s); peak 29.9 / 31.3 GB of 32.5.
+* 128Kx6: six 123K-token needles at once, all FOUND (reads 23.2 s each, one after another; 143 s for all six);
+  peak 30.7 / 31.7 GB.
+So the pool is 786,432 tokens in all; configs: 768K x1, 256K x2, 256K x3 (new), 196,608 x4 (was 200,000 x4:
+800,000 exceeds the pool), 128K x6.
+* Decode after a 123K-token prompt: 132.1 tok/s (2.52 tok/round) vs 143 at short context.
+
+## STATUS (2026-12-04)
+
+| metric | baseline (bcb1b2d) | now | ceiling |
+|---|---|---|---|
+| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~380 (2.3 tok/round at the 4.75 ms floor) |
+| decode plain, forward of 1 row | 10.81 ms (95.8 tok/s) | 10.53-10.60 ms | 4.75 ms (~210 tok/s) |
+| cold prompt 1.3K / 8.2K / 66K / 136K (prefill_curve) | 2,585 / 3,890 / 5,053 / 4,970 tok/s | 3,287 / 4,606 / 5,457 / 5,331 | ~12K practical |
+| follow-up ~2.5K tokens (followup.py) | 1,791 tok/s | 3,730 | |
+
+Decode is bound by ~30 dependent kernels a layer (2-7 us each, ~1 us apart under graphs) on one GPU at a time,
+not by bytes (46-50% of HBM bandwidth over the forward). Remaining levers, by estimated payoff / cost:
+1. Sparse prompt attention kernel (qsa multi at ~7.6 TFLOPS): ~20 TFLOPS would cut 64K reads ~10%; days.
+2. Chunked DeltaNet recurrence for prompts (gdn_rec4 11% of a 64K read); days.
+3. Expert GEMVs at T=1 (moe_gu ~690 GB/s, moe_down ~560): ~0.5 ms a token at best (~5%); kernel work.
+4. Fusing small decode kernels (norm / hc mix / silu / reduce): ~1 us gap each; earlier persistent-kernel work
+   did not pay (docs/HISTORY.md), so low priority.

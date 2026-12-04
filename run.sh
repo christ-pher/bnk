@@ -76,10 +76,10 @@ fi
 
 # --port, --ctx and every other server option pass through (defaults: 8080, 262144); a model's persistent server
 # options live in configs/<name>.json under "server_args"
-MTP="$MTP_DEFAULT"; EXTRA=()
+MTP="$MTP_DEFAULT"; EXTRA=(); NO_MTP=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --no-mtp) MTP=""; shift ;;
+    --no-mtp) MTP=""; NO_MTP=1; shift ;;
     *) EXTRA+=("$1"); shift ;;
   esac
 done
@@ -110,7 +110,7 @@ CFG=""
 # inside the model file (the dense qwen35 family), a path names a draft-layer GGUF
 if [[ -n "$CFG" ]]; then
   cfg_mtp=$("$HERE/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["mtp"] if "mtp" in c else "<default>")' "$CFG")
-  [[ "$cfg_mtp" != "<default>" ]] && MTP="$cfg_mtp"
+  [[ "$cfg_mtp" != "<default>" && -z "$NO_MTP" ]] && MTP="$cfg_mtp"   # --no-mtp wins over the config's drafter
 fi
 DRAFT_VOCAB="${BNK_DRAFT_VOCAB-$CACHE/draft-vocab-$NAME.bin}"
 if [[ -n "$MTP" && "$MTP" != builtin && ! -f "$MTP" ]]; then

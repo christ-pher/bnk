@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -68,6 +69,10 @@ private:
     std::vector<Map> maps_;
     std::vector<TensorRef> tensors_;
     std::unordered_map<std::string, size_t> index_;
+    // row ranges of fused tensors under the separate names (find() only: not in tensors(), so nothing is read twice)
+    std::deque<TensorRef> aliases_;
+    std::unordered_map<std::string, const TensorRef *> alias_index_;
+    void split_fused();
 };
 
 std::string ggml_type_str(ggml_type t);

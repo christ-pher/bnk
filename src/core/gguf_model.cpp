@@ -119,11 +119,60 @@ void GgufModel::open(const std::string & path) {
             tensors_.push_back(std::move(r));
         }
     }
+    split_fused();
+}
+
+// Some conversions (Unsloth's Qwen4-35B-A3B, llama.cpp's fused qwen4exp tensors) store two weights as one tensor,
+// the first's rows then the second's: blk.N.hc_{attn,ffn}_down_inject = [down | inject] (the last hyper_connection.count
+// rows are inject), blk.N.attn_qkv_gate = [attn_qkv | attn_gate] (the gate is ssm.inner_size rows), blk.N.ssm_beta_alpha
+// = [ssm_beta | ssm_alpha] (ssm.time_step_rank rows each). Each part is exposed under its separate name, so the
+// loader (and its own stacking) reads them as from a file that stores them apart.
+void GgufModel::split_fused() {
+    const std::string arch = get_str("general.architecture");
+    if (arch.empty()) return;
+    const int64_t hc = (int64_t) get_u64(arch + ".hyper_connection.count", 0);
+    const int64_t inner = (int64_t) get_u64(arch + ".ssm.inner_size", 0);
+    const int64_t vheads = (int64_t) get_u64(arch + ".ssm.time_step_rank", 0);
+    auto part = [&](const TensorRef & t, const std::string & name, int64_t row0, int64_t rows) {
+        if (index_.count(name)) return;   // the file stores it apart as well: that one wins
+        if (t.ne[2] != 1 || t.ne[3] != 1 || row0 < 0 || rows <= 0 || row0 + rows > t.ne[1])
+            throw std::runtime_error("cannot split fused tensor " + t.name + " into " + name);
+        TensorRef r = t;
+        r.name = name;
+        r.ne[1] = rows;
+        r.n_dims = 2;
+        r.data = t.data + (size_t) row0 * t.row_bytes();
+        r.file_offset = t.file_offset + (size_t) row0 * t.row_bytes();
+        r.nbytes = (size_t) rows * t.row_bytes();
+        aliases_.push_back(std::move(r));
+        alias_index_[name] = &aliases_.back();
+    };
+    auto ends = [](const std::string & s, const std::string & suf, std::string & stem) {
+        if (s.size() < suf.size() || s.compare(s.size() - suf.size(), suf.size(), suf) != 0) return false;
+        stem = s.substr(0, s.size() - suf.size());
+        return true;
+    };
+    for (const TensorRef & t : tensors_) {
+        std::string stem;
+        if (hc > 0 && ends(t.name, "_down_inject.weight", stem)) {
+            part(t, stem + "_down.weight", 0, t.ne[1] - hc);
+            part(t, stem + "_inject.weight", t.ne[1] - hc, hc);
+        } else if (inner > 0 && ends(t.name, "attn_qkv_gate.weight", stem)) {
+            part(t, stem + "attn_qkv.weight", 0, t.ne[1] - inner);
+            part(t, stem + "attn_gate.weight", t.ne[1] - inner, inner);
+        } else if (vheads > 0 && ends(t.name, "ssm_beta_alpha.weight", stem)) {
+            if (t.ne[1] != 2 * vheads) throw std::runtime_error(t.name + ": expected 2 x ssm.time_step_rank rows");
+            part(t, stem + "ssm_beta.weight", 0, vheads);
+            part(t, stem + "ssm_alpha.weight", vheads, vheads);
+        }
+    }
 }
 
 const TensorRef * GgufModel::find(const std::string & name) const {
     auto it = index_.find(name);
-    return it == index_.end() ? nullptr : &tensors_[it->second];
+    if (it != index_.end()) return &tensors_[it->second];
+    const auto a = alias_index_.find(name);
+    return a == alias_index_.end() ? nullptr : a->second;
 }
 
 const TensorRef & GgufModel::get(const std::string & name) const {

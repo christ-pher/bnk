@@ -185,7 +185,11 @@ void moe_route_plan(const float * logits, int n_exp, float w_scale, int32_t * id
         fprintf(stderr, "moe_route_plan: unsupported shape\n");
         abort();
     }
-    if (n_exp <= 512)
+    static const bool per16 = getenv("BNK_ROUTE_PER16") != nullptr;   // A/B: the 512-expert variant for any size
+    if (n_exp <= 256 && !per16)   // Qwen4-35B-A3B: 8 values a lane, half the scan of the 512-expert variant
+        moe_route_plan_k<8><<<1, 256, 0, st>>>(logits, n_exp, w_scale, ids, w, T, k, d.slot_of, s.hits, msg, x, E, seq,
+                                              counts_layer);
+    else if (n_exp <= 512)
         moe_route_plan_k<16><<<1, 256, 0, st>>>(logits, n_exp, w_scale, ids, w, T, k, d.slot_of, s.hits, msg, x, E, seq,
                                                counts_layer);
     else
@@ -650,7 +654,8 @@ static void hits_launch_r(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & 
             moe_down_r_k<FMT, NT, LPR><<<dim3(maxent, (E + rows - 1) / rows), 256, 0, st>>>(
                 s.hits, d.base, d.blob, d.gate_bytes + d.up_bytes, d.drow, dof, F, E, s.hq, s.hd, s.part, d.slot_lo, d.slot_hi);
         };
-        switch (lpr_for(F / 32)) {
+        static const int dlpr_env = getenv("BNK_MOE_DLPR") ? atoi(getenv("BNK_MOE_DLPR")) : 0;   // experiments
+        switch (dlpr_env ? dlpr_env : lpr_for(F / 32)) {
             case 32: L.template operator()<32>(); break;
             case 16: L.template operator()<16>(); break;
             case 8: L.template operator()<8>(); break;

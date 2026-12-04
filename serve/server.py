@@ -544,6 +544,11 @@ def template_effort(eff):
         if num is not None:
             return str(min(max(num, 1), 100))
         return {"minimal": "25", "medium": "62", "xhigh": "max"}.get(eff, eff)
+    if S.template.qwen4:
+        # Qwen4: low / high / xhigh (off is enable_thinking false); anything else is an error in its template
+        if num is not None:
+            return "low" if num <= 50 else "high" if num < 90 else "xhigh"
+        return {"minimal": "low", "medium": "high", "max": "xhigh"}.get(eff, eff if eff in ("low", "high", "xhigh") else "high")
     # Qwen3.8 (and its post-trains): low / medium / xhigh
     if num is not None:
         return "low" if num <= 50 else "medium" if num < 75 else "xhigh"
@@ -582,6 +587,8 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
     title = title_request(body)
     if title:
         thinking = False
+    if S.template.qwen4 and not thinking:
+        kwargs.pop("reasoning_effort", None)   # Qwen4's template refuses a level with enable_thinking false
     if S.template.inkling and not thinking:
         kwargs["reasoning_effort"] = "none"   # Inkling's effort 0 (its card: the minimum still reasons a little)
     kwargs["enable_thinking"] = bool(thinking)

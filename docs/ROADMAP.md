@@ -21,6 +21,14 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-04, v0.6.14: Qwen4-35B-A3B** (`bench/qwen4/PLAN.md`, `THEORY.md`): Unsloth UD-Q8_K_XL on the Flash-Next
+  engine (fused tensors split at load, the Qwen4 template, an MTP drafter built from the checkpoint with Q8_0 experts).
+  NLL against llama.cpp within bnk's own noise. Greedy decode with MTP 139.8 -> 143.1 tok/s (ceiling ~210 plain);
+  prompts 1.3K 2,585 -> 3,287 tok/s, 8K 3,890 -> 4,606, 66K 5,053 -> 5,457; ~2.5K follow-ups 1,791 -> 3,730. From:
+  cuBLAS reads plain F16 weights in place (+4-9%, bit-identical), QSA prompt attention 2 rows a block for 8 heads a KV
+  head (+3-5%), one-chunk reads split so both GPUs overlap (F16 dense weights only; -5 to -20% to 16K), an F16 GEMV for
+  1-3 rows (-1.9% a forward). KV pool 786,432 tokens (768K and six parallel 123K needles found). No gain: draft
+  length, expert GEMV lanes, Q8 hc weights. Also: `--no-mtp` now wins over a config's drafter.
 * **2026-12-03, v0.6.13: Q8_0 mid-size prompts -15%** (`docs/PP-OVERLAP.md`): prompt passes of up to two chunks
   (follow-ups to ~4K tokens) hand the CPU pool a layer's coldest outside experts, sized per pass, while the copy engine
   streams the rest (`BNK_PF_CPU_SHARE` 0.4 in the flash-q8 config). Paired on identical texts: ~2.5K follow-ups

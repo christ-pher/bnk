@@ -2,6 +2,7 @@
 # Greedy decode A/B through the server: 8 fixed prompts x 512 tokens (temperature 0: identical tokens, so identical
 # drafting, across variants); the median tok/s from the server's own per-request line, its CPU miss %, then the
 # follow-up turns (followup.py). Appends one JSON line to ledger.jsonl.
+import _auth  # noqa: F401  (the test server's API key)
 import os
 import json, re, statistics, subprocess, sys, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))   # bench/ ; the repo is its parent

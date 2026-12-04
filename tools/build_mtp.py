@@ -1,6 +1,8 @@
 """Build bnk's MTP draft-layer GGUF from the official Qwen checkpoint.
 
     .venv/bin/python tools/build_mtp.py --out ~/.cache/bnk/mtp/mtp-q2_0.gguf
+    .venv/bin/python tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0 \
+        --cache ~/.cache/bnk/mtp/qwen4-35b-a3b --out ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf
 
 Only the `mtp.*` tensors are fetched: the safetensors index and shard headers are read, then each tensor's byte
 range is requested (about 5 GB in all), cached under --cache, and checked against a second read of its header
@@ -123,23 +125,41 @@ def q2_0(w: np.ndarray) -> np.ndarray:
     return out
 
 
+def q8_0(w: np.ndarray) -> np.ndarray:
+    """Rows of w (last dim a multiple of 32) -> ggml block_q8_0 bytes (fp16 d = amax / 127, 32 int8)."""
+    # as ggml's quantize_row_q8_0_ref: the fp32 scale for the codes, roundf (halves away from zero), fp16 d stored
+    rows = w.reshape(-1, 32).astype(np.float32)
+    d = np.abs(rows).max(axis=1, keepdims=True) / np.float32(127)
+    with np.errstate(divide="ignore"):
+        inv = np.where(d == 0, np.float32(0), np.float32(1) / d)
+    x = rows * inv
+    q = (np.sign(x) * np.floor(np.abs(x) + np.float32(0.5))).astype(np.int8)
+    out = np.empty((rows.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q.view(np.uint8)
+    return out
+
+
 _SRC: np.ndarray | None = None
+_QUANT = None
 
 
-def _init(path: str, shape: list[int]):
-    global _SRC
+def _init(path: str, shape: list[int], fmt: str = "q2_0"):
+    global _SRC, _QUANT
     _SRC = np.memmap(path, dtype=np.uint16, mode="r").reshape(shape)
+    _QUANT = q8_0 if fmt == "q8_0" else q2_0
 
 
 def _quant_expert(e: int) -> np.ndarray:
-    return q2_0(bf16_to_f32(np.asarray(_SRC[e])))
+    return _QUANT(bf16_to_f32(np.asarray(_SRC[e])))
 
 
-def quantize_experts(path: Path, shape: list[int], workers: int) -> np.ndarray:
+def quantize_experts(path: Path, shape: list[int], workers: int, fmt: str = "q2_0") -> np.ndarray:
     import multiprocessing as mp
     ne, rows, cols = shape
-    out = np.empty((ne, rows, cols // QK * (2 + QK // 4)), dtype=np.uint8)
-    with mp.get_context("fork").Pool(workers, initializer=_init, initargs=(str(path), shape)) as pool:
+    row_bytes = cols // 32 * 34 if fmt == "q8_0" else cols // QK * (2 + QK // 4)
+    out = np.empty((ne, rows, row_bytes), dtype=np.uint8)
+    with mp.get_context("fork").Pool(workers, initializer=_init, initargs=(str(path), shape, fmt)) as pool:
         for e, q in enumerate(pool.imap(_quant_expert, range(ne), chunksize=4)):
             out[e] = q.reshape(rows, -1)
     return out
@@ -151,6 +171,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--cache", default=str(Path.home() / ".cache" / "bnk" / "mtp" / "official"), help="downloaded BF16 tensors")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--experts", choices=["q2_0", "q8_0"], default="q2_0",
+                    help="routed-expert format: q2_0 (Flash-Next's 512 experts, small) or q8_0 (Qwen4-35B-A3B: 0.86 GB)")
     args = ap.parse_args()
     import gguf  # upstream gguf-py (pip install from llama.cpp's gguf-py)
 
@@ -163,8 +185,9 @@ def main():
 
     w = gguf.GGUFWriter(args.out, "qwen4exp-mtp")
     w.add_string("bnk.mtp.source", f"{args.repo} BF16 checkpoint, mtp.* tensors")
-    w.add_string("bnk.mtp.expert_format", "q2_0")
-    w.add_string("bnk.mtp.expert_quantizer", "per-block least-squares scale search (tools/build_mtp.py)")
+    w.add_string("bnk.mtp.expert_format", args.experts)
+    w.add_string("bnk.mtp.expert_quantizer", "per-block least-squares scale search (tools/build_mtp.py)"
+                 if args.experts == "q2_0" else "round to nearest, d = amax / 127 (ggml's Q8_0)")
     digest = hashlib.sha256()
     for name, meta in sorted(metas.items()):
         bits = load(args.repo, name, meta, cache, raw=True)
@@ -174,9 +197,10 @@ def main():
         if name.endswith("experts.down_proj") or name.endswith("experts.gate_up_proj"):
             t0 = time.time()
             # ggml shape [in, out, n_expert]: the numpy array is [n_expert][out][in // 64 blocks of 18 bytes]
-            q = quantize_experts(cache / (name + ".bin"), meta["shape"], args.workers)
-            w.add_tensor(name, q, raw_dtype=gguf.GGMLQuantizationType.Q2_0)  # q holds the byte shape
-            print(f"  {name}: Q2_0 {meta['shape']} in {time.time() - t0:.0f} s", flush=True)
+            q = quantize_experts(cache / (name + ".bin"), meta["shape"], args.workers, args.experts)
+            qt = gguf.GGMLQuantizationType.Q8_0 if args.experts == "q8_0" else gguf.GGMLQuantizationType.Q2_0
+            w.add_tensor(name, q, raw_dtype=qt)  # q holds the byte shape
+            print(f"  {name}: {args.experts.upper()} {meta['shape']} in {time.time() - t0:.0f} s", flush=True)
             continue
         t = bf16_to_f32(np.asarray(bits))
         if t.ndim == 1:
