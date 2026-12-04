@@ -1,6 +1,6 @@
 """Manage the models bnk can serve. Every model is a file in configs/ (its settings and where to download it from):
 configs/*.json are the defaults, one a model; configs/examples/*.json are variants of them (other slot layouts,
-contexts, cards), run by name like the defaults and offered under "More configs..." in run.sh's picker.
+contexts, cards), run by name like the defaults; run.sh's picker lists them under their model.
 
 Your own settings go in configs/local/ (git ignores it, so pulling an update never conflicts with them):
   * configs/local/NAME.json with the name of a shipped config is merged over it, key by key: write only what you
@@ -282,15 +282,53 @@ def cmd_list(_a) -> int:
     return 0
 
 
-def cmd_menu(a) -> int:
-    """run.sh's picker: one line a model, NAME<tab>status. The defaults and the user's own models; with --examples
-    the shipped variants (configs/examples/). The first alias goes in the status (what to type next time)."""
+def groups() -> dict[str, list[str]]:
+    """The configs by model: those that download the same weights (source repo and first file, or path) are one
+    model. Each model is labelled by its configs' common name (Qwen4-35B-A3B-UD-Q8_K_XL for its slot layouts)."""
+    by: dict[str, list[str]] = {}
     for name, cfg in configs().items():
-        if (kind(name) == "example") != a.examples:
-            continue
-        al = cfg.get("aliases", [])
-        st = "ready" if locate(name, cfg) else "not downloaded"
-        print(f"{name}\t{st}" + (f"  |  ./run.sh {al[0]}" if al else "") + ("  |  yours" if kind(name) == "local" else ""))
+        src = cfg.get("source", {})
+        key = src.get("path") or f"{src.get('repo', '')}/{(src.get('files') or [''])[0]}" or name
+        by.setdefault(key, []).append(name)
+    out = {}
+    for names in by.values():
+        label = os.path.commonprefix(names).rstrip("-_. ") if len(names) > 1 else names[0]
+        names.sort(key=lambda n: ({"default": 0, "example": 1}.get(kind(n), 2), n))   # the default first
+        out[label or names[0]] = names
+    return dict(sorted(out.items(), key=lambda kv: kv[0].lower()))
+
+
+def describe(name: str, cfg: dict, label: str = "") -> str:
+    """A config's line in the picker's second list: its "variant" text if it has one, else its slots and context
+    from server_args ("6 slots x 131,072"), else what its name adds to the model's; and whether it is the
+    default or yours."""
+    sa = cfg.get("server_args", [])
+    def arg(k):
+        return sa[sa.index(k) + 1] if k in sa and sa.index(k) + 1 < len(sa) else None
+    slots, ctx = arg("--slots"), arg("--ctx")
+    parts = []
+    if cfg.get("variant"):
+        parts.append(str(cfg["variant"]))
+    elif ctx:
+        parts.append((f"{slots} slots x " if slots and slots != "1" else "1 slot, ") + f"{int(ctx):,}")
+    elif label and name != label and name.startswith(label):
+        parts.append(name[len(label):].strip("-_. "))
+    tag = {"default": "default", "example": "", "local": "yours"}[kind(name)]
+    return ", ".join(p for p in parts + [tag] if p) or "config"
+
+
+def cmd_menu(a) -> int:
+    """run.sh's picker. Without --model: one line a model, LABEL<tab>status (and how many configs). With --model
+    LABEL: that model's configs, NAME<tab>slots x context."""
+    g = groups()
+    cf = configs()
+    if a.model is not None:
+        for name in g.get(a.model, []):
+            print(f"{name}\t{describe(name, cf[name], a.model)}")
+        return 0
+    for label, names in g.items():
+        st = "ready" if locate(names[0], cf[names[0]]) else "not downloaded"
+        print(f"{label}\t{st}" + (f", {len(names)} configs" if len(names) > 1 else ""))
     return 0
 
 
@@ -456,7 +494,7 @@ def main() -> int:
     p.add_argument("choice")
     p.set_defaults(fn=cmd_resolve)
     p = sub.add_parser("menu", help=argparse.SUPPRESS)
-    p.add_argument("--examples", action="store_true")
+    p.add_argument("--model", help="a model's label (from menu): list its configs")
     p.set_defaults(fn=cmd_menu)
     a = ap.parse_args()
     return a.fn(a)

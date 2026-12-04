@@ -29,17 +29,21 @@ if [[ ! -x "$HERE/.venv/bin/python" ]]; then
 fi
 MODELS_PY=("$HERE/.venv/bin/python" "$HERE/tools/models.py")
 
-# Interactive model picker (run.sh with no model argument, on a terminal): the default configs (configs/) and your
-# own (configs/local/), then "More configs..." for the shipped variants (configs/examples/), each with whether it is
-# downloaded and its short name. whiptail gives an arrow-key box sized to the terminal (it scrolls); otherwise the
-# bash `select` menu.
-MORE="More configs..."
+# Interactive model picker (run.sh with no model argument, on a terminal): first the models (configs that download
+# the same weights are one model), then, for a model with several configs (the default, the slot layouts and
+# contexts in configs/examples/, your own in configs/local/), which one. whiptail gives an arrow-key box sized to
+# its entries and the terminal (it scrolls); otherwise the bash `select` menu.
 whip_menu() {   # TITLE PROMPT then TAG ITEM pairs; prints the chosen tag
   local title="$1" prompt="$2"; shift 2
-  local n=$(( $# / 2 )) rows cols lh w
-  rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
-  lh=$(( rows - 9 )); (( lh > n )) && lh=$n; (( lh < 3 )) && lh=3
-  w=$(( cols - 4 )); (( w > 120 )) && w=120; (( w < 40 )) && w=40
+  local n=$(( $# / 2 )) rows=24 cols=80 lh w need=0 i a sz
+  # the terminal's size from the tty itself (stdout is a pipe here: tput falls back to 80 x 24)
+  sz="$(stty size < /dev/tty 2>/dev/null)" && [[ -n "$sz" ]] && { rows=${sz% *}; cols=${sz#* }; }
+  # the list scrolls (arrows, PgUp / PgDn) when it has more entries than fit
+  lh=$(( rows - 8 )); (( lh > n )) && lh=$n; (( lh < 2 )) && lh=2
+  # as wide as the longest entry, never wider than the terminal
+  a=("$@")
+  for (( i = 0; i < ${#a[@]}; i += 2 )); do (( ${#a[i]} + ${#a[i+1]} > need )) && need=$(( ${#a[i]} + ${#a[i+1]} )); done
+  w=$(( need + 10 )); (( w < 50 )) && w=50; (( w > cols - 2 )) && w=$(( cols - 2 ))
   # newt cuts text at the first non-ASCII byte and draws the frame with the alternate character set (letters such
   # as "lqqk" under tmux) in a non-UTF-8 locale: give it a UTF-8 one when the system has one (the text here is ASCII
   # anyway, for systems without)
@@ -49,9 +53,9 @@ whip_menu() {   # TITLE PROMPT then TAG ITEM pairs; prints the chosen tag
     loc="$(locale -a 2>/dev/null | grep -i -m1 -E '^(C|en_US)\.utf-?8$')"
   fi
   if [[ -n "$loc" ]]; then
-    LANG="$loc" LC_ALL="$loc" whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+    LANG="$loc" LC_ALL="$loc" whiptail --title "$title" --menu "$prompt" $(( lh + 7 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
   else
-    whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+    whiptail --title "$title" --menu "$prompt" $(( lh + 7 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
   fi
 }
 pick_list() {   # TITLE PROMPT then the `models.py menu` lines (NAME<tab>status) on stdin; prints the chosen name
@@ -67,21 +71,16 @@ pick_list() {   # TITLE PROMPT then the `models.py menu` lines (NAME<tab>status)
   fi
 }
 pick_model() {
-  local main ex id n_ex
-  main="$("${MODELS_PY[@]}" menu)" || return 1
-  ex="$("${MODELS_PY[@]}" menu --examples)" || return 1
-  n_ex=$(grep -c . <<< "$ex")
-  [[ -z "$main$ex" ]] && { echo "no models in configs/: add one with ./models.sh add REPO" >&2; return 1; }
+  local models id cfgs n
+  models="$("${MODELS_PY[@]}" menu)" || return 1
+  [[ -z "$models" ]] && { echo "no models in configs/: add one with ./models.sh add REPO" >&2; return 1; }
   while :; do
-    if (( n_ex > 0 )); then
-      id="$(pick_list "bnk - select a model" "Choose a model to serve (Esc to cancel):" \
-             < <(printf '%s\n%s\t%s\n' "$main" "$MORE" "$n_ex variants: slot layouts, contexts, cards (configs/examples/)" | grep .))" || return 1
-    else
-      id="$(pick_list "bnk - select a model" "Choose a model to serve (Esc to cancel):" < <(grep . <<< "$main"))" || return 1
-    fi
-    [[ "$id" != "$MORE" ]] && { printf '%s\n' "$id"; return 0; }
-    # Esc in the variants goes back to the first list
-    id="$(pick_list "bnk - more configs" "Variants of the default configs (Esc: back):" < <(grep . <<< "$ex"))" \
+    # first the model (one line per set of weights), then its config when it has several; Esc goes back
+    id="$(pick_list "bnk - select a model" "Choose a model (Esc to cancel):" < <(grep . <<< "$models"))" || return 1
+    cfgs="$("${MODELS_PY[@]}" menu --model "$id")" || return 1
+    n=$(grep -c . <<< "$cfgs")
+    if (( n <= 1 )); then printf '%s\n' "${cfgs%%$'\t'*}"; return 0; fi
+    id="$(pick_list "bnk - $id" "Choose a config: slots x context (Esc: back):" < <(grep . <<< "$cfgs"))" \
       && { printf '%s\n' "$id"; return 0; }
   done
 }

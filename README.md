@@ -148,8 +148,8 @@ Every option, environment variable, the config format, the engine's command line
 ## Your own settings
 
 Each model's default config is a file in `configs/`; its variants (other slot layouts, longer contexts, presets for
-one card) are in `configs/examples/`, run by name the same way (`./run.sh qwen4-128k`) and offered under "More
-configs..." in `./run.sh`'s picker. **Put your changes in `configs/local/`**, which git ignores: updates never
+one card) are in `configs/examples/`, run by name the same way (`./run.sh qwen4-128k`) and offered under
+their model in `./run.sh`'s picker (a model first, then its config). **Put your changes in `configs/local/`**, which git ignores: updates never
 conflict with them, and an override there works on a default and on an example alike. A `configs/local/<name>.json` with a shipped config's name holds only the keys you change and is
 merged over it; a new name is a model of your own (`./models.sh add` writes there). For example, a shorter context
 and a lower temperature for Inkling, in `configs/local/Inkling-2-Mini-UD-Q8_K_XL.json`:

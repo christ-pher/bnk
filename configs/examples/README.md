@@ -16,6 +16,7 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 Every Qwen4 layout holds at most 786,432 tokens in all (its KV pool on two 32 GB cards); the default, `qwen4`, is
 one slot of 786,432.
 
-`./run.sh` with no argument lists the defaults first; these are under "More configs...". To change one, put the
+`./run.sh` with no argument lists the models; picking one with several configs shows them (slots x context, or a
+config's `"variant"` text). To change one, put the
 keys you change in `configs/local/<config name>.json` (merged over it), or copy it there under a new name to start
 your own: `configs/local/` is yours, and git never touches it.

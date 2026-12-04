@@ -8,7 +8,7 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 
 | | |
 |---|---|
-| `./run.sh` | on a terminal: pick a model from `configs/` and `configs/local/`, or a variant from `configs/examples/` under "More configs..." (a model not downloaded yet is offered for download) |
+| `./run.sh` | on a terminal: pick a model (configs that download the same weights are one), then one of its configs: the default, the variants in `configs/examples/` and your own in `configs/local/`, shown as slots x context or by their `"variant"` text (a model not downloaded yet is offered for download) |
 | `./run.sh iq3_s` | a model by its config name or alias, or a path to a model's first `.gguf` shard |
 | `--port 8080` | HTTP port |
 | `--ctx 262144` | maximum context (256K is the model's native length; memory is only used as needed) |

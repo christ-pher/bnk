@@ -1,6 +1,7 @@
 {
   "notes": "Two-V100 preset for the same DeepSeek checkpoint as ds-xs. Enables tensor-core index scoring, packed candidate masks, and the layer-14 prefill helper at 12,288 fresh tokens. Uses the usual adaptive expert cache and routing history.",
   "aliases": ["ds-xs-v100"],
+  "variant": "V100 preset: tensor-core index scoring, prompt helper",
   "counts_from": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS",
   "engine_env": {
     "BNK_DS_INDEX_TC": "1",
