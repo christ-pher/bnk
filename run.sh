@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start the bnk server.
-#   ./run.sh                     # no model arg on a terminal: pick from a dropdown of the models in configs/
+#   ./run.sh                     # no model arg on a terminal: pick a model (configs/, configs/local/, configs/examples/)
 #   ./run.sh [NAME|ALIAS|PATH-to-first-shard.gguf] [--port 8080] [--ctx 262144] [--no-mtp] [server options...]
 #   Models are configs/<name>.json (your own settings: configs/local/, see tools/models.py); ./models.sh lists,
 #   adds and downloads them.
@@ -29,20 +29,49 @@ if [[ ! -x "$HERE/.venv/bin/python" ]]; then
 fi
 MODELS_PY=("$HERE/.venv/bin/python" "$HERE/tools/models.py")
 
-# Interactive model picker (run.sh with no model argument, on a terminal): a dropdown over configs/, each model shown
-# by its full name and whether it is downloaded. whiptail gives an arrow-key box; otherwise the bash `select` menu.
-pick_model() {
-  local -a ids=() menu=(); local id st
-  while IFS=$'\t' read -r id st; do ids+=("$id"); menu+=("$id" "$st"); done < <("${MODELS_PY[@]}" menu)
-  [[ ${#ids[@]} -eq 0 ]] && { echo "no models in configs/: add one with ./models.sh add REPO" >&2; return 1; }
+# Interactive model picker (run.sh with no model argument, on a terminal): the default configs (configs/) and your
+# own (configs/local/), then "More configs..." for the shipped variants (configs/examples/), each with whether it is
+# downloaded and its short name. whiptail gives an arrow-key box sized to the terminal (it scrolls); otherwise the
+# bash `select` menu.
+MORE="More configs..."
+whip_menu() {   # TITLE PROMPT then TAG ITEM pairs; prints the chosen tag
+  local title="$1" prompt="$2"; shift 2
+  local n=$(( $# / 2 )) rows cols lh w
+  rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
+  lh=$(( rows - 9 )); (( lh > n )) && lh=$n; (( lh < 3 )) && lh=3
+  w=$(( cols - 4 )); (( w > 120 )) && w=120; (( w < 40 )) && w=40
+  whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+}
+pick_list() {   # TITLE PROMPT then the `models.py menu` lines (NAME<tab>status) on stdin; prints the chosen name
+  local title="$1" prompt="$2"; local -a ids=() menu=(); local id st
+  while IFS=$'\t' read -r id st; do ids+=("$id"); menu+=("$id" "$st"); done
+  [[ ${#ids[@]} -eq 0 ]] && return 1
   if command -v whiptail >/dev/null 2>&1; then
-    whiptail --title "bnk — select a model" \
-      --menu "Choose a model to serve (Esc to cancel):" 18 100 "${#ids[@]}" "${menu[@]}" 3>&1 1>&2 2>&3
+    whip_menu "$title" "$prompt" "${menu[@]}"
   else
-    local PS3="Select a model by number (Ctrl-C to cancel): "
-    select id in "${ids[@]}"; do [[ -n "$id" ]] && { printf '%s\n' "$id"; return 0; }; done
+    local PS3="$prompt (number, Ctrl-C to cancel): "
+    select id in "${ids[@]}"; do [[ -n "$id" ]] && { printf '%s\n' "$id"; return 0; }; done < /dev/tty
     return 1
   fi
+}
+pick_model() {
+  local main ex id n_ex
+  main="$("${MODELS_PY[@]}" menu)" || return 1
+  ex="$("${MODELS_PY[@]}" menu --examples)" || return 1
+  n_ex=$(grep -c . <<< "$ex")
+  [[ -z "$main$ex" ]] && { echo "no models in configs/: add one with ./models.sh add REPO" >&2; return 1; }
+  while :; do
+    if (( n_ex > 0 )); then
+      id="$(pick_list "bnk — select a model" "Choose a model to serve (Esc to cancel):" \
+             < <(printf '%s\n%s\t%s\n' "$main" "$MORE" "$n_ex variants: slot layouts, contexts, cards (configs/examples/)" | grep .))" || return 1
+    else
+      id="$(pick_list "bnk — select a model" "Choose a model to serve (Esc to cancel):" < <(grep . <<< "$main"))" || return 1
+    fi
+    [[ "$id" != "$MORE" ]] && { printf '%s\n' "$id"; return 0; }
+    # Esc in the variants goes back to the first list
+    id="$(pick_list "bnk — more configs" "Variants of the default configs (Esc: back):" < <(grep . <<< "$ex"))" \
+      && { printf '%s\n' "$id"; return 0; }
+  done
 }
 
 if [[ $# -gt 0 ]]; then

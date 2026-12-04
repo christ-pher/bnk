@@ -94,7 +94,7 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
   * **Prompt reads:** the prompt MoE's expert grouping moved to the GPU (the two GPUs took turns waiting on the host:
     busy 58% -> 95%), chunks of 2,048 rows (was 512), and a prompt attention kernel with 32-row blocks and key-split
     scores. Cold 32K 1,076 -> 2,169 tok/s, 128K 880 -> ~1,770; NLL unchanged within summation noise.
-  * **`inkling-1m`** (`configs/Inkling-2-Mini-UD-Q8_K_XL-1M.json`): the GGUF's native 1,048,576-token context, one
+  * **`inkling-1m`** (`configs/examples/Inkling-2-Mini-UD-Q8_K_XL-1M.json`): the GGUF's native 1,048,576-token context, one
     slot, replies up to 65,536 tokens, chunks of 1,024. The drafter's full-attention cache (4 GiB at 1M) is split over
     both GPUs by KV heads (`BNK_INK_SPARK_FAR=0` keeps it on GPU 0).
 * **2026-11-28, v0.6.5: DeepSeek prompt fix, drafter experts on the GPU, Inkling batching**:
