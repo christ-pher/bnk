@@ -10,6 +10,7 @@
 #include "kernels/kvq.cuh"
 #include "kernels/route.cuh"
 #include "kernels/actq.cuh"
+#include "kernels/gemm.h"
 
 namespace bnk {
 
@@ -73,7 +74,8 @@ __global__ void rmsnorm_rows_k(const float * x, const float * w, float * y, int 
 template <int P, bool Q = false, bool C = false>
 __global__ void rmsnorm_rows_v_k(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
                                  int n, int64_t ldx, int64_t ldy, int64_t wstride_rows, float eps, ActQ8 q = {},
-                                 const float * __restrict__ cout = nullptr, const float * __restrict__ cinj = nullptr) {
+                                 const float * __restrict__ cout = nullptr, const float * __restrict__ cinj = nullptr,
+                                 half * __restrict__ yh = nullptr) {
     __shared__ float sh[32];
     const int r = blockIdx.x, n4 = n / 4;
     const float4 * xr = (const float4 *) (x + r * ldx);
@@ -107,6 +109,11 @@ __global__ void rmsnorm_rows_v_k(const float * __restrict__ x, const float * __r
         const float4 g = wr && i < n4 ? wr[i] : make_float4(1.f, 1.f, 1.f, 1.f);
         const float4 o = make_float4(v[p].x * inv * g.x, v[p].y * inv * g.y, v[p].z * inv * g.z, v[p].w * inv * g.w);
         if (i < n4) yr[i] = o;
+        if (yh && i < n4) {   // the fp16 copy (as f32_to_f16: __float2half), same index as y
+            half * hp = yh + r * ldy + 4 * i;
+            *(half2 *) hp = __halves2half2(__float2half(o.x), __float2half(o.y));
+            *(half2 *) (hp + 2) = __halves2half2(__float2half(o.z), __float2half(o.w));
+        }
         // rows are consecutive in q (row r at r * n): n % 32 == 0, and whole 8-lane groups are in or out of the row
         if constexpr (Q)
             if (i < n4) quant4_store(o, (int64_t) r * n + 4 * i, q);
@@ -162,6 +169,35 @@ void hc_norm_q(float * res, const float * w, float * xn, int T, int hc, int E, f
     }
 }
 
+// the prompt path's hc norm: a pending hc_combine (comb_out, comb_inj) first, the normalized rows to xn and their
+// fp16 copy to xh (the GEMMs' input) in one pass; the same arithmetic as hc_combine + hc_norm + f32_to_f16
+void hc_norm_h(float * res, const float * w, float * xn, half * xh, int T, int hc, int E, float eps, cudaStream_t s,
+               const float * comb_out, const float * comb_inj) {
+    const int n4 = E / 4;
+    int P = 1;
+    while (P < 8 && (n4 + P - 1) / P > 512) P *= 2;
+    const int threads = (n4 + P - 1) / P;
+    if (E % 128 || threads % 32 || getenv("BNK_RMSNORM_SCALAR") || getenv("BNK_PF_HC_FUSE_OFF")) {
+        if (comb_out) hc_combine(res, comb_out, comb_inj, T, hc, E, s);
+        hc_norm(res, w, xn, T, hc, E, eps, s);
+        f32_to_f16(xn, xh, (int64_t) T * hc * E, s);
+        return;
+    }
+    auto L = [&]<int PP>() {
+        if (comb_out)
+            rmsnorm_rows_v_k<PP, false, true><<<T * hc, threads, 0, s>>>(res, w, xn, E, E, E, hc, eps, ActQ8{}, comb_out,
+                                                                          comb_inj, xh);
+        else
+            rmsnorm_rows_v_k<PP><<<T * hc, threads, 0, s>>>(res, w, xn, E, E, E, hc, eps, ActQ8{}, nullptr, nullptr, xh);
+    };
+    switch (P) {
+        case 1: L.template operator()<1>(); break;
+        case 2: L.template operator()<2>(); break;
+        case 4: L.template operator()<4>(); break;
+        default: L.template operator()<8>();
+    }
+}
+
 void hc_norm(const float * res, const float * w, float * xn, int T, int hc, int E, float eps, cudaStream_t s) {
     // rows are (t, s); weight row = s
     rmsnorm_launch(res, w, xn, T * hc, E, E, E, hc, eps, s);
@@ -180,7 +216,7 @@ void silu_scale(float * x, int64_t n, float scale, cudaStream_t s) {
     silu_scale_k<<<nblk(n, 256), 256, 0, s>>>(x, n, scale);
 }
 
-__global__ void hc_mix_k(const float * xn, const float * g, float * mixed, int hc, int E) {
+__global__ void hc_mix_k(const float * xn, const float * g, float * mixed, int hc, int E, half * mh) {
     const int t = blockIdx.y;
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= E) return;
@@ -189,10 +225,16 @@ __global__ void hc_mix_k(const float * xn, const float * g, float * mixed, int h
         const int64_t i = (int64_t) t * hc * E + s * E + e;
         acc += xn[i] * sigmoidf_(g[i]);
     }
-    mixed[(int64_t) t * E + e] = acc / hc;
+    const float m = acc / hc;
+    mixed[(int64_t) t * E + e] = m;
+    if (mh) mh[(int64_t) t * E + e] = __float2half(m);   // as f32_to_f16
 }
 void hc_mix(const float * xn, const float * g, float * mixed, int T, int hc, int E, cudaStream_t s) {
-    hc_mix_k<<<dim3(nblk(E, 256), T), 256, 0, s>>>(xn, g, mixed, hc, E);
+    hc_mix_k<<<dim3(nblk(E, 256), T), 256, 0, s>>>(xn, g, mixed, hc, E, nullptr);
+}
+// hc_mix with the fp16 copy of mixed (the prompt path's GEMM input) in the same pass
+void hc_mix_h(const float * xn, const float * g, float * mixed, half * mh, int T, int hc, int E, cudaStream_t s) {
+    hc_mix_k<<<dim3(nblk(E, 256), T), 256, 0, s>>>(xn, g, mixed, hc, E, mh);
 }
 
 // hc_mix and quantize_act's work on its output in one pass: a warp is one 32-value block (E % 32 == 0)

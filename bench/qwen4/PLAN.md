@@ -145,6 +145,16 @@ text; does not beat the controls. Reverted.
 gdn_rec4_k at 16K (nsys): 543 -> 383 ms (-29%); prompt logits bit-identical (4K, 16K). pdump 4K 3,986 / 4,065 ->
 4,135 / 4,150 tok/s, 16K 5,413 -> 5,548 / 5,474. 8 warps a block with the prefetch: 461 vs 434 ms, not faster.
 
+### E12 prompt path: hc combine + norm + fp16 copy in one pass, hc_mix writes f16(mixed) -- KEPT
+
+The prompt path ran hc_combine, hc_norm, f32_to_f16(xn), ..., hc_mix, f32_to_f16(mixed) as separate passes over
+the N x 4 x 2048 residual (64K: 1.85 s of 18.7 GPU-s). Now the norm takes the pending combine (the attention /
+DeltaNet output always; the MoE output too in the single-chunk loop, flushed before the PLE layer and at the stage
+end) and writes xn's fp16 copy, and hc_mix writes mixed's (`__float2half`, as f32_to_f16). Logits bit-identical
+(4K, 16K, 64K). pdump paired against 423e857, ctl / new x3: 2K 3,112 / 3,180 / 3,131 / 3,135 / 3,103 / 3,188;
+4K 4,207 / 4,214 / 4,030 / 4,226 / 4,149 / 4,263; 16K 5,518 / 5,608 / 5,507 / 5,634 / 5,494 / 5,619; 64K 6,159 /
+6,276 / 6,131 / 6,250 (+1.5-2.5%). BNK_PF_HC_FUSE_OFF=1: the norm's separate passes.
+
 ## STATUS (2026-12-04)
 
 | metric | baseline (bcb1b2d) | now | ceiling |
