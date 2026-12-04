@@ -201,3 +201,9 @@ Remaining levers, by payoff / cost:
 3. Chunked DeltaNet on fp16 tensor cores: ~5% at 64K, but rounds the state inside its products (precision trade;
    in fp32 it does not pay, see E14).
 4. Decode: a fused per-layer expert path (gate/up/act/down) and route plan trimming: ~2-3%; a day.
+
+## Gates, qwen4-perf (f6e6c12)
+
+* 768K config: 392,875 tokens depth 0.5 FOUND (read 90.0 s; 92.9 before), 767,815 tokens depth 0.9 FOUND (235.4 s;
+  240.6 before); peak 29.9 / 31.3 GB (unchanged).
+* 128Kx6: six 123K needles at once, all FOUND (22.4 s reads; 23.2 before); peak 30.7 / 31.7 GB (unchanged).
