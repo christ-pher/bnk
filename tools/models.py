@@ -290,7 +290,7 @@ def cmd_menu(a) -> int:
             continue
         al = cfg.get("aliases", [])
         st = "ready" if locate(name, cfg) else "not downloaded"
-        print(f"{name}\t{st}" + (f"  ·  ./run.sh {al[0]}" if al else "") + ("  ·  yours" if kind(name) == "local" else ""))
+        print(f"{name}\t{st}" + (f"  |  ./run.sh {al[0]}" if al else "") + ("  |  yours" if kind(name) == "local" else ""))
     return 0
 
 

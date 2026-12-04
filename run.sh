@@ -40,7 +40,19 @@ whip_menu() {   # TITLE PROMPT then TAG ITEM pairs; prints the chosen tag
   rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
   lh=$(( rows - 9 )); (( lh > n )) && lh=$n; (( lh < 3 )) && lh=3
   w=$(( cols - 4 )); (( w > 120 )) && w=120; (( w < 40 )) && w=40
-  whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+  # newt cuts text at the first non-ASCII byte and draws the frame with the alternate character set (letters such
+  # as "lqqk" under tmux) in a non-UTF-8 locale: give it a UTF-8 one when the system has one (the text here is ASCII
+  # anyway, for systems without)
+  local loc="" cm
+  cm="$(locale charmap 2>/dev/null)"
+  if [[ "$cm" != "UTF-8" ]]; then
+    loc="$(locale -a 2>/dev/null | grep -i -m1 -E '^(C|en_US)\.utf-?8$')"
+  fi
+  if [[ -n "$loc" ]]; then
+    LANG="$loc" LC_ALL="$loc" whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+  else
+    whiptail --title "$title" --menu "$prompt" $(( lh + 8 )) "$w" "$lh" "$@" 3>&1 1>&2 2>&3
+  fi
 }
 pick_list() {   # TITLE PROMPT then the `models.py menu` lines (NAME<tab>status) on stdin; prints the chosen name
   local title="$1" prompt="$2"; local -a ids=() menu=(); local id st
@@ -62,14 +74,14 @@ pick_model() {
   [[ -z "$main$ex" ]] && { echo "no models in configs/: add one with ./models.sh add REPO" >&2; return 1; }
   while :; do
     if (( n_ex > 0 )); then
-      id="$(pick_list "bnk — select a model" "Choose a model to serve (Esc to cancel):" \
+      id="$(pick_list "bnk - select a model" "Choose a model to serve (Esc to cancel):" \
              < <(printf '%s\n%s\t%s\n' "$main" "$MORE" "$n_ex variants: slot layouts, contexts, cards (configs/examples/)" | grep .))" || return 1
     else
-      id="$(pick_list "bnk — select a model" "Choose a model to serve (Esc to cancel):" < <(grep . <<< "$main"))" || return 1
+      id="$(pick_list "bnk - select a model" "Choose a model to serve (Esc to cancel):" < <(grep . <<< "$main"))" || return 1
     fi
     [[ "$id" != "$MORE" ]] && { printf '%s\n' "$id"; return 0; }
     # Esc in the variants goes back to the first list
-    id="$(pick_list "bnk — more configs" "Variants of the default configs (Esc: back):" < <(grep . <<< "$ex"))" \
+    id="$(pick_list "bnk - more configs" "Variants of the default configs (Esc: back):" < <(grep . <<< "$ex"))" \
       && { printf '%s\n' "$id"; return 0; }
   done
 }
