@@ -1,0 +1,34 @@
+{
+  "notes": "Qwen4-35B-A3B (Qwen, 2026-12, Apache 2.0) as Unsloth's UD-Q8_K_XL: routed experts Q8_0, attention / DeltaNet / shared experts / hyper-connections BF16 (loaded as F16, range-checked; BNK_HCQ8=none keeps the hyper-connection weights F16), the n-gram (engram) table Q8_0 in its own file (21.8 GB, in system RAM). Architecture qwen4exp (as Flash-Next): 10 x (3 Gated DeltaNet + 1 sparse attention, indexer budget 2,048 tokens), 256 experts (8 + 1 shared), 4-branch hyper-connections. Layers split over the two V100s (0-20 / 21-39), every expert in VRAM. Drafter: the checkpoint's MTP layer (tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0). K/V 12 KiB a token on each GPU; measured: the model idles at ~21 GB a GPU and a full 786,432-token pool peaks at 29.9 / 31.3 GB, so every layout here holds at most 786,432 tokens in all (bench/qwen4/PLAN.md). Checked against llama.cpp (NLL within noise). Sampling is the model card's thinking mode. Two slots of 393,216 tokens (786,432 in all: the whole pool).",
+  "aliases": [
+    "qwen4-384k"
+  ],
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "2",
+    "--ctx",
+    "393216"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none"
+  }
+}

@@ -5,7 +5,7 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 
 | `./run.sh` | config | what it changes |
 |---|---|---|
-| `qwen4-256k` | Qwen4-35B-A3B-UD-Q8_K_XL-256Kx2 | 2 slots of 262,144 tokens |
+| `qwen4-384k` | Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2 | 2 slots of 393,216 tokens |
 | `qwen4-256k3` | Qwen4-35B-A3B-UD-Q8_K_XL-256Kx3 | 3 slots of 262,144 |
 | `qwen4-196k` | Qwen4-35B-A3B-UD-Q8_K_XL-196Kx4 | 4 slots of 196,608 |
 | `qwen4-128k` | Qwen4-35B-A3B-UD-Q8_K_XL-128Kx6 | 6 slots of 131,072 |

@@ -207,3 +207,5 @@ Remaining levers, by payoff / cost:
 * 768K config: 392,875 tokens depth 0.5 FOUND (read 90.0 s; 92.9 before), 767,815 tokens depth 0.9 FOUND (235.4 s;
   240.6 before); peak 29.9 / 31.3 GB (unchanged).
 * 128Kx6: six 123K needles at once, all FOUND (22.4 s reads; 23.2 before); peak 30.7 / 31.7 GB (unchanged).
+* 384Kx2 (replaces 256Kx2, 2026-12-04): two 385K-token needles at once, both FOUND (88 s reads); peak 30.2 /
+  31.5 GB.
