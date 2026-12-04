@@ -110,19 +110,100 @@ So the pool is 786,432 tokens in all; configs: 768K x1, 256K x2, 256K x3 (new), 
 800,000 exceeds the pool), 128K x6.
 * Decode after a 123K-token prompt: 132.1 tok/s (2.52 tok/round) vs 143 at short context.
 
-## STATUS (2026-12-04)
+## Pass 2 (2026-12-04 afternoon, branch qwen4-perf)
 
-| metric | baseline (bcb1b2d) | now | ceiling |
-|---|---|---|---|
-| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~380 (2.3 tok/round at the 4.75 ms floor) |
-| decode plain, forward of 1 row | 10.81 ms (95.8 tok/s) | 10.53-10.60 ms | 4.75 ms (~210 tok/s) |
-| cold prompt 1.3K / 8.2K / 66K / 136K (prefill_curve) | 2,585 / 3,890 / 5,053 / 4,970 tok/s | 3,287 / 4,606 / 5,457 / 5,331 | ~12K practical |
-| follow-up ~2.5K tokens (followup.py) | 1,791 tok/s | 3,730 | |
+Profile of MTP decode (nsys, `bnk run --mtp`): verify windows are 2-4 rows; the F16 GEMVs at 3-4 rows ran at
+~690 GB/s for 8192 x 2048 (48.5 us at 4 rows vs 35 us at 1 row) and ~600 GB/s for 2048/4096-column matrices.
+Both kernels lose here: the fx kernel's FMA count grows with the rows; the tensor-core kernel (from 4 rows) is
+latency bound (ncu: long-scoreboard stalls, 47% occupancy, DRAM 67%) and reads 2x the weight bytes in fp32
+activations it converts per warp. On fp16 activations with 16 rows a warp it is flat over 1-8 rows
+(tests/bench_gemv, BENCH_F16ACT=1, BENCH_COLD=1):
 
-Decode is bound by ~30 dependent kernels a layer (2-7 us each, ~1 us apart under graphs) on one GPU at a time,
-not by bytes (46-50% of HBM bandwidth over the forward). Remaining levers, by estimated payoff / cost:
-1. Sparse prompt attention kernel (qsa multi at ~7.6 TFLOPS): ~20 TFLOPS would cut 64K reads ~10%; days.
-2. Chunked DeltaNet recurrence for prompts (gdn_rec4 11% of a 64K read); days.
-3. Expert GEMVs at T=1 (moe_gu ~690 GB/s, moe_down ~560): ~0.5 ms a token at best (~5%); kernel work.
-4. Fusing small decode kernels (norm / hc mix / silu / reduce): ~1 us gap each; earlier persistent-kernel work
-   did not pay (docs/HISTORY.md), so low priority.
+| matrix | today 3 / 4 rows | fp16 acts, RG 2 |
+|---|---|---|
+| attn_qkv / attn_q 8192x2048 | 43.6 / 48.3 us | 41.6 |
+| attn_gate 4096x2048 | 27.0 / 29.2 | 23.4 |
+| ssm_out / attn_output 2048x4096 | 27.9 / 27.4 | 21.1 |
+| ffn_gate_shexp, attn_k 512x2048 | 7.1 / 7.8 | 6.0 |
+
+Tried and dropped on the way (bench only): loads of 2-4 steps issued together (BNK_GEMV_MMA_U), coalesced fp16
+pieces (the 4 quad pairs on a row's 64 contiguous bytes), two accumulator chains: each within +-2 us.
+
+### E9 fp16 weights on mixact_'s fp16 copy from 3 rows (gemv_mq, BNK_F16ACT_MIN=3; RG 2 from K 2048) -- KEPT
+
+Served ab_decode, ctl / new / ctl / new: 143.15 / **145.35** / 143.0 / **145.2** tok/s (+1.5%); prompts and
+follow-ups unchanged. Greedy text moves (3-row windows round the activations to fp16 now, as 4+ rows already did);
+4+ rows are bit-identical (same rounding, same k order). Off: BNK_F16ACT_MIN=0 BNK_GEMV_MMA_RG=1.
+
+### E10 the same for the fp32-input sites (hc up, ssm_out, wo, sh_down through their quantize passes) -- REJECTED
+
+145.2 / 144.15 / 145.2 / 144.35 tok/s: rounds ~2% faster but 2.27 -> 2.205 tokens a round on the changed greedy
+text; does not beat the controls. Reverted.
+
+### E11 DeltaNet recurrence: the next token's inputs prefetched into registers (BNK_GDN_PF, default on) -- KEPT
+
+gdn_rec4_k at 16K (nsys): 543 -> 383 ms (-29%); prompt logits bit-identical (4K, 16K). pdump 4K 3,986 / 4,065 ->
+4,135 / 4,150 tok/s, 16K 5,413 -> 5,548 / 5,474. 8 warps a block with the prefetch: 461 vs 434 ms, not faster.
+
+### E12 prompt path: hc combine + norm + fp16 copy in one pass, hc_mix writes f16(mixed) -- KEPT
+
+The prompt path ran hc_combine, hc_norm, f32_to_f16(xn), ..., hc_mix, f32_to_f16(mixed) as separate passes over
+the N x 4 x 2048 residual (64K: 1.85 s of 18.7 GPU-s). Now the norm takes the pending combine (the attention /
+DeltaNet output always; the MoE output too in the single-chunk loop, flushed before the PLE layer and at the stage
+end) and writes xn's fp16 copy, and hc_mix writes mixed's (`__float2half`, as f32_to_f16). Logits bit-identical
+(4K, 16K, 64K). pdump paired against 423e857, ctl / new x3: 2K 3,112 / 3,180 / 3,131 / 3,135 / 3,103 / 3,188;
+4K 4,207 / 4,214 / 4,030 / 4,226 / 4,149 / 4,263; 16K 5,518 / 5,608 / 5,507 / 5,634 / 5,494 / 5,619; 64K 6,159 /
+6,276 / 6,131 / 6,250 (+1.5-2.5%). BNK_PF_HC_FUSE_OFF=1: the norm's separate passes.
+
+### E13 indexer scores: the pass's block count as the row stride, up to 1024 rows a launch (BNK_QSA_SCORE_ROWS) -- KEPT
+
+qsa_score_tiled_k scored 64 rows a launch into a 64 x max_blocks scratch (max_blocks for the whole context): at
+32K ~128 CTAs. A pass's rows need at most (pos0 + N) / r + 1 blocks, so the same scratch holds 64 x max_blocks /
+that many rows. Same scores (logits identical, 4K / 16K / 64K, ctx 70000 and 262144). pdump ctx 262144, 64 rows /
+new x2: 16K 5,577 / 5,738 / 5,619 / 5,712; 64K 6,275 / 6,351 / 6,259 / 6,338 (+1.3-2.5%); 4K flat (few sparse
+rows). Larger contexts (768K) get more rows a launch.
+
+### E14 DeltaNet recurrence with three barriers a token instead of five -- REJECTED (flat)
+
+q / k double-buffered, separate kv / o partial arrays; bit-identical. Kernel 444 -> 422 ms at 16K (-5%), pdump
+16K 5,721 / 5,718 / 5,713 / 5,720, 64K flat within noise: ~0.3% of a read. Removed. (Also fixed: BNK_GDN_REC1
+fell through to the 4-warp kernel since E11.)
+
+Chunked (WY) DeltaNet, worked out on paper: ~164 KFLOP a token-head against the sequential 65 K. In fp32 on the
+V100's CUDA cores that is ~1.5 ms a 2K-token layer against ~1.6 ms now: no gain. It pays only on fp16 tensor
+cores, which round the state to fp16 inside its products: a precision trade, not taken.
+
+Served, branch (4fe4b7e) against master (78180b0), x2: prompts 2.5K 3,825 / 3,798 -> 3,953 / 3,905, 8K 4,575 /
+4,590 -> 4,812 / 4,808, 33K 5,310 / 5,296 -> 5,564 / 5,581, 136K 5,297 / 5,283 -> 5,490 / 5,496 tok/s (+3-5%);
+decode 142.9 / 143.0 -> 142.55 / 145.15 (E9's clean A/B: +1.5%).
+
+## STATUS (2026-12-04, after pass 2)
+
+| metric | baseline (bcb1b2d) | v0.6.14 | qwen4-perf | ceiling |
+|---|---|---|---|---|
+| decode greedy, MTP, ab_decode median of 16 | 139.8 tok/s | 143.1 | ~145 (+1.5%, E9) | ~380 (2.3 tok/round at 4.75 ms) |
+| cold prompt 2.5K / 8K / 33K / 136K (served) | | 3,812 / 4,583 / 5,303 / 5,290 | 3,929 / 4,810 / 5,573 / 5,493 | ~12K practical |
+| pdump 64K (one read, no server) | | 6,068 | 6,345 | |
+
+Decode: a forward on one GPU is ~28 kernels a layer, 596 in all, with 233 us of gaps in 6.27 ms (nsys): the
+hops between kernels are ~4%, so fusing small kernels saves their own ramp only (E10: no gain). The time is in
+the F16 GEMVs (42%; at 3-4 rows now ~41.6 us for 8192 x 2048 against 35 us at 1 row, DRAM-latency bound),
+the experts (20%) and ~1.7 ms of small kernels (route plan 12.6 us a layer, norms, mixes, QSA, DeltaNet steps).
+
+Prompts at 64K (nsys, 18.7 GPU-s): expert GEMM moe_tc 28% (~25 TFLOPS), sparse attention 16% + indexer 7% +
+top-k 1.4%, cuBLAS dense 21%, DeltaNet recurrence 9.5%, elementwise ~7%.
+
+Remaining levers, by payoff / cost:
+1. Sparse prompt attention as a block-sparse kernel (iterate key blocks, gather the query rows that chose each):
+   each K/V tile is read once per 16 rows now (R = 4 measured slower: -2.5-4%). ~5-8% at 64K; days.
+2. moe_tc at ~25 TFLOPS of ~60 practical: three variants measured slower on 2026-12-02 (prefill-v2); a fresh
+   look at its tile shape for 256 experts of 512 rows. ~5-9%; days.
+3. Chunked DeltaNet on fp16 tensor cores: ~5% at 64K, but rounds the state inside its products (precision trade;
+   in fp32 it does not pay, see E14).
+4. Decode: a fused per-layer expert path (gate/up/act/down) and route plan trimming: ~2-3%; a day.
+
+## Gates, qwen4-perf (f6e6c12)
+
+* 768K config: 392,875 tokens depth 0.5 FOUND (read 90.0 s; 92.9 before), 767,815 tokens depth 0.9 FOUND (235.4 s;
+  240.6 before); peak 29.9 / 31.3 GB (unchanged).
+* 128Kx6: six 123K needles at once, all FOUND (22.4 s reads; 23.2 before); peak 30.7 / 31.7 GB (unchanged).

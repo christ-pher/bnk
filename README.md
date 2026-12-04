@@ -32,7 +32,7 @@ AMD EPYC 7402 (24 cores), 192 GB of DDR4, Ubuntu 24.04, CUDA 12.8.
 | **Qwen3.8-Flash-Next** IQ3_S | `./run.sh iq3_s` | **153 tok/s** at 4K of context, 115 at 64K (greedy); ~106 served | **2,930 tok/s** (64K in 22 s); a follow-up turn starts in **0.5 s** | 256K |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | `./run.sh ud-iq3_xxs` | as IQ3_S (NLL 1-5% lower) | as IQ3_S | 256K |
 | Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; 56.6 in v0.6.11), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s, ~2.5K in 7.0 s | 256K |
-| **Qwen4-35B-A3B** UD-Q8_K_XL | `./run.sh qwen4` | **143 tok/s** (greedy, MTP drafting); 132 at 123K of context | **3,287 tok/s** at 1.3K, 4,606 at 8K, 5,457 at 66K, 5,331 at 136K; a ~2.5K follow-up at 3,730 tok/s | **786,432** (one slot; or 2-3 x 262K, 4 x 196K, 6 x 128K) |
+| **Qwen4-35B-A3B** UD-Q8_K_XL | `./run.sh qwen4` | **145 tok/s** (greedy, MTP drafting); 132 at 123K of context | **3,929 tok/s** at 2.5K, 4,810 at 8K, 5,573 at 33K, 5,493 at 136K; a ~2.5K follow-up at 3,730 tok/s | **786,432** (one slot; or 2-3 x 262K, 4 x 196K, 6 x 128K) |
 | **Qwen3.8-27B** Q8_0 (dense) | `./run.sh qwen27b` | **104 tok/s** (greedy, MTP drafting); 88-91 served | 1,333 tok/s at 3K, 970 at 64K | 256K |
 | **DeepSeek-V4.1-Flash** IQ2_XS | `./run.sh ds-xs` | ~42 tok/s (one agent), code 45-52; two agents 45 tok/s together | **1,441 tok/s** at 19K, 1,347 at 84K; a later turn at 120K of context in 2-6 s | 256K |
 

@@ -21,6 +21,13 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-04, v0.6.15: Qwen4 prompts +3-5%, decode +1.5%** (`bench/qwen4/PLAN.md` E9-E14): fp16 weights read the
+  block input's fp16 copy on the tensor cores from 3 rows (16 rows a warp; MTP verify windows), the DeltaNet
+  recurrence prefetches the next token's inputs (-29% kernel), the prompt path's hc combine + norm + fp16 copy in one
+  pass and hc_mix writing the GEMM input, indexer scores many rows a launch. Bit-identical except 3-row windows
+  (activations rounded to fp16, as 4+ rows already were). Served 8K 4,583 -> 4,810, 136K 5,290 -> 5,493 tok/s.
+  Next (notes, not started): a block-sparse prompt attention kernel (~5-8% at 64K), moe_tc tiles (~5-9%), chunked
+  DeltaNet (pays only on fp16 tensor cores: a precision trade).
 * **2026-12-04, v0.6.14: Qwen4-35B-A3B** (`bench/qwen4/PLAN.md`, `THEORY.md`): Unsloth UD-Q8_K_XL on the Flash-Next
   engine (fused tensors split at load, the Qwen4 template, an MTP drafter built from the checkpoint with Q8_0 experts).
   NLL against llama.cpp within bnk's own noise. Greedy decode with MTP 139.8 -> 143.1 tok/s (ceiling ~210 plain);

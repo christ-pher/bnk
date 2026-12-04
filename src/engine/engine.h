@@ -332,7 +332,8 @@ private:
     void enqueue_commit(int c, bool shadow = false);
     void prefill_alloc(int max_n);
     void prefill_staging_alloc();
-    void pf_hc_pre(const HcWeights & w, int N, bool inject);
+    void pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend = nullptr);
+    bool pf_mixed_h_ = false;   // gemm_.xbuf() holds f16(pf_.mixed) (pf_hc_pre wrote it), for the next consumer
     void pf_ple(int il, int N);
     void pf_gdn(int il, int N);
     void pf_attn(int il, int N);

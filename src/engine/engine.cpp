@@ -34,6 +34,20 @@ static void gemv_q(const QMat & W, const ActQ8 & xq, const float * x, int64_t ld
     else gemv(W, &xq, nullptr, 0, T, y, ldy, false, s, sp);
 }
 
+// gemv_q on mixact_ (always quantized from mixed_ at the start of the block, its fp16 copy included): fp16 weights
+// from BNK_F16ACT_MIN rows on (default 3; 0 = never) read that fp16 copy on the tensor cores, flat over 1-8 rows,
+// instead of converting the fp32 activations per warp (the tensor-core kernel from 4 rows already rounds them to fp16)
+static bool f16_act_path(const QMat & W, int T) {
+    static const int mn = getenv("BNK_F16ACT_MIN") ? atoi(getenv("BNK_F16ACT_MIN")) : 3;
+    return W.type == 1 /* F16 */ && mn > 0 && T >= mn && T <= 16 && W.rows >= 256 && W.cols % 32 == 0 &&
+           !use_ref_gemv();
+}
+static void gemv_mq(const QMat & W, const ActQ8 & xq, const float * x, int64_t ldx, int T, float * y, int64_t ldy,
+                    cudaStream_t s, GemvSplit sp = {}) {
+    if (xq.h && xq.cols_pad == ldx && f16_act_path(W, T)) return gemv_f16_act(W, xq, T, y, ldy, false, s, sp);
+    gemv_q(W, xq, x, ldx, T, y, ldy, s, sp);
+}
+
 Engine::Worker::Worker() {
     th = std::thread([this]() {
         std::unique_lock<std::mutex> lk(mu);
@@ -981,17 +995,17 @@ void Engine::gdn(int il, int T) {
     float * co = gdn_co_[lane_][il], * gg = gdn_g_[lane_][il], * gb = gdn_b_[lane_][il];
     {   // beta / alpha (needed at the prep) and the gate (at the norm) beside wqkv and its copies
         cudaStream_t sb = fork(0);
-        if (L.ssm_ba.valid()) gemv_q(L.ssm_ba, mixact_, mixed_, E, T, gb, nv, sb, GemvSplit{nv, gg, nv});
+        if (L.ssm_ba.valid()) gemv_mq(L.ssm_ba, mixact_, mixed_, E, T, gb, nv, sb, GemvSplit{nv, gg, nv});
         else {
-            gemv_q(L.ssm_beta, mixact_, mixed_, E, T, gb, nv, sb);
-            gemv_q(L.ssm_alpha, mixact_, mixed_, E, T, gg, nv, sb);
+            gemv_mq(L.ssm_beta, mixact_, mixed_, E, T, gb, nv, sb);
+            gemv_mq(L.ssm_alpha, mixact_, mixed_, E, T, gg, nv, sb);
         }
-        gemv_q(L.wgate, mixact_, mixed_, E, T, z_, nv * S, sb);
+        gemv_mq(L.wgate, mixact_, mixed_, E, T, z_, nv * S, sb);
     }
     // the new conv inputs go behind each window's own K-1 history rows (one window: straight there)
     const bool one = wins_.size() == 1;
     float * qkv = one ? wins_[0].q->conv_buf[il].p + (size_t) (K - 1) * C : conv_out_.p;
-    gemv_q(L.wqkv, mixact_, mixed_, E, T, qkv, C, st_);
+    gemv_mq(L.wqkv, mixact_, mixed_, E, T, qkv, C, st_);
     if (!one)
         for (const Win & w : wins_)
             CUDA_CHECK(cudaMemcpyAsync(w.q->conv_buf[il].p + (size_t) (K - 1) * C, conv_out_.p + (size_t) w.r0 * C,
@@ -1313,17 +1327,17 @@ void Engine::attn(int il, int T) {
     const bool qsa = wins_[0].q->kraw[il].p != nullptr;
     if (qsa) {   // the indexer's projections beside q / k / v
         cudaStream_t sb = fork(0);
-        if (L.idx_kq.valid()) gemv_q(L.idx_kq, mixact_, mixed_, E, T, ik_, c.idx_dim, sb, GemvSplit{c.idx_dim, iq_, (int64_t) c.idx_heads * c.idx_dim});
+        if (L.idx_kq.valid()) gemv_mq(L.idx_kq, mixact_, mixed_, E, T, ik_, c.idx_dim, sb, GemvSplit{c.idx_dim, iq_, (int64_t) c.idx_heads * c.idx_dim});
         else {
-            gemv_q(L.idx_k, mixact_, mixed_, E, T, ik_, c.idx_dim, sb);
-            gemv_q(L.idx_q, mixact_, mixed_, E, T, iq_, c.idx_heads * c.idx_dim, sb);
+            gemv_mq(L.idx_k, mixact_, mixed_, E, T, ik_, c.idx_dim, sb);
+            gemv_mq(L.idx_q, mixact_, mixed_, E, T, iq_, c.idx_heads * c.idx_dim, sb);
         }
     }
-    gemv_q(L.wq, mixact_, mixed_, E, T, qfull_, H * D * 2, st_);
-    if (L.wkv.valid()) gemv_q(L.wkv, mixact_, mixed_, E, T, k_, Hkv * D, st_, GemvSplit{Hkv * D, v_, (int64_t) Hkv * D});
+    gemv_mq(L.wq, mixact_, mixed_, E, T, qfull_, H * D * 2, st_);
+    if (L.wkv.valid()) gemv_mq(L.wkv, mixact_, mixed_, E, T, k_, Hkv * D, st_, GemvSplit{Hkv * D, v_, (int64_t) Hkv * D});
     else {
-        gemv_q(L.wk, mixact_, mixed_, E, T, k_, Hkv * D, st_);
-        gemv_q(L.wv, mixact_, mixed_, E, T, v_, Hkv * D, st_);
+        gemv_mq(L.wk, mixact_, mixed_, E, T, k_, Hkv * D, st_);
+        gemv_mq(L.wv, mixact_, mixed_, E, T, v_, Hkv * D, st_);
     }
     if (qsa) join(0);
     for (size_t wi = 0; wi < wins_.size(); ++wi) {
@@ -1386,7 +1400,7 @@ void Engine::predict_stats(int il, int T) {
             pred_ids_.alloc((size_t) kMaxWindow * 32);
             pred_w_.alloc((size_t) kMaxWindow * 32);
         }
-        gemv_q(model_.layers[il + 1].router, mixact_, mixed_, c.n_embd, T, pred_logits_, c.n_expert, st_);
+        gemv_mq(model_.layers[il + 1].router, mixact_, mixed_, c.n_embd, T, pred_logits_, c.n_expert, st_);
         route_topk(pred_logits_, T, c.n_expert, P, pred_ids_, pred_w_, 1.f, st_);
         prev.resize((size_t) T * P);
         CUDA_CHECK(cudaMemcpyAsync(prev.data(), pred_ids_.p, prev.size() * 4, cudaMemcpyDeviceToHost, st_));
@@ -1411,10 +1425,10 @@ void Engine::moe(int il, int T) {
     // routed path does not touch it)
     {
         cudaStream_t sb = fork(0);
-        if (L.sh_gu.valid()) gemv_q(L.sh_gu, mixact_, mixed_, E, T, sg_, FF, sb, GemvSplit{FF, su_, FF});
+        if (L.sh_gu.valid()) gemv_mq(L.sh_gu, mixact_, mixed_, E, T, sg_, FF, sb, GemvSplit{FF, su_, FF});
         else {
-            gemv_q(L.sh_gate, mixact_, mixed_, E, T, sg_, FF, sb);
-            gemv_q(L.sh_up, mixact_, mixed_, E, T, su_, FF, sb);
+            gemv_mq(L.sh_gate, mixact_, mixed_, E, T, sg_, FF, sb);
+            gemv_mq(L.sh_up, mixact_, mixed_, E, T, su_, FF, sb);
         }
         // silu(gate) * up inside the quantization pass of sh_down's input; the gate's sigmoid in moe_reduce
         if (!is_float_format(L.sh_down.type) && !use_ref_gemv()) {
@@ -1424,10 +1438,10 @@ void Engine::moe(int il, int T) {
             silu_mul(sg_, su_, sh_, (int64_t) T * FF, sb);
             gemv_auto(L.sh_down, sh_, FF, T, shared_out_, E, false, act_, sb);
         }
-        if (!L.router_sg.valid()) gemv_q(L.shexp_gate_inp, mixact_, mixed_, E, T, sgate_, 1, sb);
+        if (!L.router_sg.valid()) gemv_mq(L.shexp_gate_inp, mixact_, mixed_, E, T, sgate_, 1, sb);
     }
-    if (L.router_sg.valid()) gemv_q(L.router_sg, mixact_, mixed_, E, T, rlogits_, c.n_expert, st_, GemvSplit{c.n_expert, sgate_, 1});
-    else gemv_q(L.router, mixact_, mixed_, E, T, rlogits_, c.n_expert, st_);
+    if (L.router_sg.valid()) gemv_mq(L.router_sg, mixact_, mixed_, E, T, rlogits_, c.n_expert, st_, GemvSplit{c.n_expert, sgate_, 1});
+    else gemv_mq(L.router, mixact_, mixed_, E, T, rlogits_, c.n_expert, st_);
     // the experts' choice and the hit list in one launch (BNK_FUSE_PLAN=0: two)
     static const bool fuse_plan = !getenv("BNK_FUSE_PLAN") || atoi(getenv("BNK_FUSE_PLAN")) != 0;
     if (fuse_plan) {

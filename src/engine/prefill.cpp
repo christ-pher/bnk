@@ -257,17 +257,21 @@ void Engine::pf_stage_list(int il, const std::vector<int> & experts, int offset)
     CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
 }
 
-void Engine::pf_hc_pre(const HcWeights & w, int N, bool inject) {
+// pend: the previous block's output still to be combined into res (with p.inj, the inject of the previous hc_pre):
+// done inside the norm's pass, before inject overwrites p.inj. The norm and hc_mix also write their outputs' fp16
+// copies into the GEMM input buffer (the conversion passes they replace read the fp32 rows again); after this,
+// gemm_.xbuf() holds f16(mixed) until a consumer takes it (pf_mixed_h_)
+void Engine::pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend) {
     const Config & c = model_.cfg;
     const int E = c.n_embd, HC = c.hc_dim();
     auto & p = pf_;
-    hc_norm(p.res, F(w.norm), p.xn, N, c.hc, E, c.rms_eps, st_);
-    f32_to_f16(p.xn, gemm_.xbuf(), (int64_t) N * HC, st_);
+    hc_norm_h(p.res, F(w.norm), p.xn, gemm_.xbuf(), N, c.hc, E, c.rms_eps, st_, pend, pend ? p.inj.p : nullptr);
     gemm_.run_h(w.down, gemm_.xbuf(), HC, N, p.lo, c.hc_rank);
     if (inject) gemm_.run_h(w.inject, gemm_.xbuf(), HC, N, p.inj, c.hc);
     silu_scale(p.lo, (int64_t) N * c.hc_rank, 1.f / c.hc, st_);
     gemm_.run(w.up, p.lo, c.hc_rank, N, p.gpre, HC);
-    hc_mix(p.xn, p.gpre, p.mixed, N, c.hc, E, st_);
+    hc_mix_h(p.xn, p.gpre, p.mixed, gemm_.xbuf(), N, c.hc, E, st_);
+    pf_mixed_h_ = true;
 }
 
 void Engine::pf_ple(int il, int N) {
@@ -326,7 +330,8 @@ void Engine::pf_gdn(int il, int N) {
     const int E = c.n_embd, C = c.conv_channels(), K = c.ssm_conv, S = c.ssm_state, nv = c.ssm_vheads;
     auto & p = pf_;
     CUDA_CHECK(cudaMemcpyAsync(p.conv.p, cur_->conv_buf[il].p, (size_t) (K - 1) * C * 4, cudaMemcpyDeviceToDevice, st_));
-    f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);
+    if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
+    pf_mixed_h_ = false;
     gemm_.run_h(L.wqkv, gemm_.xbuf(), E, N, p.conv.p + (size_t) (K - 1) * C, C);
     gemm_.run_h(L.wgate, gemm_.xbuf(), E, N, p.z, nv * S);
     gemm_.run_h(L.ssm_beta, gemm_.xbuf(), E, N, p.b, nv);
@@ -351,7 +356,8 @@ void Engine::pf_attn(int il, int N) {
         qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
                               1.f / sqrtf((float) D), st_);
     };
-    f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);
+    if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
+    pf_mixed_h_ = false;
     gemm_.run_h(L.wq, gemm_.xbuf(), E, N, p.qfull, H * D * 2);
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
@@ -369,11 +375,18 @@ void Engine::pf_attn(int il, int N) {
         static const bool old = getenv("BNK_QSA_PER64") != nullptr;
         const int ts = std::clamp(qsh_.dense_cells() - pos0, 0, N);   // the first sparse row
         for (int t0 = 0; t0 < ts; t0 += 64) attention_prefill_rows(t0, std::min(ts, t0 + 64));
-        for (int t0 = ts; t0 < N; t0 += 64) {
-            const int t1 = std::min(N, t0 + 64);
+        // The scores scratch holds 64 rows of the whole context's blocks; a row of this pass needs at most
+        // (pos0 + N) / r + 1 of them, so with that as the row stride one launch scores many more rows (64 rows
+        // left the GPU at ~2 CTAs an SM at 32K). Same scores, fewer and fuller launches. BNK_QSA_SCORE_ROWS: the
+        // most rows a launch (64: as before 2026-12-04)
+        static const int max_rows = std::max(64, env_int("BNK_QSA_SCORE_ROWS", 1024)) / 64 * 64;
+        const int stride = old ? max_blocks_ : std::min(max_blocks_, (pos0 + N) / qsh_.ratio + 1);
+        const int rows = old ? 64 : (int) std::clamp<int64_t>((int64_t) 64 * max_blocks_ / stride / 64 * 64, 64, max_rows);
+        for (int t0 = ts; t0 < N; t0 += rows) {
+            const int t1 = std::min(N, t0 + rows);
             int32_t * sel = old ? p.sel.p : p.sel.p + (size_t) (t0 - ts) * qsh_.top_blocks;
             int32_t * nsel = old ? p.nsel.p : p.nsel.p + (t0 - ts);
-            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[il], p.scores, max_blocks_, sel,
+            qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[il], p.scores, stride, sel,
                        nsel, t1 - t0, qsh_, &d_par_->pos0, t0, st_);
             if (old)
                 qsa_attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
@@ -414,7 +427,8 @@ void Engine::pf_moe(int il, int N) {
     const int E = c.n_embd, k = c.n_expert_used, F = c.n_ff_exp, FF = c.n_ff_shexp;
     auto & p = pf_;
     // routing
-    f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);
+    if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
+    pf_mixed_h_ = false;
     gemm_.run_h(L.router, gemm_.xbuf(), E, N, p.rlog, c.n_expert);
     route_topk(p.rlog, N, c.n_expert, k, p.ids, p.w, c.expert_weights_scale, st_);
     // the shared expert meanwhile
@@ -737,17 +751,22 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
     pf_pass_tokens_ = N;
     pf_pass_chunks_ = 1;
     if (p.prefetch) pf_stage_layer(l0_);
+    const float * pend = nullptr;   // the last block's output, not yet combined into res
     for (int il = l0_; il < l1_; ++il) {
         const LayerWeights & L = model_.layers[il];
         if (p.prefetch && il + 1 < l1_) pf_stage_layer(il + 1);
-        if (il == c.ple_layer) pf_ple(il, N);
-        pf_hc_pre(L.hc_attn, N, true);
+        if (il == c.ple_layer) {   // the PLE reads and adds to res: the pending combine first
+            if (pend) hc_combine(p.res, pend, p.inj, N, c.hc, E, st_);
+            pend = nullptr;
+            pf_ple(il, N);
+        }
+        pf_hc_pre(L.hc_attn, N, true, pend);
         if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
-        hc_combine(p.res, p.out, p.inj, N, c.hc, E, st_);
-        pf_hc_pre(L.hc_ffn, N, true);
+        pf_hc_pre(L.hc_ffn, N, true, p.out);
         pf_moe(il, N);
-        hc_combine(p.res, p.moe, p.inj, N, c.hc, E, st_);
+        pend = p.moe;   // combined in the next layer's first norm
     }
+    if (pend) hc_combine(p.res, pend, p.inj, N, c.hc, E, st_);
     if (last_) {   // the head on the last token, through the decode buffers (row 0)
         CUDA_CHECK(cudaMemcpyAsync(res_.p, p.res.p + (size_t) (N - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
         head(1);
@@ -822,8 +841,7 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
                 if (il == c.ple_layer) pf_ple(il, N);
                 pf_hc_pre(L.hc_attn, N, true);
                 if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
-                hc_combine(p.res, p.out, p.inj, N, c.hc, E, st_);
-                pf_hc_pre(L.hc_ffn, N, true);
+                pf_hc_pre(L.hc_ffn, N, true, p.out);   // (the groups share p.moe / p.inj: the MoE's combine stays)
                 pf_moe(il, N);
                 hc_combine(p.res, p.moe, p.inj, N, c.hc, E, st_);
             }

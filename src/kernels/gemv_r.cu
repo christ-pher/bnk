@@ -215,7 +215,7 @@ static void launch_r1(const QMat & W, const ActQ8 & a, int T, float * y, int64_t
 // activation load (RG = 2: half the activation traffic, which was ~2.5x the weight bytes). KS warps split a row
 // block's K (1, 2, 4 or 8); a block holds 8 / KS row blocks of 8 * RG rows.
 // NTG token groups of 8 (2: windows of 9-16 tokens): each unpacked weight fragment feeds NTG mma calls.
-template <int FMT, bool XF, int RG, int NTG>
+template <int FMT, bool XF, int RG, int NTG, int U = 1, bool CO = false>
 __global__ void __launch_bounds__(256) gemv_mma_k(const uint8_t * __restrict__ W, size_t row_bytes, ROff o, int rows,
                                                   int nsb, const void * __restrict__ xv_, int64_t ldx, int T,
                                                   float * __restrict__ y, int64_t ldy, int accumulate, int ks,
@@ -230,51 +230,101 @@ __global__ void __launch_bounds__(256) gemv_mma_k(const uint8_t * __restrict__ W
     const int per = (nsb + ks - 1) / ks, sb0 = kp * per, sb1 = min(nsb, sb0 + per);
     // the warp's rows' activation columns start (block-diagonal products: GemvSplit::grp_rows, a multiple of 8 RG)
     const int64_t goff = sp.grp_rows > 0 ? (int64_t) (min(grp * 8 * RG, rows - 1) / sp.grp_rows) * sp.grp_cols : 0;
-    float c[RG][NTG][8];
+    float c[RG][NTG][8], c2[RG][NTG][8];   // c2: odd k steps when CO (two independent mma chains)
 #pragma unroll
     for (int g = 0; g < RG; ++g)
 #pragma unroll
         for (int tg = 0; tg < NTG; ++tg)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) c[g][tg][i] = 0.f;
-    for (int s = sb0; s < sb1; s += 4) {
-        const int sb = s + qp;
-        const bool ok = sb < sb1;
-        uint32_t xw[NTG][16];   // token (8 tg + j)'s 32 activations of this sub-block, fp16
+            for (int i = 0; i < 8; ++i) c[g][tg][i] = c2[g][tg][i] = 0.f;
+    // U steps of 4 sub-blocks at a time: every load of the U steps is issued before their mma calls (a warp's
+    // whole share is often 1-2 steps: one load in flight at a time left HBM idle between the steps)
+    for (int s = sb0; s < sb1; s += 4 * U) {
+        uint32_t xw[U][NTG][16];   // token (8 tg + j)'s 32 activations of a sub-block, fp16
+        uint32_t w[U][RG][16];
 #pragma unroll
-        for (int tg = 0; tg < NTG; ++tg) {
-            const int tj = 8 * tg + j;
-            if (!ok || tj >= T) {   // past K, or a token past the window (its column is not stored): zeros, no loads
+        for (int u = 0; u < U; ++u) {
+            if constexpr (FMT == QT_F16 && CO) {
+                // coalesced fp16: piece i of the thread is 8 columns (16 B) of sub-block s + 4u + i, at qp * 8: the 4
+                // quad pairs read a row's 64 contiguous bytes per load (the order of k within a dot product is free;
+                // the activations take the same columns)
 #pragma unroll
-                for (int i = 0; i < 16; ++i) xw[tg][i] = 0;
-            } else if constexpr (XF) {
-                const float4 * xp = (const float4 *) ((const float *) xv_ + (int64_t) tj * ldx + goff + (int64_t) sb * 32);
+                for (int i = 0; i < 4; ++i) {
+                    const int sbi = s + 4 * u + i;
+                    const bool oki = sbi < sb1;
+                    const int64_t col = (int64_t) sbi * 32 + qp * 8;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float4 f = __ldg(xp + i);
-                    xw[tg][2 * i] = h2u(__floats2half2_rn(sat_h(f.x), sat_h(f.y)));
-                    xw[tg][2 * i + 1] = h2u(__floats2half2_rn(sat_h(f.z), sat_h(f.w)));
+                    for (int tg = 0; tg < NTG; ++tg) {
+                        const int tj = 8 * tg + j;
+                        if (!oki || tj >= T) {
+                            xw[u][tg][4 * i] = xw[u][tg][4 * i + 1] = xw[u][tg][4 * i + 2] = xw[u][tg][4 * i + 3] = 0;
+                        } else if constexpr (XF) {
+                            const float4 * xp = (const float4 *) ((const float *) xv_ + (int64_t) tj * ldx + goff + col);
+                            const float4 f0 = __ldg(xp), f1 = __ldg(xp + 1);
+                            xw[u][tg][4 * i] = h2u(__floats2half2_rn(sat_h(f0.x), sat_h(f0.y)));
+                            xw[u][tg][4 * i + 1] = h2u(__floats2half2_rn(sat_h(f0.z), sat_h(f0.w)));
+                            xw[u][tg][4 * i + 2] = h2u(__floats2half2_rn(sat_h(f1.x), sat_h(f1.y)));
+                            xw[u][tg][4 * i + 3] = h2u(__floats2half2_rn(sat_h(f1.z), sat_h(f1.w)));
+                        } else {
+                            *(uint4 *) &xw[u][tg][4 * i] = __ldg((const uint4 *) ((const half *) xv_ + (int64_t) tj * ldx + goff + col));
+                        }
+                    }
+#pragma unroll
+                    for (int g = 0; g < RG; ++g) {
+                        if (oki) *(uint4 *) &w[u][g][4 * i] = __ldg((const uint4 *) (rowp[g] + col * 2));
+                        else w[u][g][4 * i] = w[u][g][4 * i + 1] = w[u][g][4 * i + 2] = w[u][g][4 * i + 3] = 0;
+                    }
                 }
-            } else {
-                const uint4 * xp = (const uint4 *) ((const half *) xv_ + (int64_t) tj * ldx + goff + (int64_t) sb * 32);
+                continue;
+            }
+            const int sb = s + 4 * u + qp;
+            const bool ok = sb < sb1;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) ((uint4 *) xw[tg])[i] = __ldg(xp + i);
+            for (int tg = 0; tg < NTG; ++tg) {
+                const int tj = 8 * tg + j;
+                if (!ok || tj >= T) {   // past K, or a token past the window (its column is not stored): zeros, no loads
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) xw[u][tg][i] = 0;
+                } else if constexpr (XF) {
+                    const float4 * xp = (const float4 *) ((const float *) xv_ + (int64_t) tj * ldx + goff + (int64_t) sb * 32);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float4 f = __ldg(xp + i);
+                        xw[u][tg][2 * i] = h2u(__floats2half2_rn(sat_h(f.x), sat_h(f.y)));
+                        xw[u][tg][2 * i + 1] = h2u(__floats2half2_rn(sat_h(f.z), sat_h(f.w)));
+                    }
+                } else {
+                    const uint4 * xp = (const uint4 *) ((const half *) xv_ + (int64_t) tj * ldx + goff + (int64_t) sb * 32);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) ((uint4 *) xw[u][tg])[i] = __ldg(xp + i);
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                if (ok) mma_weights<FMT>(rowp[g], o, sb, w[u][g]);
+                else
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) w[u][g][i] = 0;
             }
         }
 #pragma unroll
-        for (int g = 0; g < RG; ++g) {
-            uint32_t w[16];
-            if (ok) mma_weights<FMT>(rowp[g], o, sb, w);
-            else
+        for (int u = 0; u < U; ++u)
 #pragma unroll
-                for (int i = 0; i < 16; ++i) w[i] = 0;
+            for (int g = 0; g < RG; ++g)
 #pragma unroll
-            for (int kk = 0; kk < 8; ++kk)
+                for (int kk = 0; kk < 8; ++kk)
 #pragma unroll
-                for (int tg = 0; tg < NTG; ++tg)
-                    mma884(c[g][tg], w[2 * kk], w[2 * kk + 1], xw[tg][2 * kk], xw[tg][2 * kk + 1]);
-        }
+                    for (int tg = 0; tg < NTG; ++tg)
+                        mma884(CO && (kk & 1) ? c2[g][tg] : c[g][tg], w[u][g][2 * kk], w[u][g][2 * kk + 1],
+                               xw[u][tg][2 * kk], xw[u][tg][2 * kk + 1]);
     }
+    if constexpr (CO)
+#pragma unroll
+        for (int g = 0; g < RG; ++g)
+#pragma unroll
+            for (int tg = 0; tg < NTG; ++tg)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) c[g][tg][i] += c2[g][tg][i];
     // the 4 quad pairs hold partial sums of the same tiles in the same registers
 #pragma unroll
     for (int g = 0; g < RG; ++g)
@@ -335,12 +385,27 @@ static void launch_mma_k(const QMat & W, const void * x, int64_t ldx, int T, flo
                          cudaStream_t s, GemvSplit sp = {}) {
     const int nsb = (int) (W.cols / 32), ks = mma_ks(nsb);
     // BNK_GEMV_MMA_RG=2: 16 rows per warp (half the activation loads; measured no faster on a V100, so off)
-    static const int rg_env = getenv("BNK_GEMV_MMA_RG") ? atoi(getenv("BNK_GEMV_MMA_RG")) : 1;
-    const int rg = rg_env == 2 && W.rows >= 2048 ? 2 : 1;
+    // fp16 weights on fp16 activations: 16 rows a warp from K = 2048 on (half the activation loads, which bound
+    // this case: 8192 x 2048 at 3-8 rows 48 -> 42 us, 2048 x 4096 27 -> 21 us); BNK_GEMV_MMA_RG=1 / 2 forces
+    static const int rg_env = getenv("BNK_GEMV_MMA_RG") ? atoi(getenv("BNK_GEMV_MMA_RG")) : 0;
+    const int rg = rg_env == 2 ? (W.rows >= 2048 ? 2 : 1)
+                 : rg_env == 1 ? 1
+                 : FMT == QT_F16 && !XF && nsb >= 64 && W.rows >= 2048 ? 2 : 1;
     const int groups = (int) ((W.rows + 8 * rg - 1) / (8 * rg)), per_block = 8 / ks;
     const ROff o{W.r_off[0], W.r_off[1], W.r_off[2], W.r_off[3], W.r_off[4]};
-    auto k = T > 8 ? (rg == 2 ? gemv_mma_k<FMT, XF, 2, 2> : gemv_mma_k<FMT, XF, 1, 2>)
-                   : (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1> : gemv_mma_k<FMT, XF, 1, 1>);
+    // BNK_GEMV_MMA_U: steps of loads issued together (fp16 weights; 1 = the kernel before 2026-12-04)
+    static const int u_env = getenv("BNK_GEMV_MMA_U") ? atoi(getenv("BNK_GEMV_MMA_U")) : 1;
+    const int u = FMT == QT_F16 && T <= 8 ? u_env : 1;
+    // BNK_GEMV_MMA_CO=1: fp16 weights read coalesced (a row's 4 quad pairs on 64 contiguous bytes)
+    static const bool co_env = getenv("BNK_GEMV_MMA_CO") && atoi(getenv("BNK_GEMV_MMA_CO"));
+    const bool co = FMT == QT_F16 && co_env;
+    auto k = T > 8 ? (co ? (rg == 2 ? gemv_mma_k<FMT, XF, 2, 2, 1, true> : gemv_mma_k<FMT, XF, 1, 2, 1, true>)
+                         : (rg == 2 ? gemv_mma_k<FMT, XF, 2, 2> : gemv_mma_k<FMT, XF, 1, 2>))
+           : co ? (u >= 2 ? (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1, 2, true> : gemv_mma_k<FMT, XF, 1, 1, 2, true>)
+                          : (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1, 1, true> : gemv_mma_k<FMT, XF, 1, 1, 1, true>))
+           : u >= 4 ? (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1, 4> : gemv_mma_k<FMT, XF, 1, 1, 4>)
+           : u == 2 ? (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1, 2> : gemv_mma_k<FMT, XF, 1, 1, 2>)
+                    : (rg == 2 ? gemv_mma_k<FMT, XF, 2, 1> : gemv_mma_k<FMT, XF, 1, 1>);
     k<<<(groups + per_block - 1) / per_block, 256, 0, s>>>((const uint8_t *) W.data, W.row_bytes, o, (int) W.rows, nsb,
                                                            x, ldx, T, y, ldy, acc ? 1 : 0, ks, sp);
     check_launch("gemv_mma");

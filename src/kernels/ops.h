@@ -17,6 +17,9 @@ void hc_norm(const float * res, const float * w, float * xn, int T, int hc, int 
 void silu_scale(float * x, int64_t n, float scale, cudaStream_t s);
 // mixed[t][e] = mean_s xn[t][s*E+e] * sigmoid(g[t][s*E+e])
 void hc_mix(const float * xn, const float * g, float * mixed, int T, int hc, int E, cudaStream_t s);
+void hc_mix_h(const float * xn, const float * g, float * mixed, half * mh, int T, int hc, int E, cudaStream_t s);
+void hc_norm_h(float * res, const float * w, float * xn, half * xh, int T, int hc, int E, float eps, cudaStream_t s,
+               const float * comb_out = nullptr, const float * comb_inj = nullptr);
 // the same, also quantizing mixed into q (what quantize_act(mixed, E, T, E, q) would write, bit for bit)
 void hc_mix_q(const float * xn, const float * g, float * mixed, int T, int hc, int E, ActQ8 & q, cudaStream_t s);
 // hc_norm, also quantizing xn [T][hc * E] into q (as quantize_act(xn, hc * E, T, hc * E, q)); with comb_out, first
