@@ -168,6 +168,83 @@ int64_t Engine::cache_swaps() const { return cache_.swaps_done + (next_ ? next_-
 // a full context; the first stage adds the token embeddings, the last the head and the drafter. The split minimizes
 // the largest share of a GPU's free memory, so with room for everything each GPU keeps its layers' experts
 // resident, and otherwise both fall short alike (the CPU computes the rest as on one GPU).
+// The layer loop: BNK_LOOP = how many times the blocks run in all (1 = no loop), BNK_LOOP_LAYERS = the blocks
+// ("20-23" by default; "16-19,24-27": two blocks, each run BNK_LOOP times; "21": one layer). A block runs again
+// right after itself: 20 21 22 23 20 21 22 23 24 ... Weights and experts are the block's own (shared); every
+// extra pass has its own K/V and DeltaNet state. Blocks stay inside one GPU's stage (the split avoids cutting
+// them; --split must too).
+struct LoopSpec {
+    int passes = 1;
+    std::vector<std::pair<int, int>> blocks;   // [first, last]
+};
+static LoopSpec loop_spec(int n_layer) {
+    LoopSpec ls;
+    const char * p = getenv("BNK_LOOP");
+    ls.passes = p ? std::max(1, atoi(p)) : 1;
+    if (ls.passes <= 1) return ls;
+    const char * lv = getenv("BNK_LOOP_LAYERS");
+    std::string spec = lv && *lv ? lv : "20-23";
+    size_t i = 0;
+    while (i < spec.size()) {
+        size_t j = spec.find(',', i);
+        if (j == std::string::npos) j = spec.size();
+        const std::string part = spec.substr(i, j - i);
+        const size_t d = part.find('-');
+        const int a = atoi(part.c_str()), b = d == std::string::npos ? a : atoi(part.c_str() + d + 1);
+        if (part.empty() || a < 0 || b < a || b >= n_layer)
+            throw std::runtime_error("BNK_LOOP_LAYERS: '" + part + "' is not a layer range within 0-" + std::to_string(n_layer - 1));
+        if (!ls.blocks.empty() && a <= ls.blocks.back().second)
+            throw std::runtime_error("BNK_LOOP_LAYERS: the blocks must be in order and not overlap");
+        ls.blocks.push_back({a, b});
+        i = j + 1;
+    }
+    return ls;
+}
+
+void Engine::plan_loop(bool verbose) {
+    const Config & c = model_.cfg;
+    const LoopSpec ls = loop_spec(c.n_layer);
+    phys_.resize(c.n_layer);
+    for (int il = 0; il < c.n_layer; ++il) phys_[il] = il;
+    // the extra slots, numbered the same on every stage: block by block, pass by pass, layer by layer
+    std::vector<std::vector<int>> extra(ls.blocks.size());   // [block][(pass - 2) * len + i]
+    for (size_t k = 0; k < ls.blocks.size(); ++k)
+        for (int pass = 2; pass <= ls.passes; ++pass)
+            for (int il = ls.blocks[k].first; il <= ls.blocks[k].second; ++il) {
+                extra[k].push_back((int) phys_.size());
+                phys_.push_back(il);
+            }
+    n_state_ = (int) phys_.size();
+    steps_.clear();
+    states_.clear();
+    for (int il = l0_; il < l1_; ++il) {
+        steps_.push_back({il, il});
+        states_.push_back(il);
+        for (size_t k = 0; k < ls.blocks.size(); ++k) {
+            const auto [a, b] = ls.blocks[k];
+            if (il != b) continue;
+            if (a < l0_) throw std::runtime_error("BNK_LOOP_LAYERS: block " + std::to_string(a) + "-" + std::to_string(b) +
+                                                  " is cut by the GPU split (stage starts at layer " + std::to_string(l0_) +
+                                                  "): move it, or give --split");
+            for (int s : extra[k]) {
+                steps_.push_back({phys_[s], s});
+                states_.push_back(s);
+            }
+        }
+    }
+    for (const auto & [a, b] : ls.blocks)
+        if (a >= l0_ && a < l1_ && b >= l1_)
+            throw std::runtime_error("BNK_LOOP_LAYERS: block " + std::to_string(a) + "-" + std::to_string(b) +
+                                     " is cut by the GPU split (stage ends at layer " + std::to_string(l1_ - 1) +
+                                     "): move it, or give --split");
+    if (ls.passes > 1 && verbose && l0_ == 0) {
+        fprintf(stderr, "bnk: layer loop: ");
+        for (size_t k = 0; k < ls.blocks.size(); ++k)
+            fprintf(stderr, "%s%d-%d", k ? ", " : "", ls.blocks[k].first, ls.blocks[k].second);
+        fprintf(stderr, " run %d times (%d layer steps a token, %d stored layers)\n", ls.passes, n_state_, c.n_layer);
+    }
+}
+
 std::vector<int> Engine::plan_split(const std::string & path, const EngineOptions & opt, const std::vector<int> & gpus) {
     kv_set_q8(opt.kv8);
     const int S = (int) gpus.size();
@@ -206,6 +283,18 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
             if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
             lay[il] += cell * opt.max_ctx;
         }
+    // the layer loop: its repeated passes' K/V on the block's stage, and no cut inside a block
+    const LoopSpec ls = loop_spec(L);
+    std::vector<char> no_cut(L + 1, 0);
+    for (const auto & [a, bb] : ls.blocks) {
+        for (int j = a + 1; j <= bb; ++j) no_cut[j] = 1;
+        for (int il = a; il <= bb; ++il)
+            if (c.is_attn(il)) {
+                double cell = 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
+                if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
+                lay[il] += cell * opt.max_ctx * (ls.passes - 1);
+            }
+    }
     // per GPU: fixed costs (CUDA context, workspaces, prompt buffers) and the free memory; one GPU listed twice
     // (a test of the split on one card) shares it
     const double fixed = 2.0 * 1073741824.0;
@@ -240,6 +329,7 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
             for (int j = i + 1; j <= L - (S - 1 - k); ++j) {   // stage k takes layers [i, j)
                 sum += lay[j - 1];
                 if (k == S - 1 && j != L) continue;
+                if (j < L && no_cut[j]) continue;   // a loop block stays on one stage
                 const double v = std::max(sum / cap[k], best[k + 1][j]);
                 if (v < best[k][i]) {
                     best[k][i] = v;
@@ -261,6 +351,17 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
                     sum / 1073741824.0, cap[k] / 1073741824.0);
         }
         fprintf(stderr, "\n");
+        // with the layer loop's extra K/V, the configured context may not fit next to every expert: say so (the
+        // K/V is mapped as the conversation grows, so it starts, then evicts experts or fails near the end)
+        if (ls.passes > 1)
+            for (int k = 0; k < S; ++k) {
+                double sum = extra(k);
+                for (int il = b[k]; il < b[k + 1]; ++il) sum += lay[il];
+                if (sum > cap[k])
+                    fprintf(stderr, "bnk: warning: with the layer loop, a full --ctx %d needs %.1f GiB on GPU %d (%.1f free): "
+                                    "lower --ctx or the slots (the qwen4-loop configs hold 2 x 262,144)\n",
+                            opt.max_ctx, sum / 1073741824.0, gpus[k], cap[k] / 1073741824.0);
+            }
     }
     return b;
 }
@@ -359,6 +460,7 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     // the drafter embeds its tokens and shares the head: the last stage holds the embeddings too when it drafts
     model_.load(path, opt.verbose, opt.ple_gguf, l0_, l1_, first() || (last_ && !opt.mtp.empty()), last_);
     if (l1_ < 0) l1_ = model_.cfg.n_layer;
+    plan_loop(opt.verbose);
     // the cold bands (every stage binds its layers' groups; the blobs are the first stage's, like the store)
     if (!opt.cold_experts.empty()) model_.load_cold(opt.cold_experts, opt.verbose && head);
     if (head) {
@@ -408,7 +510,7 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     moes_.hits = (HitList *) hits_buf_.p;
     moes_.gu = gu_buf_; moes_.hq = hq_buf_; moes_.hd = hd_buf_; moes_.part = part_buf_; moes_.counts = counts_;
     mail_stride_ = MoeMsg::bytes(E);
-    CUDA_CHECK(cudaHostAlloc((void **) &mail_, mail_stride_ * c.n_layer, cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &mail_, mail_stride_ * n_state_, cudaHostAllocMapped));   // one a state slot
     memset(mail_, 0, mail_stride_ * c.n_layer);
 
     CUDA_CHECK(cudaHostAlloc((void **) &h_par_, kMaxSlots * sizeof(WinParams), cudaHostAllocMapped));
@@ -430,12 +532,13 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
                                  cudaHostAllocMapped));
     }
     for (int l = 0; l < kLanes; ++l) {
-        gdn_co_[l].resize(c.n_layer);
-        gdn_g_[l].resize(c.n_layer);
-        gdn_b_[l].resize(c.n_layer);
+        gdn_co_[l].resize(n_state_);
+        gdn_g_[l].resize(n_state_);
+        gdn_b_[l].resize(n_state_);
     }
     size_t state_bytes = 0, kv_cell_bytes = 0;
-    for (int il = l0_; il < l1_; ++il) {
+    for (int s : states_) {
+        const int il = phys_[s];
         if (c.is_attn(il)) {
             kv_cell_bytes += 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
             if (model_.layers[il].idx_q.valid() && c.compress_ratio[il] > 0 && !getenv("BNK_NO_QSA")) {
@@ -445,9 +548,9 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
         } else {
             // the second lane only for a pipeline (two batches in flight)
             for (int l = 0; l < (first() && last_ ? 1 : kLanes); ++l) {
-                gdn_co_[l][il].alloc((size_t) W * C);
-                gdn_g_[l][il].alloc((size_t) W * c.ssm_vheads);
-                gdn_b_[l][il].alloc((size_t) W * c.ssm_vheads);
+                gdn_co_[l][s].alloc((size_t) W * C);
+                gdn_g_[l][s].alloc((size_t) W * c.ssm_vheads);
+                gdn_b_[l][s].alloc((size_t) W * c.ssm_vheads);
             }
             state_bytes += ((size_t) (c.ssm_conv - 1 + W) * C + (size_t) c.ssm_vheads * c.ssm_state * c.ssm_state) * 4;
         }
@@ -581,47 +684,48 @@ void Engine::alloc_seq(Seq & q) {
         CUDA_CHECK(cudaMemcpy(q.rpos.p, id.data(), id.size() * 4, cudaMemcpyHostToDevice));
         q.rpos_plain = true;
     }
-    q.conv_buf.resize(c.n_layer);
-    q.ssm_state.resize(c.n_layer);
-    q.kraw.resize(c.n_layer);
-    q.pooled.resize(c.n_layer);
-    q.kc.resize(c.n_layer);
-    q.vc.resize(c.n_layer);
-    q.kv_k = std::vector<ElasticBuf>(c.n_layer);
-    q.kv_v = std::vector<ElasticBuf>(c.n_layer);
-    q.kv_raw = std::vector<ElasticBuf>(c.n_layer);
-    q.kv_pool = std::vector<ElasticBuf>(c.n_layer);
-    for (int il = l0_; il < l1_; ++il) {
+    q.conv_buf.resize(n_state_);
+    q.ssm_state.resize(n_state_);
+    q.kraw.resize(n_state_);
+    q.pooled.resize(n_state_);
+    q.kc.resize(n_state_);
+    q.vc.resize(n_state_);
+    q.kv_k = std::vector<ElasticBuf>(n_state_);
+    q.kv_v = std::vector<ElasticBuf>(n_state_);
+    q.kv_raw = std::vector<ElasticBuf>(n_state_);
+    q.kv_pool = std::vector<ElasticBuf>(n_state_);
+    for (int s : states_) {
+        const int il = phys_[s];
         if (c.is_attn(il)) {
             // address space for the whole context; VRAM is mapped as the conversation grows (ensure_ctx)
             const size_t kv = (size_t) opt_.max_ctx * c.n_head_kv * kv_row_halves(c.head_dim);
-            q.kv_k[il].reserve(kv * sizeof(half), &budget_, "KV cache");
-            q.kv_v[il].reserve(kv * sizeof(half), &budget_, "KV cache");
-            q.kc[il].view(q.kv_k[il].as<half>(), kv);
-            q.vc[il].view(q.kv_v[il].as<half>(), kv);
+            q.kv_k[s].reserve(kv * sizeof(half), &budget_, "KV cache");
+            q.kv_v[s].reserve(kv * sizeof(half), &budget_, "KV cache");
+            q.kc[s].view(q.kv_k[s].as<half>(), kv);
+            q.vc[s].view(q.kv_v[s].as<half>(), kv);
             if (model_.layers[il].idx_q.valid() && c.compress_ratio[il] > 0 && !getenv("BNK_NO_QSA")) {
                 const size_t nraw = (size_t) opt_.max_ctx * c.idx_dim;
                 const size_t npool = (size_t) (opt_.max_ctx / c.compress_ratio[il] + 1) * c.idx_dim;
-                q.kv_raw[il].reserve(nraw * sizeof(half), &budget_, "indexer keys");
-                q.kv_pool[il].reserve(npool * sizeof(float), &budget_, "indexer keys");
-                q.kraw[il].view(q.kv_raw[il].as<half>(), nraw);
-                q.pooled[il].view(q.kv_pool[il].as<float>(), npool);
+                q.kv_raw[s].reserve(nraw * sizeof(half), &budget_, "indexer keys");
+                q.kv_pool[s].reserve(npool * sizeof(float), &budget_, "indexer keys");
+                q.kraw[s].view(q.kv_raw[s].as<half>(), nraw);
+                q.pooled[s].view(q.kv_pool[s].as<float>(), npool);
             }
         } else {
-            q.conv_buf[il].alloc((size_t) (c.ssm_conv - 1 + W) * C);
-            q.ssm_state[il].alloc((size_t) c.ssm_vheads * c.ssm_state * c.ssm_state);
+            q.conv_buf[s].alloc((size_t) (c.ssm_conv - 1 + W) * C);
+            q.ssm_state[s].alloc((size_t) c.ssm_vheads * c.ssm_state * c.ssm_state);
         }
     }
     if (c.ple_layer >= 0 && owns(c.ple_layer)) q.ple_hist.alloc((size_t) ((c.ple_conv - 1) * c.ple_ngram + W) * HC);
     // lookahead shadows (the first stage of a pipeline, unless BNK_LOOKAHEAD=0)
     static const bool la = !getenv("BNK_LOOKAHEAD") || atoi(getenv("BNK_LOOKAHEAD")) != 0;
     if (la && first() && !last_) {
-        q.ssm_shadow.resize(c.n_layer);
-        q.conv_shadow.resize(c.n_layer);
-        for (int il = l0_; il < l1_; ++il)
-            if (!c.is_attn(il)) {
-                q.conv_shadow[il].alloc(q.conv_buf[il].n);
-                q.ssm_shadow[il].alloc(q.ssm_state[il].n);
+        q.ssm_shadow.resize(n_state_);
+        q.conv_shadow.resize(n_state_);
+        for (int s : states_)
+            if (!c.is_attn(phys_[s])) {
+                q.conv_shadow[s].alloc(q.conv_buf[s].n);
+                q.ssm_shadow[s].alloc(q.ssm_state[s].n);
             }
         if (q.ple_hist.p) q.ple_shadow.alloc(q.ple_hist.n);
         max_fwd_graphs_ = getenv("BNK_FWD_GRAPHS") ? atoi(getenv("BNK_FWD_GRAPHS")) : 48;
@@ -676,20 +780,20 @@ void Engine::map_ctx(int cells) {
         auto add = [&](const ElasticBuf & b, size_t bytes) {
             if (b.reserved()) need += vmem_round(std::min(bytes, b.reserved())) - std::min(vmem_round(std::min(bytes, b.reserved())), b.mapped());
         };
-        for (int il = 0; il < c.n_layer; ++il) {
+        for (int il = 0; il < n_state_; ++il) {   // (il: a state slot)
             const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
             add(cur_->kv_k[il], kv);
             add(cur_->kv_v[il], kv);
             if (cur_->kv_raw[il].reserved()) {
                 add(cur_->kv_raw[il], (size_t) cells * c.idx_dim * sizeof(half));
-                add(cur_->kv_pool[il], (size_t) (cells / c.compress_ratio[il] + 1) * c.idx_dim * sizeof(float));
+                add(cur_->kv_pool[il], (size_t) (cells / c.compress_ratio[phys_[il]] + 1) * c.idx_dim * sizeof(float));
             }
         }
         if (mtp_.loaded()) need += mtp_.ctx_bytes_needed(cells);
         if (!budget_.make_room(need) && !evict_idle(need))
             throw std::runtime_error("not enough VRAM for a context of " + std::to_string(cells) + " (" + budget_.describe() + ")");
     }
-    for (int il = 0; il < c.n_layer; ++il) {
+    for (int il = 0; il < n_state_; ++il) {   // (il: a state slot)
         if (!cur_->kv_k[il].reserved()) continue;
         const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
         if (grow) {
@@ -701,7 +805,7 @@ void Engine::map_ctx(int cells) {
         }
         if (cur_->kv_raw[il].reserved()) {
             const size_t raw = (size_t) cells * c.idx_dim * sizeof(half);
-            const size_t pool = (size_t) (cells / c.compress_ratio[il] + 1) * c.idx_dim * sizeof(float);
+            const size_t pool = (size_t) (cells / c.compress_ratio[phys_[il]] + 1) * c.idx_dim * sizeof(float);
             if (grow) {
                 cur_->kv_raw[il].ensure(raw);
                 cur_->kv_pool[il].ensure(pool);
@@ -841,10 +945,10 @@ void Engine::reset_here() {
     cur_->spec_lane = -1;
     for (auto & k : cur_->ckpts) k.pos = -1;
     cur_->mtp_cell = -1;
-    for (int il = l0_; il < l1_; ++il) {
-        if (!c.is_attn(il)) {
-            CUDA_CHECK(cudaMemsetAsync(cur_->conv_buf[il].p, 0, cur_->conv_buf[il].n * 4, st_));
-            CUDA_CHECK(cudaMemsetAsync(cur_->ssm_state[il].p, 0, cur_->ssm_state[il].n * 4, st_));
+    for (int s : states_) {
+        if (!c.is_attn(phys_[s])) {
+            CUDA_CHECK(cudaMemsetAsync(cur_->conv_buf[s].p, 0, cur_->conv_buf[s].n * 4, st_));
+            CUDA_CHECK(cudaMemsetAsync(cur_->ssm_state[s].p, 0, cur_->ssm_state[s].n * 4, st_));
         }
     }
     if (cur_->ple_hist.p) CUDA_CHECK(cudaMemsetAsync(cur_->ple_hist.p, 0, cur_->ple_hist.n * 4, st_));
@@ -992,7 +1096,7 @@ void Engine::gdn(int il, int T) {
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, C = c.conv_channels(), K = c.ssm_conv, S = c.ssm_state, nv = c.ssm_vheads;
     quantize_mixed(T);
-    float * co = gdn_co_[lane_][il], * gg = gdn_g_[lane_][il], * gb = gdn_b_[lane_][il];
+    float * co = gdn_co_[lane_][si_], * gg = gdn_g_[lane_][si_], * gb = gdn_b_[lane_][si_];
     {   // beta / alpha (needed at the prep) and the gate (at the norm) beside wqkv and its copies
         cudaStream_t sb = fork(0);
         if (L.ssm_ba.valid()) gemv_mq(L.ssm_ba, mixact_, mixed_, E, T, gb, nv, sb, GemvSplit{nv, gg, nv});
@@ -1004,11 +1108,11 @@ void Engine::gdn(int il, int T) {
     }
     // the new conv inputs go behind each window's own K-1 history rows (one window: straight there)
     const bool one = wins_.size() == 1;
-    float * qkv = one ? wins_[0].q->conv_buf[il].p + (size_t) (K - 1) * C : conv_out_.p;
+    float * qkv = one ? wins_[0].q->conv_buf[si_].p + (size_t) (K - 1) * C : conv_out_.p;
     gemv_mq(L.wqkv, mixact_, mixed_, E, T, qkv, C, st_);
     if (!one)
         for (const Win & w : wins_)
-            CUDA_CHECK(cudaMemcpyAsync(w.q->conv_buf[il].p + (size_t) (K - 1) * C, conv_out_.p + (size_t) w.r0 * C,
+            CUDA_CHECK(cudaMemcpyAsync(w.q->conv_buf[si_].p + (size_t) (K - 1) * C, conv_out_.p + (size_t) w.r0 * C,
                                        (size_t) w.T * C * 4, cudaMemcpyDeviceToDevice, st_));
     join(0);
     dbg(st_, il, "hc_mixed_attn", mixed_, (size_t) T * E);
@@ -1016,9 +1120,9 @@ void Engine::gdn(int il, int T) {
     dbg(st_, il, "z", z_, (size_t) T * nv * S);
     for (const Win & w : wins_) {
         float * cw = co + (size_t) w.r0 * C, * gw = gg + (size_t) w.r0 * nv, * bw = gb + (size_t) w.r0 * nv;
-        gdn_conv(w.q->conv_buf[il], F(L.ssm_conv1d), cw, w.T, C, K, st_);
+        gdn_conv(w.q->conv_buf[si_], F(L.ssm_conv1d), cw, w.T, C, K, st_);
         gdn_prep(cw, w.T, C, c.ssm_groups, nv, S, gw, bw, F(L.ssm_dt), F(L.ssm_a), c.rms_eps, st_);
-        gdn_recurrence(cw, C, gw, bw, w.q->ssm_state[il], gdn_o_.p + (size_t) w.r0 * nv * S, w.T, c.ssm_groups, nv,
+        gdn_recurrence(cw, C, gw, bw, w.q->ssm_state[si_], gdn_o_.p + (size_t) w.r0 * nv * S, w.T, c.ssm_groups, nv,
                        S, w.commit ? w.T : 0, st_);
     }
     dbg(st_, il, "conv_output_silu", co, (size_t) T * C);
@@ -1034,7 +1138,7 @@ void Engine::gdn(int il, int T) {
     }
     dbg(st_, il, "linear_attn_out", out_, (size_t) T * E);
     for (const Win & w : wins_)
-        if (w.commit) shift_rows(w.q->conv_buf[il], C, w.T, K - 1, st_);
+        if (w.commit) shift_rows(w.q->conv_buf[si_], C, w.T, K - 1, st_);
 }
 
 // Keep the first c rows of the last verify window: replay the delta rule over them and shift the histories.
@@ -1043,11 +1147,11 @@ void Engine::enqueue_commit(int cnt, bool shadow) {
     const Config & c = model_.cfg;
     const int C = c.conv_channels(), K = c.ssm_conv, S = c.ssm_state, nv = c.ssm_vheads;
     const size_t r0 = (size_t) cur_->last_r0;
-    for (int il = l0_; il < l1_; ++il) {
-        if (c.is_attn(il)) continue;
+    for (int s : states_) {
+        if (c.is_attn(phys_[s])) continue;
         const int ln = cur_->last_lane;
-        gdn_recurrence(gdn_co_[ln][il].p + r0 * C, C, gdn_g_[ln][il].p + r0 * nv, gdn_b_[ln][il].p + r0 * nv,
-                       shadow ? cur_->ssm_shadow[il] : cur_->ssm_state[il], nullptr, cnt, c.ssm_groups, nv, S, cnt, st_);
+        gdn_recurrence(gdn_co_[ln][s].p + r0 * C, C, gdn_g_[ln][s].p + r0 * nv, gdn_b_[ln][s].p + r0 * nv,
+                       shadow ? cur_->ssm_shadow[s] : cur_->ssm_state[s], nullptr, cnt, c.ssm_groups, nv, S, cnt, st_);
     }
     if (n_gdn_) shift_rows_multi(shadow ? cur_->conv_ptrs_shadow : cur_->conv_ptrs, n_gdn_, C, cnt, K - 1, st_);
     if (cur_->ple_hist.p) shift_rows(shadow ? cur_->ple_shadow : cur_->ple_hist, c.hc_dim(), cnt, (c.ple_conv - 1) * c.ple_ngram, st_);
@@ -1056,10 +1160,10 @@ void Engine::enqueue_commit(int cnt, bool shadow) {
 // ---------------------------------------------------------------------------------------------------- lookahead
 void Engine::swap_shadow(Seq & q) {
     const Config & c = model_.cfg;
-    for (int il = l0_; il < l1_; ++il)
-        if (!c.is_attn(il)) {
-            std::swap(q.ssm_state[il].p, q.ssm_shadow[il].p);
-            std::swap(q.conv_buf[il].p, q.conv_shadow[il].p);
+    for (int s : states_)
+        if (!c.is_attn(phys_[s])) {
+            std::swap(q.ssm_state[s].p, q.ssm_shadow[s].p);
+            std::swap(q.conv_buf[s].p, q.conv_shadow[s].p);
         }
     std::swap(q.ple_hist.p, q.ple_shadow.p);
 }
@@ -1073,24 +1177,24 @@ void Engine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane) 
     if (q != cur_) throw std::runtime_error("lookahead: the speculative window must be the current slot's");
     if (!q->conv_ptrs_shadow.p) {   // the shadow conv buffers' pointer table, once (they never move)
         std::vector<float *> ptrs;
-        for (int il = l0_; il < l1_; ++il)
-            if (!c.is_attn(il)) ptrs.push_back(q->conv_shadow[il].p);
+        for (int s : states_)
+            if (!c.is_attn(phys_[s])) ptrs.push_back(q->conv_shadow[s].p);
         q->conv_ptrs_shadow.alloc(ptrs.size());
         CUDA_CHECK(cudaMemcpy(q->conv_ptrs_shadow.p, ptrs.data(), ptrs.size() * sizeof(float *), cudaMemcpyHostToDevice));
         if (!q->conv_ptrs.p) {   // commit_here builds the real one lazily too
             ptrs.clear();
-            for (int il = l0_; il < l1_; ++il)
-                if (!c.is_attn(il)) ptrs.push_back(q->conv_buf[il].p);
+            for (int s : states_)
+                if (!c.is_attn(phys_[s])) ptrs.push_back(q->conv_buf[s].p);
             n_gdn_ = (int) ptrs.size();
             q->conv_ptrs.alloc(ptrs.size());
             CUDA_CHECK(cudaMemcpy(q->conv_ptrs.p, ptrs.data(), ptrs.size() * sizeof(float *), cudaMemcpyHostToDevice));
         }
     }
     // shadow := real (after the pending window's forward, which wrote the window rows into the conv buffers)
-    for (int il = l0_; il < l1_; ++il)
-        if (!c.is_attn(il)) {
-            CUDA_CHECK(cudaMemcpyAsync(q->ssm_shadow[il].p, q->ssm_state[il].p, q->ssm_state[il].n * 4, cudaMemcpyDeviceToDevice, st_));
-            CUDA_CHECK(cudaMemcpyAsync(q->conv_shadow[il].p, q->conv_buf[il].p, q->conv_buf[il].n * 4, cudaMemcpyDeviceToDevice, st_));
+    for (int s : states_)
+        if (!c.is_attn(phys_[s])) {
+            CUDA_CHECK(cudaMemcpyAsync(q->ssm_shadow[s].p, q->ssm_state[s].p, q->ssm_state[s].n * 4, cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(q->conv_shadow[s].p, q->conv_buf[s].p, q->conv_buf[s].n * 4, cudaMemcpyDeviceToDevice, st_));
         }
     if (q->ple_hist.p) CUDA_CHECK(cudaMemcpyAsync(q->ple_shadow.p, q->ple_hist.p, q->ple_hist.n * 4, cudaMemcpyDeviceToDevice, st_));
     enqueue_commit(q->pending_T, true);   // the pending window, every row kept, into the shadow
@@ -1216,10 +1320,10 @@ void Engine::spec_confirm() {
         DeviceScope ds(dev_);
         join_commit_here();
         const Config & c = model_.cfg;
-        for (int il = l0_; il < l1_; ++il)
-            if (!c.is_attn(il)) {
-                CUDA_CHECK(cudaMemcpyAsync(q->ssm_state[il].p, q->ssm_shadow[il].p, q->ssm_state[il].n * 4, cudaMemcpyDeviceToDevice, st_));
-                CUDA_CHECK(cudaMemcpyAsync(q->conv_buf[il].p, q->conv_shadow[il].p, q->conv_buf[il].n * 4, cudaMemcpyDeviceToDevice, st_));
+        for (int s : states_)
+            if (!c.is_attn(phys_[s])) {
+                CUDA_CHECK(cudaMemcpyAsync(q->ssm_state[s].p, q->ssm_shadow[s].p, q->ssm_state[s].n * 4, cudaMemcpyDeviceToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(q->conv_buf[s].p, q->conv_shadow[s].p, q->conv_buf[s].n * 4, cudaMemcpyDeviceToDevice, st_));
             }
         if (q->ple_hist.p) CUDA_CHECK(cudaMemcpyAsync(q->ple_hist.p, q->ple_shadow.p, q->ple_hist.n * 4, cudaMemcpyDeviceToDevice, st_));
         q->pending_T = q->spec_T;
@@ -1276,8 +1380,8 @@ void Engine::commit_here(int cnt) {
     if (!cur_->conv_ptrs.p) {   // the GDN conv buffers never move: their pointer table once, before any capture
         const Config & c = model_.cfg;
         std::vector<float *> ptrs;
-        for (int il = l0_; il < l1_; ++il)
-            if (!c.is_attn(il)) ptrs.push_back(cur_->conv_buf[il].p);
+        for (int s : states_)
+            if (!c.is_attn(phys_[s])) ptrs.push_back(cur_->conv_buf[s].p);
         n_gdn_ = (int) ptrs.size();
         cur_->conv_ptrs.alloc(ptrs.size());
         CUDA_CHECK(cudaMemcpy(cur_->conv_ptrs.p, ptrs.data(), ptrs.size() * sizeof(float *), cudaMemcpyHostToDevice));
@@ -1324,7 +1428,7 @@ void Engine::attn(int il, int T) {
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     quantize_mixed(T);
-    const bool qsa = wins_[0].q->kraw[il].p != nullptr;
+    const bool qsa = wins_[0].q->kraw[si_].p != nullptr;
     if (qsa) {   // the indexer's projections beside q / k / v
         cudaStream_t sb = fork(0);
         if (L.idx_kq.valid()) gemv_mq(L.idx_kq, mixact_, mixed_, E, T, ik_, c.idx_dim, sb, GemvSplit{c.idx_dim, iq_, (int64_t) c.idx_heads * c.idx_dim});
@@ -1346,19 +1450,19 @@ void Engine::attn(int il, int T) {
         const size_t r = (size_t) w.r0;
         float * qw = q_.p + r * H * D, * qf = qfull_.p + r * H * D * 2, * ao = attn_o_.p + r * H * D;
         const MRope mr = mrope_of(w.q);
-        attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[il], w.q->vc[il],
+        attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[si_], w.q->vc[si_],
                   w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, c.rms_eps, st_, mr);
         if (qsa) {
             // QSA: indexer keys and queries, pooled blocks, the per-query block selection, sparse attention
             float * iqw = iq_.p + r * c.idx_heads * c.idx_dim;
-            qsa_store_keys(ik_.p + r * c.idx_dim, w.q->kraw[il], w.T, c.idx_dim, pos0, st_);
+            qsa_store_keys(ik_.p + r * c.idx_dim, w.q->kraw[si_], w.T, c.idx_dim, pos0, st_);
             qsa_queries(iqw, F(L.idx_q_norm), w.T, qsh_, pos0, st_, mr);
-            qsa_pool(w.q->kraw[il], F(L.idx_k_norm), w.q->pooled[il], w.T, qsh_, pos0, st_, mr);
-            qsa_select(iqw, w.q->pooled[il], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, st_);
-            qsa_attention(qw, w.q->kc[il], w.q->vc[il], qf, qsa_sel_, qsa_nsel_, ao, w.T, qsh_, pos0,
+            qsa_pool(w.q->kraw[si_], F(L.idx_k_norm), w.q->pooled[si_], w.T, qsh_, pos0, st_, mr);
+            qsa_select(iqw, w.q->pooled[si_], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, st_);
+            qsa_attention(qw, w.q->kc[si_], w.q->vc[si_], qf, qsa_sel_, qsa_nsel_, ao, w.T, qsh_, pos0,
                           1.f / sqrtf((float) D), attn_scratch_, st_);
         } else {
-            attention(qw, w.q->kc[il], w.q->vc[il], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
+            attention(qw, w.q->kc[si_], w.q->vc[si_], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
                       attn_scratch_, st_);
         }
     }
@@ -1445,11 +1549,11 @@ void Engine::moe(int il, int T) {
     // the experts' choice and the hit list in one launch (BNK_FUSE_PLAN=0: two)
     static const bool fuse_plan = !getenv("BNK_FUSE_PLAN") || atoi(getenv("BNK_FUSE_PLAN")) != 0;
     if (fuse_plan) {
-        moe_route_plan(rlogits_, c.n_expert, c.expert_weights_scale, rids_, rw_, T, k, d, moes_, msg(il), mixed_, E,
+        moe_route_plan(rlogits_, c.n_expert, c.expert_weights_scale, rids_, rw_, T, k, d, moes_, msg(si_), mixed_, E,
                        &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_);
     } else {
         route_topk(rlogits_, T, c.n_expert, k, rids_, rw_, c.expert_weights_scale, st_);
-        moe_plan(rids_, rw_, T, k, d, moes_, msg(il), mixed_, E, &d_par_->seq, counts_.p + (size_t) il * c.n_expert,
+        moe_plan(rids_, rw_, T, k, d, moes_, msg(si_), mixed_, E, &d_par_->seq, counts_.p + (size_t) il * c.n_expert,
                  st_);
     }
     if (route_log_)
@@ -1459,7 +1563,7 @@ void Engine::moe(int il, int T) {
         CUDA_CHECK(cudaStreamSynchronize(st_));
         static const bool pstats = getenv("BNK_PREDICT_STATS") != nullptr;
         if (pstats) predict_stats(il, T);
-        MoeMsg * m = msg(il);
+        MoeMsg * m = msg(si_);
         tasks_.clear();
         for (int i = 0; i < m->n_miss; ++i) tasks_.push_back({m->miss_t[i], 0, m->miss_e[i], m->miss_w[i]});
         if (!tasks_.empty()) cpu_->run(il, T, m->x(), tasks_, m->out(E));
@@ -1481,7 +1585,7 @@ void Engine::moe(int il, int T) {
         }
     }
     join(0);
-    moe_reduce(moes_, msg(il), shared_out_, sgate_, moe_out_, T, k, E, st_, &d_par_->seq, true);   // (waits for the CPU too)
+    moe_reduce(moes_, msg(si_), shared_out_, sgate_, moe_out_, T, k, E, st_, &d_par_->seq, true);   // (waits for the CPU too)
 }
 
 void Engine::head(int T) {
@@ -1490,10 +1594,10 @@ void Engine::head(int T) {
     gemv_auto(model_.output, mixed_, c.n_embd, T, logits_, c.n_vocab, false, act_, st_);
 }
 
-void Engine::layer_forward(int il, int T) {
+void Engine::layer_forward(int il, int T, bool last_step) {
     const Config & c = model_.cfg;
     const LayerWeights & L = model_.layers[il];
-    if (il == c.ple_layer) {   // the PLE adds into res_: a pending combine first
+    if (il == c.ple_layer && si_ == il) {   // the PLE adds into res_ (its first pass only): a pending combine first
         if (pend_out_) hc_combine(res_, pend_out_, inj_, T, c.hc, c.n_embd, st_);
         pend_out_ = nullptr;
         ple(il, T);
@@ -1512,7 +1616,7 @@ void Engine::layer_forward(int il, int T) {
     dbg(st_, il, "hc_inject_ffn", inj_, (size_t) T * c.hc);
     moe(il, T);
     dbg(st_, il, "ffn_out", moe_out_, (size_t) T * c.n_embd);
-    if (dfr && il + 1 < l1_) pend_out_ = moe_out_;
+    if (dfr && !last_step) pend_out_ = moe_out_;
     else hc_combine(res_, moe_out_, inj_, T, c.hc, c.n_embd, st_);
     dbg(st_, il, "l_last", res_, (size_t) T * c.hc_dim());
     if (head_->dump_all) {
@@ -1537,7 +1641,11 @@ void Engine::enqueue_forward(int T) {
         CUDA_CHECK(cudaMemcpyAsync(res_.p, xfer_in_[lane_], rows, cudaMemcpyHostToDevice, st_));
     }
     pend_out_ = nullptr;
-    for (int il = l0_; il < l1_; ++il) layer_forward(il, T);
+    for (size_t k = 0; k < steps_.size(); ++k) {
+        si_ = steps_[k].second;
+        layer_forward(steps_[k].first, T, k + 1 == steps_.size());
+    }
+    si_ = 0;
     if (last_) head(T);
     else CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_], res_.p, rows, cudaMemcpyDeviceToHost, st_));
 }
@@ -1573,8 +1681,8 @@ void Engine::write_route_log(int T, int pos0, bool commit_all, double t0, double
 void Engine::service_cpu(uint32_t seq, int T) {
     const Config & c = model_.cfg;
     const int E = c.n_embd;
-    for (int il = l0_; il < l1_; ++il) {
-        MoeMsg * m = msg(il);
+    for (const auto & [il, st] : steps_) {
+        MoeMsg * m = msg(st);
         const double t0 = now_ms();
         while (__atomic_load_n(&m->seq_req, __ATOMIC_ACQUIRE) != seq) __builtin_ia32_pause();
         const double t1 = now_ms();
