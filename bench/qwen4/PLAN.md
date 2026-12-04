@@ -163,6 +163,20 @@ that many rows. Same scores (logits identical, 4K / 16K / 64K, ctx 70000 and 262
 new x2: 16K 5,577 / 5,738 / 5,619 / 5,712; 64K 6,275 / 6,351 / 6,259 / 6,338 (+1.3-2.5%); 4K flat (few sparse
 rows). Larger contexts (768K) get more rows a launch.
 
+### E14 DeltaNet recurrence with three barriers a token instead of five -- REJECTED (flat)
+
+q / k double-buffered, separate kv / o partial arrays; bit-identical. Kernel 444 -> 422 ms at 16K (-5%), pdump
+16K 5,721 / 5,718 / 5,713 / 5,720, 64K flat within noise: ~0.3% of a read. Removed. (Also fixed: BNK_GDN_REC1
+fell through to the 4-warp kernel since E11.)
+
+Chunked (WY) DeltaNet, worked out on paper: ~164 KFLOP a token-head against the sequential 65 K. In fp32 on the
+V100's CUDA cores that is ~1.5 ms a 2K-token layer against ~1.6 ms now: no gain. It pays only on fp16 tensor
+cores, which round the state to fp16 inside its products: a precision trade, not taken.
+
+Served, branch (4fe4b7e) against master (78180b0), x2: prompts 2.5K 3,825 / 3,798 -> 3,953 / 3,905, 8K 4,575 /
+4,590 -> 4,812 / 4,808, 33K 5,310 / 5,296 -> 5,564 / 5,581, 136K 5,297 / 5,283 -> 5,490 / 5,496 tok/s (+3-5%);
+decode 142.9 / 143.0 -> 142.55 / 145.15 (E9's clean A/B: +1.5%).
+
 ## STATUS (2026-12-04)
 
 | metric | baseline (bcb1b2d) | now | ceiling |

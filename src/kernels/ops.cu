@@ -524,7 +524,10 @@ void gdn_recurrence(const float * conv_out, int C, const float * g, const float 
                     int T, int nk, int nv, int S, int commit, cudaStream_t s) {
     if (S != 128) { fprintf(stderr, "gdn: unsupported state size %d\n", S); abort(); }
     static const bool one = getenv("BNK_GDN_REC1") != nullptr;
-    if (one) gdn_rec_k<128><<<dim3(nv, 128 / 32), 32, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    if (one) {
+        gdn_rec_k<128><<<dim3(nv, 128 / 32), 32, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        return;
+    }
     // BNK_GDN_PF=0: the inputs loaded at each step (the kernel before 2026-12-04)
     static const bool pf = !getenv("BNK_GDN_PF") || atoi(getenv("BNK_GDN_PF")) != 0;
     static const int nw = getenv("BNK_GDN_NW") ? atoi(getenv("BNK_GDN_NW")) : 4;
