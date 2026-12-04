@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # N rounds of two concurrent 512-token requests (temperature 1, fixed seeds, the bench's prompts in rotation):
 # aggregate tok/s per round from server usage
+import _auth  # noqa: F401  (the test server's API key)
 import json, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 P = ["Write a Python implementation of an LRU cache with O(1) get and put, with docstrings and tests.",

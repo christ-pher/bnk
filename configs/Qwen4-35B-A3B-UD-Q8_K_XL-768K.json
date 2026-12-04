@@ -1,0 +1,32 @@
+{
+  "notes": "Qwen4-35B-A3B (Qwen, 2026-12, Apache 2.0) as Unsloth's UD-Q8_K_XL: routed experts Q8_0, attention / DeltaNet / shared experts / hyper-connections BF16 (40.5 GB), n-gram (engram) table Q8_0 in its own file (21.8 GB, kept in system RAM). Architecture qwen4exp: 10 x (3 Gated DeltaNet + 1 sparse attention with indexer, budget 2,048 tokens), 256 experts (8 + 1 shared), 4-branch hyper-connections, built-in MTP layer, native 1,048,576 context. K/V ~23 KB a token (10 attention layers + MTP, 2 KV heads x 256, FP16, plus indexer keys), ~63 MB of DeltaNet state a slot. NEEDS THE qwen4exp ENGINE PORT (not built yet). Sampling is the model card's thinking mode. One slot, 786,432-token window: ~18.3 GB of K/V over the two GPUs (estimate).",
+  "aliases": [
+    "qwen4",
+    "qwen4-768k"
+  ],
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "1",
+    "--ctx",
+    "786432"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf"
+}

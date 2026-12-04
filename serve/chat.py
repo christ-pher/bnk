@@ -40,9 +40,11 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = tojson
         self.inkling = is_inkling(source)
-        if self.inkling:
-            # Hugging Face's {% generation %} marks (assistant-token masks for training) are not jinja2 tags
-            source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", source)
+        # Qwen4's template: reasoning_effort xhigh / high / low / off, nothing else
+        self.qwen4 = "Supported efforts are xhigh, high, low and off" in source
+        # Hugging Face's {% generation %} marks (assistant-token masks for training: Inkling's, Qwen4's) are not
+        # jinja2 tags
+        source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", source)
         self.template = env.from_string(source)
         # DeepSeek-V4.1's template renders system messages anywhere in the conversation (<｜System｜>)
         self.native_system = "<｜System｜>" in source

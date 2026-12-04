@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Agent-style follow-up turns: a cold ~10K prefix, then turns that append N new tokens; prints the server's TTFT.
+import _auth  # noqa: F401  (the test server's API key)
 import os
 import json, sys, time, urllib.request, random
 HERE = os.path.dirname(os.path.abspath(__file__))   # bench/ ; the repo is its parent
