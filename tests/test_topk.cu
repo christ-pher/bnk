@@ -54,6 +54,31 @@ int main() {
             }
         }
     }
+    // map_ids over > 32 elements (draft_vocab mapping for stochastic top-k single/multi-slot)
+    {
+        std::vector<int32_t> table(1024);
+        for (int i = 0; i < 1024; ++i) table[i] = 100000 + i * 3;
+        int32_t * dtable = nullptr;
+        CUDA_CHECK(cudaMalloc(&dtable, table.size() * 4));
+        CUDA_CHECK(cudaMemcpy(dtable, table.data(), table.size() * 4, cudaMemcpyHostToDevice));
+        for (int M : {1, 32, 64, 512}) {
+            std::vector<int32_t> h(M);
+            for (int i = 0; i < M; ++i) h[i] = (i * 7) % 1024;
+            CUDA_CHECK(cudaMemcpy(did, h.data(), M * 4, cudaMemcpyHostToDevice));
+            map_ids(did, dtable, M, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> got(M);
+            CUDA_CHECK(cudaMemcpy(got.data(), did, M * 4, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < M; ++i) {
+                if (got[i] != table[h[i]]) {
+                    ++bad;
+                    printf("map_ids MISMATCH M=%d idx=%d got=%d want=%d\n", M, i, got[i], table[h[i]]);
+                    break;
+                }
+            }
+        }
+        cudaFree(dtable);
+    }
     // speed: 4 rows, K = 20 (a typical verify window)
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);

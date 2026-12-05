@@ -1313,9 +1313,13 @@ void argmax_prob_rows(const float * logits, int n, int T, int32_t * id, float * 
 }
 
 __global__ void map_ids_k(int32_t * ids, const int32_t * map, int T) {
-    if ((int) threadIdx.x < T) ids[threadIdx.x] = map[ids[threadIdx.x]];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < T) ids[i] = map[ids[i]];
 }
-void map_ids(int32_t * ids, const int32_t * map, int T, cudaStream_t s) { map_ids_k<<<1, 32, 0, s>>>(ids, map, T); }
+void map_ids(int32_t * ids, const int32_t * map, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    map_ids_k<<<(T + 255) / 256, 256, 0, s>>>(ids, map, T);
+}
 
 void argmax_prob(const float * logits, int n, int32_t * id, float * prob, cudaStream_t s) {
     static const bool one = getenv("BNK_ARGMAX_ONE") != nullptr;
