@@ -21,6 +21,13 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-05: the layer loop measured, `bnk score`, `--effort`** (`bench/qwen4/LOOP.md`): Qwen4 layers 20-23 x3
+  answers 3.7 points fewer of 12,743 multiple-choice questions right (MMLU-Pro 61.7 -> 57.8%), predicts expert text
+  4.2% worse (NLL), and with thinking on solved 15 of 40 problems to the plain model's 24 at twice the tokens; more
+  elaborate creative builds at ~9x the agent work. The loop stays an experiment (configs `qwen4-loop*`). New:
+  `build/bnk score` (teacher-forced scoring of many items, each from a clean state; `/opt/benchmarks/bnk_score.py`
+  compares configs with it in 15-60 min an arm), and the server's `--effort LEVEL` / `BNK_EFFORT` (the default
+  thinking level, for clients that send none).
 * **2026-12-04, v0.6.15: Qwen4 prompts +3-5%, decode +1.5%** (`bench/qwen4/PLAN.md` E9-E14): fp16 weights read the
   block input's fp16 copy on the tensor cores from 3 rows (16 rows a warp; MTP verify windows), the DeltaNet
   recurrence prefetches the next token's inputs (-29% kernel), the prompt path's hc combine + norm + fp16 copy in one

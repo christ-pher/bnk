@@ -1,5 +1,5 @@
 {
-  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with the layer loop (docs/LOOP.md): layers 20-23 (one DeltaNet x3 + sparse-attention block, the middle of the model) run 2 times in all with their own weights; each extra pass has its own K/V and DeltaNet state. Experimental: whether it helps is being measured (bench/qwen4/LOOP.md). 44 layer steps a token. One slot of 524,288 (the loop's extra K/V on GPU 1 leaves ~620K tokens in all for x2).",
+  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with the layer loop (docs/LOOP.md): layers 20-23 (one DeltaNet x3 + sparse-attention block, the middle of the model) run 2 times in all with their own weights; each extra pass has its own K/V and DeltaNet state. Experimental, and measured not to help (bench/qwen4/LOOP.md: x3 answers 3.7 points fewer multiple-choice questions right, NLL +4%, about twice the thinking tokens for fewer solved problems; more elaborate open-ended builds at far more agent work). 44 layer steps a token. One slot of 524,288 (the loop's extra K/V on GPU 1 leaves ~620K tokens in all for x2).",
   "aliases": [
     "qwen4-loop2-512k"
   ],

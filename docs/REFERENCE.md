@@ -73,9 +73,11 @@ especially `top_k` 0); everything else picks its candidates on the GPU.
 Anthropic `POST /v1/messages`, `GET /v1/models`. Thinking is on by default; turn it off per request with
 `"chat_template_kwargs": {"enable_thinking": false}`, or set a level with `reasoning_effort` (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`, or a number 1-100), translated to the model's own levels (Qwen3.8 and its
-post-trains: low / medium / xhigh; DeepSeek-V4.1: low / high / max or a budget 1-100). A config sets the defaults the
-same way, e.g. `"chat_template_kwargs": {"reasoning_effort": "low"}` or `{"enable_thinking": false}`; a request's own
-level or `enable_thinking` beats them (`tests/test_thinking_default.py`). Requests may also set `draft` and
+post-trains: low / medium / xhigh; Qwen4: low / high / xhigh, high when none is given; DeepSeek-V4.1: low / high /
+max or a budget 1-100). A config sets the defaults the same way, e.g. `"chat_template_kwargs": {"reasoning_effort":
+"low"}` or `{"enable_thinking": false}`, and `--effort LEVEL` (or `BNK_EFFORT`) at start sets the level over the
+config's (`./run.sh qwen4-384k --effort xhigh`: for clients that send none, like pi with `"reasoning": false`); a
+request's own level or `enable_thinking` beats them (`tests/test_thinking_default.py`). Requests may also set `draft` and
 `draft_min_p`.
 
 ```bash
@@ -103,8 +105,15 @@ build/bnk multi --model M --slots 3 --tokens-file a.csv,b.csv,c.csv --max-new 20
                                                                                # several conversations batched
 build/bnk check --model M --tokens-file ids.csv --ref ref/prefix              # vs llama.cpp, layer by layer
 build/bnk pdump --model M --tokens-file ids.csv --ref out.bin                 # process a prompt, write its logits
+build/bnk score --model M --tokens-file items.txt --ref out                   # teacher-forced scoring, many items
 ```
 
+`score` reads one item a line, each from a clean state: `n S t0 .. tN-1` (read the first S tokens, then the
+log-probability of every following token) or `c K k1 .. kK t0 ..` (read the tokens, then the log-probabilities of the
+K candidate tokens at the last position: a multiple-choice question's option letters); it writes `out.jsonl` (one
+line an item) and `out.top` (every scored row's top 64, for KL between runs). `/opt/benchmarks/bnk_score.py` builds
+the items (MMLU-Pro, GPQA, HLE, expert solutions, bnk's source) and compares configs with paired statistics
+(`bench/qwen4/LOOP.md`).
 `BNK_SPLIT=N` makes `pdump` time only the tokens after the first N (a follow-up turn at depth),
 `BNK_NLL_SKIP=N` makes `nll` read the first N tokens as a prompt and score the rest, `BNK_NLL_DUMP=file` /
 `BNK_NLL_REF=file` save a run's top-64 log-probabilities / report another run's KL divergence from them,

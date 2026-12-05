@@ -3,7 +3,7 @@
 Runs a block of the model's layers more than once per token, with the same weights. The idea comes from Inkling
 2 Mini, which loops its middle 12 of 24 layers three times by design, and from the "looped" Qwen4-35B-A3B runtimes
 shared on 2026-12-04 (a llama.cpp patch that runs layers 20-23 two or three times; Strata announces a trained
-variant without details). Qwen4 was not trained to loop: whether it helps is what this switch is for measuring.
+variant without details). Qwen4 was not trained to loop, and measured (x3), it does not help: see Quality below.
 
 ## Using it
 
@@ -48,6 +48,19 @@ GPU). A `--split` that cuts one is refused at load.
 * Off (`BNK_LOOP` unset): prompt logits bit-identical to master.
 * On: a 4K prompt read whole vs in two chunks: KL 3.1e-4 (x2) / 7.7e-5 (x3), the base model's own 5.4e-4 (the
   extra passes' state carries over chunks); greedy decode with MTP and without, exact mode: the same 199 tokens.
-* The loop's effect on the last position of that prompt: KL 0.003 (x2), 0.005 (x3) against the base.
+* The loop's effect on the last position of that prompt: KL 0.003 (x2), 0.005 (x3) against the base (one
+  position; over 543K positions of text it is 0.12 for x3, below).
 
-Quality (does it help?) is measured in `bench/qwen4/LOOP.md`.
+## Quality (2026-12-05)
+
+Measured for layers 20-23 x3 against the plain model (`bench/qwen4/LOOP.md`):
+
+* Multiple choice, thinking off: 59.6% -> 55.9% right over 12,743 questions (MMLU-Pro 61.7 -> 57.8, lower in all
+  14 subjects; GPQA Diamond 47.0 -> 42.9), p < 0.001.
+* Expert-written text: NLL per token +4.2% (HLE rationales, GPQA explanations, bnk source), worse on 90% of documents.
+* Thinking on, 40 paired problems: 24 -> 15 solved, at about twice the output tokens (many runs hit the 65,536 cap).
+* Creative builds (an agent writing a 3D scene, the user's tests): more elaborate output, at ~2x the output and
+  ~9x the agent input tokens (more turns); the plain model at `xhigh` closes part of that gap.
+
+So: fewer right answers and slower, sometimes richer open-ended work. Keep it off unless that trade is the point.
+`/opt/benchmarks/bnk_score.py` measures any other variant in ~15-60 min (`./bnk_score.py qwen4 qwen4+loop2`).
