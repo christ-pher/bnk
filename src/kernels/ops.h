@@ -20,6 +20,9 @@ void hc_mix(const float * xn, const float * g, float * mixed, int T, int hc, int
 void hc_mix_h(const float * xn, const float * g, float * mixed, half * mh, int T, int hc, int E, cudaStream_t s);
 void hc_norm_h(float * res, const float * w, float * xn, half * xh, int T, int hc, int E, float eps, cudaStream_t s,
                const float * comb_out = nullptr, const float * comb_inj = nullptr);
+// hc_combine + hc_norm in one pass without Q8 quantization (decode path when HC weights are F16)
+void hc_norm_comb(float * res, const float * w, float * xn, int T, int hc, int E, float eps, cudaStream_t s,
+                  const float * comb_out, const float * comb_inj);
 // the same, also quantizing mixed into q (what quantize_act(mixed, E, T, E, q) would write, bit for bit)
 void hc_mix_q(const float * xn, const float * g, float * mixed, int T, int hc, int E, ActQ8 & q, cudaStream_t s);
 // hc_norm, also quantizing xn [T][hc * E] into q (as quantize_act(xn, hc * E, T, hc * E, q)); with comb_out, first

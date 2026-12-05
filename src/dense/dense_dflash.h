@@ -38,6 +38,7 @@ public:
               int peer_dev = -1);
     void bind(const float * acc, const float * res) { acc_ = acc; res_ = res; }
     bool loaded() const { return loaded_; }
+    int window() const { return win_; }
     size_t vram_bytes() const;
     const std::vector<int> & taps() const { return taps_; }
     const QMat & fc(int i) const { return fc_[i]; }

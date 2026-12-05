@@ -401,36 +401,40 @@ void MtpLayer::enqueue(int n, bool draft) {
     rmsnorm_rows(Rin_, w_hid_, hn_, n, HC, HC, HC, c.rms_eps, st_);
     for (int r0 = 0; r0 < n * c.hc; r0 += kMaxWindow) {
         const int rr = std::min(kMaxWindow, n * c.hc - r0);
-        gemv_auto(fc_hid_, hn_.p + (size_t) r0 * E, E, rr, h2_.p + (size_t) r0 * E, E, false, act_, st_);
+        gemv_auto(fc_hid_, hn_.p + (size_t) r0 * E, E, rr, R_.p + (size_t) r0 * E, E, false, act_, st_);
     }
-    copy_f32(R_, h2_, (int64_t) n * HC, st_);
     add_bcast_streams(R_, e2_, n, c.hc, E, st_);
-    // Cache-only updates need K/V and index keys. Query and residual injection are used when drafting.
+    // Cache-only updates need K/V and index keys. Query and residual injection are used only for the last row when drafting.
     hc_pre(hc_attn_, R_, n, draft, mixed_, inj_);
-    if (draft) gemv_auto(wq_, mixed_, E, n, qfull_, H * D * 2, false, act_, st_);
+    if (draft && n == 1) gemv_auto(wq_, mixed_, E, 1, qfull_, H * D * 2, false, act_, st_);
     gemv_auto(wk_, mixed_, E, n, k_, Hkv * D, false, act_, st_);
     gemv_auto(wv_, mixed_, E, n, v_, Hkv * D, false, act_, st_);
-    attn_prep(qfull_, k_, v_, q_norm_, k_norm_, q_, cur_->kc, cur_->vc, n, draft ? H : 0, Hkv, D, c.n_rot, c.rope_base,
-              pos_dev_.p, c.rms_eps, st_);
+    attn_prep(draft && n == 1 ? qfull_.p : nullptr, k_, v_, q_norm_, k_norm_, draft && n == 1 ? q_.p : nullptr,
+              cur_->kc, cur_->vc, n, (draft && n == 1) ? H : 0, Hkv, D, c.n_rot, c.rope_base, pos_dev_.p, c.rms_eps, st_);
     if (sparse_) {  // index keys of every row (pooled blocks that end in the window), the draft row's query
         gemv_auto(idx_k_, mixed_, E, n, ik_, c.idx_dim, false, act_, st_);
         qsa_store_keys(ik_, cur_->kraw, n, c.idx_dim, pos_dev_.p, st_);
         qsa_pool(cur_->kraw, idx_k_norm_, cur_->pooled, n, qsh_, pos_dev_.p, st_);
     }
     if (!draft) return;
-    // the rest of the layer on the last row
+    // the rest of the layer on the last row only (for n > 1, skip wq_ and Q-prep on rows 0..n-2)
     const int L = n - 1;
     float * RL = R_.p + (size_t) L * HC;
+    const float * mL = mixed_.p + (size_t) L * E;
+    if (n > 1) {
+        gemv_auto(wq_, mL, E, 1, qfull_, H * D * 2, false, act_, st_);
+        attn_prep(qfull_, nullptr, nullptr, q_norm_, nullptr, q_, nullptr, nullptr, 1, H, 0, D, c.n_rot, c.rope_base,
+                  pos_dev_.p + 1, c.rms_eps, st_);
+    }
     if (sparse_) {
         // the draft row attends to the blocks its indexer selects, plus its tail (dense while the context is short)
-        const float * mL = mixed_.p + (size_t) L * E;
         gemv_auto(idx_q_, mL, E, 1, iq_, c.idx_heads * c.idx_dim, false, act_, st_);
         qsa_queries(iq_, idx_q_norm_, 1, qsh_, pos_dev_.p + 1, st_);
         qsa_select(iq_, cur_->pooled, scores_, max_blocks_, sel_, nsel_, 1, qsh_, pos_dev_.p + 1, 0, st_);
-        qsa_attention(q_.p + (size_t) L * H * D, cur_->kc, cur_->vc, qfull_.p + (size_t) L * H * D * 2, sel_, nsel_, attn_o_, 1,
+        qsa_attention(q_, cur_->kc, cur_->vc, qfull_, sel_, nsel_, attn_o_, 1,
                       qsh_, pos_dev_.p + 1, 1.f / sqrtf((float) D), attn_scratch_, st_);
     } else {
-        attention(q_.p + (size_t) L * H * D, cur_->kc, cur_->vc, qfull_.p + (size_t) L * H * D * 2, attn_o_, 1, H, Hkv, D,
+        attention(q_, cur_->kc, cur_->vc, qfull_, attn_o_, 1, H, Hkv, D,
                   pos_dev_.p + 1, 1.f / sqrtf((float) D), attn_scratch_, st_);
     }
     gemv_auto(wo_, attn_o_, H * D, 1, bo_, E, false, act_, st_);

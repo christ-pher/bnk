@@ -470,14 +470,15 @@ void iq4_nl_rows(const block_iq4_nl * x, int nb, const block_q8_0 * const * y, f
 // A 64-weight block holds four 16-weight sub-blocks (UE4M3 scale each; byte i of a sub-block's 8 code bytes is
 // element i in the low nibble, i + 8 in the high one) and pairs with two Q8_0 blocks. The codes go through the
 // doubled-e2m1 table (kvalues_fp4) and the halved scales (ggml's convention), so the products are the weights'.
-static float ue4m3h_tab[128];
 static const float * ue4m3h_table() {
-    static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 128; ++i) ue4m3h_tab[i] = ggml_ue4m3_to_fp32((uint8_t) i);
-        init = true;
-    }
-    return ue4m3h_tab;
+    struct Tab {
+        float v[128];
+        Tab() {
+            for (int i = 0; i < 128; ++i) v[i] = ggml_ue4m3_to_fp32((uint8_t) i);
+        }
+    };
+    static const Tab t;
+    return t.v;
 }
 
 template <int NT>

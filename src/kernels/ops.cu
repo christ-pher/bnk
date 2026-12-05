@@ -203,6 +203,30 @@ void hc_norm(const float * res, const float * w, float * xn, int T, int hc, int 
     rmsnorm_launch(res, w, xn, T * hc, E, E, E, hc, eps, s);
 }
 
+void hc_norm_comb(float * res, const float * w, float * xn, int T, int hc, int E, float eps, cudaStream_t s,
+                  const float * comb_out, const float * comb_inj) {
+    if (!comb_out) { hc_norm(res, w, xn, T, hc, E, eps, s); return; }
+    const int n4 = E / 4;
+    int P = 1;
+    while (P < 8 && (n4 + P - 1) / P > 512) P *= 2;
+    const int threads = (n4 + P - 1) / P;
+    if (E % 128 || threads % 32 || getenv("BNK_RMSNORM_SCALAR")) {
+        hc_combine(res, comb_out, comb_inj, T, hc, E, s);
+        hc_norm(res, w, xn, T, hc, E, eps, s);
+        return;
+    }
+    auto L = [&]<int PP>() {
+        rmsnorm_rows_v_k<PP, false, true><<<T * hc, threads, 0, s>>>(res, w, xn, E, E, E, hc, eps, ActQ8{}, comb_out,
+                                                                      comb_inj, nullptr);
+    };
+    switch (P) {
+        case 1: L.template operator()<1>(); break;
+        case 2: L.template operator()<2>(); break;
+        case 4: L.template operator()<4>(); break;
+        default: L.template operator()<8>();
+    }
+}
+
 void rmsnorm_rows(const float * x, const float * w, float * y, int rows, int n, int64_t ldx, int64_t ldy, float eps,
                   cudaStream_t s) {
     rmsnorm_launch(x, w, y, rows, n, ldx, ldy, 1, eps, s);
@@ -434,7 +458,7 @@ __global__ void __launch_bounds__(32) gdn_rec_k(const float * __restrict__ co, i
 // GPU at ~2 warps per SM) and 32-long dependent chains instead of 128; the partial dot products are added through
 // shared memory in a fixed order. 19.4 -> 12.0 us per layer at ~5 rows (8 warps: no faster). BNK_GDN_REC1=1: the
 // one-warp kernel.
-template <int S, int NW, bool PF = false>
+template <int S, int NW, bool PF = false, bool OUT = true>
 __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__ co, int C, const float * __restrict__ g,
                                                   const float * __restrict__ beta, float * __restrict__ state,
                                                   float * __restrict__ out, int T, int nk, int nv, int commit) {
@@ -454,7 +478,7 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
     auto load = [&](int t) {
         const float * row = co + (int64_t) t * C;
         if (threadIdx.x < S) {
-            pq = row[hk * S + threadIdx.x];
+            if constexpr (OUT) pq = row[hk * S + threadIdx.x];
             pk = row[nk * S + hk * S + threadIdx.x];
         }
         pv = row[2 * nk * S + h * S + j];
@@ -468,7 +492,7 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
         float v, gt, b;
         if constexpr (PF) {
             if (threadIdx.x < S) {
-                qs[threadIdx.x] = pq;
+                if constexpr (OUT) qs[threadIdx.x] = pq;
                 ks[threadIdx.x] = pk;
             }
             v = pv;
@@ -477,7 +501,7 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
             if (t + 1 < T) load(t + 1);
         } else {
             for (int i = threadIdx.x; i < S; i += blockDim.x) {
-                qs[i] = row[hk * S + i];
+                if constexpr (OUT) qs[i] = row[hk * S + i];
                 ks[i] = row[nk * S + hk * S + i];
             }
             v = row[2 * nk * S + h * S + j];
@@ -498,20 +522,26 @@ __global__ void __launch_bounds__(32 * NW) gdn_rec4_k(const float * __restrict__
 #pragma unroll
         for (int q = 0; q < NW; ++q) kv += red[q][lane];
         const float delta = (v - kv) * b;
-        float o = 0.f;
+        if constexpr (OUT) {
+            float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
-            col[i] += ks[w * R + i] * delta;
-            o += col[i] * qs[w * R + i];
-        }
-        __syncthreads();   // every warp has read red (kv)
-        red[w][lane] = o;
-        __syncthreads();
-        if (out && w == 0) {
-            float os = 0.f;
+            for (int i = 0; i < R; ++i) {
+                col[i] += ks[w * R + i] * delta;
+                o += col[i] * qs[w * R + i];
+            }
+            __syncthreads();   // every warp has read red (kv)
+            red[w][lane] = o;
+            __syncthreads();
+            if (w == 0) {
+                float os = 0.f;
 #pragma unroll
-            for (int q = 0; q < NW; ++q) os += red[q][lane];
-            out[((int64_t) t * nv + h) * S + j] = os * scale;
+                for (int q = 0; q < NW; ++q) os += red[q][lane];
+                out[((int64_t) t * nv + h) * S + j] = os * scale;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < R; ++i) col[i] += ks[w * R + i] * delta;
+            __syncthreads();   // every warp has finished reading ks[] and red[] before next t overwrites them
         }
         if (t + 1 == commit) {
 #pragma unroll
@@ -531,10 +561,17 @@ void gdn_recurrence(const float * conv_out, int C, const float * g, const float 
     // BNK_GDN_PF=0: the inputs loaded at each step (the kernel before 2026-12-04)
     static const bool pf = !getenv("BNK_GDN_PF") || atoi(getenv("BNK_GDN_PF")) != 0;
     static const int nw = getenv("BNK_GDN_NW") ? atoi(getenv("BNK_GDN_NW")) : 4;
-    if (pf && nw == 8) gdn_rec4_k<128, 8, true><<<dim3(nv, 128 / 32), 256, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
-    else if (pf && nw == 2) gdn_rec4_k<128, 2, true><<<dim3(nv, 128 / 32), 64, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
-    else if (pf) gdn_rec4_k<128, 4, true><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
-    else gdn_rec4_k<128, 4><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    if (out) {
+        if (pf && nw == 8) gdn_rec4_k<128, 8, true, true><<<dim3(nv, 128 / 32), 256, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else if (nw == 2) gdn_rec4_k<128, 2, false, true><<<dim3(nv, 128 / 32), 64, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else if (pf) gdn_rec4_k<128, 4, true, true><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else gdn_rec4_k<128, 4, false, true><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    } else {
+        if (pf && nw == 8) gdn_rec4_k<128, 8, true, false><<<dim3(nv, 128 / 32), 256, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else if (nw == 2) gdn_rec4_k<128, 2, false, false><<<dim3(nv, 128 / 32), 64, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else if (pf) gdn_rec4_k<128, 4, true, false><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+        else gdn_rec4_k<128, 4, false, false><<<dim3(nv, 128 / 32), 128, 0, s>>>(conv_out, C, g, beta, state, out, T, nk, nv, commit);
+    }
 }
 
 template <bool SILU>

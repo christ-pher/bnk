@@ -531,7 +531,8 @@ void DenseEngine::map_ctx(int cells) {
 
 size_t DenseEngine::kv_bytes_mapped() const {
     size_t b = 0;
-    for (size_t il = 0; il < cur_->kv_k.size(); ++il) b += cur_->kv_k[il].mapped() + cur_->kv_v[il].mapped();
+    for (const auto & q : seqs_)
+        for (size_t il = 0; il < q->kv_k.size(); ++il) b += q->kv_k[il].mapped() + q->kv_v[il].mapped();
     if (mtp_.loaded()) b += mtp_.ctx_bytes_mapped();
     return b + (next_ ? next_->kv_bytes_mapped() : 0);
 }
@@ -1272,7 +1273,9 @@ void DenseEngine::mtp_feed(const float * R_rows, const int32_t * tokens, int n, 
         tokens = mapped.data();
     }
     if (dflash_.loaded()) {   // the same rows' tap accumulator (prompt chunk or decode window)
-        dflash_.feed(R_rows == pf_.res.p ? pf_tap_.p : tap_acc_.p, n, pos0);
+        const bool is_pf = pf_.res.p && R_rows >= pf_.res.p && R_rows < pf_.res.p + (size_t) pf_max_ * model_.cfg.n_embd;
+        const float * src = is_pf ? (pf_tap_.p + (R_rows - pf_.res.p)) : tap_acc_.p;
+        dflash_.feed(src, n, pos0);
         return;
     }
     if (!mtp_.loaded()) return;

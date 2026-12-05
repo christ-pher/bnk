@@ -460,7 +460,11 @@ void DsEngine::init_cache(const Ranking & rank) {
         for (auto & e : q->ckv_buf) mapped += e.mapped();
         for (auto & e : q->ikc_buf) mapped += e.mapped();
     }
-    const size_t graphs = (size_t) kMaxFwdGraphs * kGraphBytesEst + (size_t) seqs_.size() * kMaxWindow * kMaxWindow * (4ull << 20);
+    int n_r2 = 0;
+    for (int il = l0_; il < l1_; ++il)
+        if (c.ratio[il] > 1) ++n_r2;
+    const size_t commit_graphs = n_r2 > 0 ? (size_t) seqs_.size() * kMaxWindow * kMaxWindow * (512ull << 10) : 0;
+    const size_t graphs = (size_t) kMaxFwdGraphs * kGraphBytesEst + commit_graphs;
     // the PCIe lane's staging slots (pull_init, after the cache): P slots a layer plus P blobs in flight
     size_t lane = 0;
     if (const int P = std::min(8, env_int("BNK_DS_PULL", 0)); P > 0 && l1_ - l0_ >= 2) {

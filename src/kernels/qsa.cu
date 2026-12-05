@@ -370,10 +370,116 @@ static void score_win(const float * q, const float * pooled, float * scores, int
         q, pooled, scores, max_blocks, sh.id, sh.ratio, sh.dense_cells(), pos0, t_off);
 }
 
+// Prompt rows on FP16 Tensor Cores (wmma 16x16x16, FP32 accumulators): loads each 64 x id tile of pooled keys
+// ONCE (instead of ih=4 times in the FP32 kernel) and computes sum_h relu(q[t][h] . pooled[b]) over 64 x 64 tiles.
+// 8 warps (256 threads): 4x4 grid of 16x16 tiles, 2 tiles per warp.
+__global__ void __launch_bounds__(256, 2) qsa_score_tiled_tc_k(const float * __restrict__ q,
+                                                               const float * __restrict__ pooled,
+                                                               float * __restrict__ scores, int T, int max_blocks,
+                                                               int ih, int id, int r, int dense_cells,
+                                                               const int * pos0p, int t_off) {
+    using namespace nvcuda;
+    constexpr int TM = 64, TN = 64, TK = 128, LD = TK + 8;   // 136 halfs = 68 words
+    __shared__ __align__(16) half Ps[TN * LD];               // 64 x 136 x 2 = 17,408 B (loaded ONCE)
+    __shared__ __align__(16) half Qs[TM * LD];               // 64 x 136 x 2 = 17,408 B (reused per head)
+    __shared__ __align__(16) float Wtmp[8][256];             // 8 warps x 16x16 = 8,192 B (total 43,008 B)
+    const int pos0 = *pos0p + t_off;
+    const int m0 = blockIdx.y * TM, b0 = blockIdx.x * TN;
+    const int last = min(T, m0 + TM) - 1;
+    if (last < 0 || b0 >= (pos0 + last + 1) / r) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // Load pooled[b0..b0+63][0..id-1] ONCE via float4 -> half2
+    const int id4 = id / 4;
+    for (int i = tid; i < TN * id4; i += 256) {
+        const int n = i / id4, k4 = i % id4, b = b0 + n;
+        half * dst = Ps + n * LD + k4 * 4;
+        if (b < max_blocks) {
+            const float4 fv = __ldg((const float4 *) (pooled + (int64_t) b * id + k4 * 4));
+            *(half2 *) (dst) = __floats2half2_rn(fv.x, fv.y);
+            *(half2 *) (dst + 2) = __floats2half2_rn(fv.z, fv.w);
+        } else {
+            *(uint2 *) dst = make_uint2(0u, 0u);
+        }
+    }
+    // Each warp owns 2 of the 16 (4x4) 16x16 output tiles: (mt, nt) for p in {0, 1}
+    // Keep accumulated sum across heads in registers (256 / 32 = 8 floats per tile x 2 tiles = 16 floats/thread)
+    float sum[2][8];
+#pragma unroll
+    for (int p = 0; p < 2; ++p)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sum[p][e] = 0.f;
+    for (int h = 0; h < ih; ++h) {
+        for (int i = tid; i < TM * id4; i += 256) {
+            const int m = i / id4, k4 = i % id4, t = m0 + m;
+            half * dst = Qs + m * LD + k4 * 4;
+            if (t < T) {
+                const float4 fv = __ldg((const float4 *) (q + ((int64_t) t * ih + h) * id + k4 * 4));
+                *(half2 *) (dst) = __floats2half2_rn(fv.x, fv.y);
+                *(half2 *) (dst + 2) = __floats2half2_rn(fv.z, fv.w);
+            } else {
+                *(uint2 *) dst = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int tile = warp * 2 + p;
+            const int mt = tile >> 2, nt = tile & 3;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int k0 = 0; k0 < TK; k0 += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+                wmma::load_matrix_sync(af, Qs + mt * 16 * LD + k0, LD);
+                wmma::load_matrix_sync(bf, Ps + nt * 16 * LD + k0, LD);
+                wmma::mma_sync(acc, af, bf, acc);
+            }
+            wmma::store_matrix_sync(Wtmp[warp], acc, 16, wmma::mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sum[p][e] += fmaxf(Wtmp[warp][e * 32 + lane], 0.f);
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+    // Store the 2 tiles per warp directly to global scores
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int tile = warp * 2 + p;
+        const int mt = tile >> 2, nt = tile & 3;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int idx = e * 32 + lane;
+            const int t = m0 + mt * 16 + (idx >> 4);
+            const int b = b0 + nt * 16 + (idx & 15);
+            if (t < T) {
+                const int qpos = pos0 + t;
+                if (qpos + 1 > dense_cells && b < (qpos + 1) / r)
+                    scores[(int64_t) t * max_blocks + b] = sum[p][e];
+            }
+        }
+    }
+}
+
 void qsa_select(const float * q, const float * pooled, float * scores, int max_blocks, int32_t * sel, int32_t * n_sel,
                 int T, const QsaShape & sh, const int * pos0, int t_off, cudaStream_t s) {
     static const bool old = getenv("BNK_QSA_OLD") != nullptr;
-    if (T > 8 && sh.id % 32 == 0 && !old)  // prompt rows: tiled
+    // BNK_QSA_SCORE_TC=1 (opt-in, mirroring BNK_DS_INDEX_TC=1): FP16 Tensor-Core prompt scorer (+3.5% at 64K);
+    // default 0 keeps bit-identical FP32 top-K block selection.
+    static const bool score_tc = getenv("BNK_QSA_SCORE_TC") && atoi(getenv("BNK_QSA_SCORE_TC")) != 0;
+    if (T > 8 && sh.id == 128 && score_tc && !old) {
+        static bool attr[8] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (!attr[dev & 7]) {
+            cudaFuncSetAttribute(qsa_score_tiled_tc_k, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            attr[dev & 7] = true;
+        }
+        qsa_score_tiled_tc_k<<<dim3((max_blocks + 63) / 64, (T + 63) / 64), 256, 0, s>>>(
+            q, pooled, scores, T, max_blocks, sh.ih, sh.id, sh.ratio, sh.dense_cells(), pos0, t_off);
+    } else if (T > 8 && sh.id % 32 == 0 && !old)  // prompt rows: tiled fp32
         qsa_score_tiled_k<<<dim3((max_blocks + 63) / 64, (T + 63) / 64), 256, 0, s>>>(
             q, pooled, scores, T, max_blocks, sh.ih, sh.id, sh.ratio, sh.dense_cells(), pos0, t_off);
     else if (!old && !getenv("BNK_QSA_NOWIN") && sh.ih == 4 && sh.id % 32 == 0 && T <= 8) {   // a decode window
@@ -417,6 +523,13 @@ __global__ void qsa_attn_partial_k(const float * q, const half * kc, const half 
     const int n_keys = ns == 0 ? qpos + 1 : ns * r + (qpos + 1 - tail_start);
     const int kps = max(64, (n_keys + nsplit - 1) / nsplit);
     const int k0 = split * kps, k1 = min(n_keys, k0 + kps);
+    if (k0 >= k1) {
+        if (threadIdx.x == 0) {
+            part_ml[((int64_t) th * nsplit + split) * 2 + 0] = -FLT_MAX;
+            part_ml[((int64_t) th * nsplit + split) * 2 + 1] = 0.f;
+        }
+        return;
+    }
     const int32_t * sl = sel + (int64_t) t * K;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     float qv[8];

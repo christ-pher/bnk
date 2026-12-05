@@ -277,11 +277,12 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
             head += (double) t.nbytes;
         }
     }
+    const int nslots = std::max(1, opt.slots);
     for (int il = 0; il < L; ++il)
         if (c.is_attn(il)) {
             double cell = 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
             if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
-            lay[il] += cell * opt.max_ctx;
+            lay[il] += cell * opt.max_ctx * nslots;
         }
     // the layer loop: its repeated passes' K/V on the block's stage, and no cut inside a block
     const LoopSpec ls = loop_spec(L);
@@ -292,7 +293,7 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
             if (c.is_attn(il)) {
                 double cell = 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
                 if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
-                lay[il] += cell * opt.max_ctx * (ls.passes - 1);
+                lay[il] += cell * opt.max_ctx * nslots * (ls.passes - 1);
             }
     }
     // per GPU: fixed costs (CUDA context, workspaces, prompt buffers) and the free memory; one GPU listed twice
@@ -511,7 +512,7 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     moes_.gu = gu_buf_; moes_.hq = hq_buf_; moes_.hd = hd_buf_; moes_.part = part_buf_; moes_.counts = counts_;
     mail_stride_ = MoeMsg::bytes(E);
     CUDA_CHECK(cudaHostAlloc((void **) &mail_, mail_stride_ * n_state_, cudaHostAllocMapped));   // one a state slot
-    memset(mail_, 0, mail_stride_ * c.n_layer);
+    memset(mail_, 0, mail_stride_ * n_state_);
 
     CUDA_CHECK(cudaHostAlloc((void **) &h_par_, kMaxSlots * sizeof(WinParams), cudaHostAllocMapped));
     CUDA_CHECK(cudaMalloc(&d_par_, kMaxSlots * sizeof(WinParams)));
@@ -996,6 +997,10 @@ void Engine::hc_pre(const HcWeights & w, int T, bool want_inject) {
     pend_out_ = nullptr;
     if (fuse && (!is_float_format(w.down.type) || (want_inject && !is_float_format(w.inject.type)))) {
         hc_norm_q(res_, F(w.norm), xn_, T, c.hc, E, c.rms_eps, act_, st_, pend, inj_);
+    } else if (fuse && pend) {
+        hc_norm_comb(res_, F(w.norm), xn_, T, c.hc, E, c.rms_eps, st_, pend, inj_);
+        if (!is_float_format(w.down.type) || (want_inject && !is_float_format(w.inject.type)))
+            quantize_act(xn_, HC, T, HC, act_, st_);
     } else {
         if (pend) hc_combine(res_, pend, inj_, T, c.hc, E, st_);
         hc_norm(res_, F(w.norm), xn_, T, c.hc, E, c.rms_eps, st_);
@@ -1097,14 +1102,16 @@ void Engine::gdn(int il, int T) {
     const int E = c.n_embd, C = c.conv_channels(), K = c.ssm_conv, S = c.ssm_state, nv = c.ssm_vheads;
     quantize_mixed(T);
     float * co = gdn_co_[lane_][si_], * gg = gdn_g_[lane_][si_], * gb = gdn_b_[lane_][si_];
-    {   // beta / alpha (needed at the prep) and the gate (at the norm) beside wqkv and its copies
-        cudaStream_t sb = fork(0);
-        if (L.ssm_ba.valid()) gemv_mq(L.ssm_ba, mixact_, mixed_, E, T, gb, nv, sb, GemvSplit{nv, gg, nv});
+    {   // beta / alpha on side stream 0 (needed at gdn_prep); wgate on side stream 1 (needed only at gated_rmsnorm,
+        // so it overlaps with gdn_conv + gdn_prep + gdn_recurrence)
+        cudaStream_t sb0 = fork(0);
+        if (L.ssm_ba.valid()) gemv_mq(L.ssm_ba, mixact_, mixed_, E, T, gb, nv, sb0, GemvSplit{nv, gg, nv});
         else {
-            gemv_mq(L.ssm_beta, mixact_, mixed_, E, T, gb, nv, sb);
-            gemv_mq(L.ssm_alpha, mixact_, mixed_, E, T, gg, nv, sb);
+            gemv_mq(L.ssm_beta, mixact_, mixed_, E, T, gb, nv, sb0);
+            gemv_mq(L.ssm_alpha, mixact_, mixed_, E, T, gg, nv, sb0);
         }
-        gemv_mq(L.wgate, mixact_, mixed_, E, T, z_, nv * S, sb);
+        cudaStream_t sb1 = fork(1);
+        gemv_mq(L.wgate, mixact_, mixed_, E, T, z_, nv * S, sb1);
     }
     // the new conv inputs go behind each window's own K-1 history rows (one window: straight there)
     const bool one = wins_.size() == 1;
@@ -1117,7 +1124,6 @@ void Engine::gdn(int il, int T) {
     join(0);
     dbg(st_, il, "hc_mixed_attn", mixed_, (size_t) T * E);
     dbg(st_, il, "linear_attn_qkv_mixed", qkv, (size_t) T * C);
-    dbg(st_, il, "z", z_, (size_t) T * nv * S);
     for (const Win & w : wins_) {
         float * cw = co + (size_t) w.r0 * C, * gw = gg + (size_t) w.r0 * nv, * bw = gb + (size_t) w.r0 * nv;
         gdn_conv(w.q->conv_buf[si_], F(L.ssm_conv1d), cw, w.T, C, K, st_);
@@ -1125,6 +1131,8 @@ void Engine::gdn(int il, int T) {
         gdn_recurrence(cw, C, gw, bw, w.q->ssm_state[si_], gdn_o_.p + (size_t) w.r0 * nv * S, w.T, c.ssm_groups, nv,
                        S, w.commit ? w.T : 0, st_);
     }
+    join(1);
+    dbg(st_, il, "z", z_, (size_t) T * nv * S);
     dbg(st_, il, "conv_output_silu", co, (size_t) T * C);
     dbg(st_, il, "attn_output", gdn_o_, (size_t) T * nv * S);
     // the gated norm inside the quantization pass of ssm_out's input (one launch instead of two)
@@ -1429,12 +1437,22 @@ void Engine::attn(int il, int T) {
     const int E = c.n_embd, H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     quantize_mixed(T);
     const bool qsa = wins_[0].q->kraw[si_].p != nullptr;
-    if (qsa) {   // the indexer's projections beside q / k / v
-        cudaStream_t sb = fork(0);
+    cudaStream_t sb = nullptr;
+    if (qsa) {   // the indexer's projections (and for single-window decode, the indexer prep/select) beside q / k / v
+        sb = fork(0);
         if (L.idx_kq.valid()) gemv_mq(L.idx_kq, mixact_, mixed_, E, T, ik_, c.idx_dim, sb, GemvSplit{c.idx_dim, iq_, (int64_t) c.idx_heads * c.idx_dim});
         else {
             gemv_mq(L.idx_k, mixact_, mixed_, E, T, ik_, c.idx_dim, sb);
             gemv_mq(L.idx_q, mixact_, mixed_, E, T, iq_, c.idx_heads * c.idx_dim, sb);
+        }
+        if (wins_.size() == 1) {
+            const Win & w = wins_[0];
+            const int * pos0 = &d_par_[0].pos0;
+            const MRope mr = mrope_of(w.q);
+            qsa_store_keys(ik_.p, w.q->kraw[si_], w.T, c.idx_dim, pos0, sb);
+            qsa_queries(iq_.p, F(L.idx_q_norm), w.T, qsh_, pos0, sb, mr);
+            qsa_pool(w.q->kraw[si_], F(L.idx_k_norm), w.q->pooled[si_], w.T, qsh_, pos0, sb, mr);
+            qsa_select(iq_.p, w.q->pooled[si_], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, sb);
         }
     }
     gemv_mq(L.wq, mixact_, mixed_, E, T, qfull_, H * D * 2, st_);
@@ -1443,7 +1461,7 @@ void Engine::attn(int il, int T) {
         gemv_mq(L.wk, mixact_, mixed_, E, T, k_, Hkv * D, st_);
         gemv_mq(L.wv, mixact_, mixed_, E, T, v_, Hkv * D, st_);
     }
-    if (qsa) join(0);
+    if (qsa && wins_.size() > 1) join(0);
     for (size_t wi = 0; wi < wins_.size(); ++wi) {
         const Win & w = wins_[wi];
         const int * pos0 = &d_par_[wi].pos0;
@@ -1453,12 +1471,16 @@ void Engine::attn(int il, int T) {
         attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[si_], w.q->vc[si_],
                   w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, c.rms_eps, st_, mr);
         if (qsa) {
-            // QSA: indexer keys and queries, pooled blocks, the per-query block selection, sparse attention
-            float * iqw = iq_.p + r * c.idx_heads * c.idx_dim;
-            qsa_store_keys(ik_.p + r * c.idx_dim, w.q->kraw[si_], w.T, c.idx_dim, pos0, st_);
-            qsa_queries(iqw, F(L.idx_q_norm), w.T, qsh_, pos0, st_, mr);
-            qsa_pool(w.q->kraw[si_], F(L.idx_k_norm), w.q->pooled[si_], w.T, qsh_, pos0, st_, mr);
-            qsa_select(iqw, w.q->pooled[si_], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, st_);
+            if (wins_.size() == 1) {
+                join(0);
+            } else {
+                // QSA: indexer keys and queries, pooled blocks, the per-query block selection, sparse attention
+                float * iqw = iq_.p + r * c.idx_heads * c.idx_dim;
+                qsa_store_keys(ik_.p + r * c.idx_dim, w.q->kraw[si_], w.T, c.idx_dim, pos0, st_);
+                qsa_queries(iqw, F(L.idx_q_norm), w.T, qsh_, pos0, st_, mr);
+                qsa_pool(w.q->kraw[si_], F(L.idx_k_norm), w.q->pooled[si_], w.T, qsh_, pos0, st_, mr);
+                qsa_select(iqw, w.q->pooled[si_], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, st_);
+            }
             qsa_attention(qw, w.q->kc[si_], w.q->vc[si_], qf, qsa_sel_, qsa_nsel_, ao, w.T, qsh_, pos0,
                           1.f / sqrtf((float) D), attn_scratch_, st_);
         } else {
@@ -1591,7 +1613,8 @@ void Engine::moe(int il, int T) {
 void Engine::head(int T) {
     const Config & c = model_.cfg;
     hc_pre(model_.hc_head, T, false);
-    gemv_auto(model_.output, mixed_, c.n_embd, T, logits_, c.n_vocab, false, act_, st_);
+    quantize_mixed(T);
+    gemv_q(model_.output, mixact_, mixed_, c.n_embd, T, logits_, c.n_vocab, st_);
 }
 
 void Engine::layer_forward(int il, int T, bool last_step) {
@@ -1905,8 +1928,11 @@ void Engine::fwd_end() {
         else w.q->pending_T = w.commit ? 0 : w.T;
     }
     // slots a prompt gave back (grow_async) are filled first, a batch a forward; the adaptive swaps wait for them
+    // skip adapt() when 100% of this stage's experts are already resident (avoids D2H+sync and ~60 MiB swap_stage_)
+    const int total_exp = (l1_ - l0_) * model_.cfg.n_expert;
     if (cache_.has_empty()) cache_.fill_empty(st_, std::max(1, opt_.adapt_swaps));
-    else if (opt_.adapt_every > 0 && ++fwd_count_ % opt_.adapt_every == 0) cache_.adapt(counts_, st_, opt_.adapt_swaps);
+    else if (opt_.adapt_every > 0 && cache_.resident() < total_exp && ++fwd_count_ % opt_.adapt_every == 0)
+        cache_.adapt(counts_, st_, opt_.adapt_swaps);
 }
 
 // The MTP layer's K/V for rows just processed: each row pairs with the token after it; the last row waits
@@ -1934,8 +1960,9 @@ void Engine::mtp_feed(const float * R_rows, const int32_t * tokens, int n, int p
 
 size_t Engine::kv_bytes_mapped() const {
     size_t b = 0;
-    for (size_t il = 0; il < cur_->kv_k.size(); ++il)
-        b += cur_->kv_k[il].mapped() + cur_->kv_v[il].mapped() + cur_->kv_raw[il].mapped() + cur_->kv_pool[il].mapped();
+    for (const auto & q : seqs_)
+        for (size_t il = 0; il < q->kv_k.size(); ++il)
+            b += q->kv_k[il].mapped() + q->kv_v[il].mapped() + q->kv_raw[il].mapped() + q->kv_pool[il].mapped();
     return b + (next_ ? next_->kv_bytes_mapped() : 0);
 }
 

@@ -811,7 +811,13 @@ uint64_t DsEngine::disk_load(size_t i) {
 void DsEngine::persist() {
     if (park_dir_.empty()) return;
     const double t0 = now_ms();
-    if (pos() >= std::max(1, opt_.park_min)) park(0, false);
+    const int min_pos = std::max(1, opt_.park_min);
+    const int orig = current_slot();
+    for (int sl = 0; sl < (int) seqs_.size(); ++sl) {
+        select(sl);
+        if (pos() >= min_pos) park(0, false);
+    }
+    select(orig);
     std::vector<uint64_t> ids;
     for (const auto & p : parked_) ids.push_back(p.used);
     for (uint64_t id : ids) disk_write(id, false);

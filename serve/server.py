@@ -83,8 +83,9 @@ class State:
         ds = None
         ink = False
         if args.mmproj:
-            md = read_metadata(args.mmproj, {"clip.projector_type", "clip.vision.projector_type", "clip.vision.patch_size", "clip.vision.projector.scale_factor",
-                                             "clip.vision.image_min_pixels"})
+            md = read_metadata(args.mmproj, {"clip.projector_type", "clip.vision.projector_type", "clip.vision.patch_size",
+                                             "clip.vision.projector.scale_factor", "clip.vision.image_min_pixels",
+                                             "clip.vision.spatial_merge_size"})
             if md.get("clip.projector_type", md.get("clip.vision.projector_type")) == "inkling2v":   # Inkling 2: its template's image token, any size
                 self.image_pad = self.tok.id_of("<|unused_200054|>")
                 ink = True
@@ -191,7 +192,7 @@ class State:
         # what the stats report as this server's identity (benchmarks key their results by it): the config's name and
         # the engine variables in effect (the config's, and BNK_ ones from the environment, which win)
         self.config_name = Path(args.config).stem if args.config else None
-        self.engine_env = {**engine_env, **{k: v for k, v in os.environ.items() if k.startswith("BNK_LOOP")}}
+        self.engine_env = {**engine_env, **{k: v for k, v in os.environ.items() if k.startswith("BNK_")}}
         on_log = lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line})   # noqa: E731
         if args.ink_split_gpu and not self.template.inkling:
             print("bnk: note: --ink-split-gpu applies to Inkling only; ignored for this model", flush=True)

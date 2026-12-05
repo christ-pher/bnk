@@ -295,7 +295,13 @@ void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
                 const int N = (int) std::min<size_t>(pf_max_, left);
                 const double c0 = now_ms();
                 tp_prefill_chunk(tokens.data() + i, N);
-                mtp_feed(pf_.res, tokens.data() + i, N, pos0);
+                // DFlash2 only retains the last `window()` (2048) context tokens; skip feeding evicted earlier chunks
+                const size_t tail_after = left - (size_t) N;
+                if (!dflash_.loaded() || tail_after < (size_t) dflash_.window()) {
+                    const int dkeep = dflash_.loaded() ? (int) std::min<size_t>(N, (size_t) dflash_.window() - tail_after) : N;
+                    const int doff = N - dkeep;
+                    mtp_feed(pf_.res.p + (size_t) doff * model_.cfg.n_embd, tokens.data() + i + doff, dkeep, pos0 + doff);
+                }
                 pstats.ms += now_ms() - c0;
                 pstats.tokens += N;
                 pstats.chunks++;

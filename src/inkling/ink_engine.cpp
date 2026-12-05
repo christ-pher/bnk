@@ -617,6 +617,8 @@ void InkEngine::visit_a(int v, int ip, int T, int pos0, const InkLoop * loop, bo
         int ns;
         if (T <= kInkWin) {
             ns = V.window ? env_int("BNK_INK_SPLITS_SWA", 8) : env_int("BNK_INK_SPLITS", 32);
+        } else if (Ts >= 512) {
+            ns = 1;   // >= 512 rows already saturates V100 SMs (64+ blocks); avoids split-K combine & scratch
         } else {
             const int keys = V.window ? std::min(p0 + Ts, V.window + Ts) : p0 + Ts;
             ns = std::max(1, std::min(8, keys / 4096));   // the scratch holds 8 splits of a chunk

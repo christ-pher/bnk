@@ -374,6 +374,12 @@ void * VisionEncoder::scratch(size_t bytes) {
 
 void VisionEncoder::release_scratch() {
     if (budget_ && !fixed_ && cfg_.kind == Projector::Qwen3VL) arena_.shrink_to(0);
+    else if (!fixed_ && plain_) {
+        DeviceScope ds(dev_);
+        cudaFree(plain_);
+        plain_ = nullptr;
+        plain_bytes_ = 0;
+    }
 }
 
 void VisionEncoder::fetch(int s, int buf) {

@@ -61,6 +61,17 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
     // this split's keys: whole tiles, the last split takes the rest
     const int per = nsplit > 1 ? ((n_kv + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : n_kv;
     const int kbeg = split * per, kend = min(n_kv, kbeg + per);
+    if (nsplit > 1 && kbeg >= kend) {
+        if (lane < kRows) {
+            const int row = r0 + lane;
+            if (row < N) {
+                const int64_t th = ((int64_t) split * N + row) * H + h;
+                part_ml[th * 2] = -FLT_MAX;
+                part_ml[th * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
 
     // Q fragments: row my_row's dims of this quad pair's two 32-wide sub-blocks (qp, qp + 4), scaled, fp16; the
     // scale carries log2(e) so the softmax runs on exp2

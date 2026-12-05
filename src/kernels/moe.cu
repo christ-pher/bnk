@@ -150,10 +150,10 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
         float4 * mx = (float4 *) msg->x();
         const float4 * xs = (const float4 *) x;
         for (int i = j; i < T * E / 4; i += blockDim.x) mx[i] = xs[i];
-        __threadfence_system();
     }
     __syncthreads();
     if (j == 0) {
+        __threadfence_system();
         msg->seq_req = *seq;
         g_moe_ts[g_moe_layer & 63][0] = gtimer();
     }
