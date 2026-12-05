@@ -188,6 +188,10 @@ class State:
         ):
             raise ValueError("engine_env must map BNK_ variable names to strings")
         engine_env = {key: value for key, value in engine_env.items() if key not in os.environ}
+        # what the stats report as this server's identity (benchmarks key their results by it): the config's name and
+        # the engine variables in effect (the config's, and BNK_ ones from the environment, which win)
+        self.config_name = Path(args.config).stem if args.config else None
+        self.engine_env = {**engine_env, **{k: v for k, v in os.environ.items() if k.startswith("BNK_LOOP")}}
         on_log = lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line})   # noqa: E731
         if args.ink_split_gpu and not self.template.inkling:
             print("bnk: note: --ink-split-gpu applies to Inkling only; ignored for this model", flush=True)
@@ -1019,7 +1023,9 @@ class Handler(BaseHTTPRequestHandler):
         return {"model": S.model_id, "uptime": time.time() - S.started, "started": S.started,
                 "alive": S.engine.alive(), "waiting": waiting, "defaults": S.defaults,
                 "engine": {"n_ctx": info.get("n_ctx"), "n_vocab": info.get("n_vocab"), "mtp": info.get("mtp"),
-                           "name": info.get("model"), "args": S.engine.args},
+                           "name": info.get("model"), "args": S.engine.args, "config": S.config_name,
+                           "env": S.engine_env,
+                           "effort": (S.config.get("chat_template_kwargs") or {}).get("reasoning_effort")},
                 "gpu": S.telemetry.gpu.static, "live": S.telemetry.live(),
                 "history": list(S.telemetry.history), "recent": list(S.recent),
                 "conversations": S.convs.snapshot(),
