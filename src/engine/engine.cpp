@@ -1126,8 +1126,8 @@ void Engine::gdn(int il, int T) {
     dbg(st_, il, "linear_attn_qkv_mixed", qkv, (size_t) T * C);
     for (const Win & w : wins_) {
         float * cw = co + (size_t) w.r0 * C, * gw = gg + (size_t) w.r0 * nv, * bw = gb + (size_t) w.r0 * nv;
-        gdn_conv(w.q->conv_buf[si_], F(L.ssm_conv1d), cw, w.T, C, K, st_);
-        gdn_prep(cw, w.T, C, c.ssm_groups, nv, S, gw, bw, F(L.ssm_dt), F(L.ssm_a), c.rms_eps, st_);
+        gdn_conv_prep(w.q->conv_buf[si_], F(L.ssm_conv1d), cw, w.T, C, K, c.ssm_groups, nv, S, gw, bw, F(L.ssm_dt),
+                      F(L.ssm_a), c.rms_eps, st_);
         gdn_recurrence(cw, C, gw, bw, w.q->ssm_state[si_], gdn_o_.p + (size_t) w.r0 * nv * S, w.T, c.ssm_groups, nv,
                        S, w.commit ? w.T : 0, st_);
     }
@@ -1541,11 +1541,21 @@ void Engine::predict_stats(int il, int T) {
                 (double) extra10 / layers, 100.0 * hit16 / std::max<int64_t>(1, miss), (double) extra16 / layers);
 }
 
+bool Engine::all_res_fast() const {
+    const int64_t total_exp = (int64_t) (l1_ - l0_) * model_.cfg.n_expert;
+    static const bool svc_prof = getenv("BNK_SVC_PROF") != nullptr;
+    static const bool pstats = getenv("BNK_PREDICT_STATS") != nullptr;
+    static const bool force_mail = getenv("BNK_FORCE_MAILBOX") != nullptr;
+    return total_exp > 0 && cache_.resident() == total_exp && !route_log_ && opt_.counts_out.empty() &&
+           !svc_prof && !pstats && !force_mail;
+}
+
 void Engine::moe(int il, int T) {
     const Config & c = model_.cfg;
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, k = c.n_expert_used, FF = c.n_ff_shexp;
     const MoeLayerDesc d = cache_.desc(il);
+    const bool no_mail = fwd_all_res_ && opt_.use_graphs && !dump_all;
     quantize_mixed(T);
     // the shared expert (and its gate) needs only mixed / mixact: beside the routed experts (act_ is its own: the
     // routed path does not touch it)
@@ -1571,12 +1581,13 @@ void Engine::moe(int il, int T) {
     // the experts' choice and the hit list in one launch (BNK_FUSE_PLAN=0: two)
     static const bool fuse_plan = !getenv("BNK_FUSE_PLAN") || atoi(getenv("BNK_FUSE_PLAN")) != 0;
     if (fuse_plan) {
-        moe_route_plan(rlogits_, c.n_expert, c.expert_weights_scale, rids_, rw_, T, k, d, moes_, msg(si_), mixed_, E,
-                       &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_);
+        moe_route_plan(rlogits_, c.n_expert, c.expert_weights_scale, rids_.p, rw_.p, T, k, d, moes_,
+                       no_mail ? nullptr : msg(si_), mixed_, E, &d_par_->seq,
+                       no_mail ? nullptr : counts_.p + (size_t) il * c.n_expert, st_);
     } else {
         route_topk(rlogits_, T, c.n_expert, k, rids_, rw_, c.expert_weights_scale, st_);
-        moe_plan(rids_, rw_, T, k, d, moes_, msg(si_), mixed_, E, &d_par_->seq, counts_.p + (size_t) il * c.n_expert,
-                 st_);
+        moe_plan(rids_, rw_, T, k, d, moes_, no_mail ? nullptr : msg(si_), mixed_, E, &d_par_->seq,
+                 no_mail ? nullptr : counts_.p + (size_t) il * c.n_expert, st_);
     }
     if (route_log_)
         CUDA_CHECK(cudaMemcpyAsync(route_dev_.p + (size_t) il * kMaxWindow * k, rids_.p, (size_t) T * k * 4,
@@ -1607,7 +1618,8 @@ void Engine::moe(int il, int T) {
         }
     }
     join(0);
-    moe_reduce(moes_, msg(si_), shared_out_, sgate_, moe_out_, T, k, E, st_, &d_par_->seq, true);   // (waits for the CPU too)
+    moe_reduce(moes_, no_mail ? nullptr : msg(si_), shared_out_, sgate_, moe_out_, T, k, E, st_,
+               no_mail ? nullptr : &d_par_->seq, true);   // (waits for the CPU too when mailbox is active)
 }
 
 void Engine::head(int T) {
@@ -1809,8 +1821,15 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
     ple_gather();
     fwd_graph_ = opt_.use_graphs && !head_->dump_all;
     fwd_exec_ = nullptr;
+    fwd_all_res_ = false;
     if (fwd_graph_) {
+        const bool want_res = all_res_fast();
         FwdGraph & fg = fwd_graphs_[key];
+        if (fg.exec && fg.all_res && !want_res) {   // cache evicted an expert since capture: rebuild with mailbox
+            cudaGraphExecDestroy(fg.exec);
+            fg.exec = nullptr;
+            fg.all_res = false;
+        }
         if (!fg.exec) {
             while ((int) fwd_graphs_.size() > max_fwd_graphs_) {   // the least recently used layout goes
                 auto lru = fwd_graphs_.end();
@@ -1825,6 +1844,8 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
             // an instantiated graph holds device memory: the expert cache gives it up (charged to the budget,
             // at the measured size), so the reserve for cuBLAS and the other graphs stays intact
             budget_.make_room(kGraphBytesEst);
+            // re-check after make_room (which may have shrunk the expert cache!)
+            fwd_all_res_ = all_res_fast();
             size_t f0 = 0, f1 = 0, tot = 0;
             cudaMemGetInfo(&f0, &tot);
             cudaGraph_t g;
@@ -1835,12 +1856,14 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
             cudaGraphDestroy(g);
             cudaMemGetInfo(&f1, &tot);
             fg.bytes = f0 > f1 ? f0 - f1 : 0;
+            fg.all_res = fwd_all_res_;
             budget_.charge(fg.bytes);
             graph_bytes_ += fg.bytes;
             ++graph_captures_;
         }
         fg.used = ++fwd_graph_age_;
         fwd_exec_ = fg.exec;
+        fwd_all_res_ = fg.all_res;
     }
 }
 
@@ -1899,6 +1922,14 @@ void Engine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane
 
 void Engine::fwd_service() {
     if (!fwd_graph_) return;
+    if (fwd_all_res_) {
+        const int64_t r = (int64_t) last_T * model_.cfg.n_expert_used;
+        for (const auto & [il, st] : steps_) {
+            head_->times.routed += r;
+            head_->layer_routed[il] += r;
+        }
+        return;
+    }
     DeviceScope ds(dev_);
     service_cpu(seq_, last_T);
     static const bool prof = getenv("BNK_SVC_PROF") != nullptr;
@@ -1950,9 +1981,28 @@ void Engine::mtp_feed(const float * R_rows, const int32_t * tokens, int n, int p
     const int HC = model_.cfg.hc_dim();
     if (!cur_->mtp_R) CUDA_CHECK(cudaMalloc(&cur_->mtp_R, (size_t) HC * 4));
     if (cur_->mtp_cell >= 0 && cur_->mtp_cell == pos0 - 1) mtp_.run(cur_->mtp_R, tokens, 1, cur_->mtp_cell, false, nullptr);
-    for (int r0 = 0; r0 < n - 1; r0 += kMaxWindow) {
-        const int rr = std::min(kMaxWindow, n - 1 - r0);
-        mtp_.run(R_rows + (size_t) r0 * HC, tokens + r0 + 1, rr, pos0 + r0, false, nullptr);
+    static const bool old_feed = getenv("BNK_MTP_FEED_OLD") != nullptr;
+    if (!old_feed && n - 1 > kMaxWindow && pf_max_ >= n && pf_.qfull.p && pf_.qfull.n >= (size_t) HC) {
+        MtpLayer::PromptScratch sc;
+        sc.tok = pf_.tok.p;
+        sc.emb = pf_.x.p;
+        sc.en = pf_.out.p;
+        sc.e2 = pf_.moe.p;
+        sc.hn = pf_.xn.p;
+        sc.R = pf_.qfull.p;
+        sc.gpre = pf_.gpre.p;
+        sc.lo = pf_.lo.p;
+        sc.mixed = pf_.mixed.p;
+        sc.k = pf_.k.p;
+        sc.v = pf_.v.p;
+        sc.ik = pf_.ik.p;
+        sc.max_rows = std::min(pf_max_, (int) (pf_.qfull.n / HC));
+        mtp_.feed_prompt(R_rows, tokens + 1, n - 1, pos0, gemm_, sc, st_);
+    } else {
+        for (int r0 = 0; r0 < n - 1; r0 += kMaxWindow) {
+            const int rr = std::min(kMaxWindow, n - 1 - r0);
+            mtp_.run(R_rows + (size_t) r0 * HC, tokens + r0 + 1, rr, pos0 + r0, false, nullptr);
+        }
     }
     CUDA_CHECK(cudaMemcpyAsync(cur_->mtp_R, R_rows + (size_t) (n - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
     cur_->mtp_cell = pos0 + n - 1;
@@ -2196,14 +2246,15 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         }
         if (pf_max_ > 0 && chunked && next_ && pipe) {
             const int N = (int) std::min<size_t>(chunk, left);
+            const bool final_chunk = i + N >= tokens.size();
             const int32_t * tk = tokens.data() + i;
             const double c0 = now_ms();
-            prefill_chunk_here(tk, N, buf);
+            prefill_chunk_here(tk, N, buf, false);
             worker_->wait();   // the previous chunk is through every stage (its progress reported here)
             if (posted && on_prefill_progress) on_prefill_progress(handed, tokens.size());
             const int b = buf;
-            worker_->post([this, t, tk, N, pos0, b, c0]() {
-                for (Engine * s = next_.get(); s; s = s->next_.get()) s->prefill_chunk_here(tk, N, b);
+            worker_->post([this, t, tk, N, pos0, b, c0, final_chunk]() {
+                for (Engine * s = next_.get(); s; s = s->next_.get()) s->prefill_chunk_here(tk, N, b, final_chunk);
                 t->mtp_feed(t->pf_.res, tk, N, pos0);
                 std::lock_guard<std::mutex> lk(stats_mu_);
                 pstats.ms += now_ms() - c0;
@@ -2219,7 +2270,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         drain();   // a short tail or no pipeline: every stage idle first
         if (pf_max_ > 0 && chunked) {
             const int N = (int) std::min<size_t>(pf_max_, left);
-            prefill_chunk(tokens.data() + i, N);
+            prefill_chunk(tokens.data() + i, N, i + N >= tokens.size());
             t->mtp_feed(t->pf_.res, tokens.data() + i, N, pos0);
             i += N;
         } else {

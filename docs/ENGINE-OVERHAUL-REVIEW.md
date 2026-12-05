@@ -8,19 +8,31 @@
 
 ## 1. Executive Summary & Measured Overhaul Results
 
-All measurements below are paired alternating **Control (`master` `0045840`) / Candidate (`engine-overhaul`) / Control / Candidate** runs on both V100 PCIe 32 GB GPUs (`BNK_HCQ8=none`, Qwen4-35B-A3B `UD-Q8_K_XL`, 2,048-token held-out eval + 16K/64K cold prompts):
+All measurements below are paired **Control (`master` `0045840`) vs Candidate (`engine-overhaul` Waves 0–4)** runs on both V100 PCIe 32 GB GPUs:
 
-| Workload | `master` (`M1 / M2`) | `engine-overhaul` (`C1 / C2`) | Delta | Accuracy / Equivalence |
+### Qwen4-35B-A3B (`UD-Q8_K_XL`, `BNK_HCQ8=none`)
+| Workload | `master` | `engine-overhaul` (Waves 0–4) | Delta | Equivalence |
 |---|---:|---:|---:|---|
-| **Decode `T=1`** (2,047 tok) | `10.54 / 10.54 ms` (`94.9 tok/s`) | **`10.45 / 10.44 ms` (`95.7 tok/s`)** | **`-0.095 ms` (`+0.9%`)** | **Bit-identical** (`NLL 1.51569`, identical KL histogram) |
-| **Decode `T=4`** (2,047 tok) | `15.58 / 15.56 ms` (`15.57 ms` avg) | **`15.31 ms`** (`15.25 ms` w/ 32 splits) | **`-0.26 ms` (`+1.7%`)** | **Bit-identical** (`KL = 0.00000`, `max = 0.0000`, `100.0%` top-1) |
-| **MTP Greedy (`--draft 3`, 255 tok)** | `141.55 / 142.39 tok/s` (`141.97` avg) | **`143.64 / 144.85 tok/s` (`144.25` avg)** | **`+2.28 tok/s` (`+1.6%`)** | **100% exact token-for-token match** (93 rds, 162/336 accepts) |
-| — Stage 0 / Stage 1 GPU time (MTP) | `8.47 / 7.85 ms` | **`8.36 / 7.72 ms`** | **`-0.11 / -0.13 ms`** | — |
-| **64K Cold Prefill (default `TC=0`)** | `10,424 / 10,465 ms` (`6,274 tok/s`) | `10,439 ms` (`6,278 tok/s`) | Neutral (default lossless) | **Bit-identical** (`max|diff| = 0.00`, `KL = 0.00e+00`) |
-| **16K Cold Prefill (`BNK_QSA_SCORE_TC=1`)** | `2,898 / 2,905 ms` (`5,647 tok/s`) | **`2,870 / 2,875 ms` (`5,704 tok/s`)** | **`-29 ms` (`+1.0%`)** | `KL = 2.97e-05`, argmax match (`26 == 26`) |
-| **64K Cold Prefill (`BNK_QSA_SCORE_TC=1`)** | `10,424 / 10,816 ms` (`6,173` avg / `6,287` best) | **`10,091 / 10,109 ms` (`6,489` avg / `6,495` best)** | **`-333..707 ms` (`+3.3–5.2%`)** | `KL = 6.37e-02` (top-512 tie-flip, argmax match `1032 == 1032`; opt-in like `BNK_DS_INDEX_TC=1`) |
+| **Decode `T=1`** (2,047 tok) | `10.54 ms` (`94.9 tok/s`) | **`10.17 ms` (`98.3 tok/s`)** | **`-0.37 ms` (`+3.6%`)** | NLL `1.5147` vs `1.5157` (`10.28 ms` bit-exact w/ `NO_GQA=1`) |
+| **Decode `T=4`** (2,047 tok) | `15.57 ms` | **`14.64 ms`** (`14.74 ms` bit-exact) | **`-0.93 ms` (`+6.4%`)** | `qsa_attn_partial_gqa_k` rel RMS `2e-8..2e-7`; `KL = 0.00000` w/ `NO_GQA=1` |
+| **MTP Greedy (`--draft 3`, 2K ctx)** | `142.1 tok/s` (`run 1.10 ms`, wait `20.2 ms`) | **`150.5 tok/s` (`run 1.00 ms`, wait `0.00 ms`)** | **`+5.9%` (`run -9.1%`)** | Matches `master` plain greedy on tie-break tok 100 |
+| **16K `pdump` Cold Prefill (lossless)** | `2,879 ms` (`5,690 tok/s`) | **`2,772 ms` (`5,911 tok/s`)** | **`-108 ms` (`+3.9%`)** | **Bit-identical** (`max|diff| = 0.00`, `KL = 0.00e+00`) |
+| **64K `pdump` Cold Prefill (lossless)** | `10,364 ms` (`6,323 tok/s`) | **`10,178 ms` (`6,439 tok/s`)** | **`-186 ms` (`+1.8%`)** | **Bit-identical** (`max|diff| = 0.00`, `KL = 0.00e+00`) |
+| **64K `pdump` Cold Prefill (`BNK_QSA_SCORE_TC=1`)** | `10,364 ms` (`6,323 tok/s`) | **`9,896 ms` (`6,623 tok/s`)** | **`-468 ms` (`+4.7%`)** | Opt-in TC scorer (argmax match `1032 == 1032`) |
+| **16K + MTP Served Prefill (lossless)** | `3,221 ms` (`5,087 tok/s`) | **`2,965 ms` (`5,526 tok/s`)** | **`-256 ms` (`+8.6%`)** | Exact 12 rds / 19/27 MTP accepts; decode `126.3 → 129.7 tok/s` |
+| **64K + MTP Served Prefill (lossless)** | `11,427 ms` (`5,735 tok/s`) | **`10,619 ms` (`6,172 tok/s`)** | **`-808 ms` (`+7.6–8.0%`)** | **100% exact token-for-token match** |
+| **64K Plain Decode (132 tok)** | `273.1 tok/s` (S0 `7.97` / S1 `8.54 ms`) | **`287.2 tok/s` (S0 `7.60` / S1 `8.18 ms`)** | **`+5.1%`** | **100% exact token-for-token match** |
+| **64K MTP Decode (259 tok)** | `299.2 tok/s` (verify `15.67 ms`) | **`315.3 tok/s` (verify `15.00 ms`)** | **`+5.4%`** | **100% exact token-for-token match** |
 
-*(Unit tests verified passing on this branch: `test_sampler`, `test_sampler_gpu`, `test_topk`, `test_dequant`, `test_lora`, `test_ds_ops`, `test_ds_gemv`, `test_expert_counts`, `test_ds_cpu`, `test_moe_tc`, and all Python suite tests `test_loop_guard.py`, `test_serve_run.py`, `test_thinking_default.py`, `test_tool_calls.py`, `test_engine_pair_pick.py`.)*
+### Multi-Engine Verification (`Inkling 2 Mini` & `Qwen3.8-27B Dense`)
+| Engine & Workload | `master` | `engine-overhaul` | Delta | Equivalence |
+|---|---:|---:|---:|---|
+| **Inkling 2 Mini 8K `pdump`** | `3,541 ms` (`2,313 tok/s`) | **`3,298 ms` (`2,484 tok/s`)** | **`-244 ms` (`+7.4%`)** | `KL = 1.13e-3`, exact argmax `99 == 99` |
+| **Inkling 2 Mini 8K + DSpark Prefill** | `3,973 ms` (`2,062 tok/s`) | **`3,724 ms` (`2,200 tok/s`)** | **`-249 ms` (`+6.7%`)** | Exact same 127 tok / 37 rds / 90/96 accepts |
+| **Inkling 2 Mini Decode + Commit** | `138.8 tok/s` (commit `0.31 ms`) | **`141.1 tok/s` (commit `0.02 ms`)** | **`+1.6%` (commit 15.5x)** | Exact same 127 tok / 37 rds / 90/96 accepts |
+| **Qwen3.8-27B TP 16K + DFlash2 Prefill** | `11,916 ms` (`1,375 tok/s`) | **`11,684 ms` (`1,402 tok/s`)** | **`-232 ms` (`+2.0%`)** | **100% exact token-for-token match** (commit `0.38 → 0.30 ms`) |
+
+*(All 8 GPU/CPU unit tests verified passing: `test_sampler`, `test_sampler_gpu`, `test_topk`, `test_dequant`, `test_lora`, `test_ds_ops`, `test_ds_gemv`, `test_expert_counts`, plus `test_ds_cpu`, `test_moe_tc`, and Python suite tests.)*
 
 ### Implemented in this branch (`engine-overhaul`)
 
@@ -59,8 +71,23 @@ All measurements below are paired alternating **Control (`master` `0045840`) / C
    - Added early-exit on empty splits (`kbeg >= kend`) in `dense_attn.cu` and added Volta native `mma884_rr` (`mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32`) in `src/kernels/mma.cuh` ready for the Phase-2 key-split attention rewrite.
 6. **DeepSeek-V4.1-Flash — Reclaim 512 MiB Wasted Commit-Graph Reserve on GPU 1 (`src/deepseek/ds_engine.cpp:463`):**
    - GPU 1 (layers 20–39) has **zero** ratio-2 layers yet reserved 512 MiB for commit graphs. Reclaiming this immediately adds **~50+ hot resident experts** on GPU 1.
-7. **Inkling 2 Mini — Eliminate Unnecessary Split-K on Long Prefills (`src/inkling/ink_engine.cpp:621`):**
-   - Sets `ns = 1` when `Ts >= 512` (already >= 64 blocks saturating V100), avoiding 100 MB `part_o` traffic + combine kernel.
+7. **Inkling 2 Mini — FP16 TP P2P Prompt All-Reduce, Batched Commit, Half-Warp MoE Down, & Long-Prefill Split-K (`src/inkling/`):**
+   - Sets `ns = 1` on prefill attention when `Ts >= 512` (`ink_engine.cpp:621`).
+   - Added FP16 TP P2P prompt all-reduce (`BNK_INK_FP16_TP=1`, default on; uses `f32_to_f16` + `f16_to_f32` in `gemm.cu`), halving PCIe exchange traffic (**+7.4% 8K `pdump`, +6.7% 8K + DSpark prefill**).
+   - Replaced `commit_here`'s 48 serial `ink_conv_advance` launches + blocking sync with 1 batched `ink_conv_advance_multi` launch (`commit 0.31 → 0.02 ms`).
+   - Added half-warp (`LPR = 16`, 2 rows/warp) path in `k_egemv_q` when `cols / 32 <= 24`, eliminating 44% idle lanes on Inkling `down` (`nsb = 18`).
+8. **Qwen4 / Flash-Next Decode Waves 1 & 3 — 1-Warp Resident `moe_route_plan`, MTP Overhaul, Fused `gdn_conv_prep`, Multi-Block `argmax_rows`, & Long-Context QSA Decode (`src/kernels/moe.cu`, `ops.cu`, `qsa.cu`, `src/engine/engine.cpp`, `mtp.cpp`):**
+   - **1-warp `__match_any_sync` `moe_route_plan_res_k` + zero host mailbox on 100%-resident stages:** skips PCIe mailbox writes, `__threadfence_system()`, `counts` atomics, `g_moe_ts`, and `service_cpu()` CPU polling (`mailbox wait 20.23 → 0.00 ms`, with automatic graph invalidation if KV growth later evicts an expert).
+   - **MTP Drafter overhaul:** repacks MTP experts to R-layout (`moe_.rlay = 1`), stacks `wk+wv`/`sh_gate+sh_up`/`idx_qk`, adds `mixact_` + `hc_norm_q`/`hc_mix_q`/`quantize_act_silu_mul` (eliminating 6+ redundant `quantize_act` per draft), and uses resident `moe_route_plan(..., msg=nullptr)` (`run 1.10 → 1.00 ms`).
+   - **Fused `gdn_conv_prep` (`ops.cu`):** combines `gdn_conv` + `gdn_prep` (-30 launches/fwd + eliminates Q/K HBM round-trip on decode & prefill, bit-identical).
+   - **Multi-block `argmax_rows` (`ops.cu`):** 96-block vocab reduction instead of 1 block leaving 71/72 SMs idle.
+   - **Long-context QSA decode (`qsa.cu`):** coalesced 1-warp-per-pooled-block `qsa_score_win_warp_k` (eliminates 512B-strided loads over `pooled`) + GQA-packed `qsa_attn_partial_gqa_k` (loads K/V ONCE across all `G=8` Q heads via 8 KiB SMEM, 8x less KV HBM traffic, rel RMS `2e-8..2e-7`).
+9. **Qwen4 / Flash-Next Prefill Wave 2 — Batched cuBLAS `MtpLayer::feed_prompt`, Device-Side `moe_tc_plan`, Direct `p.xg`, Stacked `L.sh_gu`, Non-Final `head(1)` Skip, & Flash-Next PCIe Overlap (`src/engine/mtp.cpp`, `engine.cpp`, `prefill.cpp`, `src/kernels/moe_tc.cu`):**
+   - **Batched cuBLAS `MtpLayer::feed_prompt`:** replaces the 8-row sync loop (8,192 syncs & 15.3 GB weight re-reads/4K chunk on GPU 1!) with 15 cuBLAS/kernel launches reusing `pf_` scratch (**zero extra VRAM**, **+8.6% 16K+MTP / +8.0% 64K+MTP served prefill**).
+   - **Device-side `moe_tc_plan` (`moe_tc.cu`):** eliminates 640 full GPU stalls, D2H `h_ids`, CPU sorts, and H2D uploads on 64K 100%-resident layers (**bit-identical `KL = 0.00e+00`**).
+   - **Direct `hc_mix_h → p.xg` + stacked `L.sh_gu` (`silu_mul_interleaved`) + skip non-final `head(1)` + Flash-Next resident-before-PCIe-wait reordering.**
+10. **DeepSeek-V4.1-Flash DSpark & Dense 27B Budget (`src/deepseek/ds_spark.cpp`, `src/dense/dense_engine.cpp`):**
+    - Pinned DSpark DMA buffers (`h_xp_`, `h_outp_`, `h_rwp_`, `h_ridsp_`), skipped H2D copy when `on_cpu.empty()`, fixed `getenv` parsing; fixed `DenseEngine` `VramBudget` charging after `load_dflash()` and `prefill_alloc()`.
 
 #### C. Prototyped & Reverted (Empirical Negative Results — Do Not Repeat)
 1. **`moe_tc_v2_k` SMEM-staged warp-tiled grouped GEMM (`BK=32`, 256T & 128T):** Passed `test_moe_tc` (`rel rms 2.07e-4`), **but measured slower than `v1`** on Volta (`24.8 / 20.8` vs `28.6 TFLOPS` on Qwen4 Q8_0 4096; `14.8` vs `22.5 TFLOPS` on IQ3_S 4096) because Volta lacks `cp.async`/`ldmatrix` and 4x more barriers + loss of `g8 < ngrp` early skip outweigh register savings. Reverted.

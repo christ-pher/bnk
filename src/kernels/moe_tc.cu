@@ -311,4 +311,55 @@ void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, cons
     check_launch("moe_tc_down");
 }
 
+constexpr int kMoeTcPlanMaxExp = 512;
+
+__global__ void moe_tc_plan_k(const int32_t * __restrict__ ids, int P, int k, int n_exp, const int32_t * __restrict__ slot_of,
+                              const uint8_t * base, size_t blob, int32_t * __restrict__ perm, int32_t * __restrict__ inv,
+                              TcItem * __restrict__ items, TcBlock * __restrict__ blocks, int max_blocks) {
+    __shared__ int cnt[kMoeTcPlanMaxExp], start[kMoeTcPlanMaxExp], fill[kMoeTcPlanMaxExp];
+    __shared__ int item[kMoeTcPlanMaxExp], bstart[kMoeTcPlanMaxExp];
+    __shared__ int total_blocks;
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < P; i += blockDim.x) atomicAdd(&cnt[ids[i]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int p = 0, it = 0, b = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            start[e] = p;
+            item[e] = cnt[e] ? it : -1;
+            bstart[e] = b;
+            p += cnt[e];
+            if (cnt[e]) {
+                ++it;
+                b += (cnt[e] + kTcTile - 1) / kTcTile;
+            }
+        }
+        total_blocks = b;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        const int m = cnt[e];
+        if (!m) continue;
+        const int it = item[e];
+        const int sl = slot_of[e];
+        items[it] = TcItem{base + (size_t) sl * blob, start[e], m, e};
+        for (int t0 = 0, b = bstart[e]; t0 < m; t0 += kTcTile, ++b) blocks[b] = TcBlock{it, t0};
+    }
+    for (int b = total_blocks + threadIdx.x; b < max_blocks; b += blockDim.x) blocks[b] = TcBlock{-1, 0};
+    for (int i = threadIdx.x; i < P; i += blockDim.x) {
+        const int e = ids[i];
+        const int p = start[e] + atomicAdd(&fill[e], 1);
+        perm[p] = i / k;
+        inv[i] = p;
+    }
+}
+
+void moe_tc_plan(const int32_t * ids, int P, int k, int n_exp, const MoeLayerDesc & d, int32_t * perm, int32_t * inv,
+                 TcItem * items, TcBlock * blocks, int max_blocks, cudaStream_t st) {
+    if (n_exp > kMoeTcPlanMaxExp) throw std::runtime_error("moe_tc_plan: too many experts");
+    moe_tc_plan_k<<<1, 1024, 0, st>>>(ids, P, k, n_exp, d.slot_of, d.base, d.blob, perm, inv, items, blocks, max_blocks);
+    check_launch("moe_tc_plan");
+}
+
 }  // namespace bnk

@@ -36,6 +36,8 @@ void hc_combine(float * res, const float * out, const float * inj, int T, int hc
 void rmsnorm_rows(const float * x, const float * w, float * y, int rows, int n, int64_t ldx, int64_t ldy, float eps,
                   cudaStream_t s);
 void silu_mul(const float * g, const float * u, float * h, int64_t n, cudaStream_t s);
+// h[t][f] = silu(gu[t][f]) * gu[t][F + f] for row-interleaved [N][2*F] stacked gate+up
+void silu_mul_interleaved(const float * gu, float * h, int N, int F, cudaStream_t s);
 void add_scaled(float * y, const float * x, const float * scale_per_token, int T, int n, cudaStream_t s);
 void copy_f32(float * dst, const float * src, int64_t n, cudaStream_t s);
 // rows [0, n) of buf (row_elems floats each) = rows [from, from + n): an in-order shift, overlap allowed
@@ -49,6 +51,9 @@ void gdn_conv(const float * conv_in, const float * w, float * out, int T, int C,
 // q/k l2norm, beta = sigmoid(beta), g = softplus(alpha + dt) * a  (in place)
 void gdn_prep(float * conv_out, int T, int C, int nk, int nv, int S, float * alpha_g, float * beta, const float * dt,
               const float * a, float eps, cudaStream_t s);
+// Fused gdn_conv + gdn_prep: computes silu(conv1d) and L2-normalizes q/k heads in registers without an HBM round-trip.
+void gdn_conv_prep(const float * conv_in, const float * w, float * conv_out, int T, int C, int K, int nk, int nv, int S,
+                   float * alpha_g, float * beta, const float * dt, const float * a, float eps, cudaStream_t s);
 // Runs the delta rule over T tokens from `state` [nv][S][S] (column-major per head: state[h][j*S+i] = S[i][j]).
 // Writes outputs when out != null; writes the state reached after `commit` tokens back (0 = keep).
 void gdn_recurrence(const float * conv_out, int C, const float * g, const float * beta, float * state, float * out,

@@ -126,6 +126,8 @@ private:
     DevBuf<float> feat_;
     int tap_of_visit_[64];
     DevBuf<float> inbox_[2][2];            // [point: attention / MoE][visit parity]: the peer's partial [W][E]
+    DevBuf<half> inbox16_[2][2], tp_send16_;   // prompt chunks: fp16 TP P2P exchange (half the PCIe bytes)
+    std::map<float *, std::pair<DevBuf<const float *>, DevBuf<float *>>> commit_ptrs_;
     std::vector<cudaEvent_t> ev_[2];       // per point and visit: this rank's partial is in the peer's inbox
     cudaEvent_t ev_head_ = nullptr, ev_fork_ = nullptr, ev_join_ = nullptr;
     DevBuf<float> head_part_;              // rank 1: its vocabulary rows' logits [kInkWin][vocab_n]

@@ -35,6 +35,34 @@ std::vector<float> plus_one(const TensorRef & t) {
     return v;
 }
 
+inline void mtp_gemv_q(const QMat & W, const ActQ8 & xq, const float * x, int64_t ldx, int T, float * y, int64_t ldy,
+                       cudaStream_t s, GemvSplit sp = {}) {
+    if (is_float_format(W.type)) gemv(W, nullptr, x, ldx, T, y, ldy, false, s, sp);
+    else gemv(W, &xq, nullptr, 0, T, y, ldy, false, s, sp);
+}
+
+inline bool mtp_f16_act_path(const QMat & W, int T) {
+    static const int mn = getenv("BNK_F16ACT_MIN") ? atoi(getenv("BNK_F16ACT_MIN")) : 3;
+    return W.type == 1 /* F16 */ && mn > 0 && T >= mn && T <= 16 && W.rows >= 256 && W.cols % 32 == 0 &&
+           !use_ref_gemv();
+}
+
+inline void mtp_gemv_mq(const QMat & W, const ActQ8 & xq, const float * x, int64_t ldx, int T, float * y, int64_t ldy,
+                        cudaStream_t s, GemvSplit sp = {}) {
+    if (xq.h && xq.cols_pad == ldx && mtp_f16_act_path(W, T)) return gemv_f16_act(W, xq, T, y, ldy, false, s, sp);
+    mtp_gemv_q(W, xq, x, ldx, T, y, ldy, s, sp);
+}
+
+inline ActQ8 act_row_view(const ActQ8 & a, int r0, int T_sub) {
+    ActQ8 v = a;
+    v.q = a.q + (size_t) r0 * a.cols_pad;
+    v.d = a.d + (size_t) r0 * (a.cols_pad / 32);
+    if (a.s) v.s = a.s + (size_t) r0 * (a.cols_pad / 16);
+    if (a.h) v.h = a.h + (size_t) r0 * a.cols_pad;
+    v.T = T_sub;
+    return v;
+}
+
 }  // namespace
 
 void MtpLayer::ensure_ctx(int cells) {
@@ -110,22 +138,6 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
         vram_ += m.row_bytes * m.rows;
         return m;
     };
-    // rows [r0, r0 + n) of a BF16 matrix, as Q8_0 (R layout)
-    auto mat_rows = [&](const std::string & name, int64_t r0, int64_t n) {
-        const TensorRef & t = g.get(name);
-        if (t.type != GGML_TYPE_BF16) throw std::runtime_error(name + ": expected BF16");
-        const int64_t cols = t.ne[0];
-        std::vector<float> f((size_t) n * cols);
-        ggml_bf16_to_fp32_row((const ggml_bf16_t *) t.data + r0 * cols, f.data(), n * cols);
-        const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, cols);
-        std::vector<uint8_t> q(rb * n);
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, n, cols, nullptr);
-        void * d = nullptr;
-        QMat m = upload_matrix(q.data(), GGML_TYPE_Q8_0, n, cols, rb, true, &d);
-        allocs_.push_back(d);
-        vram_ += m.row_bytes * m.rows;
-        return m;
-    };
     auto norm = [&](const std::string & name) {
         QMat m;
         m.data = dev_f32(plus_one(g.get(name)));
@@ -148,9 +160,30 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     hc_attn_ = hcw(L + "attn_hyper_connection.", true);
     hc_mlp_ = hcw(L + "mlp_hyper_connection.", true);
     hc_mix_ = hcw("mtp.hyper_connection_mixer.", false);
+    // Two matrices stacked row-wise into one Q8_0 (R layout) allocation when compatible, returning views a and b.
+    auto mat_pair = [&](const std::string & na, const std::string & nb, QMat & a, QMat & b, QMat & ab) {
+        const TensorRef & ta = g.get(na), & tb = g.get(nb);
+        if (ta.type == GGML_TYPE_BF16 && tb.type == GGML_TYPE_BF16 && ta.ne[0] == tb.ne[0] && ta.ne[0] % 32 == 0) {
+            const int64_t ra = ta.nrows(), rb_n = tb.nrows(), cols = ta.ne[0];
+            std::vector<float> f((size_t) (ra + rb_n) * cols);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) ta.data, f.data(), ra * cols);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) tb.data, f.data() + (size_t) ra * cols, rb_n * cols);
+            const size_t qrb = ggml_row_size(GGML_TYPE_Q8_0, cols);
+            std::vector<uint8_t> q(qrb * (ra + rb_n));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, ra + rb_n, cols, nullptr);
+            void * d = nullptr;
+            ab = upload_matrix(q.data(), GGML_TYPE_Q8_0, ra + rb_n, cols, qrb, true, &d);
+            allocs_.push_back(d);
+            vram_ += ab.row_bytes * ab.rows;
+            a = qmat_rows(ab, 0, ra);
+            b = qmat_rows(ab, ra, rb_n);
+            return;
+        }
+        a = mat(na);
+        b = mat(nb);
+    };
     wq_ = mat(L + "self_attn.q_proj.weight");
-    wk_ = mat(L + "self_attn.k_proj.weight");
-    wv_ = mat(L + "self_attn.v_proj.weight");
+    mat_pair(L + "self_attn.k_proj.weight", L + "self_attn.v_proj.weight", wk_, wv_, wkv_);
     wo_ = mat(L + "self_attn.o_proj.weight");
     q_norm_ = dev_f32(plus_one(g.get(L + "self_attn.q_norm.weight")));
     k_norm_ = dev_f32(plus_one(g.get(L + "self_attn.k_norm.weight")));
@@ -158,8 +191,9 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     // the key (as llama.cpp's converter splits it); zero-centred norms
     if (g.find(L + "self_attn.indexer.index_qk_proj.weight") && c.idx_heads > 0 && !getenv("BNK_MTP_DENSE")) {
         const int nq = c.idx_heads * c.idx_dim;
-        idx_q_ = mat_rows(L + "self_attn.indexer.index_qk_proj.weight", 0, nq);
-        idx_k_ = mat_rows(L + "self_attn.indexer.index_qk_proj.weight", nq, c.idx_dim);
+        idx_qk_ = mat(L + "self_attn.indexer.index_qk_proj.weight");
+        idx_q_ = qmat_rows(idx_qk_, 0, nq);
+        idx_k_ = qmat_rows(idx_qk_, nq, c.idx_dim);
         idx_q_norm_ = dev_f32(plus_one(g.get(L + "self_attn.indexer.q_layernorm.weight")));
         idx_k_norm_ = dev_f32(plus_one(g.get(L + "self_attn.indexer.k_layernorm.weight")));
         int r = 0;
@@ -169,18 +203,23 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
         sparse_ = r > 0;
     }
     router_ = mat(L + "mlp.gate.weight", true);
-    sh_gate_ = mat(L + "mlp.shared_expert.gate_proj.weight");
-    sh_up_ = mat(L + "mlp.shared_expert.up_proj.weight");
+    mat_pair(L + "mlp.shared_expert.gate_proj.weight", L + "mlp.shared_expert.up_proj.weight", sh_gate_, sh_up_, sh_gu_);
     sh_down_ = mat(L + "mlp.shared_expert.down_proj.weight");
     sh_gate_inp_ = mat(L + "mlp.shared_expert_gate.weight", true);
 
-    // all routed experts resident: blob = [gate rows | up rows | down rows], as the main cache
+    // all routed experts resident: blob = [gate rows | up rows | down rows], repacked to R-layout when supported
     const TensorRef & gu = g.get(L + "mlp.experts.gate_up_proj");
     const TensorRef & dn = g.get(L + "mlp.experts.down_proj");
     const int n_exp = (int) gu.ne[2], F2 = (int) gu.ne[1];
     if (F2 != 2 * c.n_ff_exp || gu.ne[0] != E || dn.ne[1] != E || n_exp != c.n_expert)
         throw std::runtime_error("mtp: unexpected expert shapes");
-    const size_t gub = gu.nbytes / n_exp, dnb = dn.nbytes / n_exp;
+    const size_t gub_src = gu.nbytes / n_exp, dnb_src = dn.nbytes / n_exp;
+    const size_t grow_src = ggml_row_size(gu.type, E), drow_src = ggml_row_size(dn.type, c.n_ff_exp);
+    const bool use_r = r_supported(gu.type) && r_supported(dn.type) && !getenv("BNK_MTP_NO_RLAY");
+    const RLayout gl = use_r ? r_layout(gu.type, E) : RLayout{};
+    const RLayout dl = use_r ? r_layout(dn.type, c.n_ff_exp) : RLayout{};
+    const size_t gub = use_r ? (size_t) F2 * gl.row_bytes : gub_src;
+    const size_t dnb = use_r ? (size_t) E * dl.row_bytes : dnb_src;
     const size_t blob = (gub + dnb + 63) / 64 * 64;
     uint8_t * ex;
     CUDA_CHECK(cudaMalloc(&ex, blob * n_exp));
@@ -188,9 +227,22 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     vram_ += blob * n_exp;
     {
         std::vector<uint8_t> h(blob * n_exp, 0);
-        for (int e = 0; e < n_exp; ++e) {
-            memcpy(h.data() + e * blob, gu.data + e * gub, gub);
-            memcpy(h.data() + e * blob + gub, dn.data + e * dnb, dnb);
+        if (use_r) {
+            const int nt = std::min(16, n_exp);
+            std::vector<std::thread> th;
+            for (int ti = 0; ti < nt; ++ti)
+                th.emplace_back([&, ti]() {
+                    for (int e = ti; e < n_exp; e += nt) {
+                        r_repack(gl, gu.data + (size_t) e * gub_src, grow_src, F2, h.data() + (size_t) e * blob);
+                        r_repack(dl, dn.data + (size_t) e * dnb_src, drow_src, E, h.data() + (size_t) e * blob + gub);
+                    }
+                });
+            for (auto & t : th) t.join();
+        } else {
+            for (int e = 0; e < n_exp; ++e) {
+                memcpy(h.data() + (size_t) e * blob, gu.data + (size_t) e * gub_src, gub_src);
+                memcpy(h.data() + (size_t) e * blob + gub, dn.data + (size_t) e * dnb_src, dnb_src);
+            }
         }
         CUDA_CHECK(cudaMemcpy(ex, h.data(), h.size(), cudaMemcpyHostToDevice));
     }
@@ -206,8 +258,16 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     moe_.up_bytes = gub / 2;
     moe_.gate_type = gu.type;
     moe_.down_type = dn.type;
-    moe_.grow = ggml_row_size(gu.type, E);
-    moe_.drow = ggml_row_size(dn.type, c.n_ff_exp);
+    moe_.grow = use_r ? gl.row_bytes : grow_src;
+    moe_.drow = use_r ? dl.row_bytes : drow_src;
+    moe_.rlay = use_r ? 1 : 0;
+    moe_.slot_lo = 0;
+    moe_.slot_hi = n_exp;
+    if (use_r) {
+        const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e};
+        const uint32_t d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
+        for (int i = 0; i < 5; ++i) { moe_.go[i] = g5[i]; moe_.dof[i] = d5[i]; }
+    }
 
     // buffers
     const int F = c.n_ff_exp;
@@ -222,7 +282,10 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     y_.alloc(E); sample_.alloc(E); logits_.alloc(c.n_vocab); prob_.alloc(2);
     tok_dev_.alloc(W); pos_dev_.alloc(4); out_dev_.alloc(2);
     actq_.alloc(W * 4 * HC); actd_.alloc(W * 4 * HC / 32);
-    act_.q = actq_; act_.d = actd_;
+    acts_.alloc(W * 4 * HC / 16); acth_.alloc(W * 4 * HC);
+    act_.q = actq_; act_.d = actd_; act_.s = acts_; act_.h = acth_;
+    mixq_.alloc(W * E); mixd_.alloc(W * E / 32); mixs_.alloc(W * E / 16); mixh_.alloc(W * E);
+    mixact_.q = mixq_; mixact_.d = mixd_; mixact_.s = mixs_; mixact_.h = mixh_;
     // K/V cells per conversation slot: address space for the whole context, mapped as it grows (ensure_ctx)
     const size_t kv = (size_t) max_ctx * c.n_head_kv * kv_row_halves(c.head_dim);
     slots_ = std::vector<Slot>(std::max(1, slots));
@@ -328,15 +391,20 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
                 n_dvocab_ ? std::to_string(n_dvocab_).c_str() : "all");
 }
 
-void MtpLayer::hc_pre(const HcWeights & w, const float * res, int T, bool inject, float * mixed, float * inj) {
+void MtpLayer::hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj) {
     const Config & c = main_->cfg;
     const int E = c.n_embd, HC = c.hc_dim();
-    hc_norm(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, st_);
-    gemv_auto(w.down, xn_, HC, T, lo_, c.hc_rank, false, act_, st_);
-    if (inject) gemv_auto(w.inject, xn_, HC, T, inj, c.hc, false, act_, st_);
+    if (!is_float_format(w.down.type)) {
+        hc_norm_q(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, act_, st_);
+        mtp_gemv_q(w.down, act_, xn_, HC, T, lo_, c.hc_rank, st_);
+    } else {
+        hc_norm(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, st_);
+        gemv_auto(w.down, xn_, HC, T, lo_, c.hc_rank, false, act_, st_);
+    }
+    if (inject) mtp_gemv_q(w.inject, act_, xn_, HC, T, inj, c.hc, st_);
     silu_scale(lo_, (int64_t) T * c.hc_rank, 1.f / c.hc, st_);
     gemv_auto(w.up, lo_, c.hc_rank, T, gpre_, HC, false, act_, st_);
-    hc_mix(xn_, gpre_, mixed, T, c.hc, E, st_);
+    hc_mix_q(xn_, gpre_, mixed, T, c.hc, E, mixact_, st_);
 }
 
 void MtpLayer::after_main() {
@@ -354,6 +422,43 @@ int MtpLayer::run(const float * R_rows, const int32_t * next_tokens, int n, int 
     CUDA_CHECK(cudaMemcpyAsync(Rin_.p, R_rows, (size_t) n * HC * 4, cudaMemcpyDeviceToDevice, st_));
     memcpy(h_io_ + 8, next_tokens, n * 4);
     return forward(n, cell0, draft, prob);
+}
+
+void MtpLayer::feed_prompt(const float * R_rows, const int32_t * next_tokens, int n, int cell0, Gemm & gemm,
+                           const PromptScratch & s, cudaStream_t st) {
+    if (n <= 0) return;
+    DeviceScope ds(dev_);
+    if (cell0 + n > max_ctx_) throw std::runtime_error("mtp: context full");
+    const Config & c = main_->cfg;
+    const int E = c.n_embd, HC = c.hc_dim(), Hkv = c.n_head_kv, D = c.head_dim;
+    const int step = std::max(1, s.max_rows);
+    for (int r0 = 0; r0 < n; r0 += step) {
+        const int m = std::min(step, n - r0);
+        h_io_[16] = cell0 + r0;
+        CUDA_CHECK(cudaMemcpyAsync(pos_dev_.p, h_io_ + 16, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(s.tok, next_tokens + r0, (size_t) m * 4, cudaMemcpyHostToDevice, st));
+        dequant_gather(main_->tok_embd, s.tok, m, s.emb, st);
+        rmsnorm_rows(s.emb, w_emb_, s.en, m, E, E, E, c.rms_eps, st);
+        gemm.run(fc_emb_, s.en, E, m, s.e2, E);
+        rmsnorm_rows(R_rows + (size_t) r0 * HC, w_hid_, s.hn, m, HC, HC, HC, c.rms_eps, st);
+        gemm.run(fc_hid_, s.hn, E, m * c.hc, s.R, E);
+        add_bcast_streams(s.R, s.e2, m, c.hc, E, st);
+        hc_norm_h(s.R, (const float *) hc_attn_.norm.data, s.hn, gemm.xbuf(), m, c.hc, E, c.rms_eps, st);
+        gemm.run_h(hc_attn_.down, gemm.xbuf(), HC, m, s.lo, c.hc_rank);
+        silu_scale(s.lo, (int64_t) m * c.hc_rank, 1.f / c.hc, st);
+        gemm.run(hc_attn_.up, s.lo, c.hc_rank, m, s.gpre, HC);
+        hc_mix_h(s.hn, s.gpre, s.mixed, gemm.xbuf(), m, c.hc, E, st);
+        gemm.run_h(wk_, gemm.xbuf(), E, m, s.k, Hkv * D);
+        gemm.run_h(wv_, gemm.xbuf(), E, m, s.v, Hkv * D);
+        attn_prep(nullptr, s.k, s.v, q_norm_, k_norm_, nullptr, cur_->kc, cur_->vc, m, 0, Hkv, D, c.n_rot,
+                  c.rope_base, pos_dev_.p, c.rms_eps, st);
+        if (sparse_) {
+            gemm.run_h(idx_k_, gemm.xbuf(), E, m, s.ik, c.idx_dim);
+            qsa_store_keys(s.ik, cur_->kraw, m, c.idx_dim, pos_dev_.p, st);
+            qsa_pool(cur_->kraw, idx_k_norm_, cur_->pooled, m, qsh_, pos_dev_.p, st);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    }
 }
 
 int MtpLayer::step(int32_t tok, int cell, float * prob) {
@@ -406,13 +511,21 @@ void MtpLayer::enqueue(int n, bool draft) {
     add_bcast_streams(R_, e2_, n, c.hc, E, st_);
     // Cache-only updates need K/V and index keys. Query and residual injection are used only for the last row when drafting.
     hc_pre(hc_attn_, R_, n, draft, mixed_, inj_);
-    if (draft && n == 1) gemv_auto(wq_, mixed_, E, 1, qfull_, H * D * 2, false, act_, st_);
-    gemv_auto(wk_, mixed_, E, n, k_, Hkv * D, false, act_, st_);
-    gemv_auto(wv_, mixed_, E, n, v_, Hkv * D, false, act_, st_);
+    if (draft && n == 1) mtp_gemv_mq(wq_, mixact_, mixed_, E, 1, qfull_, H * D * 2, st_);
+    if (wkv_.valid()) mtp_gemv_mq(wkv_, mixact_, mixed_, E, n, k_, Hkv * D, st_, GemvSplit{Hkv * D, v_, Hkv * D});
+    else {
+        mtp_gemv_mq(wk_, mixact_, mixed_, E, n, k_, Hkv * D, st_);
+        mtp_gemv_mq(wv_, mixact_, mixed_, E, n, v_, Hkv * D, st_);
+    }
     attn_prep(draft && n == 1 ? qfull_.p : nullptr, k_, v_, q_norm_, k_norm_, draft && n == 1 ? q_.p : nullptr,
               cur_->kc, cur_->vc, n, (draft && n == 1) ? H : 0, Hkv, D, c.n_rot, c.rope_base, pos_dev_.p, c.rms_eps, st_);
-    if (sparse_) {  // index keys of every row (pooled blocks that end in the window), the draft row's query
-        gemv_auto(idx_k_, mixed_, E, n, ik_, c.idx_dim, false, act_, st_);
+    if (sparse_) {  // index keys of every row (pooled blocks that end in the window), plus query when n == 1 && draft
+        if (draft && n == 1 && idx_qk_.valid()) {
+            const int nq = c.idx_heads * c.idx_dim;
+            mtp_gemv_mq(idx_qk_, mixact_, mixed_, E, 1, iq_, nq, st_, GemvSplit{nq, ik_, c.idx_dim});
+        } else {
+            mtp_gemv_mq(idx_k_, mixact_, mixed_, E, n, ik_, c.idx_dim, st_);
+        }
         qsa_store_keys(ik_, cur_->kraw, n, c.idx_dim, pos_dev_.p, st_);
         qsa_pool(cur_->kraw, idx_k_norm_, cur_->pooled, n, qsh_, pos_dev_.p, st_);
     }
@@ -421,14 +534,15 @@ void MtpLayer::enqueue(int n, bool draft) {
     const int L = n - 1;
     float * RL = R_.p + (size_t) L * HC;
     const float * mL = mixed_.p + (size_t) L * E;
+    const ActQ8 mixL = act_row_view(mixact_, L, 1);
     if (n > 1) {
-        gemv_auto(wq_, mL, E, 1, qfull_, H * D * 2, false, act_, st_);
+        mtp_gemv_mq(wq_, mixL, mL, E, 1, qfull_, H * D * 2, st_);
         attn_prep(qfull_, nullptr, nullptr, q_norm_, nullptr, q_, nullptr, nullptr, 1, H, 0, D, c.n_rot, c.rope_base,
                   pos_dev_.p + 1, c.rms_eps, st_);
     }
     if (sparse_) {
         // the draft row attends to the blocks its indexer selects, plus its tail (dense while the context is short)
-        gemv_auto(idx_q_, mL, E, 1, iq_, c.idx_heads * c.idx_dim, false, act_, st_);
+        if (n > 1 || !idx_qk_.valid()) mtp_gemv_mq(idx_q_, mixL, mL, E, 1, iq_, c.idx_heads * c.idx_dim, st_);
         qsa_queries(iq_, idx_q_norm_, 1, qsh_, pos_dev_.p + 1, st_);
         qsa_select(iq_, cur_->pooled, scores_, max_blocks_, sel_, nsel_, 1, qsh_, pos_dev_.p + 1, 0, st_);
         qsa_attention(q_, cur_->kc, cur_->vc, qfull_, sel_, nsel_, attn_o_, 1,
@@ -440,24 +554,32 @@ void MtpLayer::enqueue(int n, bool draft) {
     gemv_auto(wo_, attn_o_, H * D, 1, bo_, E, false, act_, st_);
     hc_combine(RL, bo_, inj_.p + (size_t) L * c.hc, 1, c.hc, E, st_);
     hc_pre(hc_mlp_, RL, 1, true, mixed_, inj2_);
-    // MoE: every expert resident
-    gemv_auto(router_, mixed_, E, 1, rlog_, c.n_expert, false, act_, st_);
-    route_topk(rlog_, 1, c.n_expert, c.n_expert_used, ids_, rw_, c.expert_weights_scale, st_);
-    moe_plan(ids_, rw_, 1, c.n_expert_used, moe_, moes_, msg_, mixed_, E, seq_dev_, nullptr, st_);
-    quantize_act(mixed_, E, 1, E, act_, st_);
-    moe_hits(moe_, moes_, act_, 1, c.n_expert_used, E, c.n_ff_exp, st_);
-    gemv_auto(sh_gate_, mixed_, E, 1, sg_, c.n_ff_shexp, false, act_, st_);
-    gemv_auto(sh_up_, mixed_, E, 1, su_, c.n_ff_shexp, false, act_, st_);
-    silu_mul(sg_, su_, sh_, c.n_ff_shexp, st_);
-    gemv_auto(sh_down_, sh_, c.n_ff_shexp, 1, shared_, E, false, act_, st_);
-    gemv_auto(sh_gate_inp_, mixed_, E, 1, sgate_, 1, false, act_, st_);
-    moe_reduce(moes_, msg_, shared_, sgate_, y_, 1, c.n_expert_used, E, st_, nullptr, true);
+    // MoE: every expert resident (1-warp resident plan, zero host mailbox traffic, mixact_ reused across all GEMVs)
+    mtp_gemv_mq(router_, mixact_, mixed_, E, 1, rlog_, c.n_expert, st_);
+    moe_route_plan(rlog_, c.n_expert, c.expert_weights_scale, ids_.p, rw_.p, 1, c.n_expert_used, moe_, moes_,
+                   nullptr, mixed_, E, seq_dev_, nullptr, st_);
+    moe_hits(moe_, moes_, mixact_, 1, c.n_expert_used, E, c.n_ff_exp, st_);
+    if (sh_gu_.valid())
+        mtp_gemv_mq(sh_gu_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, st_, GemvSplit{c.n_ff_shexp, su_, c.n_ff_shexp});
+    else {
+        mtp_gemv_mq(sh_gate_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, st_);
+        mtp_gemv_mq(sh_up_, mixact_, mixed_, E, 1, su_, c.n_ff_shexp, st_);
+    }
+    if (!is_float_format(sh_down_.type) && !use_ref_gemv()) {
+        quantize_act_silu_mul(sg_, su_, c.n_ff_shexp, 1, c.n_ff_shexp, act_, st_);
+        gemv(sh_down_, &act_, nullptr, 0, 1, shared_, E, false, st_);
+    } else {
+        silu_mul(sg_, su_, sh_, c.n_ff_shexp, st_);
+        gemv_auto(sh_down_, sh_, c.n_ff_shexp, 1, shared_, E, false, act_, st_);
+    }
+    mtp_gemv_mq(sh_gate_inp_, mixact_, mixed_, E, 1, sgate_, 1, st_);
+    moe_reduce(moes_, nullptr, shared_, sgate_, y_, 1, c.n_expert_used, E, st_, nullptr, true);
     hc_combine(RL, y_, inj2_, 1, c.hc, E, st_);
     // keep the residual for the next step, then the final mixer and the (draft) head
     if (L > 0) copy_f32(R_, RL, HC, st_);
     hc_pre(hc_mix_, R_, 1, false, sample_, nullptr);
     const QMat & head = n_dvocab_ ? dhead_ : main_->output;
-    gemv_auto(head, sample_, E, 1, logits_, (int) head.rows, false, act_, st_);
+    mtp_gemv_mq(head, mixact_, sample_, E, 1, logits_, (int) head.rows, st_);
     argmax_prob(logits_, (int) head.rows, out_dev_, prob_, st_);
     if (n_dvocab_) map_id(out_dev_, dvocab_, st_);
     CUDA_CHECK(cudaMemcpyAsync(h_io_, out_dev_.p, 4, cudaMemcpyDeviceToHost, st_));
@@ -583,16 +705,18 @@ void MtpLayer::enqueue_multi(const std::vector<MItem> & items) {
     rmsnorm_rows(Rin_, w_hid_, hn_, N, HC, HC, HC, c.rms_eps, st_);
     for (int q0 = 0; q0 < N * c.hc; q0 += kMaxWindow) {
         const int rr = std::min(kMaxWindow, N * c.hc - q0);
-        gemv_auto(fc_hid_, hn_.p + (size_t) q0 * E, E, rr, h2_.p + (size_t) q0 * E, E, false, act_, st_);
+        gemv_auto(fc_hid_, hn_.p + (size_t) q0 * E, E, rr, R_.p + (size_t) q0 * E, E, false, act_, st_);
     }
-    copy_f32(R_, h2_, (int64_t) N * HC, st_);
     add_bcast_streams(R_, e2_, N, c.hc, E, st_);
     // attention hyper-connection and K/V for every row, into each item's own slot
     hc_pre(hc_attn_, R_, N, true, mixed_, inj_);
-    gemv_auto(wq_, mixed_, E, N, qfull_, H * D * 2, false, act_, st_);
-    gemv_auto(wk_, mixed_, E, N, k_, Hkv * D, false, act_, st_);
-    gemv_auto(wv_, mixed_, E, N, v_, Hkv * D, false, act_, st_);
-    if (sparse_) gemv_auto(idx_k_, mixed_, E, N, ik_, c.idx_dim, false, act_, st_);
+    mtp_gemv_mq(wq_, mixact_, mixed_, E, N, qfull_, H * D * 2, st_);
+    if (wkv_.valid()) mtp_gemv_mq(wkv_, mixact_, mixed_, E, N, k_, Hkv * D, st_, GemvSplit{Hkv * D, v_, Hkv * D});
+    else {
+        mtp_gemv_mq(wk_, mixact_, mixed_, E, N, k_, Hkv * D, st_);
+        mtp_gemv_mq(wv_, mixact_, mixed_, E, N, v_, Hkv * D, st_);
+    }
+    if (sparse_) mtp_gemv_mq(idx_k_, mixact_, mixed_, E, N, ik_, c.idx_dim, st_);
     for (int i = 0; i < S; ++i) {
         Slot & sl = slots_.at(items[i].slot);
         const size_t r = (size_t) r0[i];
@@ -630,21 +754,29 @@ void MtpLayer::enqueue_multi(const std::vector<MItem> & items) {
     gemv_auto(wo_, dattn_, H * D, S, dbo_, E, false, act_, st_);
     hc_combine(Dres_, dbo_, dinj_, S, c.hc, E, st_);
     hc_pre(hc_mlp_, Dres_, S, true, dmix_, dinj2_);
-    gemv_auto(router_, dmix_, E, S, drlog_, c.n_expert, false, act_, st_);
-    route_topk(drlog_, S, c.n_expert, c.n_expert_used, dids_, drw_, c.expert_weights_scale, st_);
-    moe_plan(dids_, drw_, S, c.n_expert_used, moe_, moes_, msg_, dmix_, E, seq_dev_, nullptr, st_);
-    quantize_act(dmix_, E, S, E, act_, st_);
-    moe_hits(moe_, moes_, act_, S, c.n_expert_used, E, c.n_ff_exp, st_);
-    gemv_auto(sh_gate_, dmix_, E, S, dsg_, c.n_ff_shexp, false, act_, st_);
-    gemv_auto(sh_up_, dmix_, E, S, dsu_, c.n_ff_shexp, false, act_, st_);
-    silu_mul(dsg_, dsu_, dsh_, (int64_t) S * c.n_ff_shexp, st_);
-    gemv_auto(sh_down_, dsh_, c.n_ff_shexp, S, dshared_, E, false, act_, st_);
-    gemv_auto(sh_gate_inp_, dmix_, E, S, dsgate_, 1, false, act_, st_);
-    moe_reduce(moes_, msg_, dshared_, dsgate_, dy_, S, c.n_expert_used, E, st_, nullptr, true);
+    mtp_gemv_mq(router_, mixact_, dmix_, E, S, drlog_, c.n_expert, st_);
+    moe_route_plan(drlog_, c.n_expert, c.expert_weights_scale, dids_.p, drw_.p, S, c.n_expert_used, moe_, moes_,
+                   nullptr, dmix_, E, seq_dev_, nullptr, st_);
+    moe_hits(moe_, moes_, mixact_, S, c.n_expert_used, E, c.n_ff_exp, st_);
+    if (sh_gu_.valid())
+        mtp_gemv_mq(sh_gu_, mixact_, dmix_, E, S, dsg_, c.n_ff_shexp, st_, GemvSplit{c.n_ff_shexp, dsu_, c.n_ff_shexp});
+    else {
+        mtp_gemv_mq(sh_gate_, mixact_, dmix_, E, S, dsg_, c.n_ff_shexp, st_);
+        mtp_gemv_mq(sh_up_, mixact_, dmix_, E, S, dsu_, c.n_ff_shexp, st_);
+    }
+    if (!is_float_format(sh_down_.type) && !use_ref_gemv()) {
+        quantize_act_silu_mul(dsg_, dsu_, c.n_ff_shexp, S, c.n_ff_shexp, act_, st_);
+        gemv(sh_down_, &act_, nullptr, 0, S, dshared_, E, false, st_);
+    } else {
+        silu_mul(dsg_, dsu_, dsh_, (int64_t) S * c.n_ff_shexp, st_);
+        gemv_auto(sh_down_, dsh_, c.n_ff_shexp, S, dshared_, E, false, act_, st_);
+    }
+    mtp_gemv_mq(sh_gate_inp_, mixact_, dmix_, E, S, dsgate_, 1, st_);
+    moe_reduce(moes_, nullptr, dshared_, dsgate_, dy_, S, c.n_expert_used, E, st_, nullptr, true);
     hc_combine(Dres_, dy_, dinj2_, S, c.hc, E, st_);
     hc_pre(hc_mix_, Dres_, S, false, dsample_, nullptr);
     const QMat & head = n_dvocab_ ? dhead_ : main_->output;
-    gemv_auto(head, dsample_, E, S, dlogits_, (int) head.rows, false, act_, st_);
+    mtp_gemv_mq(head, mixact_, dsample_, E, S, dlogits_, (int) head.rows, st_);
     argmax_prob_rows(dlogits_, (int) head.rows, S, dout_, dprob_, st_);
     if (n_dvocab_) map_ids(dout_, dvocab_, S, st_);
     CUDA_CHECK(cudaMemcpyAsync(h_multi_ + 24, dout_.p, S * 4, cudaMemcpyDeviceToHost, st_));

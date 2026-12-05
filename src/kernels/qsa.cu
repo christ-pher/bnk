@@ -363,9 +363,51 @@ __global__ void __launch_bounds__(256) qsa_score_win_k(const float * __restrict_
     }
 }
 
+// Coalesced 1-warp-per-pooled-block decode scorer (id == 128, ih == 4):
+// Each lane l in [0..31] reads 1 contiguous float4 (pooled[b*128 + l*4]), giving 100% coalesced 512-byte
+// transactions across the warp instead of 512-byte strided per-thread loads. 8 warps/block = 8 blocks/CTA.
+template <int TT>
+__global__ void __launch_bounds__(256) qsa_score_win_warp_k(const float * __restrict__ q,
+                                                            const float * __restrict__ pooled,
+                                                            float * __restrict__ scores, int max_blocks, int r,
+                                                            int dense_cells, const int * pos0p, int t_off) {
+    constexpr int IH = 4, ID = 128;
+    __shared__ float qs[TT * IH * ID];
+    const int pos0 = *pos0p + t_off;
+    const int nb = (pos0 + TT) / r;
+    const int b0 = blockIdx.x * 8;
+    if (b0 >= nb) return;
+    for (int i = threadIdx.x; i < TT * IH * ID / 4; i += 256)
+        ((float4 *) qs)[i] = __ldg((const float4 *) q + i);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int b = b0 + warp;
+    if (b >= nb) return;
+    const float4 kv = __ldg((const float4 *) (pooled + (size_t) b * ID) + lane);
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        const int qpos = pos0 + t;
+        if (qpos + 1 <= dense_cells || b >= (qpos + 1) / r) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            const float4 qv = ((const float4 *) (qs + (t * IH + h) * ID))[lane];
+            const float d = qsa_warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w);
+            sc += fmaxf(d, 0.f);
+        }
+        if (lane == 0) scores[(size_t) t * max_blocks + b] = sc;
+    }
+}
+
 template <int TT>
 static void score_win(const float * q, const float * pooled, float * scores, int max_blocks, const QsaShape & sh,
                       const int * pos0, int t_off, cudaStream_t s) {
+    static const bool old_win = getenv("BNK_QSA_SCORE_WIN_OLD") && atoi(getenv("BNK_QSA_SCORE_WIN_OLD")) != 0;
+    if (!old_win && sh.id == 128) {
+        qsa_score_win_warp_k<TT><<<(max_blocks + 7) / 8, 256, 0, s>>>(
+            q, pooled, scores, max_blocks, sh.ratio, sh.dense_cells(), pos0, t_off);
+        return;
+    }
     qsa_score_win_k<TT><<<(max_blocks + 255) / 256, 256, TT * 4 * sh.id * sizeof(float), s>>>(
         q, pooled, scores, max_blocks, sh.id, sh.ratio, sh.dense_cells(), pos0, t_off);
 }
@@ -607,6 +649,89 @@ __global__ void qsa_attn_combine_k(const float * part_o, const float * part_ml, 
     out[((int64_t) t * H + h) * D + i] = (o / L) * qsa_sigmoid(gate);
 }
 
+// GQA-packed QSA decode partial attention for G = H / Hkv == 8 (Qwen4-35B-A3B):
+// One block (8 warps = 256 threads) per (t, hk, split) computes ALL 8 query heads sharing KV head hk together,
+// loading each gathered K/V row ONCE from HBM into SMEM (8 KB) instead of 8 separate times (8x less KV HBM traffic!).
+// Each warp w owns Q head hk * 8 + w directly (zero inter-warp reduction needed).
+template <bool Q8>
+__global__ void __launch_bounds__(256) qsa_attn_partial_gqa_k(const float * __restrict__ q, const half * __restrict__ kc,
+                                                              const half * __restrict__ vc, const int32_t * __restrict__ sel,
+                                                              const int32_t * __restrict__ n_sel, int H, int Hkv, int D,
+                                                              int r, int K, const int * pos0p, float scale,
+                                                              float * __restrict__ part_o, float * __restrict__ part_ml,
+                                                              int nsplit) {
+    constexpr int G = 8;
+    const int tk = blockIdx.x, split = blockIdx.y;
+    const int t = tk / Hkv, hk = tk % Hkv;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = hk * G + w;
+    const int th = t * H + h;
+    const int qpos = *pos0p + t;
+    const int ns = n_sel[t];
+    const int tail_start = (qpos + 1) / r * r;
+    const int n_keys = ns == 0 ? qpos + 1 : ns * r + (qpos + 1 - tail_start);
+    const int kps = max(32, (n_keys + nsplit - 1) / nsplit);
+    const int k0 = split * kps, k1 = min(n_keys, k0 + kps);
+    if (k0 >= k1) {
+        if (lane == 0) {
+            part_ml[((int64_t) th * nsplit + split) * 2 + 0] = -FLT_MAX;
+            part_ml[((int64_t) th * nsplit + split) * 2 + 1] = 0.f;
+        }
+        return;
+    }
+    const int32_t * sl = sel + (int64_t) t * K;
+    float qv[8];
+    const float * qp = q + (int64_t) th * D + lane * 8;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) qv[d] = qp[d] * scale;
+    float m = -FLT_MAX, l = 0.f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    __shared__ __align__(16) uint4 Ks[8][32];   // 8 keys x 256 halfs = 4,096 B
+    __shared__ __align__(16) uint4 Vs[8][32];   // 8 keys x 256 halfs = 4,096 B
+    for (int kb = k0; kb < k1; kb += 8) {
+        const int nk = min(8, k1 - kb);
+        // Warp w loads key kb + w into Ks[w] and Vs[w] (coalesced across 32 lanes, once for all 8 Q heads!)
+        if (w < nk) {
+            const int key = ns == 0 ? (kb + w) : qsa_cell(kb + w, sl, ns, r, tail_start);
+            Ks[w][lane] = kv_load8<Q8>(kc, (int64_t) key * Hkv + hk, D, lane * 8);
+            Vs[w][lane] = kv_load8<Q8>(vc, (int64_t) key * Hkv + hk, D, lane * 8);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            if (u >= nk) break;
+            const uint4 kraw = Ks[u][lane];
+            const half2 * k2 = (const half2 *) &kraw;
+            float sdot = 0.f;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const float2 f = __half22float2(k2[d]);
+                sdot += qv[2 * d] * f.x + qv[2 * d + 1] * f.y;
+            }
+            sdot = qsa_warp_sum(sdot);
+            const float mn = fmaxf(m, sdot);
+            const float corr = __expf(m - mn), p = __expf(sdot - mn);
+            l = l * corr + p;
+            const uint4 vraw = Vs[u][lane];
+            const half2 * v2 = (const half2 *) &vraw;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const float2 f = __half22float2(v2[d]);
+                acc[2 * d] = acc[2 * d] * corr + p * f.x;
+                acc[2 * d + 1] = acc[2 * d + 1] * corr + p * f.y;
+            }
+            m = mn;
+        }
+        __syncthreads();
+    }
+    float * po = part_o + ((int64_t) th * nsplit + split) * D + lane * 8;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) po[d] = acc[d];
+    if (lane == 0) {
+        part_ml[((int64_t) th * nsplit + split) * 2 + 0] = m;
+        part_ml[((int64_t) th * nsplit + split) * 2 + 1] = l;
+    }
+}
+
 void qsa_attention(const float * q, const half * kc, const half * vc, const float * qfull_gate, const int32_t * sel,
                    const int32_t * n_sel, float * out, int T, const QsaShape & sh, const int * pos0, float scale,
                    float * scratch, cudaStream_t s) {
@@ -614,8 +739,14 @@ void qsa_attention(const float * q, const half * kc, const half * vc, const floa
     const int ns = kQsaSplits;
     float * part_o = scratch;
     float * part_ml = scratch + (size_t) T * sh.H * ns * sh.D;
-    (kv_q8() ? qsa_attn_partial_k<true> : qsa_attn_partial_k<false>)<<<dim3(T * sh.H, ns), 256, 0, s>>>(q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio,
-                                                          sh.top_blocks, pos0, scale, part_o, part_ml, ns);
+    static const bool no_gqa = getenv("BNK_QSA_NO_GQA") && atoi(getenv("BNK_QSA_NO_GQA")) != 0;
+    if (!no_gqa && sh.Hkv > 0 && sh.H / sh.Hkv == 8 && sh.H % sh.Hkv == 0) {
+        (kv_q8() ? qsa_attn_partial_gqa_k<true> : qsa_attn_partial_gqa_k<false>)<<<dim3(T * sh.Hkv, ns), 256, 0, s>>>(
+            q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio, sh.top_blocks, pos0, scale, part_o, part_ml, ns);
+    } else {
+        (kv_q8() ? qsa_attn_partial_k<true> : qsa_attn_partial_k<false>)<<<dim3(T * sh.H, ns), 256, 0, s>>>(q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio,
+                                                              sh.top_blocks, pos0, scale, part_o, part_ml, ns);
+    }
     qsa_attn_combine_k<<<T * sh.H, sh.D, 0, s>>>(part_o, part_ml, qfull_gate, out, sh.H, sh.D, ns);
 }
 

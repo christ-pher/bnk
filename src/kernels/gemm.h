@@ -13,6 +13,7 @@
 namespace bnk {
 
 void f32_to_f16(const float * x, half * y, int64_t n, cudaStream_t s);
+void f16_to_f32(const half * x, float * y, int64_t n, cudaStream_t s);
 // y[r][c] = (half) x[r * ldx + c] for r < rows, c < cols (y contiguous)
 void f32_to_f16_rows(const float * x, int64_t ldx, int rows, int64_t cols, half * y, cudaStream_t s);
 // y[i] = (half) x[rows[i]] for a row gather (cols floats per row)

@@ -269,6 +269,16 @@ __global__ void k_conv_advance(const float * x, float * state, int n, int C) {
     state[c] = h[0]; state[C + c] = h[1]; state[2 * C + c] = h[2];
 }
 
+__global__ void k_conv_advance_multi(const float * const * xs, float * const * states, int n, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float * x = xs[blockIdx.y];
+    float * state = states[blockIdx.y];
+    float h[3] = {state[c], state[C + c], state[2 * C + c]};
+    for (int t = 0; t < n; ++t) { h[0] = h[1]; h[1] = h[2]; h[2] = x[(int64_t) t * C + c]; }
+    state[c] = h[0]; state[C + c] = h[1]; state[2 * C + c] = h[2];
+}
+
 // one warp per (t, h) row of D values
 __global__ void k_clip_heads(float * x, int T, int H, int D, const float * scale, float thr, const float * tau,
                              int64_t ld) {
@@ -788,6 +798,12 @@ void ink_conv_advance(const float * x, float * state, int n, int C, cudaStream_t
     if (n <= 0) return;
     k_conv_advance<<<(C + 127) / 128, 128, 0, s>>>(x, state, n, C);
     check_launch("ink_conv_advance");
+}
+
+void ink_conv_advance_multi(const float * const * xs, float * const * states, int n_visits, int n, int C, cudaStream_t s) {
+    if (n <= 0 || n_visits <= 0) return;
+    k_conv_advance_multi<<<dim3((C + 127) / 128, n_visits), 128, 0, s>>>(xs, states, n, C);
+    check_launch("ink_conv_advance_multi");
 }
 
 void ink_clip_heads(float * x, int T, int H, int D, const float * scale, float thr, const float * tau, cudaStream_t s,

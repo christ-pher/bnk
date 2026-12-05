@@ -18,6 +18,7 @@
 #include "engine/engine_api.h"
 #include "core/util.h"
 #include "core/vmem.h"
+#include "kernels/gemm.h"
 #include "kernels/gemv.h"
 #include "kernels/moe.h"
 #include "kernels/qsa.h"
@@ -56,6 +57,17 @@ public:
     // follow them; with `draft`, the full layer on the last row: returns its greedy draft (prob in *prob)
     // and keeps its residual for step(). Returns -1 when !draft.
     int run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob);
+    // Batched prompt-time K/V + QSA indexer population via cuBLAS HGEMM (reuses Engine's prompt scratch buffers,
+    // zero extra VRAM, 1 sync per chunk instead of 512x 8-row GEMV syncs).
+    struct PromptScratch {
+        int32_t * tok = nullptr;
+        float * emb = nullptr, * en = nullptr, * e2 = nullptr;
+        float * hn = nullptr, * R = nullptr, * gpre = nullptr, * lo = nullptr, * mixed = nullptr;
+        float * k = nullptr, * v = nullptr, * ik = nullptr;
+        int max_rows = 0;
+    };
+    void feed_prompt(const float * R_rows, const int32_t * next_tokens, int n, int cell0, Gemm & gemm,
+                     const PromptScratch & s, cudaStream_t st);
     // One more draft from the last residual, pairing it with `tok` at `cell`.
     int step(int32_t tok, int cell, float * prob);
 
@@ -82,7 +94,7 @@ private:
     int32_t * h_multi_ = nullptr;   // pinned: [0, 8) tokens in, [8, 24) cells (first, last) per item, [24, 32) out
     float * h_mprob_ = nullptr;     // pinned: [8] draft probabilities
     void enqueue(int n, bool draft);
-    void hc_pre(const HcWeights & w, const float * res, int T, bool inject, float * mixed, float * inj);
+    void hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj);
 
     bool loaded_ = false;
     int dev_ = 0;
@@ -95,7 +107,7 @@ private:
     std::vector<void *> allocs_;
     int max_ctx_ = 0;
 
-    QMat fc_emb_, fc_hid_, wq_, wk_, wv_, wo_, router_, sh_gate_, sh_up_, sh_down_, sh_gate_inp_;
+    QMat fc_emb_, fc_hid_, wq_, wk_, wv_, wkv_, wo_, router_, sh_gate_, sh_up_, sh_gu_, sh_down_, sh_gate_inp_;
     HcWeights hc_attn_, hc_mlp_, hc_mix_;
     float * w_emb_ = nullptr, * w_hid_ = nullptr, * q_norm_ = nullptr, * k_norm_ = nullptr;
     MoeLayerDesc moe_{};
@@ -106,9 +118,11 @@ private:
     DevBuf<float> qfull_, k_, v_, q_, attn_o_, attn_scratch_, bo_, rlog_, rw_, sg_, su_, sh_, sgate_, shared_, y_;
     DevBuf<float> sample_, logits_, prob_;
     DevBuf<int32_t> ids_, tok_dev_, pos_dev_, out_dev_;
-    DevBuf<int8_t> actq_;
-    DevBuf<float> actd_;
-    ActQ8 act_;
+    DevBuf<int8_t> actq_, mixq_;
+    DevBuf<float> actd_, mixd_;
+    DevBuf<int16_t> acts_, mixs_;
+    DevBuf<half> acth_, mixh_;
+    ActQ8 act_, mixact_;
     struct Slot {
         ElasticBuf kv_k, kv_v, kv_raw, kv_pool;
         DevBuf<half> kc, vc, kraw;
@@ -121,7 +135,7 @@ private:
     bool sparse_ = false;
     QsaShape qsh_{};
     int max_blocks_ = 0;
-    QMat idx_q_, idx_k_;
+    QMat idx_q_, idx_k_, idx_qk_;
     float * idx_q_norm_ = nullptr, * idx_k_norm_ = nullptr;
     DevBuf<float> ik_, iq_, scores_;
     DevBuf<int32_t> sel_, nsel_;

@@ -329,6 +329,18 @@ void silu_mul(const float * g, const float * u, float * h, int64_t n, cudaStream
     silu_mul_k<<<nblk(n, 256), 256, 0, s>>>(g, u, h, n);
 }
 
+__global__ void silu_mul_interleaved_k(const float * __restrict__ gu, float * __restrict__ h, int N, int F) {
+    const int64_t total = (int64_t) N * F;
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t t = i / F, f = i % F;
+        const float * row = gu + t * 2 * F;
+        h[i] = siluf_(row[f]) * row[F + f];
+    }
+}
+void silu_mul_interleaved(const float * gu, float * h, int N, int F, cudaStream_t s) {
+    silu_mul_interleaved_k<<<nblk((int64_t) N * F, 256), 256, 0, s>>>(gu, h, N, F);
+}
+
 __global__ void add_scaled_k(float * y, const float * x, const float * sc, int n) {
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -406,6 +418,56 @@ __global__ void gdn_prep_k(float * co, int C, int nk, int nv, int S, float * alp
 void gdn_prep(float * conv_out, int T, int C, int nk, int nv, int S, float * alpha_g, float * beta, const float * dt,
               const float * a, float eps, cudaStream_t s) {
     gdn_prep_k<<<dim3(2 * nk + 1, T), 128, 0, s>>>(conv_out, C, nk, nv, S, alpha_g, beta, dt, a, eps);
+}
+
+// Fused gdn_conv + gdn_prep: one block per head (q, k, v) + 1 tail block for beta/alpha_g per token.
+// Eliminates the intermediate HBM round-trip of q/k heads and saves 1 kernel launch per GDN layer.
+__global__ void gdn_conv_prep_k(const float * __restrict__ in, const float * __restrict__ w, float * __restrict__ co,
+                                int C, int K, int nk, int nv, int S, float * __restrict__ alpha_g,
+                                float * __restrict__ beta, const float * __restrict__ dt, const float * __restrict__ a,
+                                float eps) {
+    __shared__ float sh[32];
+    const int t = blockIdx.y;
+    const int h = blockIdx.x;
+    const int n_qk = 2 * nk;
+    if (h < n_qk) {
+        const int c0 = h * S;
+        const int i = threadIdx.x;
+        float val = 0.f;
+        if (i < S) {
+            const int c = c0 + i;
+            float acc = 0.f;
+            for (int k = 0; k < K; ++k) acc += in[(int64_t) (t + k) * C + c] * w[c * K + k];
+            val = siluf_(acc);
+        }
+        const float ss = block_sum(val * val, sh);
+        if (i < S) co[(int64_t) t * C + c0 + i] = val * rsqrtf(ss + eps);
+    } else if (h < n_qk + nv) {
+        const int c = h * S + threadIdx.x;
+        if (threadIdx.x < S) {
+            float acc = 0.f;
+            for (int k = 0; k < K; ++k) acc += in[(int64_t) (t + k) * C + c] * w[c * K + k];
+            co[(int64_t) t * C + c] = siluf_(acc);
+        }
+    } else {
+        for (int i = threadIdx.x; i < nv; i += blockDim.x) {
+            const float b = beta[t * nv + i];
+            beta[t * nv + i] = sigmoidf_(b);
+            const float z = alpha_g[t * nv + i] + dt[i];
+            const float sp = z > 20.f ? z : log1pf(__expf(z));
+            alpha_g[t * nv + i] = sp * a[i];
+        }
+    }
+}
+void gdn_conv_prep(const float * conv_in, const float * w, float * conv_out, int T, int C, int K, int nk, int nv, int S,
+                   float * alpha_g, float * beta, const float * dt, const float * a, float eps, cudaStream_t s) {
+    if (S <= 128 && C == (2 * nk + nv) * S) {
+        gdn_conv_prep_k<<<dim3(2 * nk + nv + 1, T), 128, 0, s>>>(conv_in, w, conv_out, C, K, nk, nv, S, alpha_g, beta,
+                                                                 dt, a, eps);
+    } else {
+        gdn_conv(conv_in, w, conv_out, T, C, K, s);
+        gdn_prep(conv_out, T, C, nk, nv, S, alpha_g, beta, dt, a, eps, s);
+    }
 }
 
 // grid (nv, S/32): each block owns 32 columns j of one head's S (S[:, j]) in registers.
@@ -1070,7 +1132,49 @@ void row_expsum(const float * x, int T, int n, float temp, double * z, cudaStrea
     row_expsum_k<<<T, 1024, 0, s>>>(x, n, temp, z);
 }
 
+__device__ float g_ar_m[8][96];
+__device__ int g_ar_i[8][96];
+__global__ void argmax_rows_part_k(const float * __restrict__ lg, int n) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    const int row = blockIdx.y;
+    const float * x = lg + (int64_t) row * n;
+    float best = -FLT_MAX;
+    int idx = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        if (x[i] > best) { best = x[i]; idx = i; }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffff, best, o);
+        const int oi = __shfl_xor_sync(0xffffffff, idx, o);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { bv[wid] = best; bi[wid] = idx; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int q = 1; q < (int) (blockDim.x >> 5); ++q)
+            if (bv[q] > bv[0] || (bv[q] == bv[0] && bi[q] < bi[0])) { bv[0] = bv[q]; bi[0] = bi[q]; }
+        g_ar_m[row][blockIdx.x] = bv[0];
+        g_ar_i[row][blockIdx.x] = bi[0];
+    }
+}
+__global__ void argmax_rows_fin_k(int nb, int T, int32_t * out) {
+    const int row = threadIdx.x;
+    if (row >= T) return;
+    float M = g_ar_m[row][0];
+    int I = g_ar_i[row][0];
+    for (int b = 1; b < nb; ++b)
+        if (g_ar_m[row][b] > M || (g_ar_m[row][b] == M && g_ar_i[row][b] < I)) { M = g_ar_m[row][b]; I = g_ar_i[row][b]; }
+    out[row] = I;
+}
 void argmax_rows(const float * logits, int T, int n, int32_t * out, cudaStream_t s) {
+    if (n >= 32768 && T >= 1 && T <= 8) {
+        const int nb = std::min(96, (n + 255) / 256);
+        argmax_rows_part_k<<<dim3(nb, T), 256, 0, s>>>(logits, n);
+        argmax_rows_fin_k<<<1, 32, 0, s>>>(nb, T, out);
+        return;
+    }
     argmax_k<<<T, 1024, 0, s>>>(logits, n, out);
 }
 

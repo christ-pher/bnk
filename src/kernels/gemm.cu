@@ -22,6 +22,15 @@ void f32_to_f16(const float * x, half * y, int64_t n, cudaStream_t s) {
     const int64_t b = (n + 255) / 256;
     f32_to_f16_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>(x, y, n);
 }
+
+__global__ void f16_to_f32_k(const half * __restrict__ x, float * __restrict__ y, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __half2float(x[i]);
+}
+void f16_to_f32(const half * x, float * y, int64_t n, cudaStream_t s) {
+    const int64_t b = (n + 255) / 256;
+    f16_to_f32_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>(x, y, n);
+}
 // rows x cols with a row stride: one launch (a per-row loop of launches cost a 2048-row chunk 16,000 launches a layer)
 __global__ void f32_to_f16_rows_k(const float * x, int64_t ldx, int64_t cols, half * y, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)

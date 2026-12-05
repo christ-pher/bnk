@@ -133,30 +133,93 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
     }
     if (valid && sl < 0) {
         hits->pair_ent[j] = -1;
-        const int pos = s_miss[j];
-        msg->miss_t[pos] = t;
-        msg->miss_e[pos] = e;
-        msg->miss_w[pos] = wt;
+        if (msg) {
+            const int pos = s_miss[j];
+            msg->miss_t[pos] = t;
+            msg->miss_e[pos] = e;
+            msg->miss_w[pos] = wt;
+        }
     }
     __syncthreads();
     if (j < s_nh) hits->e[j].mask = s_mask[j];
     if (j == 0) {
         hits->n = s_nh;
         hits->n_miss = s_nm;
-        msg->n_miss = s_nm;
-        msg->T = T;
+        if (msg) {
+            msg->n_miss = s_nm;
+            msg->T = T;
+        }
     }
-    if (s_nm > 0) {
+    if (msg && s_nm > 0) {
         float4 * mx = (float4 *) msg->x();
         const float4 * xs = (const float4 *) x;
         for (int i = j; i < T * E / 4; i += blockDim.x) mx[i] = xs[i];
     }
-    __syncthreads();
-    if (j == 0) {
-        __threadfence_system();
-        msg->seq_req = *seq;
-        g_moe_ts[g_moe_layer & 63][0] = gtimer();
+    if (msg) {
+        __syncthreads();
+        if (j == 0) {
+            __threadfence_system();
+            msg->seq_req = *seq;
+            g_moe_ts[g_moe_layer & 63][0] = gtimer();
+        }
     }
+}
+
+// Fast 1-warp resident plan (n = T * k <= 32, all experts in VRAM, msg == nullptr, counts == nullptr):
+// deduplicates unique experts in registers via __match_any_sync + __ballot_sync with zero barriers,
+// zero shared-memory scans, zero atomics, and zero PCIe mailbox traffic.
+__device__ __forceinline__ void moe_plan_resident_warp(const int32_t * ids, const float * w, int T, int k,
+                                                       const int32_t * slot_of, HitList * hits, int lane) {
+    const int n = T * k;
+    const bool valid = lane < n;
+    const int e = valid ? ids[lane] : -1;
+    const int t = valid ? lane / k : 0;
+    const float wt = valid ? w[lane] : 0.f;
+    const int sl = valid ? slot_of[e] : -1;
+    const unsigned active = __ballot_sync(0xffffffffu, valid);
+    const unsigned peers = valid ? __match_any_sync(active, e) : 0u;
+    const int first_lane = valid ? (__ffs(peers) - 1) : 0;
+    const bool is_first = valid && (first_lane == lane);
+    const unsigned first_ballot = __ballot_sync(0xffffffffu, is_first);
+    const int ent_first = __popc(first_ballot & ((1u << lane) - 1));
+    const int ent = __shfl_sync(0xffffffffu, ent_first, first_lane);
+    if (valid) {
+        hits->pair_ent[lane] = ent;
+        hits->e[ent].w[t] = wt;
+        if (is_first) {
+            unsigned tmask = 0u;
+            unsigned m = peers;
+            while (m) {
+                const int q = __ffs(m) - 1;
+                tmask |= 1u << (q / k);
+                m &= m - 1;
+            }
+            hits->e[ent].expert = e;
+            hits->e[ent].slot = sl;
+            hits->e[ent].mask = tmask;
+        }
+    }
+    if (lane == 0) {
+        hits->n = __popc(first_ballot);
+        hits->n_miss = 0;
+    }
+}
+
+__global__ void __launch_bounds__(32) moe_plan_res_k(const int32_t * ids, const float * w, int T, int k,
+                                                     const int32_t * slot_of, HitList * hits) {
+    moe_plan_resident_warp(ids, w, T, k, slot_of, hits, threadIdx.x);
+}
+
+template <int PER>
+__global__ void __launch_bounds__(128) moe_route_plan_res_k(const float * logits, int n_exp, float w_scale, int T,
+                                                            int k, const int32_t * slot_of, HitList * hits) {
+    __shared__ int32_t s_ids[32];
+    __shared__ float s_w[32];
+    const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (t < T) route_topk_warp<PER>(logits, n_exp, k, s_ids, s_w, w_scale, t, lane);
+    if (T > 1) __syncthreads();
+    else __syncwarp();
+    if (t == 0) moe_plan_resident_warp(s_ids, s_w, T, k, slot_of, hits, lane);
 }
 
 __global__ void __launch_bounds__(kMaxRouted) moe_plan_k(const int32_t * ids, const float * w, int T, int k,
@@ -186,6 +249,16 @@ void moe_route_plan(const float * logits, int n_exp, float w_scale, int32_t * id
         abort();
     }
     static const bool per16 = getenv("BNK_ROUTE_PER16") != nullptr;   // A/B: the 512-expert variant for any size
+    if (!msg && !counts_layer && T * k <= 32) {
+        const int nthr = T * 32;
+        if (n_exp <= 256 && !per16)
+            moe_route_plan_res_k<8><<<1, nthr, 0, st>>>(logits, n_exp, w_scale, T, k, d.slot_of, s.hits);
+        else if (n_exp <= 512)
+            moe_route_plan_res_k<16><<<1, nthr, 0, st>>>(logits, n_exp, w_scale, T, k, d.slot_of, s.hits);
+        else
+            moe_route_plan_res_k<32><<<1, nthr, 0, st>>>(logits, n_exp, w_scale, T, k, d.slot_of, s.hits);
+        return;
+    }
     if (n_exp <= 256 && !per16)   // Qwen4-35B-A3B: 8 values a lane, half the scan of the 512-expert variant
         moe_route_plan_k<8><<<1, 256, 0, st>>>(logits, n_exp, w_scale, ids, w, T, k, d.slot_of, s.hits, msg, x, E, seq,
                                               counts_layer);
@@ -223,6 +296,10 @@ void moe_route_plan_ds(const float * logits, const float * bias, int n_exp, int 
 void moe_plan(const int32_t * ids, const float * w, int T, int k, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg,
               const float * x, int E, const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st) {
     if (T * k > kMaxRouted) { fprintf(stderr, "moe_plan: %d pairs exceed %d\n", T * k, kMaxRouted); abort(); }
+    if (!msg && !counts_layer && T * k <= 32) {
+        moe_plan_res_k<<<1, 32, 0, st>>>(ids, w, T, k, d.slot_of, s.hits);
+        return;
+    }
     moe_plan_k<<<1, kMaxRouted, 0, st>>>(ids, w, T, k, d.slot_of, s.hits, msg, x, E, seq, counts_layer);
 }
 
@@ -764,7 +841,7 @@ __global__ void moe_reduce_k(const HitList * __restrict__ hits, const float * __
                              float * __restrict__ out, int E, int k, const uint32_t * seq, int raw_gate) {
     // seq: moe_wait's work first (the CPU's answer when the layer had misses; block 0 keeps the timestamps), which
     // saves its launch
-    if (seq) {
+    if (seq && msg) {
         const bool b0 = blockIdx.x == 0 && blockIdx.y == 0;
         if (threadIdx.x == 0) {
             const int L = g_moe_layer & 63;
@@ -797,7 +874,7 @@ __global__ void moe_reduce_k(const HitList * __restrict__ hits, const float * __
     float acc = shared[(size_t) t * E + r] * (raw_gate ? 1.f / (1.f + __expf(-sg)) : sg);
     for (int q = 0; q < k; ++q)
         if (s_ent[q] >= 0) acc += s_w[q] * part[((size_t) s_ent[q] * kMaxWindow + t) * E + r];
-    if (hits->n_miss > 0) acc += ((volatile float *) msg->out(E))[(size_t) t * E + r];
+    if (msg && hits->n_miss > 0) acc += ((volatile float *) msg->out(E))[(size_t) t * E + r];
     out[(size_t) t * E + r] = acc;
 }
 

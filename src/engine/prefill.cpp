@@ -115,7 +115,7 @@ void Engine::prefill_alloc(int N) {
     auto upd = [&](const QMat & m) { if (m.valid()) maxw = std::max(maxw, (size_t) m.rows * m.cols); };
     for (const auto & L : model_.layers) {
         for (const QMat * m : {&L.hc_attn.down, &L.hc_attn.up, &L.wq, &L.wk, &L.wv, &L.wo, &L.wqkv, &L.wgate,
-                               &L.ssm_out, &L.ple_key, &L.ple_value, &L.router, &L.sh_gate, &L.sh_up, &L.sh_down})
+                               &L.ssm_out, &L.ple_key, &L.ple_value, &L.router, &L.sh_gate, &L.sh_up, &L.sh_gu, &L.sh_down})
             upd(*m);
     }
     gemm_.init(st_, maxw, (size_t) N * std::max(HC, c.n_head * c.head_dim * 2));
@@ -261,7 +261,7 @@ void Engine::pf_stage_list(int il, const std::vector<int> & experts, int offset)
 // done inside the norm's pass, before inject overwrites p.inj. The norm and hc_mix also write their outputs' fp16
 // copies into the GEMM input buffer (the conversion passes they replace read the fp32 rows again); after this,
 // gemm_.xbuf() holds f16(mixed) until a consumer takes it (pf_mixed_h_)
-void Engine::pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend) {
+void Engine::pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend, half * mix_h) {
     const Config & c = model_.cfg;
     const int E = c.n_embd, HC = c.hc_dim();
     auto & p = pf_;
@@ -270,7 +270,7 @@ void Engine::pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pe
     if (inject) gemm_.run_h(w.inject, gemm_.xbuf(), HC, N, p.inj, c.hc);
     silu_scale(p.lo, (int64_t) N * c.hc_rank, 1.f / c.hc, st_);
     gemm_.run(w.up, p.lo, c.hc_rank, N, p.gpre, HC);
-    hc_mix_h(p.xn, p.gpre, p.mixed, gemm_.xbuf(), N, c.hc, E, st_);
+    hc_mix_h(p.xn, p.gpre, p.mixed, mix_h ? mix_h : gemm_.xbuf(), N, c.hc, E, st_);
     pf_mixed_h_ = true;
 }
 
@@ -336,8 +336,8 @@ void Engine::pf_gdn(int il, int N) {
     gemm_.run_h(L.wgate, gemm_.xbuf(), E, N, p.z, nv * S);
     gemm_.run_h(L.ssm_beta, gemm_.xbuf(), E, N, p.b, nv);
     gemm_.run_h(L.ssm_alpha, gemm_.xbuf(), E, N, p.g, nv);
-    gdn_conv(p.conv, F(L.ssm_conv1d), p.co, N, C, K, st_);
-    gdn_prep(p.co, N, C, c.ssm_groups, nv, S, p.g, p.b, F(L.ssm_dt), F(L.ssm_a), c.rms_eps, st_);
+    gdn_conv_prep(p.conv, F(L.ssm_conv1d), p.co, N, C, K, c.ssm_groups, nv, S, p.g, p.b, F(L.ssm_dt), F(L.ssm_a),
+                  c.rms_eps, st_);
     gdn_recurrence(p.co, C, p.g, p.b, cur_->ssm_state[si_], p.o, N, c.ssm_groups, nv, S, N, st_);
     gated_rmsnorm(p.o, p.z, F(L.ssm_norm), p.n, N, nv, S, c.rms_eps, st_);
     gemm_.run(L.ssm_out, p.n, nv * S, N, p.out, E);
@@ -426,20 +426,49 @@ void Engine::pf_moe(int il, int N) {
     const LayerWeights & L = model_.layers[il];
     const int E = c.n_embd, k = c.n_expert_used, F = c.n_ff_exp, FF = c.n_ff_shexp;
     auto & p = pf_;
-    // routing
-    if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
+    // routing: when pf_tc_, pf_hc_pre wrote f16(p.mixed) directly into p.xg (saves f32_to_f16 on every layer)
+    const half * xh = pf_tc_ ? p.xg.p : gemm_.xbuf();
+    if (!pf_mixed_h_) f32_to_f16(p.mixed, (half *) xh, (int64_t) N * E, st_);
     pf_mixed_h_ = false;
-    gemm_.run_h(L.router, gemm_.xbuf(), E, N, p.rlog, c.n_expert);
+    gemm_.run_h(L.router, xh, E, N, p.rlog, c.n_expert);
     route_topk(p.rlog, N, c.n_expert, k, p.ids, p.w, c.expert_weights_scale, st_);
-    // the shared expert meanwhile
-    gemm_.run_h(L.sh_gate, gemm_.xbuf(), E, N, p.sg, FF);
-    gemm_.run_h(L.sh_up, gemm_.xbuf(), E, N, p.su, FF);
-    gemm_.run_h(L.shexp_gate_inp, gemm_.xbuf(), E, N, p.sgate, 1);
-    silu_mul(p.sg, p.su, p.sh, (int64_t) N * FF, st_);
+    // the shared expert meanwhile (use stacked sh_gu when available -> 1 cuBLAS GEMM instead of 2)
+    if (L.sh_gu.valid() && p.sg.p + (size_t) pf_max_ * FF == p.su.p) {
+        gemm_.run_h(L.sh_gu, xh, E, N, p.sg, 2 * FF);
+        gemm_.run_h(L.shexp_gate_inp, xh, E, N, p.sgate, 1);
+        silu_mul_interleaved(p.sg, p.sh, N, FF, st_);
+    } else {
+        gemm_.run_h(L.sh_gate, xh, E, N, p.sg, FF);
+        gemm_.run_h(L.sh_up, xh, E, N, p.su, FF);
+        gemm_.run_h(L.shexp_gate_inp, xh, E, N, p.sgate, 1);
+        silu_mul(p.sg, p.su, p.sh, (int64_t) N * FF, st_);
+    }
     gemm_.run(L.sh_down, p.sh, FF, N, p.shared, E);
     sigmoid_inplace(p.sgate, N, st_);
     const int P = N * k;
     static const bool trace_experts = env_double("BNK_PREFILL_EXPERT_TRACE", 0) != 0;
+    static const bool host_plan = getenv("BNK_PF_HOST_PLAN") != nullptr;
+    // Fast device-side TC planner for 100%-resident layers: eliminates the per-layer D2H sync, CPU sort, and H2D upload
+    if (pf_tc_ && !host_plan && !trace_experts && cache_.unmapped(il) == 0 && cache_.n_cold_groups(il) == 0 &&
+        c.n_expert <= 512) {
+        const MoeLayerDesc d = cache_.desc(il);
+        const int ne = c.n_expert, max_blocks = P / kTcTile + ne;
+        const size_t bytes = (size_t) ne * sizeof(TcItem) + (size_t) max_blocks * sizeof(TcBlock);
+        if (bytes <= (size_t) p.max_items * sizeof(PfItem)) {
+            TcItem * d_it = (TcItem *) p.items.p;
+            TcBlock * d_bl = (TcBlock *) (d_it + ne);
+            moe_tc_plan(p.ids, P, k, ne, d, p.perm, p.inv, d_it, d_bl, max_blocks, st_);
+            moe_tc_gu(d_it, d_bl, max_blocks, d, p.xg, E, p.perm, p.hh, E, F, st_);
+            moe_tc_down(d_it, d_bl, max_blocks, d, p.hh, p.dd, E, F, st_);
+            moe_gather_sum(p.dd, p.inv, p.w, N, k, E, p.shared, p.sgate, nullptr, p.moe, st_);
+            {
+                std::lock_guard<std::mutex> lk(head_->stats_mu_);
+                head_->times.routed += P;
+                head_->layer_routed[il] += P;
+            }
+            return;
+        }
+    }
     CUDA_CHECK(cudaMemcpyAsync(p.h_ids, p.ids.p, (size_t) N * k * 4, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
 
@@ -517,8 +546,7 @@ void Engine::pf_moe(int il, int N) {
     CUDA_CHECK(cudaMemcpyAsync(p.perm.p, p.h_perm, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(p.inv.p, p.h_inv, (size_t) P * 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemsetAsync(p.dd.p + (size_t) P * E, 0, (size_t) E * 2, st_));
-    if (pf_tc_) f32_to_f16(p.mixed, p.xg, (int64_t) N * E, st_);   // the chunk's input, read by pair through perm
-    else gather_rows_f16(p.mixed, E, p.perm, P, p.xg, st_);
+    if (!pf_tc_) gather_rows_f16(p.mixed, E, p.perm, P, p.xg, st_);   // pf_tc_ already wrote p.xg in pf_hc_pre
     if (!p.prefetch || !staged.empty()) pf_stage_list(il, staged, staging_offset);
 
     if (trace_experts) {
@@ -593,13 +621,17 @@ void Engine::pf_moe(int il, int N) {
             d_bl[kind] = (const TcBlock *) ((const TcItem *) p.items.p + (size_t) nk * ne) + (size_t) kind * max_blocks;
         }
         auto kind_desc = [&](int kind) -> const MoeLayerDesc & { return kind == 0 ? d : kind == 1 ? ds : dcold[kind - 2]; };
+        // Run all VRAM-resident kinds (hot + cold bands) completely before waiting on PCIe staging (kind == 1)
         for (int kind = 0; kind < nk; ++kind) {
-            if (!n_bl[kind]) continue;
-            if (kind == 1) CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[il & 1], 0));
+            if (kind == 1 || !n_bl[kind]) continue;
             moe_tc_gu(d_it[kind], d_bl[kind], n_bl[kind], kind_desc(kind), p.xg, E, p.perm, p.hh, E, F, st_);
+            moe_tc_down(d_it[kind], d_bl[kind], n_bl[kind], kind_desc(kind), p.hh, p.dd, E, F, st_);
         }
-        for (int kind = 0; kind < nk; ++kind)
-            if (n_bl[kind]) moe_tc_down(d_it[kind], d_bl[kind], n_bl[kind], kind_desc(kind), p.hh, p.dd, E, F, st_);
+        if (n_bl[1]) {
+            CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[il & 1], 0));
+            moe_tc_gu(d_it[1], d_bl[1], n_bl[1], kind_desc(1), p.xg, E, p.perm, p.hh, E, F, st_);
+            moe_tc_down(d_it[1], d_bl[1], n_bl[1], kind_desc(1), p.hh, p.dd, E, F, st_);
+        }
     } else {
     const size_t gu_elems = (size_t) 2 * F * E, dn_elems = (size_t) E * F;
     std::vector<int> group;
@@ -700,9 +732,9 @@ void Engine::pf_moe(int il, int N) {
     moe_gather_sum(p.dd, p.inv, p.w, N, k, E, p.shared, p.sgate, extra, p.moe, st_);
 }
 
-void Engine::prefill_chunk(const int32_t * tokens, int N) {
+void Engine::prefill_chunk(const int32_t * tokens, int N, bool need_head) {
     const double t0 = now_ms();
-    for (Engine * s = this; s; s = s->next_.get()) s->prefill_chunk_here(tokens, N);
+    for (Engine * s = this; s; s = s->next_.get()) s->prefill_chunk_here(tokens, N, 0, need_head);
     pstats.ms += now_ms() - t0;
     pstats.tokens += N;
     pstats.chunks++;
@@ -710,7 +742,7 @@ void Engine::prefill_chunk(const int32_t * tokens, int N) {
 
 // This stage's part of a prompt chunk: embeddings (first stage) or the previous stage's residual rows, its layers,
 // then the head on the last token (last stage) or the rows out to the next stage.
-void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
+void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool need_head) {
     DeviceScope ds(dev_);
     const double t0 = now_ms();
     join_commit_here();
@@ -765,15 +797,17 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf) {
         }
         pf_hc_pre(L.hc_attn, N, true, pend);
         if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
-        pf_hc_pre(L.hc_ffn, N, true, p.out);
+        pf_hc_pre(L.hc_ffn, N, true, p.out, pf_tc_ ? p.xg.p : nullptr);
         pf_moe(il, N);
         pend = p.moe;   // combined in the next layer's first norm
     }
     si_ = 0;
     if (pend) hc_combine(p.res, pend, p.inj, N, c.hc, E, st_);
-    if (last_) {   // the head on the last token, through the decode buffers (row 0)
-        CUDA_CHECK(cudaMemcpyAsync(res_.p, p.res.p + (size_t) (N - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
-        head(1);
+    if (last_) {   // the head on the last token, through the decode buffers (row 0), only on the final chunk
+        if (need_head) {
+            CUDA_CHECK(cudaMemcpyAsync(res_.p, p.res.p + (size_t) (N - 1) * HC, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
+            head(1);
+        }
     } else {
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
     }
@@ -847,17 +881,19 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
                 if (il == c.ple_layer && si_ == il) pf_ple(il, N);
                 pf_hc_pre(L.hc_attn, N, true);
                 if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
-                pf_hc_pre(L.hc_ffn, N, true, p.out);   // (the groups share p.moe / p.inj: the MoE's combine stays)
+                pf_hc_pre(L.hc_ffn, N, true, p.out, pf_tc_ ? p.xg.p : nullptr);   // (the groups share p.moe / p.inj: the MoE's combine stays)
                 pf_moe(il, N);
                 hc_combine(p.res, p.moe, p.inj, N, c.hc, E, st_);
             }
         }
     } catch (...) {
+        si_ = 0;
         p.res.p = res0;
         d_par_ = par0;
         pf_pos0_ = -1;
         throw;
     }
+    si_ = 0;
     p.res.p = res0;
     d_par_ = par0;
     pf_pos0_ = -1;

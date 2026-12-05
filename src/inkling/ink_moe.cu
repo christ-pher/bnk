@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(256) k_egemv(const InkMoePlan * P, const float
 // The NVFP4 product on int8 activations (dp4a): y[slot][r] = scale[e] * sum over 32-sub-blocks of
 // (d0 * dp(w[0:16], q[0:16]) + d1 * dp(w[16:32], q[16:32])) * qd; a warp per row, its lanes over sub-blocks, the
 // activations of up to NT slots in shared memory.
-template <int NT, int RW>
+template <int NT, int RW, int LPR = 32>
 __global__ void __launch_bounds__(256) k_egemv_q(const InkMoePlan * P, const int8_t * xq, const float * xd,
         int64_t cols_pad, bool by_slot, int cols, const uint8_t * W, size_t row_bytes, int rows_e, const float * scale,
         float * y) {
@@ -240,7 +240,9 @@ __global__ void __launch_bounds__(256) k_egemv_q(const InkMoePlan * P, const int
     float * sd = (float *) (sq + NT * cols / 4);
     const int u = blockIdx.y;
     if (u >= P->n_u) return;
-    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RW;
+    constexpr int RPW = 32 / LPR;
+    const int lane = threadIdx.x & 31, sub = lane & (LPR - 1), row_in_w = lane / LPR;
+    const int r0 = (blockIdx.x * 8 * RPW + (threadIdx.x >> 5) * RPW + row_in_w) * RW;
     const int e = P->expert[u], s0 = P->start[u], n = P->start[u + 1] - s0;
     const float sc = scale ? scale[e] : 1.f;
     const int nsb = cols / 32;
@@ -261,7 +263,7 @@ __global__ void __launch_bounds__(256) k_egemv_q(const InkMoePlan * P, const int
             float acc[NT];
 #pragma unroll
             for (int i = 0; i < NT; ++i) acc[i] = 0.f;
-            for (int sb = lane; sb < nsb; sb += 32) {
+            for (int sb = sub; sb < nsb; sb += LPR) {
                 Unpacked uw;
                 unpack_sub<QT_NVFP4>(row, sb, uw);
 #pragma unroll
@@ -277,8 +279,10 @@ __global__ void __launch_bounds__(256) k_egemv_q(const InkMoePlan * P, const int
 #pragma unroll
             for (int i = 0; i < NT; ++i) {
                 if (i >= m) break;
-                const float v = wsum(acc[i]);
-                if (lane == 0) y[(size_t) (s0 + g + i) * rows_e + r] = v * sc;
+                float v = acc[i];
+#pragma unroll
+                for (int o = LPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+                if (sub == 0) y[(size_t) (s0 + g + i) * rows_e + r] = v * sc;
             }
         }
     }
@@ -288,9 +292,14 @@ template <int NT>
 void egemv_q_nt(const InkMoePlan * P, const int8_t * xq, const float * xd, int64_t cols_pad, bool by_slot, int cols,
                 const uint8_t * W, size_t rb, int rows_e, const float * scale, float * y, int n_pairs, cudaStream_t s) {
     constexpr int RW = 4;
-    const dim3 g((rows_e + 8 * RW - 1) / (8 * RW), n_pairs);
     const size_t sh = (size_t) NT * cols + (size_t) NT * (cols / 32) * 4;
-    k_egemv_q<NT, RW><<<g, 256, sh, s>>>(P, xq, xd, cols_pad, by_slot, cols, W, rb, rows_e, scale, y);
+    if (cols / 32 <= 24) {   // half-warp per row (16 lanes) eliminates ~44% idle lanes on Inkling down (nsb = 18)
+        const dim3 g((rows_e + 16 * RW - 1) / (16 * RW), n_pairs);
+        k_egemv_q<NT, RW, 16><<<g, 256, sh, s>>>(P, xq, xd, cols_pad, by_slot, cols, W, rb, rows_e, scale, y);
+        return;
+    }
+    const dim3 g((rows_e + 8 * RW - 1) / (8 * RW), n_pairs);
+    k_egemv_q<NT, RW, 32><<<g, 256, sh, s>>>(P, xq, xd, cols_pad, by_slot, cols, W, rb, rows_e, scale, y);
 }
 void egemv_q(const InkMoePlan * P, const int8_t * xq, const float * xd, int64_t cols_pad, bool by_slot, int cols,
              const uint8_t * W, size_t rb, int rows_e, const float * scale, float * y, int n_pairs, int T, cudaStream_t s) {

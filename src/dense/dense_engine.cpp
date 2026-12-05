@@ -405,7 +405,11 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
         mtp_.load(model_, opt.max_ctx, st_, opt.verbose, opt.draft_vocab, &budget_, (int) seqs_.size());
     if (!opt.dflash.empty() && last_ && !tp()) {   // tensor parallel: after both ranks loaded (load_dflash)
         if (next_) throw std::runtime_error("dflash: needs one stage or tensor parallel (its taps span the layers)");
+        size_t f0 = 0, f1 = 0, tot = 0;
+        CUDA_CHECK(cudaMemGetInfo(&f0, &tot));
         load_dflash(-1);
+        CUDA_CHECK(cudaMemGetInfo(&f1, &tot));
+        if (f0 > f1) budget_.charge(f0 - f1);
     }
     if (opt.verbose)
         fprintf(stderr, "bnk: %scontext %d: %.0f KiB of %sKV per token (%.2f GiB when full, mapped as used), "
@@ -414,7 +418,13 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
                      : first() && last_ ? "" : ("layers " + std::to_string(l0_) + "-" + std::to_string(l1_ - 1) + ": ").c_str(),
                 opt.max_ctx, kv_cell_bytes / 1024.0, opt.kv8 ? "8-bit " : "", (double) kv_cell_bytes * opt.max_ctx / 1073741824.0,
                 state_bytes / 1073741824.0, seqs_.size() > 1 ? (", " + std::to_string(seqs_.size()) + " conversation slots").c_str() : "");
-    if (pf_max_ > 0) prefill_alloc(pf_max_);
+    if (pf_max_ > 0) {
+        size_t f0 = 0, f1 = 0, tot = 0;
+        CUDA_CHECK(cudaMemGetInfo(&f0, &tot));
+        prefill_alloc(pf_max_);
+        CUDA_CHECK(cudaMemGetInfo(&f1, &tot));
+        if (f0 > f1) budget_.charge(f0 - f1);
+    }
     ensure_ctx_here(std::min(opt.max_ctx, kCtxBaseline));
     reset_here();
     if (mtp_.loaded())

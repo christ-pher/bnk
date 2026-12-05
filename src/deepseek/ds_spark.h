@@ -118,7 +118,9 @@ private:
     DevBuf<float> actd_, actd2_;
     ActQ8 act_, act2_;
     std::vector<ExpertTask> tasks_;
-    std::vector<float> h_x_, h_out_, h_logits_, h_bias_, h_mixed_, h_w1_;
+    float * h_xp_ = nullptr, * h_outp_ = nullptr, * h_rwp_ = nullptr;   // pinned DMA buffers
+    int32_t * h_ridsp_ = nullptr;
+    std::vector<float> h_logits_, h_bias_, h_mixed_, h_w1_;
     std::vector<int32_t> h_ids_;
     void stage_forward(int il, int T);      // one stage on the block rows (res_blk_, pre_)
     // BNK_DS_SPARK_DUMP=prefix: the first dumps_left_ draft calls' inputs and intermediates to prefix.N.* (the NumPy

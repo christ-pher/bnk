@@ -38,6 +38,7 @@ void ink_conv(const float * x, int64_t ldx, float * y, int T, int C, float * sta
               const float * dyn, int ld_dyn, int H, float scale, int n_keep, cudaStream_t s);
 // advances the state (3 rows of C) past the first n rows of x (stride C): a verify window's commit
 void ink_conv_advance(const float * x, float * state, int n, int C, cudaStream_t s);
+void ink_conv_advance_multi(const float * const * xs, float * const * states, int n_visits, int n, int C, cudaStream_t s);
 // x[t][h] (D values) = clip(x * scale[h]) * tau[t]: rows scaled to an L2 norm of at most thr (scale, tau optional)
 void ink_clip_heads(float * x, int T, int H, int D, const float * scale, float thr, const float * tau, cudaStream_t s,
                     int64_t ld = 0);   // ld: the rows' stride (0: H * D)

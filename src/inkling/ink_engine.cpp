@@ -220,6 +220,9 @@ void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, i
     if (tp_n > 1) {
         for (auto & pt : inbox_)
             for (auto & b : pt) b.alloc((size_t) W * E);
+        for (auto & pt : inbox16_)
+            for (auto & b : pt) b.alloc((size_t) W * E);
+        tp_send16_.alloc((size_t) W * E);
         for (auto & evs : ev_) {
             evs.resize(c.n_visits());
             for (cudaEvent_t & e : evs) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -360,14 +363,24 @@ int InkEngine::reusable(const std::vector<int32_t> & prompt) const {
 void InkEngine::send(int point, int v, const float * buf, int T) {
     if (tp_n_ == 1) return;
     DeviceScope ds(dev_);
-    CUDA_CHECK(cudaMemcpyAsync(peer_->inbox_[point][v & 1].p, buf, (size_t) T * model_.cfg.E * 4, cudaMemcpyDeviceToDevice, st_));
+    static const bool fp16_tp = env_int("BNK_INK_FP16_TP", 1) != 0;
+    const size_t n = (size_t) T * model_.cfg.E;
+    if (fp16_tp && T > kMaxGemvRows) {
+        f32_to_f16(buf, tp_send16_, (int64_t) n, st_);
+        CUDA_CHECK(cudaMemcpyAsync(peer_->inbox16_[point][v & 1].p, tp_send16_.p, n * 2, cudaMemcpyDeviceToDevice, st_));
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(peer_->inbox_[point][v & 1].p, buf, n * 4, cudaMemcpyDeviceToDevice, st_));
+    }
     CUDA_CHECK(cudaEventRecord(ev_[point][v], st_));
 }
 
-void InkEngine::recv(int point, int v, float *, int) {
+void InkEngine::recv(int point, int v, float *, int T) {
     if (tp_n_ == 1) return;
     DeviceScope ds(dev_);
+    static const bool fp16_tp = env_int("BNK_INK_FP16_TP", 1) != 0;
     CUDA_CHECK(cudaStreamWaitEvent(st_, peer_->ev_[point][v], 0));
+    if (fp16_tp && T > kMaxGemvRows)
+        f16_to_f32(inbox16_[point][v & 1], inbox_[point][v & 1], (int64_t) T * model_.cfg.E, st_);
     peer_in_[point] = inbox_[point][v & 1];   // added by the next conv as it reads its input
 }
 
@@ -759,7 +772,6 @@ void InkEngine::pass_begin(int pass, int T) {
 // rows, soft-capped, into logits rows 0.. (rank 1's go into rank 0's logits after its own)
 void InkEngine::head_prep(int T) {
     DeviceScope ds(dev_);
-    const InkConfig & c = model_.cfg;
     const float * nw[1] = {model_.output_norm};
     mix(blocks_, x_, model_.output_res_query, 1, T, o_, nw);
 }
@@ -1054,8 +1066,20 @@ void InkEngine::commit(int cnt) {
 
 void InkEngine::commit_here(int cnt) {
     DeviceScope ds(dev_);
-    for (auto & V : visits_) ink_conv_advance(V.win_in, V.conv, cnt, conv_ch_, st_);
-    CUDA_CHECK(cudaStreamSynchronize(st_));
+    if (visits_.empty()) return;
+    auto & cp = commit_ptrs_[visits_[0].conv.p];
+    if (!cp.first.p) {
+        std::vector<const float *> ws;
+        std::vector<float *> cs;
+        ws.reserve(visits_.size());
+        cs.reserve(visits_.size());
+        for (const auto & V : visits_) { ws.push_back(V.win_in.p); cs.push_back(V.conv.p); }
+        cp.first.alloc(ws.size());
+        cp.second.alloc(cs.size());
+        CUDA_CHECK(cudaMemcpy(cp.first.p, ws.data(), ws.size() * sizeof(float *), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(cp.second.p, cs.data(), cs.size() * sizeof(float *), cudaMemcpyHostToDevice));
+    }
+    ink_conv_advance_multi(cp.first.p, cp.second.p, (int) visits_.size(), cnt, conv_ch_, st_);
 }
 
 // ------------------------------------------------------------------------------------------------ logits

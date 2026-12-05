@@ -170,6 +170,10 @@ void moe_tc_gu(const TcItem * items, const TcBlock * blocks, int nblocks, const 
                int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st, bool narrow = false);
 void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * h,
                  half * D, int E, int F, cudaStream_t st, bool narrow = false);
+// Device-side TC planner for 100%-resident layers (n_exp <= 512): builds perm, inv, items, and blocks (with
+// TcBlock{-1, 0} sentinels past the used count) on the GPU with zero host sync.
+void moe_tc_plan(const int32_t * ids, int P, int k, int n_exp, const MoeLayerDesc & d, int32_t * perm, int32_t * inv,
+                 TcItem * items, TcBlock * blocks, int max_blocks, cudaStream_t st);
 
 // seq += 1 (first kernel of a forward)
 void bump_seq(uint32_t * seq, cudaStream_t st);

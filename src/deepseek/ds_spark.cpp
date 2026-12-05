@@ -19,6 +19,10 @@ DsSpark::~DsSpark() {
     if (vcp_ev_) cudaEventDestroy(vcp_ev_);
     if (vdone_ev_) cudaEventDestroy(vdone_ev_);
     if (vcp_st_) cudaStreamDestroy(vcp_st_);
+    if (h_xp_) cudaFreeHost(h_xp_);
+    if (h_outp_) cudaFreeHost(h_outp_);
+    if (h_rwp_) cudaFreeHost(h_rwp_);
+    if (h_ridsp_) cudaFreeHost(h_ridsp_);
 }
 
 QMat DsSpark::upload(const std::string & name, bool required) {
@@ -168,7 +172,11 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         act_.q = actq_; act_.d = actd_; act_.h = acth_;
         actq2_.alloc((size_t) W * maxcols); actd2_.alloc((size_t) W * maxcols / 32); acth2_.alloc((size_t) W * maxcols);
         act2_.q = actq2_; act2_.d = actd2_; act2_.h = acth2_;
-        h_x_.resize((size_t) T * E); h_out_.resize((size_t) T * E); h_logits_.resize((size_t) T * c_.n_vocab);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_xp_, (size_t) T * E * sizeof(float), 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_outp_, (size_t) T * E * sizeof(float), 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_rwp_, (size_t) T * c_.n_used * sizeof(float), 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_ridsp_, (size_t) T * c_.n_used * sizeof(int32_t), 0));
+        h_logits_.resize((size_t) T * c_.n_vocab);
         h_bias_.resize(c_.n_vocab); h_mixed_.resize((size_t) T * E); h_w1_.resize(markov_w1_.cols); h_ids_.resize(T);
         if (conf_proj_.valid()) {
             conf_w_.resize((size_t) conf_proj_.cols);
@@ -287,19 +295,17 @@ void DsSpark::stage_forward(int il, int T) {
     ds_hc_pre_norm_q(res_blk_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
     gemv(L.router, nullptr, xn_, E, T, rlogits_, c_.n_expert, false, st_);
     ds_route(rlogits_, F(L.probs_b), T, c_.n_expert, k, c_.route_scale, c_.route_norm, rids_, rw_, st_);
-    std::vector<int32_t> ids((size_t) T * k);
-    std::vector<float> w((size_t) T * k);
-    CUDA_CHECK(cudaMemcpyAsync(ids.data(), rids_.p, ids.size() * 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaMemcpyAsync(w.data(), rw_.p, w.size() * 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaMemcpyAsync(h_x_.data(), xn_.p, (size_t) T * E * 4, cudaMemcpyDeviceToHost, st_));
-    static const bool prof = getenv("BNK_DS_SPARK_PROF") != nullptr;
+    CUDA_CHECK(cudaMemcpyAsync(h_ridsp_, rids_.p, (size_t) T * k * 4, cudaMemcpyDeviceToHost, st_));
+    CUDA_CHECK(cudaMemcpyAsync(h_rwp_, rw_.p, (size_t) T * k * 4, cudaMemcpyDeviceToHost, st_));
+    CUDA_CHECK(cudaMemcpyAsync(h_xp_, xn_.p, (size_t) T * E * 4, cudaMemcpyDeviceToHost, st_));
+    static const bool prof = env_int("BNK_DS_SPARK_PROF", 0) != 0;
     const double tp0 = prof ? now_ms() : 0;
     CUDA_CHECK(cudaStreamSynchronize(st_));
     const double tp1 = prof ? now_ms() : 0;
     tasks_.clear();
     for (int t = 0; t < T; ++t)
         for (int j = 0; j < k; ++j)
-            if (ids[(size_t) t * k + j] >= 0) tasks_.push_back({t, j, ids[(size_t) t * k + j], w[(size_t) t * k + j]});
+            if (h_ridsp_[(size_t) t * k + j] >= 0) tasks_.push_back({t, j, h_ridsp_[(size_t) t * k + j], h_rwp_[(size_t) t * k + j]});
     // the resident ones on this GPU (queued ahead of the CPU's share, so the two overlap), the rest on the pool
     cpu_tasks_.clear();
     vlist_.clear();
@@ -334,8 +340,9 @@ void DsSpark::stage_forward(int il, int T) {
         }
     }
     const std::vector<ExpertTask> & on_cpu = vram ? cpu_tasks_ : tasks_;
-    if (!on_cpu.empty()) pool_->run(ev_, store_, il, T, h_x_.data(), on_cpu, h_out_.data());
-    else std::fill(h_out_.begin(), h_out_.begin() + (size_t) T * E, 0.f);
+    const bool has_cpu = !on_cpu.empty();
+    if (has_cpu) pool_->run(ev_, store_, il, T, h_xp_, on_cpu, h_outp_);
+    else if (dumps_left_ > 0) memset(h_outp_, 0, (size_t) T * E * sizeof(float));
     if (prof) {
         static double gpu_ms = 0, cpu_ms = 0; static long n = 0; static std::vector<std::vector<long>> hits;
         if (hits.empty()) hits.assign(c_.n_layer, std::vector<long>(c_.n_expert, 0));
@@ -350,7 +357,7 @@ void DsSpark::stage_forward(int il, int T) {
             }
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(cpu_out_.p, h_out_.data(), (size_t) T * E * 4, cudaMemcpyHostToDevice, st_));
+    if (has_cpu) CUDA_CHECK(cudaMemcpyAsync(cpu_out_.p, h_outp_, (size_t) T * E * 4, cudaMemcpyHostToDevice, st_));
     if (L.sh_gu.valid()) gemv(L.sh_gu, &act_, nullptr, 0, T, sg_, Fx, false, st_, GemvSplit{Fx, su_, Fx});
     else {
         gemv(L.sh_gate, &act_, nullptr, 0, T, sg_, Fx, false, st_);
@@ -359,11 +366,12 @@ void DsSpark::stage_forward(int il, int T) {
     quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
     gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
     // moe_out = shared + routed
-    ds_add(shared_out_, cpu_out_, moe_out_, (size_t) T * E, st_);
+    if (has_cpu) ds_add(shared_out_, cpu_out_, moe_out_, (size_t) T * E, st_);
+    else CUDA_CHECK(cudaMemcpyAsync(moe_out_.p, shared_out_.p, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, st_));
     if (!vlist_.empty()) ds_add(moe_out_, vout_, moe_out_, (size_t) T * E, st_);
     if (dumps_left_ > 0) {
         dump(("ffn_in" + std::to_string(il)).c_str(), xn_.p, (size_t) T * E * 4);
-        dump_host(("routed" + std::to_string(il)).c_str(), h_out_.data(), (size_t) T * E * 4);
+        dump_host(("routed" + std::to_string(il)).c_str(), h_outp_, (size_t) T * E * 4);
         dump(("shared" + std::to_string(il)).c_str(), shared_out_.p, (size_t) T * E * 4);
         std::vector<int32_t> ti; std::vector<float> tw;
         for (const auto & tk : tasks_) { ti.push_back(tk.t); ti.push_back(tk.expert); tw.push_back(tk.w); }
@@ -415,8 +423,8 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
     // BNK_DS_SPARK_HOST_DRAFT=1: the Markov step on the host over the whole vocabulary (as before 2026-11-25); else on
     // the GPU: each position's logits + bias, its top kDraftK, and the draft drawn from those (renormalized), so only
     // kDraftK values a position cross PCIe instead of the 129K-float row (and the host's 129K expf and partial sort)
-    static const bool host_draft = getenv("BNK_DS_SPARK_HOST_DRAFT") != nullptr;
-    static const bool trace = getenv("BNK_DS_SPARK_TRACE") != nullptr;
+    static const bool host_draft = env_int("BNK_DS_SPARK_HOST_DRAFT", 0) != 0;
+    static const bool trace = env_int("BNK_DS_SPARK_TRACE", 0) != 0;
     if (host_draft || trace)
         CUDA_CHECK(cudaMemcpyAsync(h_logits_.data(), logits_.p, (size_t) T * V * 4, cudaMemcpyDeviceToHost, st_));
     if (!conf_w_.empty() || trace)

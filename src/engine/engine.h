@@ -182,7 +182,7 @@ public:
     size_t kv_bytes_mapped() const;
     ImageStore * images() override { return images_ && images_->enabled() ? images_.get() : nullptr; }
     // One batched prompt pass over N tokens (commits; logits of the last token in row 0).
-    void prefill_chunk(const int32_t * tokens, int N);
+    void prefill_chunk(const int32_t * tokens, int N, bool need_head = true);
     struct PrefillStats { double ms = 0, copy_wait_ms = 0; int64_t tokens = 0, chunks = 0; } pstats;
     // After prefill with an MTP layer: the last prompt row's residual and cell, which pair with the first
     // generated token (Generator drafts from them).
@@ -307,11 +307,13 @@ private:
     void spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane);   // first stage: shadow := real + the pending window committed in full, then the speculative forward launched
     void fwd_launch(cudaEvent_t after);
     bool fwd_graph_ = true;   // the forward in flight runs as a graph (else eagerly, the CPU part inside)
+    bool fwd_all_res_ = false;   // the forward in flight is 100%-resident and skips host mailboxes
     cudaGraphExec_t fwd_exec_ = nullptr;
     double fwd_t0_ = 0;
+    bool all_res_fast() const;
     void fwd_service();
     void fwd_end();
-    void prefill_chunk_here(const int32_t * tokens, int N, int buf = 0);
+    void prefill_chunk_here(const int32_t * tokens, int N, int buf = 0, bool need_head = true);
     // layer-major prompt groups (BNK_PF_GROUP_TOKENS, docs/FLASH-NEXT-PREFILL-PLAN.md): several chunks through each of
     // this stage's layers in turn, so a layer's non-resident experts cross PCIe once for the group, not once a chunk
     void prefill_group_here(const int32_t * tokens, const std::vector<int> & sizes, int buf);
@@ -332,7 +334,7 @@ private:
     void enqueue_commit(int c, bool shadow = false);
     void prefill_alloc(int max_n);
     void prefill_staging_alloc();
-    void pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend = nullptr);
+    void pf_hc_pre(const HcWeights & w, int N, bool inject, const float * pend = nullptr, half * mix_h = nullptr);
     bool pf_mixed_h_ = false;   // gemm_.xbuf() holds f16(pf_.mixed) (pf_hc_pre wrote it), for the next consumer
     void pf_ple(int il, int N);
     void pf_gdn(int il, int N);
@@ -413,7 +415,7 @@ private:
     std::vector<Win> wins_;
     // per window layout (slot, T, commit ... in slot order); least recently used ones are dropped beyond
     // kMaxFwdGraphs: every instantiated graph holds device memory, and batched layouts vary round to round
-    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; };
+    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; bool all_res = false; };
     std::map<std::vector<int>, FwdGraph> fwd_graphs_;
     uint64_t fwd_graph_age_ = 0;
     int64_t graph_captures_ = 0;
