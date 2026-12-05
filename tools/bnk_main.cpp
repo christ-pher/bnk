@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "dense/dense_engine.h"
@@ -114,9 +115,10 @@ int main(int argc, char ** argv) {
     // GPU numbers as nvidia-smi shows them (CUDA's default order puts the fastest first)
     setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: bnk run|check|nll --model M --tokens-file F [--max-new N] [--ctx N] [--threads N] [--ref P]\n"
+        fprintf(stderr, "usage: bnk run|check|nll|score --model M --tokens-file F [--max-new N] [--ctx N] [--threads N] [--ref P]\n"
                         "           [--gpus 0,1 [--split L]]   (several GPUs: a pipeline, layers split between them)\n"
-                        "           [--kv8 1]   (8-bit K/V cache: less VRAM at long contexts; BNK_KV8=1 likewise)\n");
+                        "           [--kv8 1]   (8-bit K/V cache: less VRAM at long contexts; BNK_KV8=1 likewise)\n"
+                        "           score: teacher-forced scoring of many items, each from a clean state (--ref P -> P.jsonl, P.top)\n");
         return 1;
     }
     std::string mode = argv[1], model, tokfile, ref, mtp_path;
@@ -194,7 +196,7 @@ int main(int argc, char ** argv) {
         opt.adapt_every = 1;
         opt.adapt_swaps = 32;
     }
-    auto prompt = mode == "multi" ? std::vector<int32_t>{} : read_tokens(tokfile);
+    auto prompt = mode == "multi" || mode == "score" ? std::vector<int32_t>{} : read_tokens(tokfile);
     std::unique_ptr<EngineApi> engp = make_engine(model, opt);
     EngineApi & eng = *engp;
     const Config & c = eng.cfg();
@@ -281,6 +283,109 @@ int main(int argc, char ** argv) {
                    "<0.1 %d, <1 %d, more %d\n", kl_sum / n, kl_max, 100.0 * top1_same / n, kl_hist[0], kl_hist[1],
                    kl_hist[2], kl_hist[3], kl_hist[4], kl_hist[5]);
         }
+        return 0;
+    }
+
+    if (mode == "score") {
+        // Teacher-forced scoring of many items, each from a clean state (for paired quality comparisons of engine
+        // variants, e.g. the layer loop on vs off). --tokens-file has one item a line:
+        //   n S t0 .. tN-1          read t0..tS-1 as a prompt, then score the predictions of tS..tN-1
+        //   c K k1 .. kK t0 .. tN-1 read the whole prompt, then the log-probabilities of the K candidate tokens
+        //                           (e.g. the option letters of a multiple-choice question) at its last position
+        // --ref P writes P.jsonl (one line an item: the scored tokens' log-probabilities, or the candidates') and
+        // P.top (every scored row's top 64 as int32 id + float32 log-probability, in order) for KL between runs.
+        std::ifstream in(tokfile);
+        if (!in) throw std::runtime_error("cannot read " + tokfile);
+        if (ref.empty()) throw std::runtime_error("score: --ref P names the output files");
+        FILE * out = fopen((ref + ".jsonl").c_str(), "w");
+        FILE * top = fopen((ref + ".top").c_str(), "wb");
+        if (!out || !top) throw std::runtime_error("cannot write " + ref + ".jsonl/.top");
+        const int V = c.n_vocab, W = eng.max_window();
+        constexpr int KT = 64;
+        std::vector<float> lg((size_t) W * V);
+        // per row: log-softmax normalizer, argmax, top 64 (filled on worker threads, one row each)
+        struct Row { double lz; int am; int id[KT]; float lp[KT]; };
+        std::vector<Row> rows(W);
+        auto stats = [&](const float * r, Row & o) {
+            float mx = r[0];
+            int am = 0;
+            for (int v = 1; v < V; ++v) if (r[v] > mx) mx = r[v], am = v;
+            double z = 0;
+            for (int v = 0; v < V; ++v) z += std::exp((double) r[v] - mx);
+            o.lz = std::log(z) + mx;
+            o.am = am;
+            std::vector<int> id(V);
+            for (int v = 0; v < V; ++v) id[v] = v;
+            std::partial_sort(id.begin(), id.begin() + KT, id.end(), [&](int a, int b) { return r[a] > r[b]; });
+            for (int j = 0; j < KT; ++j) o.id[j] = id[j], o.lp[j] = (float) (r[id[j]] - o.lz);
+        };
+        auto all_stats = [&](int t) {
+            std::vector<std::thread> th;
+            for (int k = 0; k < t; ++k) th.emplace_back([&, k] { stats(lg.data() + (size_t) k * V, rows[k]); });
+            for (auto & x : th) x.join();
+            for (int k = 0; k < t; ++k) { fwrite(rows[k].id, 4, KT, top); fwrite(rows[k].lp, 4, KT, top); }
+        };
+        std::string line;
+        int64_t items = 0, scored = 0;
+        const double t0 = now_ms();
+        while (std::getline(in, line)) {
+            std::istringstream is(line);
+            std::string kind;
+            if (!(is >> kind)) continue;
+            std::vector<int32_t> cand, toks;
+            int S = 0;
+            if (kind == "n") is >> S;
+            else if (kind == "c") {
+                int K;
+                is >> K;
+                cand.resize(K);
+                for (int k = 0; k < K; ++k) is >> cand[k];
+            } else throw std::runtime_error("score: unknown item kind " + kind);
+            long x;
+            while (is >> x) toks.push_back((int32_t) x);
+            if (toks.empty() || (kind == "n" && (S < 1 || S >= (int) toks.size())))
+                throw std::runtime_error("score: bad item at line " + std::to_string(items + 1));
+            eng.reset();
+            fprintf(out, "{\"i\":%lld", (long long) items);
+            if (kind == "c") {
+                eng.prefill(toks);
+                eng.logits_rows_host(1, lg.data(), eng.last_T - 1);
+                all_stats(1);
+                fprintf(out, ",\"top1\":%d,\"cand\":[", rows[0].am);
+                for (size_t k = 0; k < cand.size(); ++k)
+                    fprintf(out, "%s%.6f", k ? "," : "", lg[cand[k]] - rows[0].lz);
+                fprintf(out, "]}\n");
+                ++scored;
+            } else {
+                eng.prefill(std::vector<int32_t>(toks.begin(), toks.begin() + S));
+                eng.logits_rows_host(1, lg.data(), eng.last_T - 1);
+                all_stats(1);
+                fprintf(out, ",\"lp\":[%.6f", lg[toks[S]] - rows[0].lz);
+                int64_t hit = rows[0].am == toks[S];
+                for (size_t i = S; i + 1 < toks.size(); i += W) {
+                    const int t = (int) std::min<size_t>(W, toks.size() - 1 - i);
+                    eng.forward(toks.data() + i, t);
+                    eng.logits_rows_host(t, lg.data());
+                    all_stats(t);
+                    for (int r = 0; r < t; ++r) {
+                        fprintf(out, ",%.6f", lg[(size_t) r * V + toks[i + r + 1]] - rows[r].lz);
+                        hit += rows[r].am == toks[i + r + 1];
+                    }
+                }
+                fprintf(out, "],\"top1_hits\":%lld}\n", (long long) hit);
+                scored += toks.size() - S;
+            }
+            ++items;
+            if (items % 100 == 0) {
+                fflush(out);
+                fprintf(stderr, "score: %lld items, %lld rows, %.1f s\n", (long long) items, (long long) scored,
+                        (now_ms() - t0) / 1000);
+            }
+        }
+        fclose(out);
+        fclose(top);
+        printf("score: %lld items, %lld scored rows in %.1f s -> %s.jsonl, %s.top\n", (long long) items,
+               (long long) scored, (now_ms() - t0) / 1000, ref.c_str(), ref.c_str());
         return 0;
     }
 
