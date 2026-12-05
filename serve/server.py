@@ -51,6 +51,10 @@ class State:
         self.args = args
         self.tok = Tokenizer.from_gguf(args.model, cache_dir=str(Path(args.cache_dir).expanduser()))
         self.config = json.loads(Path(args.config).read_text()) if args.config else {}
+        # --effort / BNK_EFFORT: the default thinking level (over the config's) for requests that name none
+        if args.effort:
+            self.config["chat_template_kwargs"] = {**(self.config.get("chat_template_kwargs") or {}),
+                                                   "reasoning_effort": args.effort}
         # a config's own chat template (repository path) in place of the GGUF's: templates/README.md
         if self.config.get("chat_template_file"):
             tf = ROOT.parent / self.config["chat_template_file"]
@@ -1353,6 +1357,9 @@ def main():
                     help="first layer of each GPU after the first, e.g. 25 (default: balanced by memory)")
     ap.add_argument("--config", default="",
                     help="model config JSON (configs/*.json): sampling, speculation, guard, engine_args, server_args")
+    ap.add_argument("--effort", default=os.environ.get("BNK_EFFORT", ""),
+                    help="default thinking level for requests that send none (low / high / xhigh, none = off; mapped "
+                         "to the model's own levels; a request's level still wins), over the config's; BNK_EFFORT")
     ap.add_argument("--no-think-guard", dest="think_guard", action="store_false", default=None,
                     help="disable the thinking-loop guard (it closes reasoning that keeps repeating itself)")
     ap.add_argument("--no-content-guard", dest="content_guard", action="store_false", default=None,
