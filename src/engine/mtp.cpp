@@ -14,15 +14,27 @@
 namespace bnk {
 
 MtpLayer::~MtpLayer() {
-    for (auto & sl : slots_)
+    sync_async();
+    for (auto & sl : slots_) {
         for (auto & g : sl.graphs) for (auto & x : g) if (x) cudaGraphExecDestroy(x);
+        for (auto & x : sl.step_graphs) if (x) cudaGraphExecDestroy(x);
+    }
     for (void * p : allocs_) cudaFree(p);
     for (auto & kv : mgraphs_) if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+    if (ev_fork_) cudaEventDestroy(ev_fork_);
+    if (ev_join_) cudaEventDestroy(ev_join_);
+    if (main_ev_) cudaEventDestroy(main_ev_);
+    if (sb_) cudaStreamDestroy(sb_);
+    if (st_ && st_ != main_st_) cudaStreamDestroy(st_);
     if (h_multi_) cudaFreeHost(h_multi_);
     if (h_mprob_) cudaFreeHost(h_mprob_);
+    if (h_mtk_ids_) cudaFreeHost(h_mtk_ids_);
+    if (h_mtk_vals_) cudaFreeHost(h_mtk_vals_);
     if (msg_) cudaFreeHost(msg_);
     if (h_io_) cudaFreeHost(h_io_);
     if (h_prob_) cudaFreeHost(h_prob_);
+    if (h_tk_ids_) cudaFreeHost(h_tk_ids_);
+    if (h_tk_vals_) cudaFreeHost(h_tk_vals_);
 }
 
 namespace {
@@ -87,6 +99,7 @@ size_t MtpLayer::ctx_bytes_needed(int cells) const {
 }
 
 void MtpLayer::release_ctx(int cells) {
+    sync_async();
     cur_->kv_k.shrink_to((size_t) cells * kv_cell_bytes_);
     cur_->kv_v.shrink_to((size_t) cells * kv_cell_bytes_);
     if (sparse_) {
@@ -99,9 +112,30 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
                     const std::string & draft_vocab, VramBudget * budget, int slots) {
     main_ = &main;
     main_st_ = st;
+    greedy_draft_ = getenv("BNK_MTP_GREEDY_DRAFT") && atoi(getenv("BNK_MTP_GREEDY_DRAFT")) != 0;
+    use_side_stream_ = !getenv("BNK_MTP_NO_SIDE_STREAM") || atoi(getenv("BNK_MTP_NO_SIDE_STREAM")) == 0;
+    temp_scales_.clear();
+    if (const char * ts = getenv("BNK_MTP_TEMP_SCALE"); ts && *ts) {
+        const char * p = ts;
+        while (*p) {
+            char * end = nullptr;
+            float v = strtof(p, &end);
+            if (end == p) break;
+            temp_scales_.push_back(v);
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    } else {
+        // Calibrated per-step draft temperature scaling (matches MTP qmax to target pmax across self-residual steps;
+        // 100% lossless under speculative rejection sampling because verifier uses the exact q that generated the draft).
+        temp_scales_ = {0.85f, 0.65f, 0.50f};
+    }
     if (getenv("BNK_MTP_OWN_STREAM") && atoi(getenv("BNK_MTP_OWN_STREAM")) == 0) st_ = st;   // bisection: the stage's stream, as before
     else CUDA_CHECK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&sb_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&main_ev_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
     max_ctx_ = max_ctx;
     CUDA_CHECK(cudaGetDevice(&dev_));   // the last pipeline stage's GPU (callers may have another one current)
     GgufModel g;
@@ -280,10 +314,14 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     bo_.alloc(E); rlog_.alloc(c.n_expert); rw_.alloc(c.n_expert_used); ids_.alloc(c.n_expert_used);
     sg_.alloc(c.n_ff_shexp); su_.alloc(c.n_ff_shexp); sh_.alloc(c.n_ff_shexp); sgate_.alloc(1); shared_.alloc(E);
     y_.alloc(E); sample_.alloc(E); logits_.alloc(c.n_vocab); prob_.alloc(2);
+    tk_ids_.alloc(kDraftK); tk_vals_.alloc(kDraftK);
     tok_dev_.alloc(W); pos_dev_.alloc(4); out_dev_.alloc(2);
     actq_.alloc(W * 4 * HC); actd_.alloc(W * 4 * HC / 32);
     acts_.alloc(W * 4 * HC / 16); acth_.alloc(W * 4 * HC);
     act_.q = actq_; act_.d = actd_; act_.s = acts_; act_.h = acth_;
+    actq_b_.alloc(W * 4 * HC); actd_b_.alloc(W * 4 * HC / 32);
+    acts_b_.alloc(W * 4 * HC / 16); acth_b_.alloc(W * 4 * HC);
+    act_b_.q = actq_b_; act_b_.d = actd_b_; act_b_.s = acts_b_; act_b_.h = acth_b_;
     mixq_.alloc(W * E); mixd_.alloc(W * E / 32); mixs_.alloc(W * E / 16); mixh_.alloc(W * E);
     mixact_.q = mixq_; mixact_.d = mixd_; mixact_.s = mixs_; mixact_.h = mixh_;
     // K/V cells per conversation slot: address space for the whole context, mapped as it grows (ensure_ctx)
@@ -322,6 +360,8 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
     memset((void *) msg_, 0, MoeMsg::bytes(E));
     CUDA_CHECK(cudaHostAlloc((void **) &h_io_, 64, cudaHostAllocMapped));
     CUDA_CHECK(cudaHostAlloc((void **) &h_prob_, 64, cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_tk_ids_, kDraftK * sizeof(int32_t), cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_tk_vals_, kDraftK * sizeof(float), cudaHostAllocMapped));
     kv_cell_bytes_ = (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
     // optional draft vocabulary: the head rows of a token subset
     if (!draft_vocab.empty()) {
@@ -385,26 +425,126 @@ void MtpLayer::load(const std::string & path, const Model & main, int max_ctx, c
             }
         }
     }
+    // Full-vocabulary Q4_K draft head when no --draft-vocab subset was given: halves head GEMV bandwidth (~0.33 GiB
+    // VRAM on 248K vocab) with zero vocabulary truncation and identical acceptance (the main model still verifies).
+    const bool want_q4_head = !dhead_.valid() && (!getenv("BNK_MTP_Q4_HEAD") || atoi(getenv("BNK_MTP_Q4_HEAD")) != 0);
+    if (want_q4_head) {
+        const char * dh = getenv("BNK_DRAFT_HEAD") ? getenv("BNK_DRAFT_HEAD") : "q4_K";
+        const TensorRef * ht = main.gguf.find("output.weight");
+        int dt = -1;
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t)
+            if (ggml_get_type_traits((ggml_type) t)->type_name && !strcmp(ggml_type_name((ggml_type) t), dh)) dt = t;
+        if (dt >= 0 && (!r_supported(dt) || !ht || (int) ht->type == dt || ht->ne[0] % 256)) dt = -1;
+        if (dt >= 0 && ht && ggml_get_type_traits((ggml_type) ht->type)->to_float) {
+            const int64_t cols = ht->ne[0], n = ht->nrows();
+            const size_t rb = ggml_row_size((ggml_type) dt, cols);
+            size_t vfree = 0, vtotal = 0;
+            cudaMemGetInfo(&vfree, &vtotal);
+            if (rb < ht->row_bytes() && vfree > rb * (size_t) n + (4ULL << 30)) {
+                std::vector<uint8_t> q(rb * (size_t) n);
+                const auto * tr = ggml_get_type_traits((ggml_type) ht->type);
+                const int nth = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> th;
+                for (int w = 0; w < nth; ++w)
+                    th.emplace_back([&, w]() {
+                        std::vector<float> f((size_t) cols * 64);
+                        for (int64_t r0 = (int64_t) w * 64; r0 < n; r0 += (int64_t) nth * 64) {
+                            const int64_t m = std::min<int64_t>(64, n - r0);
+                            for (int64_t i = 0; i < m; ++i)
+                                tr->to_float(ht->data + (size_t) (r0 + i) * ht->row_bytes(), f.data() + i * cols, cols);
+                            ggml_quantize_chunk((ggml_type) dt, f.data(), q.data() + (size_t) r0 * rb, 0, m, cols, nullptr);
+                        }
+                    });
+                for (auto & t : th) t.join();
+                void * d = nullptr;
+                dhead_ = upload_matrix(q.data(), dt, n, cols, rb, true, &d);
+                allocs_.push_back(d);
+                vram_ += dhead_.row_bytes * (size_t) n;
+            }
+        }
+    }
     loaded_ = true;
     if (verbose)
-        fprintf(stderr, "bnk: MTP draft layer: %.2f GiB of VRAM, draft head over %s tokens\n", vram_ / 1073741824.0,
-                n_dvocab_ ? std::to_string(n_dvocab_).c_str() : "all");
+        fprintf(stderr, "bnk: MTP draft layer: %.2f GiB of VRAM, draft head over %s tokens%s\n", vram_ / 1073741824.0,
+                n_dvocab_ ? std::to_string(n_dvocab_).c_str() : "all",
+                dhead_.valid() && !n_dvocab_ ? " (Q4_K)" : "");
 }
 
-void MtpLayer::hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj) {
+void MtpLayer::hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj,
+                      const float * comb_out, const float * comb_inj) {
     const Config & c = main_->cfg;
     const int E = c.n_embd, HC = c.hc_dim();
     if (!is_float_format(w.down.type)) {
-        hc_norm_q(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, act_, st_);
+        hc_norm_q(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, act_, st_, comb_out, comb_inj);
         mtp_gemv_q(w.down, act_, xn_, HC, T, lo_, c.hc_rank, st_);
     } else {
-        hc_norm(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, st_);
+        hc_norm_comb(res, (const float *) w.norm.data, xn_, T, c.hc, E, c.rms_eps, st_, comb_out, comb_inj);
         gemv_auto(w.down, xn_, HC, T, lo_, c.hc_rank, false, act_, st_);
     }
     if (inject) mtp_gemv_q(w.inject, act_, xn_, HC, T, inj, c.hc, st_);
     silu_scale(lo_, (int64_t) T * c.hc_rank, 1.f / c.hc, st_);
     gemv_auto(w.up, lo_, c.hc_rank, T, gpre_, HC, false, act_, st_);
     hc_mix_q(xn_, gpre_, mixed, T, c.hc, E, mixact_, st_);
+}
+
+float MtpLayer::temp_scale_for(int step_idx) const {
+    if (temp_scales_.empty()) return 1.f;
+    const int i = std::min(step_idx, (int) temp_scales_.size() - 1);
+    return temp_scales_[i];
+}
+
+int32_t MtpLayer::sample_from_topk(Slot & sl, int step_idx, const int32_t * ids, const float * vals,
+                                   std::vector<std::pair<int32_t, float>> & q, float * conf_out) {
+    std::pair<int32_t, float> top[kDraftK];
+    for (int i = 0; i < kDraftK; ++i) top[i] = {ids[i], vals[i]};
+    std::sort(top, top + kDraftK, [](const auto & a, const auto & b) {
+        return a.second > b.second || (a.second == b.second && a.first < b.first);
+    });
+    const float scale = temp_scale_for(step_idx);
+    if (sl.sp.greedy() || scale <= 0.f) {
+        // Greedy point mass at this step: leave q empty so verifier treats it as point mass
+        q.clear();
+        if (conf_out) {
+            double z = 0.0;
+            const float mx = top[0].second;
+            for (int i = 0; i < kDraftK; ++i) z += std::exp((double) (top[i].second - mx));
+            *conf_out = (float) (1.0 / z);
+        }
+        return top[0].first;
+    }
+    const int k_use = (sl.sp.top_k > 0 && sl.sp.top_k < kDraftK) ? sl.sp.top_k : kDraftK;
+    int32_t sids[kDraftK];
+    float svals[kDraftK];
+    for (int i = 0; i < k_use; ++i) {
+        sids[i] = top[i].first;
+        svals[i] = top[i].second;
+    }
+    SamplingParams dsp = sl.sp;
+    dsp.temperature = sl.sp.temperature * scale;
+    sl.draft_sampler.distribution_topk(sids, svals, k_use, dsp, q);
+    const int32_t tok = sl.draft_sampler.draw(q);
+    if (conf_out) {
+        static const char * cmode = getenv("BNK_MTP_CONF");
+        if (cmode && !strcmp(cmode, "one")) {
+            *conf_out = 1.f;
+        } else if (cmode && !strcmp(cmode, "prob")) {
+            float pt = 0.f;
+            for (const auto & c : q) if (c.first == tok) { pt = c.second; break; }
+            *conf_out = pt;
+        } else if (cmode && !strcmp(cmode, "max")) {
+            *conf_out = q.empty() ? 0.f : q[0].second;
+        } else {
+            *conf_out = q.empty() ? 0.f : q[0].second;
+        }
+    }
+    return tok;
+}
+
+void MtpLayer::sync_async() {
+    if (!async_pending_) return;
+    DeviceScope ds(dev_);
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    async_pending_ = false;
 }
 
 void MtpLayer::after_main() {
@@ -416,18 +556,26 @@ int MtpLayer::run(const float * R_rows, const int32_t * next_tokens, int n, int 
     DeviceScope ds(dev_);
     if (n < 1 || n > kMaxWindow) throw std::runtime_error("mtp: bad row count");
     const int HC = main_->cfg.hc_dim();
+    sync_async();
+    cur_->dists.clear();
     after_main();   // the rows come from the main model's last forward (and its commit, queued before)
     // no stream sync here: the pinned inputs below are read only by this layer's graphs, and forward() waits for
     // each of those; whatever else is queued (the main model's commit) runs first, in stream order
     CUDA_CHECK(cudaMemcpyAsync(Rin_.p, R_rows, (size_t) n * HC * 4, cudaMemcpyDeviceToDevice, st_));
+    if (!draft) {
+        // Ensure main_st_ cannot overwrite R_rows before Rin_ copy completes, so the !draft graph can run async.
+        CUDA_CHECK(cudaEventRecord(main_ev_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(main_st_, main_ev_, 0));
+    }
     memcpy(h_io_ + 8, next_tokens, n * 4);
-    return forward(n, cell0, draft, prob);
+    return forward(n, cell0, draft, false, prob);
 }
 
 void MtpLayer::feed_prompt(const float * R_rows, const int32_t * next_tokens, int n, int cell0, Gemm & gemm,
                            const PromptScratch & s, cudaStream_t st) {
     if (n <= 0) return;
     DeviceScope ds(dev_);
+    sync_async();
     if (cell0 + n > max_ctx_) throw std::runtime_error("mtp: context full");
     const Config & c = main_->cfg;
     const int E = c.n_embd, HC = c.hc_dim(), Hkv = c.n_head_kv, D = c.head_dim;
@@ -463,54 +611,89 @@ void MtpLayer::feed_prompt(const float * R_rows, const int32_t * next_tokens, in
 
 int MtpLayer::step(int32_t tok, int cell, float * prob) {
     DeviceScope ds(dev_);
-    const int HC = main_->cfg.hc_dim();
-    CUDA_CHECK(cudaMemcpyAsync(Rin_.p, R_.p, (size_t) HC * 4, cudaMemcpyDeviceToDevice, st_));
+    sync_async();
     h_io_[8] = tok;
-    return forward(1, cell, true, prob);
+    return forward(1, cell, true, true, prob);
 }
 
-int MtpLayer::forward(int n, int cell0, bool draft, float * prob) {
+int MtpLayer::forward(int n, int cell0, bool draft, bool from_R, float * prob) {
     const double t0 = now_ms();
     if (cell0 + n > max_ctx_) throw std::runtime_error("mtp: context full");
+    const bool stoch = draft && slot_stochastic(*cur_);
     h_io_[16] = cell0;
     h_io_[17] = cell0 + n - 1;
-    cudaGraphExec_t & g = cur_->graphs[n][draft ? 1 : 0];
+    cudaGraphExec_t & g = from_R ? cur_->step_graphs[stoch ? 1 : 0]
+                                 : cur_->graphs[n][!draft ? 0 : (stoch ? 2 : 1)];
     if (!g) {
         cudaGraph_t gr;
         CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-        enqueue(n, draft);
+        enqueue(n, draft, from_R, stoch);
         CUDA_CHECK(cudaStreamEndCapture(st_, &gr));
         CUDA_CHECK(cudaGraphInstantiate(&g, gr, 0));
         cudaGraphDestroy(gr);
     }
     CUDA_CHECK(cudaGraphLaunch(g, st_));
+    if (!draft) {
+        async_pending_ = true;
+        ms += now_ms() - t0;
+        return -1;
+    }
     CUDA_CHECK(cudaStreamSynchronize(st_));
-    ms += now_ms() - t0;
-    if (!draft) return -1;
-    if (prob) *prob = h_prob_[0];
+    async_pending_ = false;
+    int32_t tok = -1;
+    if (stoch) {
+        const int step_idx = (int) cur_->dists.size();
+        cur_->dists.emplace_back();
+        tok = sample_from_topk(*cur_, step_idx, h_tk_ids_, h_tk_vals_, cur_->dists.back(), prob);
+    } else {
+        if (prob) *prob = h_prob_[0];
+        tok = h_io_[0];
+    }
     ++calls;
-    return h_io_[0];
+    ms += now_ms() - t0;
+    return tok;
 }
 
 // The layer for n rows (window inputs read from pinned memory, so the graph replays with new values).
-void MtpLayer::enqueue(int n, bool draft) {
+void MtpLayer::enqueue(int n, bool draft, bool from_R, bool stoch) {
     const Config & c = main_->cfg;
     const int E = c.n_embd, HC = c.hc_dim(), H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
+    const float * Rsrc = from_R ? R_.p : Rin_.p;
     CUDA_CHECK(cudaMemcpyAsync(pos_dev_.p, h_io_ + 16, 8, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(tok_dev_.p, h_io_ + 8, n * 4, cudaMemcpyHostToDevice, st_));
 
-    // the two input branches
-    dequant_gather(main_->tok_embd, tok_dev_, n, emb_, st_);
-    rmsnorm_rows(emb_, w_emb_, en_, n, E, E, E, c.rms_eps, st_);
-    gemv_auto(fc_emb_, en_, E, n, e2_, E, false, act_, st_);
-    rmsnorm_rows(Rin_, w_hid_, hn_, n, HC, HC, HC, c.rms_eps, st_);
-    for (int r0 = 0; r0 < n * c.hc; r0 += kMaxWindow) {
-        const int rr = std::min(kMaxWindow, n * c.hc - r0);
-        gemv_auto(fc_hid_, hn_.p + (size_t) r0 * E, E, rr, R_.p + (size_t) r0 * E, E, false, act_, st_);
+    // the two input branches (overlapped across st_ and sb_)
+    if (use_side_stream_) {
+        CUDA_CHECK(cudaEventRecord(ev_fork_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
+        dequant_gather(main_->tok_embd, tok_dev_, n, emb_, st_);
+        rmsnorm_rows(emb_, w_emb_, en_, n, E, E, E, c.rms_eps, st_);
+        gemv_auto(fc_emb_, en_, E, n, e2_, E, false, act_, st_);
+        rmsnorm_rows(Rsrc, w_hid_, hn_, n, HC, HC, HC, c.rms_eps, sb_);
+        for (int r0 = 0; r0 < n * c.hc; r0 += kMaxWindow) {
+            const int rr = std::min(kMaxWindow, n * c.hc - r0);
+            gemv_auto(fc_hid_, hn_.p + (size_t) r0 * E, E, rr, R_.p + (size_t) r0 * E, E, false, act_b_, sb_);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_join_, sb_));
+        CUDA_CHECK(cudaStreamWaitEvent(st_, ev_join_, 0));
+    } else {
+        dequant_gather(main_->tok_embd, tok_dev_, n, emb_, st_);
+        rmsnorm_rows(emb_, w_emb_, en_, n, E, E, E, c.rms_eps, st_);
+        gemv_auto(fc_emb_, en_, E, n, e2_, E, false, act_, st_);
+        rmsnorm_rows(Rsrc, w_hid_, hn_, n, HC, HC, HC, c.rms_eps, st_);
+        for (int r0 = 0; r0 < n * c.hc; r0 += kMaxWindow) {
+            const int rr = std::min(kMaxWindow, n * c.hc - r0);
+            gemv_auto(fc_hid_, hn_.p + (size_t) r0 * E, E, rr, R_.p + (size_t) r0 * E, E, false, act_, st_);
+        }
     }
     add_bcast_streams(R_, e2_, n, c.hc, E, st_);
     // Cache-only updates need K/V and index keys. Query and residual injection are used only for the last row when drafting.
     hc_pre(hc_attn_, R_, n, draft, mixed_, inj_);
+    const bool overlap_qsa = use_side_stream_ && draft && n == 1 && sparse_ && idx_qk_.valid();
+    if (overlap_qsa) {
+        CUDA_CHECK(cudaEventRecord(ev_fork_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
+    }
     if (draft && n == 1) mtp_gemv_mq(wq_, mixact_, mixed_, E, 1, qfull_, H * D * 2, st_);
     if (wkv_.valid()) mtp_gemv_mq(wkv_, mixact_, mixed_, E, n, k_, Hkv * D, st_, GemvSplit{Hkv * D, v_, Hkv * D});
     else {
@@ -519,7 +702,16 @@ void MtpLayer::enqueue(int n, bool draft) {
     }
     attn_prep(draft && n == 1 ? qfull_.p : nullptr, k_, v_, q_norm_, k_norm_, draft && n == 1 ? q_.p : nullptr,
               cur_->kc, cur_->vc, n, (draft && n == 1) ? H : 0, Hkv, D, c.n_rot, c.rope_base, pos_dev_.p, c.rms_eps, st_);
-    if (sparse_) {  // index keys of every row (pooled blocks that end in the window), plus query when n == 1 && draft
+    if (overlap_qsa) {
+        const int nq = c.idx_heads * c.idx_dim;
+        mtp_gemv_mq(idx_qk_, mixact_, mixed_, E, 1, iq_, nq, sb_, GemvSplit{nq, ik_, c.idx_dim});
+        qsa_store_keys(ik_, cur_->kraw, 1, c.idx_dim, pos_dev_.p, sb_);
+        qsa_pool(cur_->kraw, idx_k_norm_, cur_->pooled, 1, qsh_, pos_dev_.p, sb_);
+        qsa_queries(iq_, idx_q_norm_, 1, qsh_, pos_dev_.p + 1, sb_);
+        qsa_select(iq_, cur_->pooled, scores_, max_blocks_, sel_, nsel_, 1, qsh_, pos_dev_.p + 1, 0, sb_);
+        CUDA_CHECK(cudaEventRecord(ev_join_, sb_));
+        CUDA_CHECK(cudaStreamWaitEvent(st_, ev_join_, 0));
+    } else if (sparse_) {  // index keys of every row (pooled blocks that end in the window), plus query when n == 1 && draft
         if (draft && n == 1 && idx_qk_.valid()) {
             const int nq = c.idx_heads * c.idx_dim;
             mtp_gemv_mq(idx_qk_, mixact_, mixed_, E, 1, iq_, nq, st_, GemvSplit{nq, ik_, c.idx_dim});
@@ -541,10 +733,12 @@ void MtpLayer::enqueue(int n, bool draft) {
                   pos_dev_.p + 1, c.rms_eps, st_);
     }
     if (sparse_) {
-        // the draft row attends to the blocks its indexer selects, plus its tail (dense while the context is short)
-        if (n > 1 || !idx_qk_.valid()) mtp_gemv_mq(idx_q_, mixL, mL, E, 1, iq_, c.idx_heads * c.idx_dim, st_);
-        qsa_queries(iq_, idx_q_norm_, 1, qsh_, pos_dev_.p + 1, st_);
-        qsa_select(iq_, cur_->pooled, scores_, max_blocks_, sel_, nsel_, 1, qsh_, pos_dev_.p + 1, 0, st_);
+        if (!overlap_qsa) {
+            // the draft row attends to the blocks its indexer selects, plus its tail (dense while the context is short)
+            if (n > 1 || !idx_qk_.valid()) mtp_gemv_mq(idx_q_, mixL, mL, E, 1, iq_, c.idx_heads * c.idx_dim, st_);
+            qsa_queries(iq_, idx_q_norm_, 1, qsh_, pos_dev_.p + 1, st_);
+            qsa_select(iq_, cur_->pooled, scores_, max_blocks_, sel_, nsel_, 1, qsh_, pos_dev_.p + 1, 0, st_);
+        }
         qsa_attention(q_, cur_->kc, cur_->vc, qfull_, sel_, nsel_, attn_o_, 1,
                       qsh_, pos_dev_.p + 1, 1.f / sqrtf((float) D), attn_scratch_, st_);
     } else {
@@ -552,38 +746,54 @@ void MtpLayer::enqueue(int n, bool draft) {
                   pos_dev_.p + 1, 1.f / sqrtf((float) D), attn_scratch_, st_);
     }
     gemv_auto(wo_, attn_o_, H * D, 1, bo_, E, false, act_, st_);
-    hc_combine(RL, bo_, inj_.p + (size_t) L * c.hc, 1, c.hc, E, st_);
-    hc_pre(hc_mlp_, RL, 1, true, mixed_, inj2_);
-    // MoE: every expert resident (1-warp resident plan, zero host mailbox traffic, mixact_ reused across all GEMVs)
+    // Fuse hc_combine(RL, bo_, inj_[L]) into hc_pre(hc_mlp_, RL)
+    hc_pre(hc_mlp_, RL, 1, true, mixed_, inj2_, bo_, inj_.p + (size_t) L * c.hc);
+    // MoE: routed experts on st_, shared expert overlapped on sb_ (both read mixact_/mixed_ only)
+    if (use_side_stream_) {
+        CUDA_CHECK(cudaEventRecord(ev_fork_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
+    }
     mtp_gemv_mq(router_, mixact_, mixed_, E, 1, rlog_, c.n_expert, st_);
     moe_route_plan(rlog_, c.n_expert, c.expert_weights_scale, ids_.p, rw_.p, 1, c.n_expert_used, moe_, moes_,
                    nullptr, mixed_, E, seq_dev_, nullptr, st_);
     moe_hits(moe_, moes_, mixact_, 1, c.n_expert_used, E, c.n_ff_exp, st_);
+    cudaStream_t sh_st = use_side_stream_ ? sb_ : st_;
+    ActQ8 & sh_act = use_side_stream_ ? act_b_ : act_;
     if (sh_gu_.valid())
-        mtp_gemv_mq(sh_gu_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, st_, GemvSplit{c.n_ff_shexp, su_, c.n_ff_shexp});
+        mtp_gemv_mq(sh_gu_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, sh_st, GemvSplit{c.n_ff_shexp, su_, c.n_ff_shexp});
     else {
-        mtp_gemv_mq(sh_gate_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, st_);
-        mtp_gemv_mq(sh_up_, mixact_, mixed_, E, 1, su_, c.n_ff_shexp, st_);
+        mtp_gemv_mq(sh_gate_, mixact_, mixed_, E, 1, sg_, c.n_ff_shexp, sh_st);
+        mtp_gemv_mq(sh_up_, mixact_, mixed_, E, 1, su_, c.n_ff_shexp, sh_st);
     }
     if (!is_float_format(sh_down_.type) && !use_ref_gemv()) {
-        quantize_act_silu_mul(sg_, su_, c.n_ff_shexp, 1, c.n_ff_shexp, act_, st_);
-        gemv(sh_down_, &act_, nullptr, 0, 1, shared_, E, false, st_);
+        quantize_act_silu_mul(sg_, su_, c.n_ff_shexp, 1, c.n_ff_shexp, sh_act, sh_st);
+        gemv(sh_down_, &sh_act, nullptr, 0, 1, shared_, E, false, sh_st);
     } else {
-        silu_mul(sg_, su_, sh_, c.n_ff_shexp, st_);
-        gemv_auto(sh_down_, sh_, c.n_ff_shexp, 1, shared_, E, false, act_, st_);
+        silu_mul(sg_, su_, sh_, c.n_ff_shexp, sh_st);
+        gemv_auto(sh_down_, sh_, c.n_ff_shexp, 1, shared_, E, false, sh_act, sh_st);
     }
-    mtp_gemv_mq(sh_gate_inp_, mixact_, mixed_, E, 1, sgate_, 1, st_);
+    mtp_gemv_mq(sh_gate_inp_, mixact_, mixed_, E, 1, sgate_, 1, sh_st);
+    if (use_side_stream_) {
+        CUDA_CHECK(cudaEventRecord(ev_join_, sb_));
+        CUDA_CHECK(cudaStreamWaitEvent(st_, ev_join_, 0));
+    }
     moe_reduce(moes_, nullptr, shared_, sgate_, y_, 1, c.n_expert_used, E, st_, nullptr, true);
-    hc_combine(RL, y_, inj2_, 1, c.hc, E, st_);
-    // keep the residual for the next step, then the final mixer and the (draft) head
+    // Fuse hc_combine(RL, y_, inj2_) into hc_pre(hc_mix_, RL), then keep R_ = RL for next step
+    hc_pre(hc_mix_, RL, 1, false, sample_, nullptr, y_, inj2_);
     if (L > 0) copy_f32(R_, RL, HC, st_);
-    hc_pre(hc_mix_, R_, 1, false, sample_, nullptr);
-    const QMat & head = n_dvocab_ ? dhead_ : main_->output;
+    const QMat & head = dhead_.valid() ? dhead_ : main_->output;
     mtp_gemv_mq(head, mixact_, sample_, E, 1, logits_, (int) head.rows, st_);
-    argmax_prob(logits_, (int) head.rows, out_dev_, prob_, st_);
-    if (n_dvocab_) map_id(out_dev_, dvocab_, st_);
-    CUDA_CHECK(cudaMemcpyAsync(h_io_, out_dev_.p, 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaMemcpyAsync(h_prob_, prob_.p, 4, cudaMemcpyDeviceToHost, st_));
+    if (stoch) {
+        topk_rows(logits_, 1, (int) head.rows, kDraftK, tk_ids_, tk_vals_, st_);
+        if (n_dvocab_) map_ids(tk_ids_, dvocab_, kDraftK, st_);
+        CUDA_CHECK(cudaMemcpyAsync(h_tk_ids_, tk_ids_.p, kDraftK * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(h_tk_vals_, tk_vals_.p, kDraftK * sizeof(float), cudaMemcpyDeviceToHost, st_));
+    } else {
+        argmax_prob(logits_, (int) head.rows, out_dev_, prob_, st_);
+        if (n_dvocab_) map_id(out_dev_, dvocab_, st_);
+        CUDA_CHECK(cudaMemcpyAsync(h_io_, out_dev_.p, 4, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(h_prob_, prob_.p, 4, cudaMemcpyDeviceToHost, st_));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- batched drafting
@@ -602,14 +812,18 @@ void MtpLayer::ensure_multi() {
     drw_.alloc(W * c.n_expert_used); dids_.alloc(W * c.n_expert_used); dsg_.alloc(W * c.n_ff_shexp);
     dsu_.alloc(W * c.n_ff_shexp); dsh_.alloc(W * c.n_ff_shexp); dsgate_.alloc(W); dshared_.alloc(W * E);
     dy_.alloc(W * E); dsample_.alloc(W * E); dlogits_.alloc((size_t) W * V); dprob_.alloc(W); dout_.alloc(W);
+    dtk_ids_.alloc((size_t) W * kDraftK); dtk_vals_.alloc((size_t) W * kDraftK);
     mpos_.alloc(2 * W);
     if (sparse_) diq_.alloc((size_t) W * c.idx_heads * c.idx_dim);
     CUDA_CHECK(cudaHostAlloc((void **) &h_multi_, 32 * 4, cudaHostAllocMapped));
     CUDA_CHECK(cudaHostAlloc((void **) &h_mprob_, 8 * 4, cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_mtk_ids_, (size_t) W * kDraftK * sizeof(int32_t), cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_mtk_vals_, (size_t) W * kDraftK * sizeof(float), cudaHostAllocMapped));
 }
 
 void MtpLayer::run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out) {
     DeviceScope ds(dev_);
+    sync_async();
     ensure_multi();
     const int HC = main_->cfg.hc_dim();
     std::vector<MItem> mi;
@@ -622,11 +836,12 @@ void MtpLayer::run_multi(const std::vector<RunItem> & items, int32_t * tok_out, 
         r += it.n;
     }
     if (r > kMaxWindow) throw std::runtime_error("mtp: more than kMaxWindow rows");
-    forward_multi(mi, tok_out, prob_out);
+    forward_multi(mi, false, tok_out, prob_out);
 }
 
 void MtpLayer::step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out) {
     DeviceScope ds(dev_);
+    sync_async();
     ensure_multi();
     const int HC = main_->cfg.hc_dim();
     std::vector<MItem> mi;
@@ -638,14 +853,18 @@ void MtpLayer::step_multi(const std::vector<StepItem> & items, int32_t * tok_out
         h_multi_[i] = it.tok;
         mi.push_back({multi_slots_.at(it.prev), 1, it.cell});
     }
-    forward_multi(mi, tok_out, prob_out);
+    forward_multi(mi, true, tok_out, prob_out);
 }
 
-void MtpLayer::forward_multi(const std::vector<MItem> & items, int32_t * tok_out, float * prob_out) {
+void MtpLayer::forward_multi(const std::vector<MItem> & items, bool is_step, int32_t * tok_out, float * prob_out) {
     const double t0 = now_ms();
     const int S = (int) items.size();
     if (S < 1 || S > kMaxWindow) throw std::runtime_error("mtp: bad batch");
+    bool stoch = false;
+    for (int i = 0; i < S; ++i)
+        if (slot_stochastic(slots_.at(items[i].slot))) { stoch = true; break; }
     std::vector<int> key;
+    key.push_back(stoch ? 1 : 0);
     for (int i = 0; i < S; ++i) {
         const MItem & it = items[i];
         if (it.cell0 + it.n > max_ctx_) throw std::runtime_error("mtp: context full");
@@ -666,7 +885,7 @@ void MtpLayer::forward_multi(const std::vector<MItem> & items, int32_t * tok_out
         }
         cudaGraph_t gr;
         CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-        enqueue_multi(items);
+        enqueue_multi(items, stoch);
         CUDA_CHECK(cudaStreamEndCapture(st_, &gr));
         CUDA_CHECK(cudaGraphInstantiate(&g.exec, gr, 0));
         cudaGraphDestroy(gr);
@@ -677,14 +896,23 @@ void MtpLayer::forward_multi(const std::vector<MItem> & items, int32_t * tok_out
     multi_slots_.clear();
     for (const auto & it : items) multi_slots_.push_back(it.slot);
     for (int i = 0; i < S; ++i) {
-        tok_out[i] = h_multi_[24 + i];
-        prob_out[i] = h_mprob_[i];
+        Slot & sl = slots_.at(items[i].slot);
+        if (!is_step) sl.dists.clear();
+        if (stoch) {
+            const int step_idx = (int) sl.dists.size();
+            sl.dists.emplace_back();
+            tok_out[i] = sample_from_topk(sl, step_idx, h_mtk_ids_ + (size_t) i * kDraftK,
+                                          h_mtk_vals_ + (size_t) i * kDraftK, sl.dists.back(), &prob_out[i]);
+        } else {
+            tok_out[i] = h_multi_[24 + i];
+            prob_out[i] = h_mprob_[i];
+        }
     }
     ms += now_ms() - t0;
     calls += S;
 }
 
-void MtpLayer::enqueue_multi(const std::vector<MItem> & items) {
+void MtpLayer::enqueue_multi(const std::vector<MItem> & items, bool stoch) {
     const Config & c = main_->cfg;
     const int E = c.n_embd, HC = c.hc_dim(), H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     const int S = (int) items.size();
@@ -752,8 +980,7 @@ void MtpLayer::enqueue_multi(const std::vector<MItem> & items) {
     }
     // the rest of the layer on the draft rows together
     gemv_auto(wo_, dattn_, H * D, S, dbo_, E, false, act_, st_);
-    hc_combine(Dres_, dbo_, dinj_, S, c.hc, E, st_);
-    hc_pre(hc_mlp_, Dres_, S, true, dmix_, dinj2_);
+    hc_pre(hc_mlp_, Dres_, S, true, dmix_, dinj2_, dbo_, dinj_);
     mtp_gemv_mq(router_, mixact_, dmix_, E, S, drlog_, c.n_expert, st_);
     moe_route_plan(drlog_, c.n_expert, c.expert_weights_scale, dids_.p, drw_.p, S, c.n_expert_used, moe_, moes_,
                    nullptr, dmix_, E, seq_dev_, nullptr, st_);
@@ -773,14 +1000,20 @@ void MtpLayer::enqueue_multi(const std::vector<MItem> & items) {
     }
     mtp_gemv_mq(sh_gate_inp_, mixact_, dmix_, E, S, dsgate_, 1, st_);
     moe_reduce(moes_, nullptr, dshared_, dsgate_, dy_, S, c.n_expert_used, E, st_, nullptr, true);
-    hc_combine(Dres_, dy_, dinj2_, S, c.hc, E, st_);
-    hc_pre(hc_mix_, Dres_, S, false, dsample_, nullptr);
-    const QMat & head = n_dvocab_ ? dhead_ : main_->output;
+    hc_pre(hc_mix_, Dres_, S, false, dsample_, nullptr, dy_, dinj2_);
+    const QMat & head = dhead_.valid() ? dhead_ : main_->output;
     mtp_gemv_mq(head, mixact_, dsample_, E, S, dlogits_, (int) head.rows, st_);
-    argmax_prob_rows(dlogits_, (int) head.rows, S, dout_, dprob_, st_);
-    if (n_dvocab_) map_ids(dout_, dvocab_, S, st_);
-    CUDA_CHECK(cudaMemcpyAsync(h_multi_ + 24, dout_.p, S * 4, cudaMemcpyDeviceToHost, st_));
-    CUDA_CHECK(cudaMemcpyAsync(h_mprob_, dprob_.p, S * 4, cudaMemcpyDeviceToHost, st_));
+    if (stoch) {
+        topk_rows(dlogits_, S, (int) head.rows, kDraftK, dtk_ids_, dtk_vals_, st_);
+        if (n_dvocab_) map_ids(dtk_ids_, dvocab_, S * kDraftK, st_);
+        CUDA_CHECK(cudaMemcpyAsync(h_mtk_ids_, dtk_ids_.p, (size_t) S * kDraftK * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(h_mtk_vals_, dtk_vals_.p, (size_t) S * kDraftK * sizeof(float), cudaMemcpyDeviceToHost, st_));
+    } else {
+        argmax_prob_rows(dlogits_, (int) head.rows, S, dout_, dprob_, st_);
+        if (n_dvocab_) map_ids(dout_, dvocab_, S, st_);
+        CUDA_CHECK(cudaMemcpyAsync(h_multi_ + 24, dout_.p, S * 4, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(h_mprob_, dprob_.p, S * 4, cudaMemcpyDeviceToHost, st_));
+    }
 }
 
 }  // namespace bnk

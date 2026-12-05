@@ -154,7 +154,9 @@ int main(int argc, char ** argv) {
         else if (a == "--prefill-selective") opt.prefill_selective = std::stoi(next()) != 0;
         else if (a == "--draft") gopt.max_draft = std::stoi(next());
         else if (a == "--temp") run_sp.temperature = std::stof(next());   // run: sample at this temperature (default greedy)
+        else if (a == "--top-k") run_sp.top_k = std::stoi(next());
         else if (a == "--top-p") run_sp.top_p = std::stof(next());
+        else if (a == "--sample-min-p") run_sp.min_p = std::stof(next());
         else if (a == "--seed") run_sp.seed = (uint64_t) std::stoull(next());
         else if (a == "--min-p") gopt.min_p = std::stof(next());
         else if (a == "--counts") opt.counts_out = next();

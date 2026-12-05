@@ -92,6 +92,7 @@ public:
         if (la_stage0_done_) { use_slot(); eng_.spec_abort(); }
         la_stage0_done_ = false;
         la_spec_.clear();
+        la_dists_.clear();
     }
     // The same round in two halves around Engine::forward_batch (several generators in one forward):
     // window() is this round's tokens (the pending one plus up to max_rows-1 drafts), finish() verifies them from
@@ -126,6 +127,8 @@ private:
     // after the MTP's first draft of a round: picks the lookup's chain or the MTP's as this round's drafts; true
     // when the MTP chain is to be continued (step())
     bool choose_drafts(int32_t mtp_first, float mtp_prob);
+    double step_accept_est(int step_idx, float pr) const;
+    bool want_more_draft(int drafted, float pr, double surv) const;
     void count_round(int accepted, int drafted);
     void recent_tail(std::vector<int32_t> & out) const;
 
@@ -156,6 +159,7 @@ private:
     int la_lane_ = 0;                   // the lane this round's window runs in
     bool la_stage0_done_ = false;       // the window's first-stage half ran as last round's confirmed speculation
     std::vector<int32_t> la_spec_;      // the speculative window run last round (the chain-ahead tokens)
+    std::vector<std::vector<std::pair<int32_t, float>>> la_dists_;  // exact draft_dist for la_spec_[1..]
     int la_cell_ = 0;                   // the drafter's next cell after the window's last draft
     int32_t la_last_ = -1;              // the window's last draft token (the chain starts from it)
     // speculate only when it is likely to hold: a missed speculation delays the next round by the speculative

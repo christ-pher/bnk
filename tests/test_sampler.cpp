@@ -177,5 +177,98 @@ int main() {
             whole_calls = 0;
         }
     }
+
+    // Speculative rejection sampling with step-temperature-scaled stochastic drafter (T_draft = scale * T_target,
+    // including scale = 0 greedy point-mass and mismatched/under-confident drafter logits): verify the emitted
+    // distribution matches the exact target p across all scales and that sharpening an under-confident drafter
+    // strictly increases acceptance rate without biasing the output distribution.
+    {
+        std::mt19937 g(123);
+        const int V = 256, K = 64, N = 250000;
+        std::vector<float> lp(V), lq(V);
+        std::normal_distribution<float> nd(0.f, 1.0f);
+        std::normal_distribution<float> noise(0.f, 0.15f);
+        for (int i = 0; i < V; ++i) {
+            lp[i] = nd(g);
+            // Under-confident noisy drafter (models MTP self-residual logit flattening: qmax < pmax)
+            lq[i] = 0.55f * lp[i] + noise(g);
+        }
+        lp[7] += 5.5f; lp[19] += 4.3f; lp[42] += 3.5f;
+        lq[7] += 0.55f * 5.5f; lq[19] += 0.55f * 4.3f; lq[42] += 0.55f * 3.5f;
+
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_k = 20;
+        sp.top_p = 0.95f;
+        Sampler ver, dft;
+        ver.seed(99);
+        dft.seed(777);
+        Dist pdist;
+        ver.distribution(lp.data(), V, sp, {}, pdist);
+        std::vector<double> pvec(V, 0.0);
+        for (auto & c : pdist) pvec[c.first] = c.second;
+
+        // Drafter top-K candidates
+        std::vector<int32_t> ord(V);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int a, int b) {
+            return lq[a] > lq[b] || (lq[a] == lq[b] && a < b);
+        });
+        std::vector<int32_t> tk_ids(K);
+        std::vector<float> tk_vals(K);
+        for (int i = 0; i < K; ++i) { tk_ids[i] = ord[i]; tk_vals[i] = lq[ord[i]]; }
+
+        double acc_greedy = 0.0, acc_t1 = 0.0, acc_cal = 0.0;
+        for (float scale : {0.0f, 0.50f, 0.65f, 0.85f, 1.0f, 1.25f}) {
+            Dist qdist;
+            int32_t greedy_tok = tk_ids[0];
+            if (scale > 0.f) {
+                SamplingParams dsp = sp;
+                dsp.temperature = sp.temperature * scale;
+                const int k_use = std::min(sp.top_k, K);
+                dft.distribution_topk(tk_ids.data(), tk_vals.data(), k_use, dsp, qdist);
+            }
+            double theo_acc = 0.0;
+            if (qdist.empty()) {
+                theo_acc = pvec[greedy_tok];
+            } else {
+                for (auto & c : qdist) theo_acc += std::min(pvec[c.first], (double) c.second);
+            }
+            std::vector<int> hist(V, 0);
+            int acc_n = 0;
+            for (int n = 0; n < N; ++n) {
+                int32_t d = qdist.empty() ? greedy_tok : dft.draw(qdist);
+                float pd = (float) pvec[d];
+                float qd = 1.f;
+                if (!qdist.empty()) {
+                    qd = 0.f;
+                    for (auto & c : qdist) if (c.first == d) { qd = c.second; break; }
+                }
+                int32_t out;
+                if (ver.uniform() * qd < pd) {
+                    out = d;
+                    ++acc_n;
+                } else {
+                    out = qdist.empty() ? ver.draw(pdist, d) : ver.draw_residual(pdist, qdist);
+                }
+                hist[out]++;
+            }
+            double tv = 0.0;
+            for (int t = 0; t < V; ++t) tv += std::fabs((double) hist[t] / N - pvec[t]);
+            tv *= 0.5;
+            const double emp_acc = (double) acc_n / N;
+            const bool ok = tv < 0.004 && std::fabs(emp_acc - theo_acc) < 0.005;
+            bad += !ok;
+            if (scale == 0.0f) acc_greedy = emp_acc;
+            if (scale == 1.0f) acc_t1 = emp_acc;
+            if (scale == 0.65f) acc_cal = emp_acc;
+            printf("speculative scale=%.2f: TV=%.4f, accept=%.4f (theo=%.4f) -> %s\n",
+                   scale, tv, emp_acc, theo_acc, ok ? "PASS" : "FAIL");
+        }
+        const bool mono = acc_cal > acc_greedy + 0.05 && acc_cal > acc_t1 + 0.02;
+        bad += !mono;
+        printf("calibrated sharpening advantage: scale=0.65 (%.3f) > greedy (%.3f) & scale=1.0 (%.3f) -> %s\n",
+               acc_cal, acc_greedy, acc_t1, mono ? "PASS" : "FAIL");
+    }
     return bad ? 1 : 0;
 }

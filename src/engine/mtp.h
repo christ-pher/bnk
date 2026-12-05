@@ -16,6 +16,7 @@
 
 #include "core/model.h"
 #include "engine/engine_api.h"
+#include "engine/sampler.h"
 #include "core/util.h"
 #include "core/vmem.h"
 #include "kernels/gemm.h"
@@ -42,6 +43,7 @@ public:
     template <typename F> void each_ctx(int cells, F && f) { each_ctx_of((int) (cur_ - slots_.data()), cells, f); }
     // the same over another slot's buffers (forking a conversation's prefix between slots)
     template <typename F> void each_ctx_of(int slot, int cells, F && f) {
+        sync_async();
         Slot & s = slots_.at(slot);
         f((void *) s.kc.p, (size_t) cells * kv_cell_bytes_);
         f((void *) s.vc.p, (size_t) cells * kv_cell_bytes_);
@@ -77,31 +79,68 @@ public:
     void run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out);
     void step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out);
 
+    void set_temperature(float t) override {
+        if (cur_) cur_->sp.temperature = t;
+    }
+    void set_sampling(const SamplingParams & sp) override {
+        if (!cur_) return;
+        cur_->sp = sp;
+        if (sp.seed) cur_->draft_sampler.seed(sp.seed ^ 0x9e3779b97f4a7c15ULL);
+    }
+    const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override {
+        if (slot < 0 || slot >= (int) slots_.size()) return nullptr;
+        const auto & d = slots_[slot].dists;
+        if (i < 0 || i >= (int) d.size() || d[i].empty()) return nullptr;
+        return &d[i];
+    }
+    const std::vector<std::pair<int32_t, float>> * last_dist(int slot) const override {
+        if (slot < 0 || slot >= (int) slots_.size()) return nullptr;
+        const auto & d = slots_[slot].dists;
+        if (d.empty() || d.back().empty()) return nullptr;
+        return &d.back();
+    }
+
 private:
-    int forward(int n, int cell0, bool draft, float * prob);
+    static constexpr int kDraftK = 64;
+    struct Slot;
+    bool slot_stochastic(const Slot & sl) const { return !sl.sp.greedy() && !greedy_draft_; }
+    float temp_scale_for(int step_idx) const;
+    int32_t sample_from_topk(Slot & sl, int step_idx, const int32_t * ids, const float * vals,
+                             std::vector<std::pair<int32_t, float>> & q, float * conf_out);
+    int forward(int n, int cell0, bool draft, bool from_R, float * prob);
     // batched drafting
     struct MItem { int slot, n, cell0; };
-    void forward_multi(const std::vector<MItem> & items, int32_t * tok_out, float * prob_out);
-    void enqueue_multi(const std::vector<MItem> & items);
+    void forward_multi(const std::vector<MItem> & items, bool is_step, int32_t * tok_out, float * prob_out);
+    void enqueue_multi(const std::vector<MItem> & items, bool stoch);
     void ensure_multi();
     std::vector<int> multi_slots_;   // the slot of each item of the last batched call (for step_multi)
     struct MGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; };
     std::map<std::vector<int>, MGraph> mgraphs_;
     uint64_t mgraph_age_ = 0;
     DevBuf<float> Dres_, dmix_, dinj_, dinj2_, dattn_, dbo_, drlog_, drw_, dsg_, dsu_, dsh_, dsgate_, dshared_, dy_,
-        dsample_, dlogits_, dprob_, diq_;
-    DevBuf<int32_t> dids_, dout_, mpos_;
+        dsample_, dlogits_, dprob_, diq_, dtk_vals_;
+    DevBuf<int32_t> dids_, dout_, mpos_, dtk_ids_;
     int32_t * h_multi_ = nullptr;   // pinned: [0, 8) tokens in, [8, 24) cells (first, last) per item, [24, 32) out
     float * h_mprob_ = nullptr;     // pinned: [8] draft probabilities
-    void enqueue(int n, bool draft);
-    void hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj);
+    int32_t * h_mtk_ids_ = nullptr; // pinned: [W * kDraftK]
+    float * h_mtk_vals_ = nullptr;  // pinned: [W * kDraftK]
+    void enqueue(int n, bool draft, bool from_R, bool stoch);
+    void hc_pre(const HcWeights & w, float * res, int T, bool inject, float * mixed, float * inj,
+                const float * comb_out = nullptr, const float * comb_inj = nullptr);
 
     bool loaded_ = false;
+    bool greedy_draft_ = false;
+    bool use_side_stream_ = true;
+    bool async_pending_ = false;
+    void sync_async();
+    std::vector<float> temp_scales_;
     int dev_ = 0;
     const Model * main_ = nullptr;
     cudaStream_t st_ = nullptr;        // the drafter's own stream (lookahead: its steps overlap the main model's forward)
+    cudaStream_t sb_ = nullptr;        // side stream inside the drafter graph (overlaps independent branches)
     cudaStream_t main_st_ = nullptr;   // the stage's stream, whose residual rows it reads
     cudaEvent_t main_ev_ = nullptr;
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     void after_main();                 // st_ waits for everything queued on main_st_ so far
     size_t vram_ = 0;
     std::vector<void *> allocs_;
@@ -116,18 +155,22 @@ private:
     // buffers ([kMaxWindow] rows unless noted)
     DevBuf<float> Rin_, emb_, en_, e2_, hn_, h2_, R_, xn_, lo_, gpre_, mixed_, inj_, inj2_;
     DevBuf<float> qfull_, k_, v_, q_, attn_o_, attn_scratch_, bo_, rlog_, rw_, sg_, su_, sh_, sgate_, shared_, y_;
-    DevBuf<float> sample_, logits_, prob_;
-    DevBuf<int32_t> ids_, tok_dev_, pos_dev_, out_dev_;
-    DevBuf<int8_t> actq_, mixq_;
-    DevBuf<float> actd_, mixd_;
-    DevBuf<int16_t> acts_, mixs_;
-    DevBuf<half> acth_, mixh_;
-    ActQ8 act_, mixact_;
+    DevBuf<float> sample_, logits_, prob_, tk_vals_;
+    DevBuf<int32_t> ids_, tok_dev_, pos_dev_, out_dev_, tk_ids_;
+    DevBuf<int8_t> actq_, actq_b_, mixq_;
+    DevBuf<float> actd_, actd_b_, mixd_;
+    DevBuf<int16_t> acts_, acts_b_, mixs_;
+    DevBuf<half> acth_, acth_b_, mixh_;
+    ActQ8 act_, act_b_, mixact_;
     struct Slot {
         ElasticBuf kv_k, kv_v, kv_raw, kv_pool;
         DevBuf<half> kc, vc, kraw;
         DevBuf<float> pooled;
-        cudaGraphExec_t graphs[kMaxWindow + 1][2] = {};
+        cudaGraphExec_t graphs[kMaxWindow + 1][3] = {};
+        cudaGraphExec_t step_graphs[2] = {};
+        SamplingParams sp;
+        Sampler draft_sampler;
+        std::vector<std::vector<std::pair<int32_t, float>>> dists;
     };
     std::vector<Slot> slots_;
     Slot * cur_ = nullptr;
@@ -148,6 +191,8 @@ private:
     MoeMsg * msg_ = nullptr;
     int32_t * h_io_ = nullptr;  // pinned: [0] token out, [8..15] tokens in, [16..17] cells
     float * h_prob_ = nullptr;
+    int32_t * h_tk_ids_ = nullptr;
+    float * h_tk_vals_ = nullptr;
     // draft head over a token subset (rows of the main head), and the ids its rows stand for
     QMat dhead_;
     int32_t * dvocab_ = nullptr;

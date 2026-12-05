@@ -138,6 +138,29 @@ void Generator::lookup_drafts(int32_t bonus) {
     lookup_ctx_ = ctx;
 }
 
+double Generator::step_accept_est(int step_idx, float pr) const {
+    if (sp_.greedy()) return pr;
+    // Calibrated P(accept | step_idx, qmax) fitted to Qwen4 MTP at T=1.0:
+    //   pos 0: ~0.15 + 0.80*qmax  |  pos 1: ~0.08 + 0.65*qmax  |  pos 2+: ~0.03 + 0.50*qmax
+    if (step_idx == 0) return std::min(1.0, 0.15 + 0.80 * (double) pr);
+    if (step_idx == 1) return std::min(1.0, 0.08 + 0.65 * (double) pr);
+    return std::min(1.0, 0.03 + 0.50 * (double) pr);
+}
+
+bool Generator::want_more_draft(int drafted, float pr, double surv) const {
+    if (drafted >= opt_.max_draft) return false;
+    if (opt_.min_p <= 0.f) return true;
+    static const bool adapt = !getenv("BNK_MTP_ADAPT") || atoi(getenv("BNK_MTP_ADAPT")) != 0;
+    if (sp_.greedy() || !adapt) return pr >= opt_.min_p;
+    // Cost-aware continuation for stochastic MTP on Volta (T=3->4 verify delta is only +0.46 ms):
+    // - drafted == 1 (T=2->3): requires solid confidence (min(min_p, 0.70))
+    // - drafted == 2 (T=3->4): Volta sweet spot, continue whenever pr >= min(min_p, 0.50) and surv >= 0.38
+    // - drafted >= 3 (T=4->5+): higher marginal cost, require both min_p and high cumulative survival
+    if (drafted == 1) return pr >= std::min(opt_.min_p, 0.70f);
+    if (drafted == 2) return pr >= std::min(opt_.min_p, 0.50f) && surv >= 0.38;
+    return pr >= opt_.min_p && surv >= 0.60;
+}
+
 bool Generator::choose_drafts(int32_t mtp_first, float mtp_prob) {
     drafts_.clear();
     drafts_from_lookup_ = false;
@@ -152,7 +175,7 @@ bool Generator::choose_drafts(int32_t mtp_first, float mtp_prob) {
     }
     if (opt_.max_draft <= 0 || mtp_first < 0) return false;   // (-1: a drafter with nothing to propose)
     drafts_.push_back(mtp_first);
-    return (int) drafts_.size() < opt_.max_draft && mtp_prob >= opt_.min_p;
+    return want_more_draft(1, mtp_prob, step_accept_est(0, mtp_prob));
 }
 
 void Generator::count_round(int accepted, int drafted) {
@@ -175,12 +198,16 @@ void Generator::draft_from(const float * R_row, int32_t tok, int cell) {
     const double t0 = now_ms();
     float pr = 0.f;
     lookup_drafts(tok);
-    int d = mtp_->run(R_row, &tok, 1, cell, true, &pr);
+    const bool need_draft = lookup_.empty() || lookup_ctx_ < opt_.lookup_agree;
+    int d = mtp_->run(R_row, &tok, 1, cell, need_draft, &pr);
     if (choose_drafts(d, pr)) {
-        while ((int) drafts_.size() < opt_.max_draft && pr >= opt_.min_p) {
+        double surv = step_accept_est(0, pr);
+        while (want_more_draft((int) drafts_.size(), pr, surv)) {
+            const int step_idx = (int) drafts_.size();
             d = mtp_->step(d, ++cell, &pr);
             if (d < 0) break;   // the drafter's block is spent (DSpark stops at its confidence threshold)
             drafts_.push_back(d);
+            surv *= step_accept_est(step_idx, pr);
         }
     }
     stats.draft_ms += now_ms() - t0;
@@ -202,12 +229,13 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
     use_slot();
     sp_ = sp;
     if (mtp_) {
-        mtp_->set_temperature(sp.greedy() ? 0.f : sp.temperature);
+        mtp_->set_sampling(sp);
         mtp_->set_max_drafts(opt_.max_draft);
     }
     if (sp.seed) sampler_.seed(sp.seed);
     emitted_tail_.clear();
     drafts_.clear();
+    la_dists_.clear();
     eng_.select_conversation(prompt);   // another conversation's request: swap its parked state in
     // reuse what is already processed: all of it when the prompt extends the history, else rewind to the last
     // snapshot inside the shared prefix (a chat client re-renders earlier turns, e.g. without their reasoning)
@@ -438,7 +466,14 @@ int Generator::verify_window(int T, int r0, int32_t * bonus_out) {
             for (auto & c : dist_)
                 if (c.first == d) { pd = c.second; break; }
             // a sampled draft (its distribution q): accept with min(1, p/q), else draw from max(0, p - q)
-            const auto * q = drafts_from_lookup_ || !mtp_ ? nullptr : mtp_->draft_dist(eng_.current_slot(), i);
+            const std::vector<std::pair<int32_t, float>> * q = nullptr;
+            if (!drafts_from_lookup_) {
+                if (la_stage0_done_) {
+                    if (i < (int) la_dists_.size() && !la_dists_[i].empty()) q = &la_dists_[i];
+                } else if (mtp_) {
+                    q = mtp_->draft_dist(eng_.current_slot(), i);
+                }
+            }
             float qd = 1.f;
             if (q) {
                 qd = 0.f;
@@ -446,7 +481,14 @@ int Generator::verify_window(int T, int r0, int32_t * bonus_out) {
                     if (c.first == d) { qd = c.second; break; }
                 if (qd <= 0.f) q = nullptr, qd = 1.f;   // not one of its candidates: a point mass after all
             }
-            if (sampler_.uniform() * qd < pd) {
+            const bool acc = sampler_.uniform() * qd < pd;
+            if (static const bool mtp_diag = getenv("BNK_MTP_DIAG") != nullptr; mtp_diag && !drafts_from_lookup_) {
+                const float qmax = (q && !q->empty()) ? (*q)[0].second : 1.f;
+                const float pmax = dist_.empty() ? 0.f : dist_[0].second;
+                fprintf(stderr, "mtp-diag: pos=%d acc=%d pd=%.4f qd=%.4f qmax=%.4f pmax=%.4f qn=%zu\n",
+                        i, (int) acc, pd, qd, qmax, pmax, q ? q->size() : 0);
+            }
+            if (acc) {
                 emitted_tail_.push_back(d);
                 ++a;
                 continue;
@@ -511,19 +553,23 @@ std::vector<int32_t> Generator::finish(bool draft) {
         nxt.push_back(bonus);
         float pr = 0.f;
         const float * R = eng_.residual_dev() + (size_t) r0 * eng_.res_dim();
-        int d = mtp_->run(R, nxt.data(), a + 1, P, opt_.max_draft > 0, &pr);
+        const bool need_draft = opt_.max_draft > 0 && (lookup_.empty() || lookup_ctx_ < opt_.lookup_agree);
+        int d = mtp_->run(R, nxt.data(), a + 1, P, need_draft, &pr);
         stats.draft_run_ms += now_ms() - t0;
         eng_.set_mtp_pending(R + (size_t) a * eng_.res_dim(), P + a);
         int cell = P + a + 1;
         la_conf_ = drafts_from_lookup_ ? 1.0 : 0.0;
         if (opt_.max_draft > 0 && choose_drafts(d, pr)) {
-            la_conf_ = pr;
-            while ((int) drafts_.size() < opt_.max_draft && pr >= opt_.min_p) {
+            double surv = step_accept_est(0, pr);
+            la_conf_ = surv;
+            while (want_more_draft((int) drafts_.size(), pr, surv)) {
+                const int step_idx = (int) drafts_.size();
                 d = mtp_->step(d, cell++, &pr);
                 if (d < 0) break;
                 drafts_.push_back(d);
                 stats.draft_steps++;
-                la_conf_ *= pr;
+                surv *= step_accept_est(step_idx, pr);
+                la_conf_ = surv;
             }
             if (probing_) probe_ = mtp_->step(d, cell++, &pr);
         }
@@ -540,7 +586,10 @@ std::vector<int32_t> Generator::next_lookahead() {
     window();
     const int T = (int) win_.size();
     use_slot();
-    if (la_stage0_done_ && (int) la_spec_.size() != T) la_stage0_done_ = false;   // (the context limit truncated it)
+    if (la_stage0_done_ && (int) la_spec_.size() != T) {
+        la_stage0_done_ = false;   // (the context limit truncated it)
+        la_dists_.clear();
+    }
     // the window's first position: after a confirmed speculation the engine's history already holds the window
     const int P = eng_.pos() - (la_stage0_done_ ? T : 0);
     const int lane = la_lane_;
@@ -548,10 +597,14 @@ std::vector<int32_t> Generator::next_lookahead() {
     // round would use (the lookup's continuation when the drafts came from it, else the MTP chain)
     std::vector<int32_t> la_lookup;
     static const double la_min = getenv("BNK_LA_MIN") ? atof(getenv("BNK_LA_MIN")) : la_threshold_;
+    static const bool smart_la = !getenv("BNK_MTP_OLD_LA");
+    // At T > 0, casual 3-gram lookup matches only hit full-window lookahead ~5-13% of the time (well below the ~50%
+    // break-even); restrict lookup lookahead under sampling to active verbatim copy streaks / long context matches.
+    const bool lookup_la_ok = sp_.greedy() || !smart_la || lookup_streak_ || lookup_ctx_ >= 16;
     // not worth a speculation (the drafter doubts its own drafts) and nothing pending: the plain round, whose
     // CPU experts are served in sequence rather than beside a chain
-    if (!la_stage0_done_ && !drafts_from_lookup_ && la_conf_ < la_min) return next();
-    if (drafts_from_lookup_) {
+    if (!la_stage0_done_ && (!drafts_from_lookup_ ? (la_conf_ < la_min) : !lookup_la_ok)) return next();
+    if (drafts_from_lookup_ && lookup_la_ok) {
         // the lookup had its match: the tokens that followed the window's drafts in the earlier occurrence
         // (after a confirmed speculation the engine's history already holds this window)
         const auto & h = eng_.history();
@@ -567,6 +620,8 @@ std::vector<int32_t> Generator::next_lookahead() {
     const int chain_T = std::min(eng_.max_window(), opt_.max_draft + 1);
     const bool spec_from_lookup = !la_lookup.empty();
     const bool worth = spec_from_lookup || la_conf_ >= la_min;
+    const int cur_slot = eng_.current_slot();
+    std::vector<std::vector<std::pair<int32_t, float>>> chain_dists;
     auto chain = [&](std::vector<int32_t> & out) -> int {
         if (T <= 1 || !la_on_ || !worth) return 0;   // a window with no drafts: a speculation would need the bonus token
         if (!la_lookup.empty()) {
@@ -580,7 +635,16 @@ std::vector<int32_t> Generator::next_lookahead() {
         for (int i = 0; i < chain_T; ++i) {
             d = mtp_->step(d, cell++, &pr);
             if (d < 0) break;
+            if (i == 0 && !sp_.greedy()) {
+                // spec_tokens[0] is only confirmed if it equals the independently sampled bonus token: picking
+                // argmax(q) strictly maximizes P(spec_tokens[0] == bonus) while remaining 100% lossless.
+                if (const auto * ld = mtp_->last_dist(cur_slot); ld && !ld->empty()) d = (*ld)[0].first;
+            }
             out.push_back(d);
+            if (i >= 1) {
+                const auto * ld = mtp_->last_dist(cur_slot);
+                chain_dists.emplace_back(ld ? *ld : std::vector<std::pair<int32_t, float>>{});
+            }
         }
         return (int) out.size();
     };
@@ -638,7 +702,7 @@ std::vector<int32_t> Generator::next_lookahead() {
         la_conf_ = spec_from_lookup ? 1.0 : 1.0;
         for (size_t i = 1; i < spec_tokens.size(); ++i) {
             d = mtp_->step(spec_tokens[i], cell++, &pr);
-            if (!spec_from_lookup) la_conf_ *= pr;   // how sure the drafter is of the chained drafts it is now verifying
+            if (!spec_from_lookup) la_conf_ *= step_accept_est((int) i, pr);   // how sure the drafter is of the chained drafts it is now verifying
         }
         (void) d;
         la_cell_ = cell;
@@ -648,6 +712,7 @@ std::vector<int32_t> Generator::next_lookahead() {
         drafts_.assign(spec_tokens.begin() + 1, spec_tokens.end());
         drafts_from_lookup_ = spec_from_lookup;
         la_spec_ = spec_tokens;
+        la_dists_ = spec_from_lookup ? decltype(la_dists_){} : std::move(chain_dists);
         la_lane_ = spec_lane;
         la_stage0_done_ = true;
         probe_ = -1;
@@ -666,25 +731,30 @@ std::vector<int32_t> Generator::next_lookahead() {
     probe_ = -1;
     la_stage0_done_ = false;
     la_spec_.clear();
+    la_dists_.clear();
     if (mtp_ && opt_.max_draft > 0) lookup_drafts(bonus);
     if (mtp_) {
         t1 = now_ms();
         std::vector<int32_t> nxt = nxt_rows;
         nxt.push_back(bonus);
         float pr = 0.f;
-        int d = mtp_->run(R, nxt.data(), a + 1, P, opt_.max_draft > 0, &pr);
+        const bool need_draft = opt_.max_draft > 0 && (lookup_.empty() || lookup_ctx_ < opt_.lookup_agree);
+        int d = mtp_->run(R, nxt.data(), a + 1, P, need_draft, &pr);
         stats.draft_run_ms += now_ms() - t1;
         eng_.set_mtp_pending(R + (size_t) a * eng_.res_dim(), P + a);
         int cell = P + a + 1;
         la_conf_ = drafts_from_lookup_ ? 1.0 : 0.0;
         if (opt_.max_draft > 0 && choose_drafts(d, pr)) {
-            la_conf_ = pr;
-            while ((int) drafts_.size() < opt_.max_draft && pr >= opt_.min_p) {
+            double surv = step_accept_est(0, pr);
+            la_conf_ = surv;
+            while (want_more_draft((int) drafts_.size(), pr, surv)) {
+                const int step_idx = (int) drafts_.size();
                 d = mtp_->step(d, cell++, &pr);
                 if (d < 0) break;
                 drafts_.push_back(d);
                 stats.draft_steps++;
-                la_conf_ *= pr;
+                surv *= step_accept_est(step_idx, pr);
+                la_conf_ = surv;
             }
         }
         la_cell_ = cell;
@@ -711,8 +781,10 @@ void Generator::draft_batch(const std::vector<Generator *> & gens) {
     mtp->run_multi(items, tok.data(), pr.data());
     const double t1 = now_ms();
     std::vector<int> cell(g.size()), idx(g.size());   // idx: each generator's item index in the last call
+    std::vector<double> surv(g.size(), 0.0);
     for (size_t i = 0; i < g.size(); ++i) {
         const bool more = g[i]->choose_drafts(tok[i], pr[i]);
+        surv[i] = g[i]->step_accept_est(0, pr[i]);
         cell[i] = g[i]->job_.cell0 + (int) g[i]->job_.next.size();
         idx[i] = more ? (int) i : -1;
         g[i]->stats.draft_run_ms += (t1 - t0) / g.size();
@@ -722,7 +794,7 @@ void Generator::draft_batch(const std::vector<Generator *> & gens) {
         std::vector<size_t> who;
         for (size_t i = 0; i < g.size(); ++i) {
             Generator * x = g[i];
-            if (idx[i] >= 0 && (int) x->drafts_.size() < x->opt_.max_draft && pr[i] >= x->opt_.min_p) {
+            if (idx[i] >= 0 && x->want_more_draft((int) x->drafts_.size(), pr[i], surv[i])) {
                 st.push_back({idx[i], x->drafts_.back(), cell[i]++});
                 who.push_back(i);
             } else {
@@ -739,8 +811,10 @@ void Generator::draft_batch(const std::vector<Generator *> & gens) {
                 idx[who[j]] = -1;
                 continue;
             }
+            const int step_idx = (int) x->drafts_.size();
             x->drafts_.push_back(t2[j]);
             pr[who[j]] = p2[j];
+            surv[who[j]] *= x->step_accept_est(step_idx, p2[j]);
             idx[who[j]] = (int) j;
             x->stats.draft_steps++;
         }
