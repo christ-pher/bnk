@@ -242,6 +242,21 @@ def now() -> int:
     return int(time.time())
 
 
+def model_info() -> dict:
+    """One entry of GET /v1/models, advertising the active per-conversation context window."""
+    item = {"id": S.model_id, "object": "model", "created": now(), "owned_by": "bnk"}
+    ctx = S.engine.info.get("n_ctx")
+    if not ctx and getattr(S, "args", None) is not None:
+        split = getattr(S.args, "ink_split_gpu", False) and getattr(getattr(S, "template", None), "inkling", False)
+        ctx = min(S.args.ctx, S.args.split_ctx) if split else getattr(S.args, "ctx", None)
+    if ctx:
+        ctx = int(ctx)
+        item["max_model_len"] = ctx
+        item["context_length"] = ctx
+        item["context_window"] = ctx
+    return item
+
+
 # ------------------------------------------------------------------------------------------- generation
 def sampling_from(body: dict) -> dict:
     d = S.defaults
@@ -904,8 +919,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._gate(admin=path.startswith("/api/security"), dashboard=path.startswith("/api/")):
             return
         if path == "/v1/models":
-            return self._json(200, {"object": "list", "data": [{"id": S.model_id, "object": "model", "created": now(),
-                                                                  "owned_by": "bnk"}]})
+            return self._json(200, {"object": "list", "data": [model_info()]})
         if path == "/api/stats":
             return self._json(200, self._overview())
         if path == "/api/stream":
