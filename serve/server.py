@@ -24,6 +24,7 @@ from .chat import ChatTemplate, InklingParser, OutputParser, dsml_v41_template, 
 from .console import LEVELS, Console
 from .conversations import Conversations
 from .engine import Engine, EngineError, EnginePair
+from . import responses
 from .loop_guard import WRAP_UP, ThinkingLoopGuard, at_clean_boundary, content_guard
 from .telemetry import Telemetry
 from .gguf_meta import read_metadata
@@ -211,6 +212,7 @@ class State:
         else:
             self.engine = Engine(args.engine, eargs, log_path=args.log, env=engine_env,
                                  on_telemetry=self.telemetry.on_engine, on_log=on_log)
+        self.responses = responses.ResponseStore()   # /v1/responses kept for previous_response_id
         self.convs = Conversations(self.tok, self.im_start, self.telemetry.bus.publish, parking=args.park_gib > 0)
         self.telemetry.decoding = self.convs.decoding
         # token usage across runs and models (the Usage page): per config, else per model id
@@ -804,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # never Allow-Credentials: other sites' pages cannot use the dashboard's session
         self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Max-Age", "600")
 
     def _json(self, code, obj, extra=()):
@@ -907,6 +909,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def do_DELETE(self):
+        path = self._route()
+        try:
+            if not self._gate():
+                return
+            if path.startswith("/v1/responses/"):
+                rid = path[len("/v1/responses/"):]
+                if S.responses.delete(rid):
+                    return self._json(200, {"id": rid, "object": "response", "deleted": True})
+                return self._json(404, {"error": {"message": "no such response", "type": "invalid_request_error"}})
+            self._json(404, {"error": {"message": "not found"}})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _get(self, path: str):
         if path == "/health":
             up = S.engine.alive() and S.engine.ready.is_set()   # not while the engine is (re)loading
@@ -920,6 +936,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/v1/models":
             return self._json(200, {"object": "list", "data": [model_info()]})
+        if path.startswith("/v1/responses/"):
+            got = S.responses.get(path[len("/v1/responses/"):])
+            if not got:
+                return self._json(404, {"error": {"message": "no such response", "type": "invalid_request_error"}})
+            return self._json(200, got[0])
         if path == "/api/stats":
             return self._json(200, self._overview())
         if path == "/api/stream":
@@ -1091,7 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self._route()
         REQ.api = {"/v1/chat/completions": "openai", "/v1/completions": "completions",
-                   "/v1/messages": "anthropic"}.get(path, path)
+                   "/v1/messages": "anthropic", "/v1/responses": "responses"}.get(path, path)
         if self.headers.get("X-Bnk-Client") == "dashboard":
             REQ.api = "dashboard"
         try:
@@ -1118,6 +1139,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._completions(body)
             if path == "/v1/messages":
                 return self._anthropic(body)
+            if path == "/v1/responses":
+                return self._responses(body)
             if path == "/api/reset":
                 return self._json(200, {"ok": True})
             self._json(404, {"error": {"message": "not found"}})
@@ -1208,6 +1231,55 @@ class Handler(BaseHTTPRequestHandler):
         self._sse({"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
                    "choices": [{"index": 0, "text": "", "finish_reason": finish}], "usage": usage})
         self._write(b"data: [DONE]\n\n")
+
+    # ---- OpenAI Responses (serve/responses.py translates it to and from the chat path)
+    def _responses(self, body):
+        try:
+            prev = None
+            if body.get("previous_response_id"):
+                got = S.responses.get(str(body["previous_response_id"]))
+                if not got:
+                    raise responses.RequestError(f"previous response {body['previous_response_id']!r} not found "
+                                                 "(not stored, or dropped from the server's store)",
+                                                 "previous_response_id")
+                prev = got[1]
+            tr = responses.translate(body, prev)
+        except responses.RequestError as e:
+            return self._json(e.code, e.payload())
+        try:
+            prompt, thinking = chat_prompt(tr.chat)
+        except ImageError as e:
+            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error", "param": "input"}})
+        if len(prompt) >= S.engine.info.get("n_ctx", 1 << 30):
+            return self._json(400, {"error": {"message": f"prompt of {len(prompt)} tokens exceeds the context",
+                                              "type": "invalid_request_error", "code": "context_length_exceeded"}})
+        max_tokens = tr.max_tokens or S.args.max_tokens
+        params = sampling_from(body)
+        if REQ.images:
+            params["images"] = REQ.images
+        stream = bool(body.get("stream"))
+        out = responses.Builder(body, S.model_id, tr.tools,
+                                send=(lambda ev: self._sse(ev, ev["type"])) if stream else None)
+        if stream:
+            self._sse_start()
+            out.start()
+        try:
+            content, reasoning, calls, finish, usage, timings = run(
+                prompt, params, max_tokens, [], thinking, out.piece if stream else (lambda k, t: None),
+                tools=tr.chat.get("tools"), key=self._usage_key())
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as e:
+            if not stream:
+                raise
+            traceback.print_exc()
+            return out.failed(str(e))
+        rtok = len(S.tok.encode(reasoning)) if reasoning else 0
+        resp = out.finish(content, reasoning, calls, finish, usage, (timings or {}).get("reused"), rtok)
+        if body.get("store", True):
+            S.responses.put(resp, tr.history + [responses.assistant_message(content, reasoning, calls)])
+        if not stream:
+            return self._json(200, {**resp, "timings": timings})
 
     # ---- Anthropic messages
     def _anthropic(self, body):

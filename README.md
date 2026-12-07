@@ -120,8 +120,10 @@ config.
 (generating, waiting, parked), requests, the engine log, and a chat panel.
 
 **APIs:** OpenAI `POST /v1/chat/completions` and `/v1/completions` (streaming, tools, `reasoning_content`, images
-as `image_url`), Anthropic `POST /v1/messages` (images as `image` blocks), `GET /v1/models`. Any OpenAI- or
-Anthropic-compatible client or agent works: point it at `http://<machine>:8080/v1` (or the root for Anthropic).
+as `image_url`), OpenAI Responses `POST /v1/responses` (streaming, function / custom / namespaced tools, reasoning
+items, `previous_response_id`; for Codex CLI: `docs/RESPONSES-API.md`), Anthropic `POST /v1/messages` (images as
+`image` blocks), `GET /v1/models`. Any OpenAI- or Anthropic-compatible client or agent works: point it at
+`http://<machine>:8080/v1` (or the root for Anthropic).
 
 ```bash
 curl localhost:8080/v1/chat/completions -H 'content-type: application/json' \

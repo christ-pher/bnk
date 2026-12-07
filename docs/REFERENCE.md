@@ -70,6 +70,7 @@ this machine: drafting up to 4 tokens with a 0.8 confidence cutoff was 13-18% fa
 especially `top_k` 0); everything else picks its candidates on the GPU.
 
 **APIs** - OpenAI `POST /v1/chat/completions` and `/v1/completions` (streaming, tools, `reasoning_content`),
+OpenAI Responses `POST /v1/responses` with `GET` / `DELETE /v1/responses/{id}` (`docs/RESPONSES-API.md`),
 Anthropic `POST /v1/messages`, `GET /v1/models`. Thinking is on by default; turn it off per request with
 `"chat_template_kwargs": {"enable_thinking": false}`, or set a level with `reasoning_effort` (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`, or a number 1-100), translated to the model's own levels (Qwen3.8 and its
