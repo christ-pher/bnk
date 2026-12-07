@@ -10,7 +10,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { fmt } from "@/lib/format"
-import { useNow, useTelemetry, type Conversation, type ConvTurn, type Live } from "@/lib/telemetry"
+import { useNow, useTelemetry, type Conversation, type ConvTurn, type Live, type RequestSpeed } from "@/lib/telemetry"
 
 const ACTIVE_S = 15 * 60 // "active" conversations: a turn within the last 15 minutes
 
@@ -19,7 +19,11 @@ const ACTIVE_S = 15 * 60 // "active" conversations: a turn within the last 15 mi
 export function ConversationsPage() {
   const convs = useTelemetry((s) => s.conversations)
   const live = useTelemetry((s) => s.live)
+  const lastSample = useTelemetry((s) => (s.history.length ? s.history[s.history.length - 1] : null))
   const now = useNow() / 1000
+  // every generating conversation's own speed (the engine reports only one request in `live.req`; the 1 s samples
+  // carry each conversation's tokens and tok/s over the last 5 s, for all slots at once)
+  const speeds = new Map((lastSample?.reqs ?? []).map((r) => [r.conv, r]))
   const [open, setOpen] = useState<Set<number>>(new Set())
   const toggle = (id: number) =>
     setOpen((s) => {
@@ -138,7 +142,7 @@ export function ConversationsPage() {
                           </div>
                         </TableCell>
                         <TableCell>
-                          <StatusCell c={c} live={live} now={now} />
+                          <StatusCell c={c} live={live} now={now} speed={speeds.get(c.id)} />
                         </TableCell>
                         <TableCell className="text-right">{fmt.n(c.context)}</TableCell>
                         <TableCell>
@@ -179,19 +183,22 @@ export function ConversationsPage() {
   )
 }
 
-function StatusCell({ c, live, now }: { c: Conversation; live: Live | null; now: number }) {
+function StatusCell({ c, live, now, speed }: { c: Conversation; live: Live | null; now: number; speed?: RequestSpeed }) {
   const r = live?.req && live.req.id === c.rid ? live.req : null
-  if (c.status === "generating")
+  if (c.status === "generating") {
+    const tokens = speed?.tokens ?? r?.gen_tokens
+    const tps = speed?.tps ?? (r && r.gen_ms > 400 ? (r.gen_tokens - 1) / (r.gen_ms / 1000) : null)
     return (
       <div className="flex items-center gap-2">
         <Badge className="gap-1.5"><Zap className="size-3" />Generating</Badge>
-        {r && (
+        {tokens != null && (
           <span className="text-xs text-muted-foreground">
-            {fmt.n(r.gen_tokens)} tok{r.gen_ms > 400 ? ` · ${fmt.n((r.gen_tokens - 1) / (r.gen_ms / 1000), 1)} tok/s` : ""}
+            {fmt.n(tokens)} tok{tps ? ` · ${fmt.n(tps, 1)} tok/s` : ""}
           </span>
         )}
       </div>
     )
+  }
   if (c.status === "reading")
     return (
       <div className="flex min-w-36 items-center gap-2">
