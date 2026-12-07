@@ -217,3 +217,13 @@ are BF16 in UD-Q8_K_XL already; the n-gram table 22 -> 42 GB in RAM, or keep Q8_
 ~58 usable: 13-15 GB of experts in RAM, context 128-256K. Estimated decode ~70-90 tok/s with MTP, prompts
 ~3-4K tok/s at length. First step if wanted: KL of Q8_K_XL against BF16 on the llama.cpp CPU reference. Needs
 ~71 GB free (47 GB on 2026-12-04).
+
+### E-MTP1207 Qwen's updated MTP weights (2026-12-07, Qwen/Qwen4-35B-A3B commit e45bb95) -- KEPT (+9% greedy, +14% temp 1.0)
+
+Qwen retrained the MTP layer only (shards 31-33; all 31 mtp.* tensors changed, same names/shapes; main weights
+unchanged, so Unsloth's GGUF stays valid). Rebuilt with the same tools/build_mtp.py command (fresh --cache: the tool
+reuses cached tensors by name). Config qwen4 (768K), old / new / old / new on :8091:
+greedy ab_decode median 148.2 / 161.1 / 148.2 / 161.0 tok/s (2.27 -> 2.42 tok/round);
+temp 1.0 draft_sweep 3/0.5 median 157.3 / 179.4 / - / 179.2 (2.52 -> 2.90 tok/round). Output is the target model's
+either way (lossless speculation). Installed at the same path ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf; the old
+file kept as mtp-qwen4-35b-a3b-1204-q8_0.gguf.
