@@ -72,6 +72,7 @@ export function ConversationsPage() {
                   {fmt.n(life.parks)} out ({fmt.ms((life.park_ms ?? 0) / life.parks)}) · {fmt.n(life.restores)} back (
                   {fmt.ms((life.restore_ms ?? 0) / Math.max(1, life.restores ?? 0))})
                   {life.park_evictions ? ` · ${fmt.n(life.park_evictions)} dropped` : ""}
+                  {life.idle_parks ? ` · ${fmt.n(life.idle_parks)} idle` : ""}
                 </>
               ) : (
                 "No conversation parked yet"

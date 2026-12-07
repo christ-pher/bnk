@@ -74,6 +74,7 @@ export interface Live {
     misses: number
     swaps: number
     parks?: number
+    idle_parks?: number // parked by the idle sweep (a slot that served no request for --idle-park seconds)
     restores?: number
     park_evictions?: number
     park_ms?: number

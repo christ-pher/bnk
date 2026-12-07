@@ -79,6 +79,7 @@ class Conversations:
         self.next_id = 1
         self.slots = 1
         self.on_gpu: collections.deque = collections.deque(maxlen=1)   # whose states the engine's slots hold
+        self.idle_parks = None       # the engine's life.idle_parks as last read (its reader thread: on_engine)
 
     def _label(self, ids: list[int]) -> str:
         """The start of the first user message (an agent's task), else of the prompt."""
@@ -133,6 +134,26 @@ class Conversations:
             c = self.items.get(cid)
             if c:
                 self._set(c, status, rid)
+        self._push()
+
+    def on_engine(self, msg: dict):
+        """One telemetry line from the engine (its reader thread): its cumulative `life.idle_parks` rises once per
+        slot the idle sweep parked, and that sweep runs only while nothing is in flight, so every conversation the
+        engine held on the GPU is in host RAM now. Nothing else takes an id out of on_gpu - `end` leaves it there and
+        the deque drops it only when the next turn pushes it out by LRU - so without this a parked conversation keeps
+        its "GPU" badge, with one slot and one quiet client forever. A slot the engine could not park was under
+        park_min (which reads "none" anyway) or over the parking budget."""
+        n = (msg.get("life") or {}).get("idle_parks")
+        if n is None:
+            return
+        if self.idle_parks is None or n < self.idle_parks:
+            self.idle_parks = n    # the engine's first line, or a restart restarting its counters
+            return
+        if n == self.idle_parks:
+            return
+        self.idle_parks = n
+        with self.lock:
+            self.on_gpu.clear()
         self._push()
 
     def end(self, cid: int, generated: list[int], rec: dict):

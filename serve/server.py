@@ -275,6 +275,10 @@ class State:
         self.config_name = Path(args.config).stem if args.config else None
         self.engine_env = {**{k: v for k, v in os.environ.items() if k.startswith("BNK_")}, **engine_env}
         on_log = lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line})   # noqa: E731
+        # the rows' gpu/ram claim is kept honest by the engine's own counters (Conversations.on_engine), so the
+        # conversations exist before its reader thread starts calling the hook
+        self.convs = Conversations(self.tok, self.im_start, self.telemetry.bus.publish, parking=args.park_gib > 0)
+        self.telemetry.decoding = self.convs.decoding
         if args.ink_split_gpu and not self.template.inkling:
             print("bnk: note: --ink-split-gpu applies to Inkling only; ignored for this model", flush=True)
         if args.ink_split_gpu and self.template.inkling:
@@ -285,21 +289,26 @@ class State:
                               "--ctx", str(min(args.ctx, args.split_ctx)))
                 log = args.log if not args.log or k == 0 else re.sub(r"(\.log)?$", f"-gpu{k}.log", args.log, count=1)
                 return Engine(args.engine, ea, log_path=log, env={**engine_env, "BNK_INK_TP": "0"},
-                              on_telemetry=lambda m, k=k: self.telemetry.on_engine(m, source=k), on_log=on_log)
+                              on_telemetry=lambda m, k=k: self._on_engine(m, source=k), on_log=on_log)
             self.engine = EnginePair([one(0), one(1)])
             print(f"bnk: Inkling split over two GPUs: two engines, one conversation each, context "
                   f"{min(args.ctx, args.split_ctx)} (--ink-split-gpu)", flush=True)
         else:
             self.engine = Engine(args.engine, eargs, log_path=args.log, env=engine_env,
-                                 on_telemetry=self.telemetry.on_engine, on_log=on_log)
+                                 on_telemetry=self._on_engine, on_log=on_log)
         self.responses = responses.ResponseStore()   # /v1/responses kept for previous_response_id
-        self.convs = Conversations(self.tok, self.im_start, self.telemetry.bus.publish, parking=args.park_gib > 0)
-        self.telemetry.decoding = self.convs.decoding
         # token usage across runs and models (the Usage page): per config, else per model id
         self.usage = Usage(str(Path(args.cache_dir).expanduser() / "usage.sqlite"),
                            Path(args.config).stem if args.config else self.model_id, self.model_id)
         # API keys and the key requirement (the Security page; serve/security.py)
         self.security = Security(Path(args.cache_dir).expanduser() / "security.json", args.api_key)
+
+    def _on_engine(self, msg: dict, source: int | None = None):
+        """One telemetry line from an engine's reader thread: the stats store, and the conversation rows' claim on
+        the engine's slots (an idle park shows up only as its cumulative `life.idle_parks` counter rising).
+        `source` is the engine's index when the server runs two of them (--ink-split-gpu)."""
+        self.telemetry.on_engine(msg, source)
+        self.convs.on_engine(msg)
 
 
 def _set_opt(args: list[str], flag: str, value: str) -> list[str]:
