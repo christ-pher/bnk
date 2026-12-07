@@ -353,7 +353,7 @@ class Telemetry:
                 continue
             q = self._conv_tps.setdefault(cid, collections.deque(maxlen=5))
             q.append(max(0, n - prev[1]) / (now - prev[0]))
-            out.append({"conv": cid, "label": label, "tps": round(sum(q) / len(q), 2)})
+            out.append({"conv": cid, "label": label, "tokens": n, "tps": round(sum(q) / len(q), 2)})
         for cid in list(self._conv_prev):
             if cid not in seen:
                 self._conv_prev.pop(cid, None)

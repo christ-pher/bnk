@@ -143,6 +143,7 @@ export interface GpuSample {
 export interface RequestSpeed {
   conv: number
   label: string
+  tokens?: number // tokens this conversation generated so far in its current turn
   tps: number
 }
 
