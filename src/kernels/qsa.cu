@@ -551,7 +551,7 @@ __device__ __forceinline__ int qsa_cell(int i, const int32_t * sel, int nsel, in
 
 constexpr int kQsaSplits = 64;
 
-template <bool Q8>
+template <int Q8>
 __global__ void qsa_attn_partial_k(const float * q, const half * kc, const half * vc, const int32_t * sel,
                                    const int32_t * n_sel, int H, int Hkv, int D, int r, int K, const int * pos0p,
                                    float scale, float * part_o, float * part_ml, int nsplit) {
@@ -653,7 +653,7 @@ __global__ void qsa_attn_combine_k(const float * part_o, const float * part_ml, 
 // One block (8 warps = 256 threads) per (t, hk, split) computes ALL 8 query heads sharing KV head hk together,
 // loading each gathered K/V row ONCE from HBM into SMEM (8 KB) instead of 8 separate times (8x less KV HBM traffic!).
 // Each warp w owns Q head hk * 8 + w directly (zero inter-warp reduction needed).
-template <bool Q8>
+template <int Q8>
 __global__ void __launch_bounds__(256) qsa_attn_partial_gqa_k(const float * __restrict__ q, const half * __restrict__ kc,
                                                               const half * __restrict__ vc, const int32_t * __restrict__ sel,
                                                               const int32_t * __restrict__ n_sel, int H, int Hkv, int D,
@@ -741,17 +741,17 @@ void qsa_attention(const float * q, const half * kc, const half * vc, const floa
     float * part_ml = scratch + (size_t) T * sh.H * ns * sh.D;
     static const bool no_gqa = getenv("BNK_QSA_NO_GQA") && atoi(getenv("BNK_QSA_NO_GQA")) != 0;
     if (!no_gqa && sh.Hkv > 0 && sh.H / sh.Hkv == 8 && sh.H % sh.Hkv == 0) {
-        (kv_q8() ? qsa_attn_partial_gqa_k<true> : qsa_attn_partial_gqa_k<false>)<<<dim3(T * sh.Hkv, ns), 256, 0, s>>>(
-            q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio, sh.top_blocks, pos0, scale, part_o, part_ml, ns);
+        kv_dispatch(kv_mode(), [&](auto m_) { qsa_attn_partial_gqa_k<decltype(m_)::value><<<dim3(T * sh.Hkv, ns), 256, 0, s>>>(
+            q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio, sh.top_blocks, pos0, scale, part_o, part_ml, ns); });
     } else {
-        (kv_q8() ? qsa_attn_partial_k<true> : qsa_attn_partial_k<false>)<<<dim3(T * sh.H, ns), 256, 0, s>>>(q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio,
-                                                              sh.top_blocks, pos0, scale, part_o, part_ml, ns);
+        kv_dispatch(kv_mode(), [&](auto m_) { qsa_attn_partial_k<decltype(m_)::value><<<dim3(T * sh.H, ns), 256, 0, s>>>(q, kc, vc, sel, n_sel, sh.H, sh.Hkv, sh.D, sh.ratio,
+                                                              sh.top_blocks, pos0, scale, part_o, part_ml, ns); });
     }
     qsa_attn_combine_k<<<T * sh.H, sh.D, 0, s>>>(part_o, part_ml, qfull_gate, out, sh.H, sh.D, ns);
 }
 
 // prompt rows: one warp per (t, h)
-template <bool Q8>
+template <int Q8>
 __global__ void qsa_attn_prefill_k(const float * q, const half * kc, const half * vc, const float * qfull,
                                    const int32_t * sel, const int32_t * n_sel, float * out, int t0, int t1, int H,
                                    int Hkv, int D, int r, int K, int pos0, float scale) {
@@ -805,7 +805,7 @@ __global__ void qsa_attn_prefill_k(const float * q, const half * kc, const half 
 constexpr int QA_KT = 32;   // keys per tile
 constexpr int QA_D = 256;   // head dim this kernel is built for
 constexpr int QA_LD = QA_D + 8;
-template <bool Q8>
+template <int Q8>
 __global__ void __launch_bounds__(128) qsa_attn_prefill_tc_k(const float * q, const half * kc, const half * vc,
                                                               const float * qfull, const int32_t * sel,
                                                               const int32_t * n_sel, float * out, int t0, int H,
@@ -944,7 +944,7 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_tc_k(const float * q, co
 // The R rows' G heads are the M = R * G rows of the wmma tiles (MT tiles of 16). Per tile of 32 keys: S = Q K^T,
 // masked online softmax, O += P V with O in accumulator fragments (rescaled through a per-warp scratch tile when a
 // row's maximum grows). Every row must be sparse (n_sel > 0); R * 4 <= 32 (the per-entry cell masks are 32 bits).
-template <int R, int MT, bool Q8>
+template <int R, int MT, int Q8>
 __global__ void __launch_bounds__(256) qsa_attn_prefill_multi_k(const float * q, const half * kc, const half * vc,
                                                                 const float * qfull, const int32_t * sel,
                                                                 const int32_t * n_sel, float * out, int t0, int t1,
@@ -1134,10 +1134,10 @@ __global__ void __launch_bounds__(256) qsa_attn_prefill_multi_k(const float * q,
             *(uint4 *) &KVs[k * QA_LD + d16 + 8] = kv_dequant8(make_uint2(qr[j].z, qr[j].w), s2);
         }
     };
-    auto fetch_k = [&](int b) { if constexpr (Q8) fetch_q(kc, b, kq, ks); else fetch(kc, b, kreg); };
-    auto fetch_v = [&](int b) { if constexpr (Q8) fetch_q(vc, b, vq, vs); else fetch(vc, b, vreg); };
-    auto put_k = [&]() { if constexpr (Q8) put_q(kq, ks); else put(kreg); };
-    auto put_v = [&]() { if constexpr (Q8) put_q(vq, vs); else put(vreg); };
+    auto fetch_k = [&](int b) { if constexpr (Q8 == KV_Q8) fetch_q(kc, b, kq, ks); else fetch(kc, b, kreg); };
+    auto fetch_v = [&](int b) { if constexpr (Q8 == KV_Q8) fetch_q(vc, b, vq, vs); else fetch(vc, b, vreg); };
+    auto put_k = [&]() { if constexpr (Q8 == KV_Q8) put_q(kq, ks); else put(kreg); };
+    auto put_v = [&]() { if constexpr (Q8 == KV_Q8) put_q(vq, vs); else put(vreg); };
     const int n_tiles = (n_keys + KT - 1) / KT;
     tile_cells(0, 0);
     if (n_tiles > 1) tile_cells(KT, 1);
@@ -1255,7 +1255,7 @@ __global__ void __launch_bounds__(256) qsa_attn_prefill_multi_k(const float * q,
     }
 }
 
-template <int R, int MT, bool Q8>
+template <int R, int MT, int Q8>
 static void launch_multi_q(const float * q, const half * kc, const half * vc, const float * qfull_gate,
                          const int32_t * sel, const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh,
                          int pos0, float scale, cudaStream_t s) {
@@ -1288,8 +1288,9 @@ template <int R, int MT>
 static void launch_multi(const float * q, const half * kc, const half * vc, const float * qfull_gate,
                          const int32_t * sel, const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh,
                          int pos0, float scale, cudaStream_t s) {
-    if (kv_q8()) launch_multi_q<R, MT, true>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s);
-    else launch_multi_q<R, MT, false>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s);
+    kv_dispatch(kv_mode(), [&](auto m_) {
+        launch_multi_q<R, MT, decltype(m_)::value>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s);
+    });
 }
 
 bool qsa_attention_prefill_multi(int rows, const float * q, const half * kc, const half * vc,
@@ -1320,8 +1321,8 @@ void qsa_attention_prefill(const float * q, const half * kc, const half * vc, co
     if (warps <= 0) return;
     static const bool old = getenv("BNK_QSA_OLD") != nullptr;
     if (!old && sh.D == QA_D && sh.H / sh.Hkv <= 16) {
-        (kv_q8() ? qsa_attn_prefill_tc_k<true> : qsa_attn_prefill_tc_k<false>)<<<dim3(t1 - t0, sh.Hkv), 128, 0, s>>>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, sh.H,
-                                                                   sh.Hkv, sh.ratio, sh.top_blocks, pos0, scale);
+        kv_dispatch(kv_mode(), [&](auto m_) { qsa_attn_prefill_tc_k<decltype(m_)::value><<<dim3(t1 - t0, sh.Hkv), 128, 0, s>>>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, sh.H,
+                                                                   sh.Hkv, sh.ratio, sh.top_blocks, pos0, scale); });
         return;
     }
     qsa_attention_prefill_ref(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s);
@@ -1332,8 +1333,8 @@ void qsa_attention_prefill_ref(const float * q, const half * kc, const half * vc
                                const QsaShape & sh, int pos0, float scale, cudaStream_t s) {
     const int warps = (t1 - t0) * sh.H;
     if (warps <= 0) return;
-    (kv_q8() ? qsa_attn_prefill_k<true> : qsa_attn_prefill_k<false>)<<<(warps + 7) / 8, 256, 0, s>>>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh.H, sh.Hkv,
-                                                       sh.D, sh.ratio, sh.top_blocks, pos0, scale);
+    kv_dispatch(kv_mode(), [&](auto m_) { qsa_attn_prefill_k<decltype(m_)::value><<<(warps + 7) / 8, 256, 0, s>>>(q, kc, vc, qfull_gate, sel, n_sel, out, t0, t1, sh.H, sh.Hkv,
+                                                       sh.D, sh.ratio, sh.top_blocks, pos0, scale); });
 }
 
 }  // namespace bnk

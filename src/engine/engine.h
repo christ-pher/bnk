@@ -91,6 +91,11 @@ struct EngineOptions {
     // K/V cache cells in 8 bits (a fp16 scale per 32 values, as q8_0): 1,088 instead of 2,048 bytes per cell and
     // attention layer, so long contexts leave the expert cache more VRAM
     bool kv8 = false;
+    // the K/V cell format (kernels/kvq.cuh KvMode): 0 fp16, 1 8-bit (= kv8), 2 FP8 E4M3, 3 NVFP4 (FP4 E2M1 with an
+    // E4M3 scale per 16 values, 3.56x smaller than fp16: the format Qwen4-35B-A3B is said to be trained for).
+    // FP8 / NVFP4: main engine only.
+    int kv_mode = 0;
+    int kv_mode_eff() const { return kv_mode ? kv_mode : kv8 ? 1 : 0; }
     int slots = 1;                   // conversations held on the GPU at once (batched decoding when > 1)
     // Pipeline over several GPUs: their CUDA device ids, one stage each (empty: the current device alone). The
     // same id twice runs two stages on one GPU (for testing the split on a single card; cap expert_cache_gib).
