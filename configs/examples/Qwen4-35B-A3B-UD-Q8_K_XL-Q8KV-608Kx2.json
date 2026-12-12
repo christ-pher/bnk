@@ -1,0 +1,35 @@
+{
+  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with an 8-bit (q8: int8 + an fp16 scale per 32) K/V cache (BNK_KV_TYPE=q8, kernels/kvq.cuh): 2 slots of 622,592 tokens (1,245,184 in all). The closest of the smaller formats to fp16 (KL 0.003-0.010 against fp16, bench/kv/README.md). Sized from the per-token cache: the fp16 pool's measured peak (786,432 tokens, 29.9 / 31.3 GB) less its K/V, refilled at q8's 8,832 bytes a token on GPU 1 (5 layers + the MTP layer), with ~0.5 GB to spare; not filled end to end. Same weights, sampling and drafter as Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2.",
+  "aliases": [
+    "qwen4-q8kv-608k"
+  ],
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "2",
+    "--ctx",
+    "622592"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none",
+    "BNK_KV_TYPE": "q8"
+  }
+}

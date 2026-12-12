@@ -291,7 +291,8 @@ void DenseEngine::tp_enable_p2p(DenseEngine * a, DenseEngine * b, bool verbose) 
 
 void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
-    kv_set_q8(opt.kv8);
+    if (opt.kv_mode >= 2) throw std::runtime_error("the dense engine's K/V cache is fp16 or 8-bit (--kv8): FP8 / NVFP4 cells are the main engine's");
+    kv_set_q8(opt.kv_mode_eff() == 1);
     const bool head = head_ == this;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (cudaSetDeviceFlags(cudaDeviceMapHost) != cudaSuccess) cudaGetLastError();

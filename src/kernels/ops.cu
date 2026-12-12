@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <string>
 
 #include "kernels/ops.h"
 #include "kernels/kvq.cuh"
@@ -658,12 +659,23 @@ void gated_rmsnorm_silu(const float * o, const float * z, const float * w, float
 }
 
 // ------------------------------------------------------------------------------------------- attention
-static bool g_kv_q8 = false;
-void kv_set_q8(bool on) { g_kv_q8 = on; }
-bool kv_q8() { return g_kv_q8; }
+static int g_kv_mode = KV_F16;
+void kv_set_mode(int mode) { g_kv_mode = mode; }
+int kv_mode() { return g_kv_mode; }
+const char * kv_mode_name(int mode) {
+    return mode == KV_Q8 ? "8-bit" : mode == KV_FP8 ? "FP8" : mode == KV_NVFP4 ? "NVFP4" : "fp16";
+}
+int kv_mode_parse(const char * s) {
+    const std::string v = s ? s : "";
+    if (v == "f16" || v == "fp16" || v == "0" || v.empty()) return KV_F16;
+    if (v == "q8" || v == "q8_0" || v == "8" || v == "1") return KV_Q8;
+    if (v == "fp8" || v == "e4m3" || v == "2") return KV_FP8;
+    if (v == "nvfp4" || v == "fp4" || v == "3") return KV_NVFP4;
+    return -1;
+}
 
 // grid (T, H + Hkv), block D threads
-template <bool Q8>
+template <int Q8>
 __global__ void attn_prep_k(const float * qfull, const float * k, const float * v, const float * qn, const float * kn,
                             float * q, half * kc, half * vc, int H, int Hkv, int D, int n_rot, float base,
                             const int * pos0p, float eps, MRope mr) {
@@ -700,14 +712,16 @@ __global__ void attn_prep_k(const float * qfull, const float * k, const float * 
 void attn_prep(const float * qfull, const float * k, const float * v, const float * qn, const float * kn, float * q,
                half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base, const int * pos0,
                float eps, cudaStream_t s, const MRope & mr) {
-    if (kv_q8() && D % 32 != 0) { fprintf(stderr, "attn_prep: 8-bit KV needs a head dim divisible by 32\n"); abort(); }
-    (kv_q8() ? attn_prep_k<true> : attn_prep_k<false>)<<<dim3(T, H + Hkv), D, 0, s>>>(
-        qfull, k, v, qn, kn, q, kcache, vcache, H, Hkv, D, n_rot, base, pos0, eps, mr);
+    if (kv_mode() != KV_F16 && D % 32 != 0) { fprintf(stderr, "attn_prep: a quantized KV cache needs a head dim divisible by 32\n"); abort(); }
+    kv_dispatch(kv_mode(), [&](auto m) {
+        attn_prep_k<decltype(m)::value><<<dim3(T, H + Hkv), D, 0, s>>>(
+            qfull, k, v, qn, kn, q, kcache, vcache, H, Hkv, D, n_rot, base, pos0, eps, mr);
+    });
 }
 
 // Split-KV flash decoding. grid (T*H, nsplit), 256 threads = 8 warps; each warp takes keys in turn.
 // lane holds dims [lane*8, lane*8+8) of D=256.
-template <bool Q8>
+template <int Q8>
 __global__ void attn_partial_k(const float * q, const half * kc, const half * vc, int H, int Hkv, int D,
                                const int * pos0p, float scale, float * part_o, float * part_ml, int nsplit) {
     const int th = blockIdx.x;
@@ -804,12 +818,14 @@ void attention(const float * q, const half * kcache, const half * vcache, const 
     const int ns = kAttnSplits;
     float * part_o = scratch;
     float * part_ml = scratch + (size_t) T * H * ns * D;
-    (kv_q8() ? attn_partial_k<true> : attn_partial_k<false>)<<<dim3(T * H, ns), 256, 0, s>>>(q, kcache, vcache, H, Hkv, D, pos0, scale, part_o, part_ml, ns);
+    kv_dispatch(kv_mode(), [&](auto m) {
+        attn_partial_k<decltype(m)::value><<<dim3(T * H, ns), 256, 0, s>>>(q, kcache, vcache, H, Hkv, D, pos0, scale, part_o, part_ml, ns);
+    });
     attn_combine_k<<<T * H, D, 0, s>>>(part_o, part_ml, qfull_gate, out, H, D, ns);
 }
 
 // One warp per (t, h); D = 256 (8 dims per lane). Online softmax over the causal keys, then the output gate.
-template <bool Q8>
+template <int Q8>
 __global__ void attn_prefill_k(const float * q, const half * kc, const half * vc, const float * qfull, float * out,
                                int T, int H, int Hkv, int D, int pos0, float scale) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -854,7 +870,9 @@ void attention_prefill(const float * q, const half * kcache, const half * vcache
                        float * out, int T, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s) {
     if (D != 256) { fprintf(stderr, "attention_prefill: head dim %d unsupported\n", D); abort(); }
     const int warps = T * H;
-    (kv_q8() ? attn_prefill_k<true> : attn_prefill_k<false>)<<<(warps + 7) / 8, 256, 0, s>>>(q, kcache, vcache, qfull_gate, out, T, H, Hkv, D, pos0, scale);
+    kv_dispatch(kv_mode(), [&](auto m) {
+        attn_prefill_k<decltype(m)::value><<<(warps + 7) / 8, 256, 0, s>>>(q, kcache, vcache, qfull_gate, out, T, H, Hkv, D, pos0, scale);
+    });
 }
 
 // ------------------------------------------------------------------------------------------- routing

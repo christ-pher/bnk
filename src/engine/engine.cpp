@@ -246,7 +246,7 @@ void Engine::plan_loop(bool verbose) {
 }
 
 std::vector<int> Engine::plan_split(const std::string & path, const EngineOptions & opt, const std::vector<int> & gpus) {
-    kv_set_q8(opt.kv8);
+    kv_set_mode(opt.kv_mode_eff());
     const int S = (int) gpus.size();
     GgufModel g;
     g.open(path);
@@ -440,7 +440,7 @@ void Engine::load(const std::string & path, const EngineOptions & opt) {
 
 void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
-    kv_set_q8(opt.kv8);
+    kv_set_mode(opt.kv_mode_eff());
     const bool head = head_ == this;
     CUDA_CHECK(cudaSetDevice(dev_));
     // a second stage on the same GPU finds its context already made (the flag is the default on 64-bit anyway)
@@ -576,10 +576,10 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
         qsa_scores_.alloc((size_t) W * max_blocks_); qsa_sel_.alloc((size_t) W * (c.idx_top_k / r)); qsa_nsel_.alloc(W);
     }
     if (opt.verbose)
-        fprintf(stderr, "bnk: %scontext %d: %.0f KiB of %sKV per token (%.2f GiB when full, mapped as used), "
+        fprintf(stderr, "bnk: %scontext %d: %.2f KiB of %sKV per token (%.2f GiB when full, mapped as used), "
                         "recurrent state %.2f GiB, %d CPU expert threads%s\n",
                 first() && last_ ? "" : ("layers " + std::to_string(l0_) + "-" + std::to_string(l1_ - 1) + ": ").c_str(),
-                opt.max_ctx, kv_cell_bytes / 1024.0, opt.kv8 ? "8-bit " : "", (double) kv_cell_bytes * opt.max_ctx / 1073741824.0,
+                opt.max_ctx, kv_cell_bytes / 1024.0, opt.kv_mode_eff() ? (std::string(kv_mode_name(opt.kv_mode_eff())) + " ").c_str() : "", (double) kv_cell_bytes * opt.max_ctx / 1073741824.0,
                 state_bytes / 1073741824.0, cpu_->threads(),
                 seqs_.size() > 1 ? (", " + std::to_string(seqs_.size()) + " conversation slots").c_str() : "");
 
