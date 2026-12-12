@@ -21,6 +21,12 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-12, v0.6.19: smaller K/V cache formats, opt-in** (`bench/kv/README.md`): `--kv-type f16|q8|fp8|nvfp4`
+  (`BNK_KV_TYPE`) for the main engine; FP8 (E4M3) and NVFP4 (E2M1, an E4M3 scale per 16) decoded on V100 by bit placement.
+  Checked the claim that Qwen4 was trained for an NVFP4 cache: only vLLM says so, uncited. Measured against fp16: drift
+  q8 < fp8 < nvfp4 (KL 0.003-0.029 at 8-128K), nvfp4 NLL up to +1.3% (prose, 128K), quick score -0.9 points (not
+  significant), no speed cost; 2 x 917,504 NVFP4 filled with two 903K-token needles, both found. fp16 stays the default
+  (user's choice); configs `qwen4-q8kv-608k`, `qwen4-fp8kv-640k`, `qwen4-fp4kv-896k` / `-448k` / `-384k` / `-1m`.
 * **2026-12-05: the layer loop measured, `bnk score`, `--effort`** (`bench/qwen4/LOOP.md`): Qwen4 layers 20-23 x3
   answers 3.7 points fewer of 12,743 multiple-choice questions right (MMLU-Pro 61.7 -> 57.8%), predicts expert text
   4.2% worse (NLL), and with thinking on solved 15 of 40 problems to the plain model's 24 at twice the tokens; more
