@@ -94,7 +94,7 @@ struct Model {
     std::vector<LayerWeights> layers;
     HcWeights hc_head;
     QMat output, tok_embd;
-    GgufModel ple_gguf;                                    // --ple-gguf: holds the PLE table when the model has none
+    GgufModel ple_gguf;                                    // --ple-gguf: the PLE table (replaces the model's own)
     const TensorRef * ple_table = nullptr;                 // host (mmap), [ple_dim, rows]
     float ple_scale = 1.f;                                 // its global scale (NVFP4: per_layer_token_embd.scale)
     size_t vram_dense_bytes = 0;

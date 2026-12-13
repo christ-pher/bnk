@@ -68,6 +68,9 @@ values are defaults; a request's own fields take precedence. The shipped specula
 this machine: drafting up to 4 tokens with a 0.8 confidence cutoff was 13-18% faster than the engine's defaults
 (3 tokens, 0.5 cutoff). Sampling with repetition or presence penalties, or with `top_k` 0, runs on the CPU (slower,
 especially `top_k` 0); everything else picks its candidates on the GPU.
+`"ple_gguf"` (an absolute path) loads the PLE n-gram table from another GGUF: for a model without one, or in place of
+the model's own (e.g. Qwen4's lossless BF16 table, Unsloth's `engram/Qwen4-35B-A3B-engram-BF16.gguf_file`, instead of
+the Q8_0 one in UD-Q8_K_XL: 38 GiB of locked RAM instead of 20; the full `bnk_score` set measured no difference).
 
 **APIs** - OpenAI `POST /v1/chat/completions` and `/v1/completions` (streaming, tools, `reasoning_content`),
 OpenAI Responses `POST /v1/responses` with `GET` / `DELETE /v1/responses/{id}` (`docs/RESPONSES-API.md`),

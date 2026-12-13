@@ -1418,7 +1418,7 @@ def main():
     ap = argparse.ArgumentParser(description="bnk inference server")
     ap.add_argument("--model", required=True, help="first GGUF shard of the model")
     ap.add_argument("--mtp", default="", help="MTP draft layer GGUF (speculative decoding)")
-    ap.add_argument("--ple-gguf", default="", help="GGUF holding the PLE table when the model file has none")
+    ap.add_argument("--ple-gguf", default="", help="GGUF holding the PLE table (when the model has none, or to replace its own)")
     ap.add_argument("--mmproj", default="", help="the vision encoder GGUF (images in chat requests)")
     ap.add_argument("--image-max-tokens", type=int, default=int(os.environ.get("BNK_IMAGE_MAX_TOKENS", "4096")),
                     help="largest image in tokens (one per 32x32 pixels; bigger images are scaled down)")
