@@ -327,8 +327,9 @@ void Model::load(const std::string & path, bool verbose, const std::string & ple
     if (embd) tok_embd = upload("token_embd.weight");
     if (c.ple_layer >= l0 && c.ple_layer < l1) {
         // the PLE table may live in another GGUF (--ple-gguf): a fine-tune that left it untouched can share the
-        // base quant's copy instead of storing another 28.8 GB. The model's own table wins when it has one.
-        ple_table = gguf.find("per_layer_token_embd.weight");
+        // base quant's copy instead of storing another 28.8 GB. Given explicitly, it also replaces the model's own
+        // table (e.g. Qwen4's BF16 table in place of the Q8_0 one in UD-Q8_K_XL); the unused copy is never read.
+        ple_table = ple_path.empty() ? gguf.find("per_layer_token_embd.weight") : nullptr;
         const GgufModel * ple_src = &gguf;
         if (!ple_table) {
             if (ple_path.empty())
