@@ -213,7 +213,8 @@ void Generator::draft_from(const float * R_row, int32_t tok, int cell) {
     stats.draft_ms += now_ms() - t0;
 }
 
-int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingParams & sp, const std::vector<int> & checkpoints) {
+int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingParams & sp, const std::vector<int> & checkpoints,
+                         float ablit) {
     static const char * en = getenv("BNK_LOOKUP_N"), * em = getenv("BNK_LOOKUP_MAX"), * ea = getenv("BNK_LOOKUP_AGREE");
     if (en || em || ea)   // experiments: the lookup's parameters for every request
         set_lookup(en ? atoi(en) : opt_.lookup_n, em ? atoi(em) : opt_.lookup_max, ea ? atoi(ea) : opt_.lookup_agree);
@@ -236,7 +237,7 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
     emitted_tail_.clear();
     drafts_.clear();
     la_dists_.clear();
-    eng_.select_conversation(prompt);   // another conversation's request: swap its parked state in
+    eng_.select_conversation(prompt, ablit);   // another conversation's request: swap its parked state in
     // reuse what is already processed: all of it when the prompt extends the history, else rewind to the last
     // snapshot inside the shared prefix (a chat client re-renders earlier turns, e.g. without their reasoning)
     const auto & h = eng_.history();
@@ -249,7 +250,10 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
         const int r = eng_.rollback((int) std::min(common, prompt.size() - 1));
         if (r > 0) keep = (size_t) r;
     }
-    if (keep == 0) eng_.reset();
+    if (keep == 0) {
+        eng_.reset();
+        eng_.set_slot_ablit(ablit);
+    }
     const double t0 = now_ms();
     static const bool prof = getenv("BNK_START_PROF") != nullptr;
     // the prompt in segments, a snapshot after each checkpoint position inside it (ascending, past what is kept)

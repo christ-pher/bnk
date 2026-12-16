@@ -70,12 +70,13 @@ public:
     // processed), otherwise starts over. Returns the first generated token.
     // `checkpoint_at`: where to snapshot the state for later requests to resume from (the start of the prompt's
     // last turn, which the next request will share); -1 = the end of the prompt.
-    int32_t start(const std::vector<int32_t> & prompt, const SamplingParams & sp, int checkpoint_at = -1) {
-        return start(prompt, sp, std::vector<int>{checkpoint_at});
+    int32_t start(const std::vector<int32_t> & prompt, const SamplingParams & sp, int checkpoint_at = -1, float ablit = 0.f) {
+        return start(prompt, sp, std::vector<int>{checkpoint_at}, ablit);
     }
     // `checkpoints`: positions to snapshot at, ascending (the end of a system prompt other conversations share,
     // the start of the last turn); -1 = the end of the prompt
-    int32_t start(const std::vector<int32_t> & prompt, const SamplingParams & sp, const std::vector<int> & checkpoints);
+    int32_t start(const std::vector<int32_t> & prompt, const SamplingParams & sp, const std::vector<int> & checkpoints,
+                  float ablit = 0.f);
     // Emits the next tokens: 1 + accepted drafts.
     std::vector<int32_t> next();
     // The same with lookahead (EngineApi::forward_lookahead): while the second GPU verifies this window, the first
@@ -110,8 +111,9 @@ public:
     // Back-compat for the CLI: start with greedy sampling on a fresh state.
     int32_t prefill(const std::vector<int32_t> & prompt, const SamplingParams & sp = SamplingParams{}) {
         use_slot();
+        const float ablit = eng_.slot_ablit();
         eng_.reset();
-        return start(prompt, sp);
+        return start(prompt, sp, -1, ablit);
     }
     void set_draft(int n) { opt_.max_draft = n; }
     void set_draft_min_p(float p) { opt_.min_p = p; }

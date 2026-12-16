@@ -324,6 +324,11 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
         gemm_.run(qmat_rows(L.o_a, (int64_t) g * OL, OL), p.attn_o.p + (size_t) g * GW, (int64_t) H * D, N,
                   p.oa.p + (size_t) g * OL, (int64_t) OG * OL);
     gemm_.run(L.o_b, p.oa, (int64_t) OG * OL, N, p.out, E);
+    const float ablit_a = cur_->ablit_alpha;
+    if (ablit_a != 0.f && ablit_has_layer(il)) {
+        if (!ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
+        project_out_rows(p.out, ablit_vec_for(il), N, E, ablit_a, st_);
+    }
 }
 
 // a skipped row's work at the skip layer (chunk c_ from p.xnc): its compressed KV and index keys, which the layers

@@ -93,6 +93,8 @@ DsEngine::~DsEngine() {
     if (h_par_base_) cudaFreeHost(h_par_base_);
     if (d_par_base_) cudaFree(d_par_base_);
     if (h_tok_) cudaFreeHost(h_tok_);
+    if (h_ablit_scales_) cudaFreeHost(h_ablit_scales_);
+    if (d_ablit_scales_) cudaFree(d_ablit_scales_);
     for (auto p : h_eg_rows_) cudaFreeHost(p);
     if (!first()) for (float * b : xfer_in_) if (b) cudaFreeHost(b);
 }
@@ -256,6 +258,7 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     CUDA_CHECK(cudaSetDevice(dev_));
     model_path_ = path;
     disk_init();
+    if (!opt.ablit.empty()) load_ablit(opt.ablit);
 }
 
 void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
@@ -379,6 +382,10 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     h_par_ = h_par_base_;
     d_par_ = d_par_base_;
     CUDA_CHECK(cudaHostAlloc((void **) &h_tok_, W * 4, cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_ablit_scales_, W * sizeof(float), cudaHostAllocMapped));
+    memset(h_ablit_scales_, 0, W * sizeof(float));
+    CUDA_CHECK(cudaMalloc(&d_ablit_scales_, W * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_ablit_scales_, 0, W * sizeof(float)));
     if (!first())
         for (float *& b : xfer_in_) CUDA_CHECK(cudaHostAlloc((void **) &b, xfer_floats() * 4, cudaHostAllocPortable));
     h_eg_rows_.assign(c.engram_layers.size(), nullptr);
@@ -592,6 +599,162 @@ void DsEngine::map_ctx(int cells) {
 
 void DsEngine::reset() {
     for (DsEngine * s = this; s; s = s->next_.get()) s->reset_here();
+}
+
+uint64_t DsEngine::ablit_tag_for(float alpha) const {
+    if (alpha == 0.f) return 0;
+    uint32_t bits = 0;
+    memcpy(&bits, &alpha, sizeof(bits));
+    return (ablit_info_.generation << 32) | (uint64_t) bits;
+}
+
+void DsEngine::drop_ablit_graphs_here() {
+    DeviceScope ds(dev_);
+    for (auto it = fwd_graphs_.begin(); it != fwd_graphs_.end();) {
+        if (it->second.has_ablit) {
+            if (it->second.exec) cudaGraphExecDestroy(it->second.exec);
+            it = fwd_graphs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+EngineApi::AblitInfo DsEngine::load_ablit(const std::string & path) {
+    join_commit();
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("ablit: cannot open " + path);
+    char magic[4];
+    uint32_t hdr[5] = {};
+    float alpha = 0.f;
+    const bool hdr_ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "BNKA", 4) == 0 &&
+                        fread(hdr, sizeof(uint32_t), 5, f) == 5 && fread(&alpha, sizeof(float), 1, f) == 1;
+    if (!hdr_ok) {
+        fclose(f);
+        throw std::runtime_error("ablit: " + path + " is not a valid BNKA file");
+    }
+    const uint32_t ver = hdr[0], n_embd = hdr[1], layer_lo = hdr[2], layer_hi = hdr[3], n_vecs = hdr[4];
+    const DsConfig & c = model_.ds;
+    if (ver != 1) {
+        fclose(f);
+        throw std::runtime_error("ablit: unsupported BNKA version " + std::to_string(ver));
+    }
+    if ((int) n_embd != c.n_embd) {
+        fclose(f);
+        throw std::runtime_error("ablit: embedding width mismatch (" + std::to_string(n_embd) + " vs model " +
+                                 std::to_string(c.n_embd) + ")");
+    }
+    if ((int) layer_lo > (int) layer_hi || (int) layer_hi >= c.n_layer) {
+        fclose(f);
+        throw std::runtime_error("ablit: layer range " + std::to_string(layer_lo) + "-" + std::to_string(layer_hi) +
+                                 " out of bounds for " + std::to_string(c.n_layer) + " layers");
+    }
+    const uint32_t n_layers = layer_hi - layer_lo + 1;
+    if (n_vecs != 1 && n_vecs != n_layers) {
+        fclose(f);
+        throw std::runtime_error("ablit: expected 1 or " + std::to_string(n_layers) + " direction vector(s), got " +
+                                 std::to_string(n_vecs));
+    }
+    if (!std::isfinite(alpha) || alpha <= 0.f) {
+        fclose(f);
+        throw std::runtime_error("ablit: invalid default alpha");
+    }
+    std::vector<float> vecs((size_t) n_vecs * n_embd);
+    const size_t got = fread(vecs.data(), sizeof(float), vecs.size(), f);
+    fclose(f);
+    if (got != vecs.size()) throw std::runtime_error("ablit: truncated BNKA file " + path);
+    for (uint32_t v = 0; v < n_vecs; ++v) {
+        double n2 = 0.0;
+        float * p = vecs.data() + (size_t) v * n_embd;
+        for (uint32_t i = 0; i < n_embd; ++i) {
+            if (!std::isfinite(p[i])) throw std::runtime_error("ablit: non-finite entry in direction vector");
+            n2 += (double) p[i] * p[i];
+        }
+        if (n2 < 1e-12) throw std::runtime_error("ablit: zero direction vector");
+        const float inv = (float) (1.0 / std::sqrt(n2));
+        for (uint32_t i = 0; i < n_embd; ++i) p[i] *= inv;
+    }
+    AblitInfo info;
+    info.loaded = true;
+    info.layer_lo = (int) layer_lo;
+    info.layer_hi = (int) layer_hi;
+    info.default_alpha = alpha;
+    info.generation = ablit_info_.generation + 1;
+    info.path = path;
+    for (DsEngine * s = this; s; s = s->next_.get()) s->load_ablit_here(info, (int) n_vecs, vecs);
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: abliteration hot-loaded from %s (layers %d-%d, %s, default alpha %.3f, %.1f KiB/GPU)\n",
+                path.c_str(), info.layer_lo, info.layer_hi, n_vecs == 1 ? "shared dir" : "per-layer dirs",
+                info.default_alpha, (vecs.size() * sizeof(float)) / 1024.0);
+    return info;
+}
+
+void DsEngine::load_ablit_here(const AblitInfo & info, int n_vecs, const std::vector<float> & vecs) {
+    DeviceScope ds(dev_);
+    join_commit_here();
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    drop_ablit_graphs_here();
+    ablit_vecs_.alloc(vecs.size());
+    CUDA_CHECK(cudaMemcpy(ablit_vecs_.p, vecs.data(), vecs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ablit_info_ = info;
+    ablit_n_vecs_ = n_vecs;
+    for (size_t i = parked_.size(); i-- > 0;)
+        if (parked_[i].ablit_tag != 0) drop_parked(i);
+    Seq * keep = cur_;
+    for (auto & q : seqs_) {
+        if (q->ablit_tag != 0 && q->ablit_tag != ablit_tag_for(q->ablit_alpha)) {
+            use(q.get());
+            reset_here();
+            q->ablit_alpha = 0.f;
+            q->ablit_tag = 0;
+        }
+    }
+    use(keep);
+}
+
+void DsEngine::unload_ablit() {
+    join_commit();
+    const bool was = ablit_info_.loaded;
+    for (DsEngine * s = this; s; s = s->next_.get()) s->unload_ablit_here();
+    if (was && opt_.verbose) fprintf(stderr, "bnk: abliteration unloaded (regular model active)\n");
+}
+
+void DsEngine::unload_ablit_here() {
+    DeviceScope ds(dev_);
+    join_commit_here();
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    drop_ablit_graphs_here();
+    ablit_vecs_.free();
+    ablit_info_.loaded = false;
+    ablit_info_.layer_lo = 0;
+    ablit_info_.layer_hi = -1;
+    ablit_info_.default_alpha = 0.f;
+    ablit_info_.path.clear();
+    ablit_n_vecs_ = 0;
+    for (size_t i = parked_.size(); i-- > 0;)
+        if (parked_[i].ablit_tag != 0) drop_parked(i);
+    Seq * keep = cur_;
+    for (auto & q : seqs_) {
+        if (q->ablit_tag != 0 || q->ablit_alpha != 0.f) {
+            use(q.get());
+            reset_here();
+            q->ablit_alpha = 0.f;
+            q->ablit_tag = 0;
+        }
+    }
+    use(keep);
+}
+
+void DsEngine::set_slot_ablit(float alpha) {
+    if (alpha != 0.f && !ablit_info_.loaded)
+        throw std::runtime_error("abliteration vector is not loaded");
+    const uint64_t tag = ablit_tag_for(alpha);
+    for (DsEngine * s = this; s; s = s->next_.get()) s->set_slot_ablit_here(alpha, tag);
+}
+
+void DsEngine::set_slot_ablit_here(float alpha, uint64_t tag) {
+    cur_->ablit_alpha = alpha;
+    cur_->ablit_tag = tag;
 }
 
 bool DsEngine::help_acquire(int cells) {
@@ -1099,6 +1262,8 @@ void DsEngine::layer_forward(int il, int T) {
     trace(st_, il, "mixed", mixed_, T, E);
     trace(st_, il, "xn", xn_, T, E);
     attn(il, T);
+    if (fwd_any_ablit_ && ablit_has_layer(il))
+        project_out_rows_per_row(out_, ablit_vec_for(il), d_ablit_scales_, T, E, st_);
     ds_hc_post(out_, res_, post_, comb_, T, c.hc, E, st_);
     trace(st_, il, "res_attn", res_, T, c.hc_dim());
     ds_hc_mixes(res_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c.hc, E, c.eps, c.hc_eps,
@@ -1128,6 +1293,8 @@ void DsEngine::enqueue_forward(int T) {
     const DsConfig & c = model_.ds;
     const size_t HC = c.hc_dim();
     CUDA_CHECK(cudaMemcpyAsync(d_par_, h_par_, wins_.size() * sizeof(WinParams), cudaMemcpyHostToDevice, st_));
+    if (fwd_any_ablit_)
+        CUDA_CHECK(cudaMemcpyAsync(d_ablit_scales_, h_ablit_scales_, (size_t) T * sizeof(float), cudaMemcpyHostToDevice, st_));
     pre_ = pre_a_;
     pre_next_ = pre_b_;
     pull_pending_ = -1;
@@ -1264,6 +1431,7 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane) {
     fwd_t0_ = now_ms();
     wins_.clear();
     ++seq_;
+    bool any_ablit = false;
     std::vector<int> key{(int) batch.size()};
     int max_cells = 0;
     for (const auto & b : batch) {
@@ -1271,6 +1439,10 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane) {
         if (q->pending_T) throw std::runtime_error("forward: the previous verify window was not committed");
         for (const Win & w : wins_)
             if (w.q == q) throw std::runtime_error("forward: a slot twice in one batch");
+        if (q->ablit_alpha != 0.f) {
+            if (!ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
+            any_ablit = true;
+        }
         use(q);
         if (!q->used) { q->used = true; reset_here(); }
         if (pos() + b.T > opt_.max_ctx) { use(keep); throw std::runtime_error("context full"); }
@@ -1287,12 +1459,15 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane) {
             // out of bounds)
             if (is_image_id(b.tokens[j])) throw std::runtime_error("forward: an image cell in a decode window");
             h_tok_[r0 + j] = b.tokens[j];
+            h_ablit_scales_[r0 + j] = q->ablit_alpha;
         }
         h_par_[wins_.size() - 1] = WinParams{wins_.back().pos0, b.T, seq_, 0};
         key.insert(key.end(), {b.slot, b.T, b.commit_all ? 1 : 0});
     }
     key.push_back(lane);
     key.push_back(max_cells);
+    key.push_back(any_ablit ? 1 : 0);
+    fwd_any_ablit_ = any_ablit;
     lane_wins_[lane] = wins_;
     use(keep);
     last_T = R;
@@ -1321,6 +1496,7 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane) {
             cudaGraphDestroy(g);
             cudaMemGetInfo(&f1, &tot);
             fg.bytes = f0 > f1 ? f0 - f1 : 0;
+            fg.has_ablit = any_ablit;
             graph_bytes_ += fg.bytes;
             ++graph_captures_;
         }

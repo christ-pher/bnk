@@ -218,6 +218,27 @@ ARGS=(--model "$MODEL" --counts "$COUNTS" --log "$CACHE/engine-$NAME.log")
 [[ -n "$PLE" ]] && ARGS+=(--ple-gguf "$PLE")
 [[ -n "$MMPROJ" ]] && ARGS+=(--mmproj "$MMPROJ")
 [[ -n "$MTP" && -n "$DRAFT_VOCAB" && -f "$DRAFT_VOCAB" ]] && ARGS+=(--draft-vocab "$DRAFT_VOCAB")
+# hot-loadable abliterated variants (docs/ABLIT-HOTLOAD.md): keeps the regular model loaded by default and
+# hot-loads the 8-20 KiB .bnka direction vector on demand when a client requests <model-id>-abliterated (or via
+# POST /api/ablit/load). Covers all Qwen4-35B-A3B and DeepSeek-V4.1-Flash configs. Set BNK_ABLIT=0 to disable.
+if [[ "${BNK_ABLIT:-1}" != 0 && "$NAME" != *abliterated* ]]; then
+  ABLIT_VEC=""
+  ABLIT_GGUF=""
+  if [[ "$NAME" == *Qwen4-35B-A3B* ]]; then
+    ABLIT_VEC="${BNK_ABLIT_VEC:-$CACHE/ablit-qwen4-35b-a3b.bnka}"
+    [[ "$NAME" == Qwen4-35B-A3B* ]] && ABLIT_GGUF="$CACHE/huihui/Qwen4-UD-Q8_K_XL-abliterated/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+  elif [[ "$NAME" == *DeepSeek-V4.1-Flash* ]]; then
+    ABLIT_VEC="${BNK_ABLIT_VEC:-$CACHE/ablit-deepseek-v4.1-flash.bnka}"
+    [[ "$NAME" == DeepSeek-V4.1-Flash* ]] && ABLIT_GGUF="$CACHE/huihui/IQ2_XS-abliterated/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf"
+  fi
+  if [[ -n "$ABLIT_VEC" ]]; then
+    if [[ ! -f "$ABLIT_VEC" && -f "$ABLIT_GGUF" ]]; then
+      echo "extracting hot-loadable abliteration vector ($ABLIT_VEC) ..."
+      "$HERE/.venv/bin/python" "$HERE/tools/extract_ablit.py" --base "$MODEL" --abl "$ABLIT_GGUF" --out "$ABLIT_VEC" || true
+    fi
+    [[ -f "$ABLIT_VEC" ]] && ARGS+=(--ablit-vec "$ABLIT_VEC")
+  fi
+fi
 # the learned routing counts (written as the server runs) rank the initial VRAM cache; on a model's first run the
 # cache starts unranked and adapts to the traffic
 cd "$HERE"
