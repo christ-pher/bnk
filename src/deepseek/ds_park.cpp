@@ -185,10 +185,11 @@ void DsEngine::park(uint64_t keep, bool move_ckpts) {
     const double t0 = now_ms();
     const int n = pos();
     if (n == 0) return;
-    // one entry per conversation: an older copy whose history this one extends is superseded
+    // one entry per conversation: an older copy whose history this one extends is superseded (same variant only)
     for (size_t i = parked_.size(); i-- > 0;) {
         const auto & h = parked_[i].history;
-        if (parked_[i].used != keep && h.size() <= cur_->history.size() && std::equal(h.begin(), h.end(), cur_->history.begin()))
+        if (parked_[i].used != keep && parked_[i].ablit_tag == cur_->ablit_tag &&
+            h.size() <= cur_->history.size() && std::equal(h.begin(), h.end(), cur_->history.begin()))
             drop_parked_id(parked_[i].used);
     }
     size_t bytes = 0;
@@ -204,7 +205,7 @@ void DsEngine::park(uint64_t keep, bool move_ckpts) {
         for (size_t i = 0; i < parked_.size(); ++i)
             if (parked_[i].used != keep && (lru < 0 || parked_[i].used < parked_[lru].used)) lru = (int) i;
         if (lru < 0) return;
-        if (!park_dir_.empty()) disk_write(parked_[lru].used, true);   // out of RAM onto disk
+        if (!park_dir_.empty() && parked_[lru].ablit_tag == 0) disk_write(parked_[lru].used, true);   // out of RAM onto disk (regular only)
         else drop_parked_id(parked_[lru].used);
         park_stats.evictions++;
     }
@@ -266,6 +267,8 @@ bool DsEngine::park_copy(uint64_t id, bool move_ckpts) {
     p.history = cur_->history;
     p.bytes = bytes + ck_bytes;
     p.used = id;
+    p.ablit_alpha = cur_->ablit_alpha;
+    p.ablit_tag = cur_->ablit_tag;
     parked_.push_back(std::move(p));
     return true;
 }
@@ -331,6 +334,8 @@ void DsEngine::restore_copy(uint64_t id, bool finish) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history = std::move(p.history);
     cur_->pending_T = 0;
+    cur_->ablit_alpha = p.ablit_alpha;
+    cur_->ablit_tag = p.ablit_tag;
     if (spark_) spark_->set_fed(p.spark_lo, p.spark_hi);
     // its snapshots replace the live ones (the slots keep their pinned buffers)
     for (auto & k : cur_->ckpts) k.pos = -1;
@@ -399,6 +404,8 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history.assign(p.history.begin(), p.history.begin() + pos);
     cur_->pending_T = 0;
+    cur_->ablit_alpha = p.ablit_alpha;
+    cur_->ablit_tag = p.ablit_tag;
     if (spark_) {
         spark_->set_fed(p.spark_lo, p.spark_hi);
         spark_->restart(pos);   // its rings hold the entry's positions: valid below pos while the ring still holds them
@@ -420,21 +427,41 @@ int DsEngine::reusable(const std::vector<int32_t> & prompt) const {
     return reuse_of(cur_->history, cur_->ckpts, prompt);
 }
 
+int DsEngine::reusable_for(const std::vector<int32_t> & prompt, float alpha) const {
+    if (cur_->ablit_tag != ablit_tag_for(alpha)) return 0;
+    return reuse_of(cur_->history, cur_->ckpts, prompt);
+}
+
 // The state this request starts from: the live one (Generator::start continues or rewinds it), a parked conversation
 // it continues (restored), or the prefix a parked conversation shares with it (copied out, the entry untouched). The
 // live conversation is parked first when the request would throw much of it away.
 void DsEngine::select_conversation(const std::vector<int32_t> & prompt) {
-    if (prompt.empty() || opt_.park_gib <= 0) return;
-    const int live = reuse_of(cur_->history, cur_->ckpts, prompt);
+    select_conversation(prompt, cur_->ablit_alpha);
+}
+
+void DsEngine::select_conversation(const std::vector<int32_t> & prompt, float alpha) {
+    if (prompt.empty()) return;
+    if (alpha != 0.f && !ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
+    const uint64_t want = ablit_tag_for(alpha);
+    const bool same_tag = cur_->ablit_tag == want;
+    if (opt_.park_gib <= 0) {
+        if (!same_tag) {
+            reset();
+            set_slot_ablit(alpha);
+        }
+        return;
+    }
+    const int live = same_tag ? reuse_of(cur_->history, cur_->ckpts, prompt) : 0;
     int bestp = -1, bestp_r = live;
     bool bestp_ext = false;
     for (size_t i = 0; i < parked_.size(); ++i) {
+        if (parked_[i].ablit_tag != want) continue;
         const int r = reuse_of(parked_[i].history, parked_[i].ckpts, prompt);
         if (r > bestp_r) bestp = (int) i, bestp_r = r, bestp_ext = extends(parked_[i].history, prompt);
     }
-    // a state on disk that does better (after a restart, or one that left RAM)
+    // a state on disk that does better (after a restart, or one that left RAM) - regular variant only
     int bestd = -1;
-    {
+    if (want == 0) {
         std::lock_guard<std::mutex> lk(disk_mu_);
         for (size_t i = 0; i < disk_.size(); ++i) {
             const int r = reuse_of(disk_[i].history, disk_[i].ckpts, prompt);
@@ -444,11 +471,17 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt) {
     if (bestd >= 0) bestp = -1;
     const bool take = (bestp >= 0 || bestd >= 0) && (bestp_ext || (fork_min() > 0 && bestp_r - live >= fork_min()));
     uint64_t keep = take && bestp >= 0 ? parked_[bestp].used : 0;
-    // the live conversation is kept when this request would throw much of it away: all of it when another comes in,
-    // the part past the reusable prefix when it rewinds or starts over
-    const int lost = take ? pos() : pos() - live;
-    if (lost > 0 && lost >= opt_.park_min) park(keep, take);
-    if (!take) return;
+    // the live conversation is kept when this request would throw much of it away: all of it when another comes in
+    // (or when the slot switches variant), the part past the reusable prefix when it rewinds or starts over
+    const int lost = (take || !same_tag) ? pos() : pos() - live;
+    if (lost > 0 && lost >= opt_.park_min) park(keep, take || !same_tag);
+    if (!take) {
+        if (!same_tag) {
+            reset();
+            set_slot_ablit(alpha);
+        }
+        return;
+    }
     // Regression control: send a selected RAM entry through the exact disk path
     // without restarting the model or changing the input replay.
     if (keep && !park_dir_.empty() && env_int("BNK_DS_PARK_ROUNDTRIP", 0)) {
@@ -462,7 +495,13 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt) {
     if (bestd >= 0) {
         const double t0 = now_ms();
         keep = disk_load((size_t) bestd);
-        if (!keep) return;   // unreadable or RAM short: the prompt is read as usual
+        if (!keep) {
+            if (!same_tag) {
+                reset();
+                set_slot_ablit(alpha);
+            }
+            return;   // unreadable or RAM short: the prompt is read as usual
+        }
         if (opt_.verbose) fprintf(stderr, "bnk: read a conversation of %zu tokens from disk in %.0f ms\n",
                                   parked_[find_parked(keep)].history.size(), now_ms() - t0);
     }
@@ -629,6 +668,7 @@ void DsEngine::disk_init() {
 // Takes entry `id` out of RAM on every stage and writes it (async: on the writer thread, which frees the buffers).
 void DsEngine::disk_write(uint64_t id, bool async) {
     if (park_dir_.empty()) return drop_parked_id(id);
+    if (const int i0 = find_parked(id); i0 >= 0 && parked_[i0].ablit_tag != 0) return drop_parked_id(id);
     std::vector<std::pair<DsEngine *, int>> entries;
     const Parked * first = nullptr;
     // The header carries one history and checkpoint list for every stage. Validate the
@@ -815,11 +855,12 @@ void DsEngine::persist() {
     const int orig = current_slot();
     for (int sl = 0; sl < (int) seqs_.size(); ++sl) {
         select(sl);
-        if (pos() >= min_pos) park(0, false);
+        if (pos() >= min_pos && cur_->ablit_tag == 0) park(0, false);
     }
     select(orig);
     std::vector<uint64_t> ids;
-    for (const auto & p : parked_) ids.push_back(p.used);
+    for (const auto & p : parked_)
+        if (p.ablit_tag == 0) ids.push_back(p.used);
     for (uint64_t id : ids) disk_write(id, false);
     disk_worker_->wait();
     if (opt_.verbose && !ids.empty())

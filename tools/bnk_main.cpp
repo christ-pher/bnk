@@ -148,6 +148,8 @@ int main(int argc, char ** argv) {
         else if (a == "--dflash") opt.dflash = next();
         else if (a == "--lora") opt.lora = next();
         else if (a == "--lora-scale") opt.lora_scale = std::stof(next());
+        else if (a == "--ablit") opt.ablit = next();
+        else if (a == "--ablit-alpha") opt.ablit_alpha = std::stof(next());
         else if (a == "--ple-gguf") opt.ple_gguf = next();
         else if (a == "--cold-experts") opt.cold_experts = next();
         else if (a == "--mmproj") opt.mmproj = next();
@@ -212,6 +214,10 @@ int main(int argc, char ** argv) {
     auto prompt = mode == "multi" || mode == "score" ? std::vector<int32_t>{} : read_tokens(tokfile);
     std::unique_ptr<EngineApi> engp = make_engine(model, opt);
     EngineApi & eng = *engp;
+    if (!opt.ablit.empty()) {
+        const float alpha = opt.ablit_alpha >= 0.f ? opt.ablit_alpha : eng.ablit_info().default_alpha;
+        eng.set_slot_ablit(alpha);
+    }
     const Config & c = eng.cfg();
 
     if (mode == "nll") {

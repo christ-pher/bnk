@@ -175,10 +175,11 @@ void Engine::park(uint64_t keep, bool move_ckpts) {
     join_commit();
     const double t0 = now_ms();
     const int n = pos();
-    // one entry per conversation: an older copy whose history this one extends is superseded
+    // one entry per conversation: an older copy whose history this one extends is superseded (same variant only)
     for (size_t i = parked_.size(); i-- > 0;) {
         const auto & h = parked_[i].history;
-        if (parked_[i].used != keep && h.size() <= cur_->history.size() && std::equal(h.begin(), h.end(), cur_->history.begin()))
+        if (parked_[i].used != keep && parked_[i].ablit_tag == cur_->ablit_tag &&
+            h.size() <= cur_->history.size() && std::equal(h.begin(), h.end(), cur_->history.begin()))
             drop_parked_id(parked_[i].used);
     }
     size_t bytes = 0, ck_bytes = 0;
@@ -235,6 +236,8 @@ bool Engine::park_prepare(uint64_t id) {
     p.used = id;
     p.history = cur_->history;
     p.mtp_cell = cur_->mtp_cell;
+    p.ablit_alpha = cur_->ablit_alpha;
+    p.ablit_tag = cur_->ablit_tag;
     p.ckpts.reserve(cur_->ckpts.size());
     p.host = pinned_take(bytes, &p.cap);
     if (!p.host) return false;
@@ -325,6 +328,8 @@ void Engine::restore_copy(uint64_t id, bool finish) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history = std::move(p.history);
     cur_->mtp_cell = p.mtp_cell;
+    cur_->ablit_alpha = p.ablit_alpha;
+    cur_->ablit_tag = p.ablit_tag;
     // its snapshots replace the live ones (the slots keep their pinned buffers)
     for (auto & k : cur_->ckpts) k.pos = -1;
     for (auto & c : p.ckpts) {
@@ -393,6 +398,11 @@ int Engine::reusable(const std::vector<int32_t> & prompt) const {
     return reuse_of(cur_->history, cur_->ckpts, prompt);
 }
 
+int Engine::reusable_for(const std::vector<int32_t> & prompt, float alpha) const {
+    if (cur_->ablit_tag != ablit_tag_for(alpha)) return 0;
+    return reuse_of(cur_->history, cur_->ckpts, prompt);
+}
+
 static int fork_min_env(int dflt) {
     static const int v = getenv("BNK_FORK_MIN") ? atoi(getenv("BNK_FORK_MIN")) : dflt;
     return v;
@@ -414,13 +424,21 @@ bool extends(const std::vector<int32_t> & h, const std::vector<int32_t> & prompt
 // GPU (forked: copied in, the other conversation untouched). The live conversation is parked first when the
 // request would throw much of it away.
 void Engine::select_conversation(const std::vector<int32_t> & prompt) {
+    select_conversation(prompt, cur_->ablit_alpha);
+}
+
+void Engine::select_conversation(const std::vector<int32_t> & prompt, float alpha) {
     if (prompt.empty()) return;
+    if (alpha != 0.f && !ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
+    const uint64_t want = ablit_tag_for(alpha);
     const int fork_min = fork_min_env(fork_min_);
-    const int live = reuse_of(cur_->history, cur_->ckpts, prompt);
+    const bool same_tag = cur_->ablit_tag == want;
+    const int live = same_tag ? reuse_of(cur_->history, cur_->ckpts, prompt) : 0;
     int bestp = -1, bestp_r = live;
     bool bestp_ext = false;
     if (opt_.park_gib > 0)
         for (size_t i = 0; i < parked_.size(); ++i) {
+            if (parked_[i].ablit_tag != want) continue;
             const int r = reuse_of(parked_[i].history, parked_[i].ckpts, prompt);
             if (r > bestp_r) bestp = (int) i, bestp_r = r, bestp_ext = extends(parked_[i].history, prompt);
         }
@@ -428,7 +446,7 @@ void Engine::select_conversation(const std::vector<int32_t> & prompt) {
     if (fork_min > 0)
         for (size_t i = 0; i < seqs_.size(); ++i) {
             Seq * q = seqs_[i].get();
-            if (q == cur_ || !q->used || (i < busy_.size() && busy_[i]) || extends(q->history, prompt)) continue;
+            if (q == cur_ || !q->used || q->ablit_tag != want || (i < busy_.size() && busy_[i]) || extends(q->history, prompt)) continue;
             const int r = reuse_of(q->history, q->ckpts, prompt);   // a snapshot inside the shared prefix
             if (r > bests_r) bests = (int) i, bests_r = r;
         }
@@ -436,15 +454,21 @@ void Engine::select_conversation(const std::vector<int32_t> & prompt) {
     const bool take_p = !fork_s && bestp >= 0 && (bestp_ext || (fork_min > 0 && bestp_r >= fork_min));
     const bool replace = fork_s || take_p;   // else the live state is the best start (Generator::start continues or rewinds it)
     // the live conversation is kept when this request would throw much of it away: all of it when another comes
-    // in, the part past the reusable prefix when it rewinds or starts over
+    // in (or when the slot switches variant), the part past the reusable prefix when it rewinds or starts over
     const uint64_t keep = take_p ? parked_[bestp].used : 0;
-    const int lost = replace ? pos() : pos() - live;
+    const int lost = (replace || !same_tag) ? pos() : pos() - live;
     if (lost > 0 && lost >= opt_.park_min && opt_.park_gib > 0) {
-        park(keep, replace);   // the live snapshots go along when the live state is replaced below
+        park(keep, replace || !same_tag);   // the live snapshots go along when the live state is replaced below
         for (size_t i = 0; i < parked_.size() && take_p; ++i)   // park() may have dropped others: find it again
             if (parked_[i].used == keep) bestp = (int) i;
     }
-    if (!replace) return;
+    if (!replace) {
+        if (!same_tag) {
+            reset();
+            set_slot_ablit(alpha);
+        }
+        return;
+    }
     if (fork_s) fork_slot(bests, bests_r);
     else if (bestp_ext) restore((size_t) bestp);
     else fork_parked(keep, bestp_r);
@@ -523,6 +547,8 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
+    cur_->ablit_alpha = p.ablit_alpha;
+    cur_->ablit_tag = p.ablit_tag;
     fork_done_here(p.history, pos, c->mtp_cell);
 }
 
@@ -550,6 +576,8 @@ void Engine::fork_copy_slot(int src, int pos, bool finish) {
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
+    cur_->ablit_alpha = q.ablit_alpha;
+    cur_->ablit_tag = q.ablit_tag;
     fork_done_here(q.history, pos, c->mtp_cell);
 }
 

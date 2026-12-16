@@ -33,9 +33,10 @@ def _common(a: bytes, b: bytes) -> int:
 
 
 class Conversation:
-    def __init__(self, cid: int, label: str):
+    def __init__(self, cid: int, label: str, variant: str = ""):
         self.id = cid
         self.label = label
+        self.variant = variant
         self.created = time.time()
         self.tokens = b""            # packed int32: the last prompt plus what was generated
         self.turn_start = 0          # where the last prompt's final turn begins
@@ -60,10 +61,13 @@ class Conversation:
             where = "ram"
         else:
             where = "none"   # the next turn reads the conversation again
-        return {"id": self.id, "label": self.label, "created": self.created, "status": self.status,
-                "since": self.since, "rid": self.rid, "context": n, "prompt_tokens": self.prompt_tokens,
-                "where": where, "turns": list(self.turns), "n_turns": self.n_turns, "gen_total": self.gen_total,
-                "read_ms_total": self.read_ms_total, "last_active": self.last_active}
+        out = {"id": self.id, "label": self.label, "created": self.created, "status": self.status,
+               "since": self.since, "rid": self.rid, "context": n, "prompt_tokens": self.prompt_tokens,
+               "where": where, "turns": list(self.turns), "n_turns": self.n_turns, "gen_total": self.gen_total,
+               "read_ms_total": self.read_ms_total, "last_active": self.last_active}
+        if self.variant:
+            out["variant"] = self.variant
+        return out
 
 
 class Conversations:
@@ -88,19 +92,19 @@ class Conversations:
                         return s[:120]
         return " ".join(self.tok.decode(ids[:LABEL_TOKENS]).split())[:120] or "(empty)"
 
-    def begin(self, prompt_ids: list[int]) -> int:
+    def begin(self, prompt_ids: list[int], variant: str = "") -> int:
         """Assigns a request to a conversation (creating one when none continues) and marks it queued."""
         packed = array.array("i", prompt_ids).tobytes()
         with self.lock:
             best, best_c = None, -1
             for c in self.items.values():
-                if c.status != "idle" or not c.tokens:
-                    continue   # a conversation has one request at a time
+                if c.status != "idle" or not c.tokens or c.variant != variant:
+                    continue   # a conversation has one request at a time, and one model variant
                 n = _common(c.tokens, packed)
                 if n >= c.turn_start and n > best_c:
                     best, best_c = c, n
             if best is None:
-                best = Conversation(self.next_id, self._label(prompt_ids))
+                best = Conversation(self.next_id, self._label(prompt_ids), variant=variant)
                 self.next_id += 1
                 self.items[best.id] = best
                 while len(self.items) > MAX_CONVERSATIONS:

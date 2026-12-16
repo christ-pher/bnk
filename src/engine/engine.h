@@ -54,6 +54,8 @@ struct EngineOptions {
     std::string dflash;              // dense engine: a DFlash2 drafter GGUF (tools/dflash_gguf.py) in place of the MTP
     std::string lora;                // dense engine: a LoRA adapter GGUF (llama.cpp convert_lora_to_gguf.py), applied at run time
     float lora_scale = 1.f;          // multiplies the adapter's alpha / r
+    std::string ablit;               // main engine: hot-loadable rank-1 abliteration vector file (.bnka, tools/extract_ablit.py)
+    float ablit_alpha = -1.f;        // CLI override for projection strength (< 0: use the .bnka file's default)
     std::string ple_gguf;            // GGUF holding the PLE table when the model file has none
     std::string cold_experts;        // the least-routed experts in a smaller format (tools/requant_experts), all kept resident
     std::string mmproj;              // the vision encoder GGUF (empty: text only); docs/VISION.md
@@ -213,8 +215,16 @@ public:
     // Makes the state that can reuse the most of `prompt` live: the live one, or a parked one (parking the live
     // conversation first when it would lose at least park_min tokens). No-op unless park_gib > 0.
     void select_conversation(const std::vector<int32_t> & prompt);
+    void select_conversation(const std::vector<int32_t> & prompt, float alpha) override;
     // tokens of `prompt` the current slot's state can keep (its history, or its last snapshot inside the prefix)
     int reusable(const std::vector<int32_t> & prompt) const;
+    int reusable_for(const std::vector<int32_t> & prompt, float alpha) const override;
+    bool supports_ablit() const override { return true; }
+    AblitInfo load_ablit(const std::string & path) override;
+    void unload_ablit() override;
+    AblitInfo ablit_info() const override { return ablit_info_; }
+    void set_slot_ablit(float alpha) override;
+    float slot_ablit() const override { return cur_->ablit_alpha; }
     bool can_fork() const override;
     bool lookahead_ok() const override { return first() && !last_ && next_ && next_->last_ && !seqs_.empty() && !seqs_[0]->ssm_shadow.empty(); }
     void forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
@@ -412,6 +422,8 @@ private:
         DevBuf<float> ple_shadow;
         DevBuf<float *> conv_ptrs_shadow;
         int spec_T = 0, spec_r0 = 0, spec_lane = -1;   // the speculative window run (spec_T 0: none)
+        float ablit_alpha = 0.f;                       // 0 = regular base model; >0 = abliterated projection strength
+        uint64_t ablit_tag = 0;                        // 0 for regular; (generation << 32) | float_bits(alpha) when abliterated
     };
     std::vector<std::unique_ptr<Seq>> seqs_;
     Seq * cur_ = nullptr;
@@ -420,7 +432,7 @@ private:
     std::vector<Win> wins_;
     // per window layout (slot, T, commit ... in slot order); least recently used ones are dropped beyond
     // kMaxFwdGraphs: every instantiated graph holds device memory, and batched layouts vary round to round
-    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; bool all_res = false; };
+    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; bool all_res = false; bool has_ablit = false; };
     std::map<std::vector<int>, FwdGraph> fwd_graphs_;
     uint64_t fwd_graph_age_ = 0;
     int64_t graph_captures_ = 0;
@@ -454,6 +466,8 @@ private:
         size_t cap = 0;                  // host's size (from the pool, with room to grow)
         size_t bytes = 0;
         uint64_t used = 0;
+        float ablit_alpha = 0.f;
+        uint64_t ablit_tag = 0;
     };
     std::vector<Parked> parked_;
     uint64_t park_age_ = 0;
@@ -498,6 +512,22 @@ private:
     WinParams * d_par_ = nullptr;
     int32_t * h_tok_ = nullptr;
     uint8_t * h_ple_rows_ = nullptr;
+    // hot-loadable rank-1 abliteration (per-stage device copy of the unit vector(s), and per-row scales for decode)
+    AblitInfo ablit_info_;
+    int ablit_n_vecs_ = 0;
+    DevBuf<float> ablit_vecs_;
+    float * h_ablit_scales_ = nullptr;
+    float * d_ablit_scales_ = nullptr;
+    bool fwd_any_ablit_ = false;
+    uint64_t ablit_tag_for(float alpha) const;
+    bool ablit_has_layer(int il) const { return ablit_info_.loaded && il >= ablit_info_.layer_lo && il <= ablit_info_.layer_hi; }
+    const float * ablit_vec_for(int il) const {
+        return ablit_vecs_.p + (size_t) (ablit_n_vecs_ > 1 ? il - ablit_info_.layer_lo : 0) * model_.cfg.n_embd;
+    }
+    void load_ablit_here(const AblitInfo & info, int n_vecs, const std::vector<float> & vecs);
+    void unload_ablit_here();
+    void drop_ablit_graphs_here();
+    void set_slot_ablit_here(float alpha, uint64_t tag);
 
     // device activations (sized for kMaxWindow)
     DevBuf<float> x_, res_, xn_, lo_, gpre_, mixed_, inj_, out_;

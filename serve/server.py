@@ -171,6 +171,46 @@ class State:
             eargs += ["--lora", self.lora]
             if "lora_scale" in self.config:
                 eargs += ["--lora-scale", str(self.config["lora_scale"])]
+        # hot-loadable rank-1 abliteration (docs/ABLIT-HOTLOAD.md): regular model stays loaded by default;
+        # the 8 KiB .bnka direction vector is hot-loaded into the running engine on demand (first request for the
+        # abliterated model id, or POST /api/ablit/load) unless --ablit-preload / "preload": true loads it at start.
+        ab_cfg = self.config.get("ablit")
+        if isinstance(ab_cfg, str):
+            ab_cfg = {"path": ab_cfg}
+        elif not isinstance(ab_cfg, dict):
+            ab_cfg = {}
+        ab_path = args.ablit_vec or os.environ.get("BNK_ABLIT_VEC", "") or ab_cfg.get("path", "")
+        if ab_path:
+            ab_path = os.path.expanduser(ab_path)
+            if not os.path.isabs(ab_path):
+                ab_path = os.path.join(os.path.expanduser(args.cache_dir), ab_path)
+        ab_model_id = args.ablit_model_id or ab_cfg.get("model_id") or f"{self.model_id}-abliterated"
+        ab_aliases = list(ab_cfg.get("aliases") or [])
+        if not ab_aliases:
+            if "qwen4" in self.model_id.lower():
+                ab_aliases = ["qwen4-abl", "qwen4-huihui"]
+            elif "deepseek" in self.model_id.lower():
+                ab_aliases = ["ds-xs-abl", "deepseek-abliterated", "deepseek-abl"]
+        ab_alpha = args.ablit_alpha if args.ablit_alpha is not None else ab_cfg.get("alpha")
+        ab_preload = bool(args.ablit_preload or ab_cfg.get("preload", False))
+        self.ablit_lock = threading.Lock()
+        self.ablit = {
+            "path": ab_path or None,
+            "model_id": ab_model_id,
+            "aliases": ab_aliases,
+            "alpha": float(ab_alpha) if ab_alpha is not None else None,
+            "preload": ab_preload,
+            "enabled": bool(ab_path),
+            "loaded": False,
+            "layer_lo": None,
+            "layer_hi": None,
+            "default_alpha": None,
+            "default_active": False,
+        }
+        if ab_preload and ab_path:
+            if not os.path.exists(ab_path):
+                raise SystemExit(f"bnk: abliteration vector {ab_path} is missing (tools/extract_ablit.py writes it)")
+            eargs += ["--ablit", ab_path]
         if args.mtp:
             eargs += ["--mtp", args.mtp, "--draft", str(args.draft)]
             if args.draft_vocab:
@@ -244,9 +284,9 @@ def now() -> int:
     return int(time.time())
 
 
-def model_info() -> dict:
+def model_info(mid: str | None = None) -> dict:
     """One entry of GET /v1/models, advertising the active per-conversation context window."""
-    item = {"id": S.model_id, "object": "model", "created": now(), "owned_by": "bnk"}
+    item = {"id": mid or S.model_id, "object": "model", "created": now(), "owned_by": "bnk"}
     ctx = S.engine.info.get("n_ctx")
     if not ctx and getattr(S, "args", None) is not None:
         split = getattr(S.args, "ink_split_gpu", False) and getattr(getattr(S, "template", None), "inkling", False)
@@ -257,6 +297,133 @@ def model_info() -> dict:
         item["context_length"] = ctx
         item["context_window"] = ctx
     return item
+
+
+def models_list() -> list[dict]:
+    """All models served on GET /v1/models: the regular default model, plus any enabled/loaded hot-load variant."""
+    out = [model_info()]
+    ab = getattr(S, "ablit", None)
+    if ab and (ab.get("enabled") or ab.get("loaded")) and ab.get("model_id") and ab["model_id"] != S.model_id:
+        entry = model_info(ab["model_id"])
+        entry["hot_loaded"] = bool(ab.get("loaded"))
+        out.append(entry)
+    return out
+
+
+def ablit_status() -> dict:
+    ab = getattr(S, "ablit", None) or {}
+    info = getattr(getattr(S, "engine", None), "info", None) or {}
+    return {
+        "supported": bool(info.get("ablit_supported", False)),
+        "loaded": bool(ab.get("loaded", False)),
+        "enabled": bool(ab.get("enabled", False)),
+        "model_id": ab.get("model_id"),
+        "aliases": list(ab.get("aliases") or []),
+        "path": ab.get("path"),
+        "alpha": ab.get("alpha"),
+        "default_alpha": ab.get("default_alpha"),
+        "layer_lo": ab.get("layer_lo"),
+        "layer_hi": ab.get("layer_hi"),
+        "default_active": bool(ab.get("default_active", False)),
+    }
+
+
+def _resolve_ablit_path(p: str) -> str:
+    p = os.path.expanduser(p)
+    if not os.path.isabs(p):
+        cache_dir = getattr(getattr(S, "args", None), "cache_dir", "~/.cache/bnk")
+        p = os.path.join(os.path.expanduser(cache_dir), p)
+    return p
+
+
+def ensure_ablit_loaded(path: str | None = None, model_id: str | None = None, aliases: list[str] | None = None,
+                        alpha: float | None = None, default_active: bool | None = None) -> dict:
+    """Hot-loads the .bnka abliteration direction into the running engine (idempotent if already loaded)."""
+    ab = getattr(S, "ablit", None)
+    if ab is None:
+        raise ValueError("abliteration hot-load is not initialized on this server")
+    with S.ablit_lock:
+        target = _resolve_ablit_path(path) if path else ab.get("path")
+        if not target:
+            raise ValueError("no abliteration vector (.bnka) configured or provided")
+        if not os.path.isfile(target):
+            raise FileNotFoundError(f"abliteration vector file not found: {target}")
+        need_load = (not ab["loaded"]) or (path is not None and os.path.realpath(target) != os.path.realpath(ab["path"] or ""))
+        if need_load:
+            res = S.engine.load_ablit(target)
+            ab["path"] = res.get("path") or target
+            ab["loaded"] = True
+            ab["enabled"] = True
+            ab["layer_lo"] = res.get("layer_lo")
+            ab["layer_hi"] = res.get("layer_hi")
+            ab["default_alpha"] = res.get("default_alpha")
+            msg = (f"hot-loaded abliteration {ab['model_id']} from {Path(ab['path']).name} "
+                   f"(layers {ab['layer_lo']}-{ab['layer_hi']}, alpha {ab['default_alpha']})")
+            if getattr(S, "console", None) is not None:
+                S.console.line(S.console._c("36", "⚡ ") + msg)
+            if getattr(S, "telemetry", None) is not None:
+                S.telemetry.bus.publish("log", {"t": time.time(), "line": "bnk: " + msg})
+        if model_id:
+            ab["model_id"] = str(model_id)
+        if aliases is not None:
+            ab["aliases"] = [str(a) for a in aliases]
+        if alpha is not None:
+            a_val = float(alpha)
+            if a_val <= 0:
+                raise ValueError("alpha must be > 0")
+            ab["alpha"] = a_val
+        if default_active is not None:
+            ab["default_active"] = bool(default_active)
+        ab["enabled"] = True
+        return ablit_status()
+
+
+def unload_ablit() -> dict:
+    """Hot-unloads the abliteration direction from the running engine (regular model and conversations stay intact)."""
+    ab = getattr(S, "ablit", None)
+    if ab is None:
+        raise ValueError("abliteration hot-load is not initialized on this server")
+    with S.ablit_lock:
+        if ab["loaded"]:
+            S.engine.unload_ablit()
+        ab["loaded"] = False
+        ab["enabled"] = False
+        ab["default_active"] = False
+        msg = "unloaded abliteration (regular model active)"
+        if getattr(S, "console", None) is not None:
+            S.console.line(S.console._c("36", "⚡ ") + msg)
+        if getattr(S, "telemetry", None) is not None:
+            S.telemetry.bus.publish("log", {"t": time.time(), "line": "bnk: " + msg})
+        return ablit_status()
+
+
+def resolve_variant(body: dict) -> tuple[str, float]:
+    """Resolves (model_id, ablit_alpha) for an incoming API request, hot-loading the abliteration vector on demand."""
+    ab = getattr(S, "ablit", None)
+    if not ab:
+        return S.model_id, 0.0
+    req_model = str(body.get("model") or "").strip()
+    req_low = req_model.lower()
+    explicit_alpha = body.get("ablit_alpha")
+    if explicit_alpha is not None:
+        a = float(explicit_alpha)
+        if a == 0.0:
+            return S.model_id, 0.0
+        if a < 0.0:
+            raise ValueError("ablit_alpha must be >= 0")
+        ensure_ablit_loaded()
+        return ab["model_id"], a
+    names = {ab["model_id"].lower(), *(x.lower() for x in ab.get("aliases") or [])} if ab.get("model_id") else set()
+    want_abl = False
+    if (ab.get("enabled") or ab.get("loaded")) and req_low in names:
+        want_abl = True
+    elif ab.get("default_active") and req_low != S.model_id.lower():
+        want_abl = True
+    if not want_abl:
+        return S.model_id, 0.0
+    st = ensure_ablit_loaded()
+    eff_alpha = st["alpha"] if st["alpha"] is not None else st["default_alpha"]
+    return ab["model_id"], float(eff_alpha)
 
 
 # ------------------------------------------------------------------------------------------- generation
@@ -425,7 +592,9 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                 raise EngineError(ev.get("message", "engine error"))
         return outcome
 
-    cid = S.convs.begin(prompt_ids)
+    eff_model = getattr(REQ, "model_id", None) or getattr(S, "model_id", "")
+    variant = eff_model if (params.get("ablit") or 0) != 0 else ""
+    cid = S.convs.begin(prompt_ids, variant) if variant else S.convs.begin(prompt_ids)
     with S.lock:
         S.waiting += 1
     try:
@@ -529,7 +698,8 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
         timings["content_loop_guard"] = 1
     if truncated:
         timings["truncated_tool_call"] = len(truncated)
-    rec = {"id": rid, "time": time.time(), "api": getattr(REQ, "api", ""), "prompt_tokens": len(prompt_ids),
+    rec = {"id": rid, "time": time.time(), "api": getattr(REQ, "api", ""), "model": eff_model,
+           "prompt_tokens": len(prompt_ids),
            "gen_tokens": usage["completion_tokens"], "finish": finish, "temperature": params.get("temperature"),
            "max_tokens": max_tokens, "thinking": thinking, "loop_guard": interventions, "conversation": cid,
            "wall_s": time.time() - t0, **timings}
@@ -935,7 +1105,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._gate(admin=path.startswith("/api/security"), dashboard=path.startswith("/api/")):
             return
         if path == "/v1/models":
-            return self._json(200, {"object": "list", "data": [model_info()]})
+            return self._json(200, {"object": "list", "data": models_list()})
+        if path == "/api/ablit":
+            return self._json(200, ablit_status())
         if path.startswith("/v1/responses/"):
             got = S.responses.get(path[len("/v1/responses/"):])
             if not got:
@@ -1058,6 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
         info = S.engine.info
         return {"model": S.model_id, "uptime": time.time() - S.started, "started": S.started,
                 "alive": S.engine.alive(), "waiting": waiting, "defaults": S.defaults,
+                "ablit": ablit_status(),
                 "engine": {"n_ctx": info.get("n_ctx"), "n_vocab": info.get("n_vocab"), "mtp": info.get("mtp"),
                            "name": info.get("model"), "args": S.engine.args, "config": S.config_name,
                            "env": S.engine_env,
@@ -1133,6 +1306,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path.startswith("/api/security/"):
                 return self._security_post(path, body)
+            if path == "/api/ablit/load":
+                try:
+                    return self._json(200, ensure_ablit_loaded(
+                        path=body.get("path"), model_id=body.get("model_id"), aliases=body.get("aliases"),
+                        alpha=body.get("alpha"), default_active=body.get("default")))
+                except (ValueError, FileNotFoundError, EngineError) as e:
+                    return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+            if path == "/api/ablit/unload":
+                try:
+                    return self._json(200, unload_ablit())
+                except (ValueError, EngineError) as e:
+                    return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
             if path == "/v1/chat/completions":
                 return self._chat(body)
             if path == "/v1/completions":
@@ -1166,11 +1351,17 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(stops, str):
             stops = [stops]
         params = sampling_from(body)
+        try:
+            model, ablit_alpha = resolve_variant(body)
+        except (ValueError, FileNotFoundError, EngineError) as e:
+            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+        if ablit_alpha != 0.0:
+            params["ablit"] = ablit_alpha
+        REQ.model_id = model
         if REQ.images:
             params["images"] = REQ.images
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = now()
-        model = S.model_id
         if not body.get("stream"):
             content, reasoning, calls, finish, usage, timings = run(prompt, params, max_tokens, stops, thinking,
                                                                     lambda k, t: None, tools=body.get("tools"), key=self._usage_key())
@@ -1214,21 +1405,29 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(stops, str):
             stops = [stops]
         params = sampling_from(body)
+        try:
+            model, ablit_alpha = resolve_variant(body)
+        except (ValueError, FileNotFoundError, EngineError) as e:
+            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+        if ablit_alpha != 0.0:
+            params["ablit"] = ablit_alpha
+        REQ.model_id = model
         cid = "cmpl-" + uuid.uuid4().hex[:24]
         if not body.get("stream"):
-            content, _, _, finish, usage, timings = run(ids, params, max_tokens, stops, False, lambda k, t: None, key=self._usage_key())
-            return self._json(200, {"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
+            content, _, _, finish, usage, timings = run(ids, params, max_tokens, stops, False, lambda k, t: None,
+                                                        key=self._usage_key())
+            return self._json(200, {"id": cid, "object": "text_completion", "created": now(), "model": model,
                                     "choices": [{"index": 0, "text": content, "finish_reason": finish}],
                                     "usage": usage, "timings": timings})
         self._sse_start()
 
         def emit(kind, txt):
             if txt:
-                self._sse({"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
+                self._sse({"id": cid, "object": "text_completion", "created": now(), "model": model,
                            "choices": [{"index": 0, "text": txt, "finish_reason": None}]})
 
         _, _, _, finish, usage, _ = run(ids, params, max_tokens, stops, False, emit, key=self._usage_key())
-        self._sse({"id": cid, "object": "text_completion", "created": now(), "model": S.model_id,
+        self._sse({"id": cid, "object": "text_completion", "created": now(), "model": model,
                    "choices": [{"index": 0, "text": "", "finish_reason": finish}], "usage": usage})
         self._write(b"data: [DONE]\n\n")
 
@@ -1255,10 +1454,17 @@ class Handler(BaseHTTPRequestHandler):
                                               "type": "invalid_request_error", "code": "context_length_exceeded"}})
         max_tokens = tr.max_tokens or S.args.max_tokens
         params = sampling_from(body)
+        try:
+            model, ablit_alpha = resolve_variant(body)
+        except (ValueError, FileNotFoundError, EngineError) as e:
+            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+        if ablit_alpha != 0.0:
+            params["ablit"] = ablit_alpha
+        REQ.model_id = model
         if REQ.images:
             params["images"] = REQ.images
         stream = bool(body.get("stream"))
-        out = responses.Builder(body, S.model_id, tr.tools,
+        out = responses.Builder(body, model, tr.tools,
                                 send=(lambda ev: self._sse(ev, ev["type"])) if stream else None)
         if stream:
             self._sse_start()
@@ -1347,6 +1553,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
         max_tokens = int(body.get("max_tokens") or S.args.max_tokens)
         params = sampling_from(body)
+        try:
+            model, ablit_alpha = resolve_variant(body)
+        except (ValueError, FileNotFoundError, EngineError) as e:
+            return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+        if ablit_alpha != 0.0:
+            params["ablit"] = ablit_alpha
+        REQ.model_id = model
         if REQ.images:
             params["images"] = REQ.images
         stops = body.get("stop_sequences") or []
@@ -1367,14 +1580,14 @@ class Handler(BaseHTTPRequestHandler):
         if not body.get("stream"):
             content, reasoning, calls, finish, usage, _ = run(prompt, params, max_tokens, stops, thinking,
                                                               lambda k, t: None, tools=body.get("tools"), key=self._usage_key())
-            return self._json(200, {"id": mid, "type": "message", "role": "assistant", "model": S.model_id,
+            return self._json(200, {"id": mid, "type": "message", "role": "assistant", "model": model,
                                     "content": to_blocks(content, reasoning, calls),
                                     "stop_reason": stop_map.get(finish, "end_turn"), "stop_sequence": None,
                                     "usage": {"input_tokens": usage["prompt_tokens"],
                                               "output_tokens": usage["completion_tokens"]}})
         self._sse_start()
         self._sse({"type": "message_start", "message": {"id": mid, "type": "message", "role": "assistant",
-                                                        "model": S.model_id, "content": [], "stop_reason": None,
+                                                        "model": model, "content": [], "stop_reason": None,
                                                         "usage": {"input_tokens": len(prompt), "output_tokens": 0}}},
                   "message_start")
         st = {"idx": -1, "kind": None}
@@ -1458,6 +1671,10 @@ def main():
     ap.add_argument("--no-content-guard", dest="content_guard", action="store_false", default=None,
                     help="disable the answer's loop guard (it ends an answer that keeps repeating itself as `length`)")
     ap.add_argument("--model-id", default="")
+    ap.add_argument("--ablit-vec", default="", help="hot-loadable rank-1 abliteration vector (.bnka, tools/extract_ablit.py)")
+    ap.add_argument("--ablit-model-id", default="", help="model ID advertised for the hot-loaded abliterated variant")
+    ap.add_argument("--ablit-alpha", type=float, default=None, help="override abliteration projection strength (default: from .bnka)")
+    ap.add_argument("--ablit-preload", action="store_true", help="preload the .bnka vector at startup instead of lazy hot-loading on first request")
     ap.add_argument("--cache-dir", default="~/.cache/bnk")
     ap.add_argument("--log", default="", help="engine log file")
     ap.add_argument("--verbose", action="store_true", help="log HTTP requests")
@@ -1494,9 +1711,18 @@ def main():
     S.engine.start()
     S.convs.slots = S.engine.slots()
     info = S.engine.info
+    if info.get("ablit_loaded"):
+        S.ablit["loaded"] = True
+        S.ablit["layer_lo"] = info.get("ablit_layer_lo")
+        S.ablit["layer_hi"] = info.get("ablit_layer_hi")
+        S.ablit["default_alpha"] = info.get("ablit_alpha")
     print(f"bnk: ready after {time.time() - S.engine.started_at:.1f} s - {info.get('model')} | context {info.get('n_ctx')} | MTP {'on' if info.get('mtp') else 'off'}"
           f" | loop guards: thinking {'on' if args.think_guard else 'off'}, answer {'on' if args.content_guard else 'off'}"
           f" | tokenizer {S.tok.backend}", flush=True)
+    if S.ablit.get("enabled"):
+        st_lbl = "preloaded" if S.ablit["loaded"] else "hot-load on demand"
+        print(f"bnk: abliterated variant {S.ablit['model_id']} ({st_lbl}, vector {S.ablit['path']}); "
+              f"default stays {S.model_id}", flush=True)
     d = S.defaults
     print(f"bnk: defaults - temperature {d['temperature']} · top_p {d['top_p']} · top_k {d['top_k']}"
           + (f" · draft {S.draft_defaults.get('draft')} (cutoff {S.draft_defaults.get('draft_min_p')})" if S.draft_defaults else "")

@@ -90,7 +90,15 @@ public:
     // with it (copied out up to that one's snapshot; the entry stays). The live conversation is parked first when the
     // request would lose at least park_min tokens of it. No-op unless park_gib > 0.
     void select_conversation(const std::vector<int32_t> & prompt) override;
+    void select_conversation(const std::vector<int32_t> & prompt, float alpha) override;
     int reusable(const std::vector<int32_t> & prompt) const override;
+    int reusable_for(const std::vector<int32_t> & prompt, float alpha) const override;
+    bool supports_ablit() const override { return true; }
+    AblitInfo load_ablit(const std::string & path) override;
+    void unload_ablit() override;
+    AblitInfo ablit_info() const override { return ablit_info_; }
+    void set_slot_ablit(float alpha) override;
+    float slot_ablit() const override { return cur_->ablit_alpha; }
     int park_min() const override { return opt_.park_min; }
     void set_busy(const std::vector<int> &) override {}
     int parked() const override { return (int) parked_.size(); }
@@ -257,13 +265,15 @@ private:
         cudaGraphExec_t commit_graphs[kLanes][kMaxSlots][kMaxWindow][kMaxWindow + 1] = {};
         int last_r0 = 0, last_lane = 0, last_wi = 0;
         bool used = false;
+        float ablit_alpha = 0.f;
+        uint64_t ablit_tag = 0;
     };
     std::vector<std::unique_ptr<Seq>> seqs_;
     Seq * cur_ = nullptr;
     struct Win { Seq * q; int r0, T, pos0; bool commit; };
     std::vector<Win> wins_;
     std::vector<Win> lane_wins_[kLanes];   // each lane's last forward's windows (what a commit of that lane looks up)
-    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; };
+    struct FwdGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; size_t bytes = 0; bool has_ablit = false; };
     std::map<std::vector<int>, FwdGraph> fwd_graphs_;
     uint64_t fwd_graph_age_ = 0;
     int64_t graph_captures_ = 0;
@@ -291,6 +301,8 @@ private:
         size_t cap = 0, bytes = 0;       // bytes: host's part in use plus the snapshots
         uint64_t used = 0;               // the park stamp: identifies the entry on every stage, larger = newer
         int spark_lo = 0, spark_hi = 0;
+        float ablit_alpha = 0.f;
+        uint64_t ablit_tag = 0;
     };
     std::vector<Parked> parked_;
     uint64_t park_age_ = 0;
@@ -350,6 +362,22 @@ private:
     WinParams * d_par_base_ = nullptr;
     int32_t * h_tok_ = nullptr;
     std::vector<uint8_t *> h_eg_rows_;   // per Engram layer: [W][cols] table rows, mapped
+    // hot-loadable rank-1 abliteration (attn_output_b projection on layers [layer_lo, layer_hi])
+    AblitInfo ablit_info_;
+    int ablit_n_vecs_ = 0;
+    DevBuf<float> ablit_vecs_;
+    float * h_ablit_scales_ = nullptr;
+    float * d_ablit_scales_ = nullptr;
+    bool fwd_any_ablit_ = false;
+    uint64_t ablit_tag_for(float alpha) const;
+    bool ablit_has_layer(int il) const { return ablit_info_.loaded && il >= ablit_info_.layer_lo && il <= ablit_info_.layer_hi; }
+    const float * ablit_vec_for(int il) const {
+        return ablit_vecs_.p + (size_t) (ablit_n_vecs_ > 1 ? il - ablit_info_.layer_lo : 0) * model_.ds.n_embd;
+    }
+    void load_ablit_here(const AblitInfo & info, int n_vecs, const std::vector<float> & vecs);
+    void unload_ablit_here();
+    void drop_ablit_graphs_here();
+    void set_slot_ablit_here(float alpha, uint64_t tag);
 
     // rotary tables: window layers (plain) and compressed layers (YaRN)
     DevBuf<float> rope_win_, rope_comp_;

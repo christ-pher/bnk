@@ -208,6 +208,7 @@ std::string telemetry_json(EngineApi & eng, const GenStats & gs, const Totals & 
         .kv("parked_gb", (double) eng.parked_bytes() / 1073741824.0)
         .kv("cpu_threads", eng.cpu_threads())
         .kv("mtp", eng.mtp() != nullptr)
+        .kv("ablit_loaded", eng.ablit_info().loaded)
         .raw("req", rq.done())
         .raw("life", lf.done())
         .raw("gpus", gpus)
@@ -302,9 +303,14 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     };
 
     {
+        const auto ab = eng.ablit_info();
         JsonOut o;
         o.kv("type", "ready").kv("model", model_name).kv("n_ctx", eng.max_ctx()).kv("n_vocab", eng.cfg().n_vocab)
-            .kv("mtp", eng.mtp() != nullptr).kv("eos", eng.cfg().eos_token).kv("slots", n_slots);
+            .kv("mtp", eng.mtp() != nullptr).kv("eos", eng.cfg().eos_token).kv("slots", n_slots)
+            .kv("ablit_supported", eng.supports_ablit()).kv("ablit_loaded", ab.loaded);
+        if (ab.loaded)
+            o.kv("ablit_alpha", ab.default_alpha).kv("ablit_layer_lo", ab.layer_lo).kv("ablit_layer_hi", ab.layer_hi)
+                .kv("ablit_path", ab.path);
         emit(o.done());
     }
     telemetry(true);
@@ -415,7 +421,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     // ranks a slot the prompt continues first, then one it rewinds by less than park_min tokens (its own
     // conversation with the last turn re-rendered), then an empty one, then the least recently used: a new
     // conversation sharing another's system prompt gets that prefix copied in rather than that slot rewound.
-    auto pick_slot = [&](const std::vector<int32_t> & prompt) {
+    auto pick_slot = [&](const std::vector<int32_t> & prompt, float ablit) {
         int best = -1, best_r = -1;
         const bool fork = eng.can_fork();
         for (int s = 0; s < n_slots; ++s) {
@@ -423,7 +429,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             for (auto & a : active) busy |= a->slot == s;
             if (busy) continue;
             eng.select(s);
-            int r = eng.reusable(prompt);
+            int r = eng.reusable_for(prompt, ablit);
             if (fork) r = r > 0 && r == eng.pos() ? 3 : (r > 0 && eng.pos() - r < eng.park_min() ? 2 : (eng.pos() == 0 ? 1 : 0));
             if (r > best_r || (r == best_r && slot_used[s] < slot_used[best])) best = s, best_r = r;
         }
@@ -462,7 +468,10 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             sp.repetition_penalty = (float) req["repetition_penalty"].num(1.0);
             sp.seed = (uint64_t) req["seed"].num(0);
             a->max_tokens = (int) req["max_tokens"].num(1024);
-            a->slot = pick_slot(a->prompt);
+            const float ablit = req.has("ablit") ? (float) req["ablit"].num(0.0) : 0.f;
+            if (ablit != 0.f && !eng.ablit_info().loaded)
+                throw std::runtime_error("abliteration is not loaded (hot-load it first with load_ablit)");
+            a->slot = pick_slot(a->prompt, ablit);
             mark_busy(a->slot);
             a->gen = std::make_unique<Generator>(eng, eng.mtp(), gopt, a->slot);
             a->gen->set_draft(req.has("draft") ? (int) req["draft"].num() : gopt.max_draft);
@@ -478,7 +487,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                 for (const auto & v : req["checkpoints"].a) cps.push_back((int) v.num());
             else
                 cps.push_back(req.has("checkpoint") ? (int) req["checkpoint"].num() : -1);
-            const int32_t tok = a->gen->start(a->prompt, sp, cps);
+            const int32_t tok = a->gen->start(a->prompt, sp, cps, ablit);
             a->t1 = now_ms() - a->interleave_ms;
             const auto & gs = a->gen->stats;
             a->fresh = gs.prompt_tokens - gs.reused_tokens;
@@ -740,12 +749,39 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                     for (int s = 0; s < n_slots; ++s) {
                         eng.select(s);
                         eng.reset();
+                        eng.set_slot_ablit(0.f);
                     }
                     eng.drop_parked_all();   // a clean slate: parked conversations go too
                     emit(JsonOut().kv("type", "reset").kv("id", id).done());
                 } else {
                     std::lock_guard<std::mutex> lk(mu);
                     queue.push_back(req);   // after the requests in flight
+                }
+            } else if (op == "load_ablit") {
+                if (active.empty()) {
+                    try {
+                        const auto ab = eng.load_ablit(req["path"].str());
+                        emit(JsonOut().kv("type", "ablit").kv("id", id).kv("loaded", true).kv("path", ab.path)
+                                 .kv("layer_lo", ab.layer_lo).kv("layer_hi", ab.layer_hi)
+                                 .kv("default_alpha", ab.default_alpha).kv("generation", (int64_t) ab.generation).done());
+                    } catch (const std::exception & e) {
+                        emit(JsonOut().kv("type", "error").kv("id", id).kv("message", e.what()).done());
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lk(mu);
+                    queue.push_front(req);   // next, once in-flight requests finish
+                }
+            } else if (op == "unload_ablit") {
+                if (active.empty()) {
+                    try {
+                        eng.unload_ablit();
+                        emit(JsonOut().kv("type", "ablit").kv("id", id).kv("loaded", false).done());
+                    } catch (const std::exception & e) {
+                        emit(JsonOut().kv("type", "error").kv("id", id).kv("message", e.what()).done());
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lk(mu);
+                    queue.push_front(req);
                 }
             } else if (op != "generate") {
                 emit(JsonOut().kv("type", "error").kv("id", id).kv("message", "unknown op " + op).done());

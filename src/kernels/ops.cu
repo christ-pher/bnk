@@ -1371,4 +1371,48 @@ void gather_bytes_rows(const uint8_t * src, size_t row_bytes, const int32_t * id
 __global__ void map_id_k(int32_t * id, const int32_t * table) { id[0] = table[id[0]]; }
 void map_id(int32_t * id, const int32_t * table, cudaStream_t s) { map_id_k<<<1, 1, 0, s>>>(id, table); }
 
+// ---- hot-loadable rank-1 output projection (abliteration)
+template <bool PerRow>
+__global__ void project_out_rows_k(float * __restrict__ y, const float * __restrict__ u,
+                                   const float * __restrict__ alphas, int E, float alpha_scalar) {
+    const int t = blockIdx.x;
+    const float alpha = PerRow ? alphas[t] : alpha_scalar;
+    if (alpha == 0.f) return;
+    __shared__ float sh[32];
+    float * row = y + (int64_t) t * E;
+    float acc = 0.f;
+    if ((E & 3) == 0 && (((uintptr_t) row | (uintptr_t) u) & 15) == 0) {
+        const int E4 = E >> 2;
+        const float4 * r4 = (const float4 *) row;
+        const float4 * u4 = (const float4 *) u;
+        for (int i = threadIdx.x; i < E4; i += blockDim.x) {
+            const float4 rv = r4[i], uv = u4[i];
+            acc += rv.x * uv.x + rv.y * uv.y + rv.z * uv.z + rv.w * uv.w;
+        }
+        const float scale = alpha * block_sum(acc, sh);
+        float4 * rw4 = (float4 *) row;
+        for (int i = threadIdx.x; i < E4; i += blockDim.x) {
+            float4 rv = rw4[i];
+            const float4 uv = u4[i];
+            rv.x -= scale * uv.x;
+            rv.y -= scale * uv.y;
+            rv.z -= scale * uv.z;
+            rv.w -= scale * uv.w;
+            rw4[i] = rv;
+        }
+    } else {
+        for (int i = threadIdx.x; i < E; i += blockDim.x) acc += row[i] * u[i];
+        const float scale = alpha * block_sum(acc, sh);
+        for (int i = threadIdx.x; i < E; i += blockDim.x) row[i] -= scale * u[i];
+    }
+}
+void project_out_rows(float * y, const float * u, int T, int E, float alpha, cudaStream_t s) {
+    if (T <= 0 || alpha == 0.f) return;
+    project_out_rows_k<false><<<T, 256, 0, s>>>(y, u, nullptr, E, alpha);
+}
+void project_out_rows_per_row(float * y, const float * u, const float * alphas, int T, int E, cudaStream_t s) {
+    if (T <= 0) return;
+    project_out_rows_k<true><<<T, 256, 0, s>>>(y, u, alphas, E, 0.f);
+}
+
 }  // namespace bnk

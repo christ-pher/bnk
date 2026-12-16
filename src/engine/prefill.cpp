@@ -783,6 +783,8 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool nee
     pf_pass_tokens_ = N;
     pf_pass_chunks_ = 1;
     if (p.prefetch) pf_stage_layer(l0_);
+    const float ablit_a = cur_->ablit_alpha;
+    if (ablit_a != 0.f && !ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
     const float * pend = nullptr;   // the last block's output, not yet combined into res
     for (size_t k = 0; k < steps_.size(); ++k) {
         const int il = steps_[k].first;
@@ -797,8 +799,12 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool nee
         }
         pf_hc_pre(L.hc_attn, N, true, pend);
         if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
+        if (ablit_a != 0.f && ablit_has_layer(il))
+            project_out_rows(p.out, ablit_vec_for(il), N, E, ablit_a, st_);
         pf_hc_pre(L.hc_ffn, N, true, p.out, pf_tc_ ? p.xg.p : nullptr);
         pf_moe(il, N);
+        if (ablit_a != 0.f && ablit_has_layer(il))
+            project_out_rows(p.moe, ablit_vec_for(il), N, E, ablit_a, st_);
         pend = p.moe;   // combined in the next layer's first norm
     }
     si_ = 0;
@@ -868,6 +874,8 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
         } else {
             CUDA_CHECK(cudaMemcpyAsync(gres, pf_gxfer_in_[buf], (size_t) total * HC * 4, cudaMemcpyHostToDevice, st_));
         }
+        const float ablit_a = cur_->ablit_alpha;
+        if (ablit_a != 0.f && !ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
         p.prefetch = true;
         pf_stage_layer(l0_);
         for (size_t k = 0; k < steps_.size(); ++k) {
@@ -881,8 +889,12 @@ void Engine::prefill_group_here(const int32_t * tokens, const std::vector<int> &
                 if (il == c.ple_layer && si_ == il) pf_ple(il, N);
                 pf_hc_pre(L.hc_attn, N, true);
                 if (L.attn) pf_attn(il, N); else pf_gdn(il, N);
+                if (ablit_a != 0.f && ablit_has_layer(il))
+                    project_out_rows(p.out, ablit_vec_for(il), N, E, ablit_a, st_);
                 pf_hc_pre(L.hc_ffn, N, true, p.out, pf_tc_ ? p.xg.p : nullptr);   // (the groups share p.moe / p.inj: the MoE's combine stays)
                 pf_moe(il, N);
+                if (ablit_a != 0.f && ablit_has_layer(il))
+                    project_out_rows(p.moe, ablit_vec_for(il), N, E, ablit_a, st_);
                 hc_combine(p.res, p.moe, p.inj, N, c.hc, E, st_);
             }
         }

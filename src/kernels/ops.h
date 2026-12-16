@@ -130,4 +130,10 @@ void gather_bytes_rows(const uint8_t * src, size_t row_bytes, const int32_t * id
 // id[0] = table[id[0]]
 void map_id(int32_t * id, const int32_t * table, cudaStream_t s);
 
+// ---- hot-loadable rank-1 output projection (abliteration): y[t][:] -= alpha * (u . y[t][:]) * u
+// scalar form (prefill): every row uses `alpha`.
+// per-row form (decode): row t uses `alphas[t]` (0 = untouched, leaving regular slots bit-identical).
+void project_out_rows(float * y, const float * u, int T, int E, float alpha, cudaStream_t s);
+void project_out_rows_per_row(float * y, const float * u, const float * alphas, int T, int E, cudaStream_t s);
+
 }  // namespace bnk

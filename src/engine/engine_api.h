@@ -146,6 +146,30 @@ public:
     virtual void persist() {}
     virtual void save_counts() = 0;
 
+    // ---- hot-loadable rank-1 output projection (abliteration, e.g. Huihui Qwen4):
+    // W' = (I - alpha * u u^T) W applied at run time on layers [layer_lo, layer_hi] without touching weights.
+    struct AblitInfo {
+        bool loaded = false;
+        int layer_lo = 0, layer_hi = -1;
+        float default_alpha = 0.f;
+        uint64_t generation = 0;   // bumped on every load so stale KV caches are never reused
+        std::string path;
+    };
+    virtual bool supports_ablit() const { return false; }
+    virtual AblitInfo load_ablit(const std::string & /*path*/) {
+        throw std::runtime_error("abliteration hot-load is not supported by this engine");
+    }
+    virtual void unload_ablit() {}
+    virtual AblitInfo ablit_info() const { return {}; }
+    virtual void set_slot_ablit(float /*alpha*/) {}
+    virtual float slot_ablit() const { return 0.f; }
+    virtual int reusable_for(const std::vector<int32_t> & prompt, float alpha) const {
+        return alpha == 0.f ? reusable(prompt) : 0;
+    }
+    virtual void select_conversation(const std::vector<int32_t> & prompt, float /*alpha*/) {
+        select_conversation(prompt);
+    }
+
     // ---- forwards
     virtual void prefill(const std::vector<int32_t> & tokens) = 0;
     virtual void forward(const int32_t * tokens, int T, bool commit_all = true) = 0;

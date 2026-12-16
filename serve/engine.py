@@ -42,6 +42,7 @@ class Engine:
         self.last_telemetry: dict = {}
         self.stopping = False
         self.restarts = 0
+        self._ablit_path: str | None = None
 
     def start(self, timeout: float = 900):
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
@@ -87,6 +88,8 @@ class Engine:
                 self.on_restart(code)
             try:
                 self.start()
+                if self._ablit_path:
+                    self.load_ablit(self._ablit_path)
                 return
             except Exception as e:   # e.g. the GPU is not usable yet: try again shortly
                 self.log_tail.append(f"bnk: engine restart failed: {e}")
@@ -250,6 +253,44 @@ class Engine:
             self._send({"op": "cancel", "id": rid})
         except EngineError:
             pass
+
+    def _control(self, op: str, extra: dict | None = None, timeout: float = 60.0) -> dict:
+        """Sends a synchronous control op (load_ablit, unload_ablit, reset) and waits for its reply."""
+        if not self._wait_engine(timeout=timeout):
+            raise EngineError("the engine is not running")
+        rid = uuid.uuid4().hex[:12]
+        q: queue.Queue = queue.Queue()
+        with self.qlock:
+            self.queues[rid] = q
+        try:
+            self._send({"op": op, "id": rid, **(extra or {})})
+            try:
+                msg = q.get(timeout=timeout)
+            except queue.Empty:
+                raise EngineError(f"{op}: timed out waiting for the engine") from None
+            if msg.get("type") == "error":
+                raise EngineError(msg.get("message", f"{op} failed"))
+            return msg
+        finally:
+            with self.qlock:
+                self.queues.pop(rid, None)
+
+    def load_ablit(self, path: str, timeout: float = 60.0) -> dict:
+        msg = self._control("load_ablit", {"path": path}, timeout=timeout)
+        self._ablit_path = msg.get("path") or path
+        self.info["ablit_loaded"] = True
+        self.info["ablit_alpha"] = msg.get("default_alpha")
+        self.info["ablit_layer_lo"] = msg.get("layer_lo")
+        self.info["ablit_layer_hi"] = msg.get("layer_hi")
+        self.info["ablit_path"] = self._ablit_path
+        return msg
+
+    def unload_ablit(self, timeout: float = 60.0) -> dict:
+        msg = self._control("unload_ablit", timeout=timeout)
+        self._ablit_path = None
+        self.info["ablit_loaded"] = False
+        self.info.pop("ablit_path", None)
+        return msg
 
     def stop(self):
         self.stopping = True
