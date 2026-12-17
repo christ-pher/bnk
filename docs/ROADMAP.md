@@ -21,6 +21,12 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-17, v0.7.0: Mistral 5 Nano, a fifth engine** (`docs/NEMOCHONK.md`): `mistralai/NemoChonk-Nano-95B-A7B-Preview`
+  (95B, 6.7B active: Gated DeltaProduct + sparse MQA with DSA, three wide residual streams, a latent shortcut MoE of 512
+  MXFP4 experts). No GGUF existed: `tools/convert_nemochonk.py` (experts bit-exact, trunk Q8_0, 55.95 GB); `src/chonk`
+  holds every weight on the two V100s. Against an fp32 reference from the BF16 weights: top-1 98.2%, KL 0.003, NLL
+  +0.1%; template and tokenizer ids = mistral_common's. Decode 66-79 tok/s, prompts ~780 tok/s (untuned); config
+  `nano`. Also in this release: hot-loadable abliteration (`docs/ABLIT-HOTLOAD.md`), `--ple-gguf` (BF16 PLE table).
 * **2026-12-12, v0.6.19: smaller K/V cache formats, opt-in** (`bench/kv/README.md`): `--kv-type f16|q8|fp8|nvfp4`
   (`BNK_KV_TYPE`) for the main engine; FP8 (E4M3) and NVFP4 (E2M1, an E4M3 scale per 16) decoded on V100 by bit placement.
   Checked the claim that Qwen4 was trained for an NVFP4 cache: only vLLM says so, uncited. Measured against fp16: drift
