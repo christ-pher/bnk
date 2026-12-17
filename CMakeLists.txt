@@ -84,6 +84,10 @@ add_library(bnk_core STATIC
   src/inkling/ink_attn.cu
   src/inkling/ink_spark.cu
   src/inkling/ink_engine.cpp
+  src/chonk/chonk_model.cpp
+  src/chonk/chonk_ops.cu
+  src/chonk/chonk_dsa.cu
+  src/chonk/chonk_engine.cpp
 )
 target_include_directories(bnk_core PUBLIC src third_party/ggml/include third_party/ggml/src)
 target_link_libraries(bnk_core PUBLIC ggml ggml-base ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
@@ -121,6 +125,10 @@ add_executable(test_kvq tests/test_kvq.cu)
 target_link_libraries(test_kvq PRIVATE bnk_core)
 add_executable(test_inkling tests/test_inkling.cpp)
 target_link_libraries(test_inkling PRIVATE bnk_core)
+add_executable(test_chonk_dsa tests/test_chonk_dsa.cu)
+target_link_libraries(test_chonk_dsa PRIVATE bnk_core)
+add_executable(test_chonk tests/test_chonk.cpp)
+target_link_libraries(test_chonk PRIVATE bnk_core)
 add_executable(bnk tools/bnk_main.cpp)
 target_link_libraries(bnk PRIVATE bnk_core)
 add_executable(requant_experts tools/requant_experts.cpp)

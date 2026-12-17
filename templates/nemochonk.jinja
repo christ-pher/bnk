@@ -1,0 +1,49 @@
+{#- Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview): the tekken v15 instruct format, as mistral_common 2.0.0rc1's
+    InstructTokenizerV15 renders it (tools/chonk_template_check.py compares the two). Leading system messages, then
+    the tools and the model settings (reasoning_effort: low / high / max, default high) before the first [INST];
+    earlier reasoning stays in the history as [THINK]...[/THINK]; tool calls [TOOL_CALLS]name[ARGS]{json}, results
+    [TOOL_RESULTS]...[/TOOL_RESULTS] in call order. The model opens its own [THINK] block. -#}
+{%- macro text(c) -%}
+{%- if c is string -%}{{ c }}{%- elif c -%}{%- for p in c -%}{%- if p.type == 'text' -%}{{ p.text }}{%- elif p.type in ('image', 'image_url') -%}[IMG]{%- endif -%}{%- endfor -%}{%- endif -%}
+{%- endmacro -%}
+{%- macro available_tools() -%}
+{%- if tools -%}
+{%- set tn = namespace(tl=[]) -%}
+{%- for t in tools -%}
+{%- set f = t.function if t.function is defined else t -%}
+{%- set tn.tl = tn.tl + [{"type": "function", "function": {"name": f.name, "description": f.description or "", "parameters": f.parameters or {}}}] -%}
+{%- endfor -%}
+[AVAILABLE_TOOLS]{{ tn.tl | tojson }}[/AVAILABLE_TOOLS]
+{%- endif -%}
+{%- endmacro -%}
+{%- set effort = reasoning_effort if reasoning_effort in ('low', 'high', 'max') else ('low' if enable_thinking is defined and enable_thinking == false else 'high') -%}
+{%- set ns = namespace(started=false) -%}
+<s>
+{%- for m in messages -%}
+{%- if m.role == 'system' and not ns.started -%}
+[SYSTEM_PROMPT]{{ text(m.content) }}[/SYSTEM_PROMPT]
+{%- else -%}
+{%- if not ns.started -%}
+{%- set ns.started = true -%}
+{{- available_tools() -}}
+[MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
+{%- endif -%}
+{%- if m.role == 'user' or m.role == 'system' -%}
+[INST]{{ text(m.content) }}[/INST]
+{%- elif m.role == 'assistant' -%}
+{%- if m.reasoning_content -%}[THINK]{{ m.reasoning_content }}[/THINK]{%- endif -%}
+{{ text(m.content) }}
+{%- for tc in m.tool_calls or [] -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+[TOOL_CALLS]{{ fn.name }}[ARGS]{{ (fn.arguments if fn.arguments is not none else {}) | tojson }}
+{%- endfor -%}
+</s>
+{%- elif m.role == 'tool' -%}
+[TOOL_RESULTS]{{ text(m.content) }}[/TOOL_RESULTS]
+{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if not ns.started -%}
+{{- available_tools() -}}
+[MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
+{%- endif -%}

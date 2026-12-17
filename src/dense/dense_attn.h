@@ -9,8 +9,8 @@ namespace bnk {
 
 // Rows t < N at positions pos0 + t over the KV cache rows [0, pos0 + t] (causal), then the output gate:
 // out[t][h][:] = softmax(q k^T * scale) v * sigmoid(gate). q [N][H][D], qfull_gate [N][H][2D] (the gate in the
-// second half of each head), kcache / vcache [pos][Hkv][D] (fp16, or 8-bit cells when kv_q8()). False when
-// unsupported (D != 256, an unsupported GQA ratio): run attention_prefill then.
+// second half of each head; null: no gate), kcache / vcache [pos][Hkv][D] (fp16, or 8-bit cells when kv_q8()). False
+// when unsupported (D != 256, a GQA ratio other than 1-4, 6, 8, 16): run attention_prefill then.
 bool attention_prefill_tc(const float * q, const half * kcache, const half * vcache, const float * qfull_gate, float * out,
                           int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s);
 

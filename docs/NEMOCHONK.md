@@ -1,0 +1,130 @@
+# Mistral 5 Nano (NemoChonk) port (branch `nemochonk`)
+
+Mistral 5 Nano Preview, `mistralai/NemoChonk-Nano-95B-A7B-Preview` (released 2026-12-17, Mistral 5 Ecosystem
+Open-Weight License): 95.2B parameters, 6.7B active, pretrained with NVIDIA (Nemotron Coalition). No GGUF exists
+and no llama.cpp support, so bnk converts the consolidated safetensors itself (`tools/convert_nemochonk.py`) and runs
+it through a fifth engine, `src/chonk` (GGUF architecture `nemochonk`). The reference for the model's semantics
+is the Mistral vLLM fork (`github.com/mistral/Mistral5-NemoChonk-Preview`, `vllm/models/mistral/mistral_large5/nvidia`).
+
+## The model
+
+72 sublayers in the pattern `M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`: a block is a
+mixer (`M` Gated DeltaProduct, `*` sparse MQA) and optionally an FFN (`-` dense, `E` MoE), so 40 blocks: 32 GDP and
+8 attention mixers, 4 dense FFNs and 28 MoE. E = 3072, vocabulary 262,144 (tekken v15), context 1M.
+
+* **Wide residual**: three residual streams, all the embedding at the start. Every sublayer reads its input as
+  `rms_norm(sum_s sigmoid(read_s) S_s) * norm` and writes its output `u` as
+  `S_s = S_s (1 - 0.1 sigmoid(-retention_s)) + 2 sigmoid(write_s) u` (per-stream scalars: 3 floats each). The head
+  reads the streams once more (`out_read`, the final norm).
+* **Gated DeltaProduct** (32 blocks): 24 heads, keys 128, values 64, three Householder steps. q | k | v (k and v
+  three per head) through a causal convolution of 4 taps and silu, q and k L2-normed; per token and head the state
+  `[128][64]` decays by `exp(-exp(A_log) softplus(decay + dt_bias))` once, then takes three delta-rule updates
+  `S += beta_j k_j (v_j - S^T k_j)^T` (beta a sigmoid), and the output `S^T q / sqrt(128)` goes through
+  `rms_norm(o * silu(z)) * w` per head (the gate before the norm) and the output projection.
+* **Sparse MQA** (8 blocks): 16 query heads of 256 over one K/V head, no RoPE, softmax scale 1/16. DSA: a lightning
+  indexer (4 heads of 128: LayerNorm'd queries, LayerNorm'd keys, per-head weights scaled by 1/sqrt(128 * 4))
+  scores `sum_h w_h relu(q_h . k)` and each query attends to its top 2,048 keys.
+* **Latent shortcut MoE** (28 blocks): the routed experts take their input at the block's *start* (a third read of
+  the streams, before the mixer runs), the shared expert after the mixer. Router F32, sigmoid; the top 10 of
+  `sigmoid + bias`, weights `sigmoid / sum * 3.16`. The routed input is projected to a 768-wide latent; 512 experts
+  (MXFP4: 768 -> 4096 -> 768, no gate, `relu(16 tanh(x / 16))^2`); the sum is RMS-normed and projected back up. The
+  shared expert and the dense FFNs use the same clamped squared ReLU (3072 -> 4096 / 12288 -> 3072).
+* MTP: one more MoE + MQA layer, depth 3 (not run yet). Vision: a Pixtral-style encoder (30 layers, patch 14, 2 x 2
+  merge; converted to the mmproj, not run yet).
+* Chat format (mistral_common 2.0.0rc1, `InstructTokenizerV15`): `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]
+  [AVAILABLE_TOOLS][..][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]..[/INST]`,
+  answers `[THINK]..[/THINK]text[TOOL_CALLS]name[ARGS]{json}</s>`, results `[TOOL_RESULTS]..[/TOOL_RESULTS]`.
+  Effort low / high / max (default high); there is no off. Earlier turns keep their reasoning.
+
+## Size
+
+The release is 63.3 GB (4 shards): the routed experts 47.9 GB in MXFP4, everything else BF16 (the trunk's values
+are MXFP8-representable: the checkpoint was trained in MXFP8 and ships the block scales beside them), plus the
+vision encoder 3.3 GB and the MTP layer 1.9 GB.
+
+The converted GGUF is 55.95 GB (52.1 GiB):
+
+| Part | Size | Share | Format |
+| --- | --- | --- | --- |
+| Routed experts (28 layers x 512) | 47.92 GB | 85.6% | MXFP4, bit-exact |
+| Mixers (GDP / MQA), norms, residual mixes | 2.36 GB | 4.2% | Q8_0 (vectors, decay / beta F32) |
+| MTP experts | 1.71 GB | 3.1% | MXFP4 |
+| Embedding | 1.61 GB | 2.9% | BF16 (exact) |
+| Head | 0.86 GB | 1.5% | Q8_0 |
+| Shared experts | 0.75 GB | 1.3% | Q8_0 |
+| Dense FFNs, router, latent projections, indexers, MTP rest | 0.75 GB | 1.3% | Q8_0 / F32 |
+
+The vision encoder is a separate 3.34 GB F16 mmproj. On the two V100s every weight is resident: 25.6 GiB on GPU 0
+(blocks 0-19 and the embedding) and 24.9 GiB on GPU 1 (blocks 20-39 and the head), leaving ~5.5 GiB a card. The
+cache is small: 8 attention layers x (one 256-wide K/V head + 128 index-key halves) = 10 KB a token, so 128K tokens
+cost 1.25 GB over both cards (the GDP state is 25 MB a conversation, whatever its length). A token reads ~5.3 GB of
+weights (6.7B active).
+
+## Converting
+
+```
+pip install --target ~/.cache/bnk/mc2 "mistral_common[image]==2.0.0rc1"   # the template / tokenizer checks only
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/.cache/bnk/nemochonk/src
+~/.cache/bnk/convert-venv/bin/python -I tools/convert_nemochonk.py --src ~/.cache/bnk/nemochonk/src \
+    --out ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf \
+    --mmproj ~/.cache/bnk/nemochonk/mmproj-NemoChonk-Nano-F16.gguf --template templates/nemochonk.jinja [--delete-src]
+```
+
+The experts' OCP MXFP4 rows become ggml MXFP4 blocks by reordering nibbles only (same codes, same E8M0 byte).
+Tensor data are written in source-shard order, so `--delete-src` removes each shard once its tensors are written
+and read back: about 75 GB of free disk at the peak instead of 120. The read-back check decodes a sample of every
+shard's tensors from the output (MXFP4: identical values; Q8_0: within half a step plus the fp16 rounding of the
+scale). The embedding stays BF16 because Q8_0's fp16 scale goes subnormal on ~165 rare tokens' tiny rows.
+
+## The engine (`src/chonk`)
+
+* `chonk_model`: the config from the GGUF and one pipeline stage's weights (q | k | v | z and q | k | v stacked,
+  Q8_0 in the R layout, experts MXFP4 as stored). The split balances the bytes (`BNK_CHONK_SPLIT=b` overrides).
+* `chonk_ops.cu`: the wide read / write (a block's write is applied by the next block's read, one pass for up to
+  two reads), the GDP convolution, L2 norm, gates, recurrence (a block per head and 32 value columns, four warps
+  splitting the 128 key rows) and gated norm, the clamped squared ReLU, the K/V store, and the MoE: routing (a warp
+  per token), the pairs grouped by expert on the device, MXFP4 x int8 dp4a GEMVs per expert (`unpack_sub<QT_MXFP4>`),
+  the weighted sum. Decode windows and prompt chunks use the same path.
+* `chonk_dsa.cu`: the indexer's LayerNorms, its scores, a radix top-k per query (ties to the lower index, a parallel
+  ordered scan), and MQA over the selected keys (a warp per head, keys in tiles of 32, split-K for decode). The
+  indexer keys of every token are cached (fp16); while a query sees at most 2,048 keys, every key is selected and
+  the dense tensor-core attention runs (`dense/dense_attn.cu`, now with 16 heads per KV head and no gate).
+* `chonk_engine`: the forward over a window (up to 16 rows) or a prompt chunk (512), stage 0 handing the streams
+  to stage 1 by a peer copy. One conversation slot; checkpoints of the GDP states on the host (the server's
+  snapshots), and verify windows committed in part are replayed (the states saved before the window, the kept
+  rows run again without the head).
+* Server: `templates/nemochonk.jinja`, `MistralParser` (serve/chat.py), the tekken pre-tokenizer (serve/tokenizer.py),
+  effort mapping, snapshots before the first `[INST]` and at the prompt's end (serve/server.py).
+* Config: `configs/Mistral-5-Nano-MXFP4-Q8_0.json` (`./run.sh nano`): 128K context, one slot, the card's sampling.
+
+## Verification (2026-12-17)
+
+* Reference: `tools/chonk_ref.py`, a plain fp32 torch forward from the BF16 safetensors (CPU). It writes coherent
+  text (`[THINK]I need to ...`); ablations on a 300-token text pick each ambiguous detail: next-token NLL 3.08 as
+  built vs 8.17 with the convolution taps reversed, 10.90 with the norm before the gate, 3.26 with the decay after
+  the updates.
+* `tests/test_chonk` + `tools/chonk_cmp.py` against the reference's dumps (`~/.cache/bnk/nemochonk/ref`):
+  27-token chat prompt: top-1 100%, every block's streams within 0.4% (first blocks) to 2.5% (last); 1,100-token
+  markdown text, prompt chunks / decode / verify windows (8 rows, 1-7 kept): top-1 98.2 / 98.1 / 98.3%, mean KL
+  0.003, NLL 2.644 vs the BF16 reference's 2.640 (+0.1%).
+* `tests/test_chonk_dsa`: the selection identical to a CPU top-k (ties included) on 12 queries past 3,000 keys,
+  the sparse attention within 1e-6.
+* `tools/chonk_template_check.py`: the template (through the server's message handling) and the tokenizer give
+  mistral_common's ids on ten conversations (system, effort, multi-turn, kept reasoning, tools, parallel calls,
+  results, unicode) and a text corpus.
+* End to end: greedy answers are correct (a palindrome function; a 10.8K-token document question answered from the
+  middle of the document through DSA); the server separates reasoning, parses parallel tool calls, streams the
+  answer after tool results, and a second turn reuses 4,418 of 4,429 prompt tokens.
+
+## Speed (two V100s, 150 W)
+
+* Decode 66-79 tok/s (14.9-15.6 ms a forward, one token; lookup drafts on copied text), no CUDA graphs yet.
+* Prompts ~780 tok/s at 10.8K tokens (chunks of 512, CUDA-core MoE).
+
+## Not yet
+
+1. CUDA graphs for decode windows (the forward is ~600 launches); fused reads / projections.
+2. The MTP drafter (in the GGUF: `mtp.*`, depth 3).
+3. Tensor-core MoE for prompt chunks (moe_tc is SwiGLU-only; a relu2 variant) and bigger chunks.
+4. Images (the mmproj is converted; a Pixtral encoder in src/vision).
+5. More conversation slots and parking.

@@ -17,6 +17,7 @@
 #include "dense/dense_engine.h"
 #include "deepseek/ds_engine.h"
 #include "inkling/ink_engine.h"
+#include "chonk/chonk_engine.h"
 #include "engine/engine.h"
 #include "kernels/ops.h"
 #include "engine/engine_api.h"
@@ -99,6 +100,11 @@ static std::unique_ptr<EngineApi> make_engine(const std::string & model, const E
     if (!opt.lora.empty()) throw std::runtime_error("--lora: only the dense engine (qwen35) applies adapters; this model is " + arch);
     if (arch == "inkling2_loop") {   // docs/INKLING-PLAN.md
         auto e = std::make_unique<InkEngine>();
+        e->load(model, opt);
+        return e;
+    }
+    if (arch == "nemochonk") {   // Mistral 5 Nano: docs/NEMOCHONK.md
+        auto e = std::make_unique<ChonkEngine>();
         e->load(model, opt);
         return e;
     }
