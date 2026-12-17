@@ -280,6 +280,8 @@ void VisionEncoder::load(const std::string & path, int device, VramBudget * budg
         load_ds();
     } else if (proj == "inkling2v") {
         load_ink();
+    } else if (proj == "nemochonk") {
+        load_nemo();
     } else {
     if (proj != "qwen3vl_merger")
         throw std::runtime_error("vision: projector '" + proj + "' is not supported (qwen3vl_merger, deepseek41v)");
@@ -392,6 +394,7 @@ void VisionEncoder::encode(const uint8_t * rgb, int H, int W, float * out) {
     if (!loaded_) throw std::runtime_error("vision: no encoder loaded");
     if (cfg_.kind == Projector::DeepSeek41V) return encode_ds(rgb, H, W, out);
     if (cfg_.kind == Projector::Inkling2V) return encode_ink(rgb, H, W, out);
+    if (cfg_.kind == Projector::Nemochonk) return encode_nemo(rgb, H, W, out);
     const auto & c = cfg_;
     if (H % c.unit() || W % c.unit() || H <= 0 || W <= 0) throw std::runtime_error("vision: image sides must be multiples of " + std::to_string(c.unit()));
     DeviceScope ds(dev_);
@@ -966,6 +969,214 @@ void VisionEncoder::encode_ink(const uint8_t * rgb, int H, int W, float * out) {
     ms += now_ms() - t0;
     ++images;
     tokens += M;
+}
+
+}  // namespace bnk
+
+// ------------------------------------------------------------------------------------------------ Mistral 5 Nano
+namespace bnk {
+namespace {
+
+// x = rms_norm(x) * w in place (fp32 rows of E)
+__global__ void nemo_rms_inplace_k(float * x, const float * w, int E, float eps) {
+    __shared__ float sh[32];
+    float * xr = x + (int64_t) blockIdx.x * E;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) s += xr[i] * xr[i];
+    const float r = rsqrtf(block_red<false>(s, sh) / E + eps);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) xr[i] = w[i] * (xr[i] * r);
+}
+
+// qkv rows [n][3E] of patches p0.. (row-major over a grid gw wide) -> q, k, v [N][E] fp16; q and k rotated on
+// interleaved pairs (2i, 2i + 1): pairs i < D/4 by the patch's row at frequency theta^(-4i/D), the others by its
+// column at theta^(-(4(i - D/4) + 2)/D) (pixtral.py precompute_freqs_cis_2d: freqs[::2] rows, freqs[1::2] columns)
+__global__ void nemo_qkv_rope_k(const float * qkv, half * q, half * k, half * v, int E, int H, int gw, float theta, int p0) {
+    const int p = p0 + blockIdx.x, r = p / gw, c = p % gw;
+    const int D = E / H, npair = D / 2, quarter = D / 4;
+    const float * row = qkv + (int64_t) blockIdx.x * 3 * E;
+    for (int j = threadIdx.x; j < H * npair; j += blockDim.x) {
+        const int h = j / npair, i = j % npair;
+        const float ex = i < quarter ? -4.f * i / D : -(4.f * (i - quarter) + 2.f) / D;
+        const float ang = (float) (i < quarter ? r : c) * powf(theta, ex);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        const int a = h * D + 2 * i;
+        for (int part = 0; part < 2; ++part) {
+            const float x0 = row[part * E + a], x1 = row[part * E + a + 1];
+            half * o = part ? k : q;
+            o[(int64_t) p * E + a] = __float2half(x0 * cs - x1 * sn);
+            o[(int64_t) p * E + a + 1] = __float2half(x0 * sn + x1 * cs);
+        }
+    }
+    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half(row[2 * E + i]);
+}
+
+__global__ void nemo_f2h_k(const float * y, half * o, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __float2half(y[i]);
+}
+
+__global__ void nemo_gelu_tanh_k(const float * y, half * o, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = y[i];
+    o[i] = __float2half(0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))));
+}
+
+constexpr float kNemoTheta = 10000.f;
+
+}  // namespace
+
+void VisionEncoder::load_nemo() {
+    auto & c = cfg_;
+    c.kind = Projector::Nemochonk;
+    c.n_embd = (int) gguf_.get_u64("clip.vision.hidden_size");
+    c.n_ff = (int) gguf_.get_u64("clip.vision.intermediate_size");
+    c.n_layer = (int) gguf_.get_u64("clip.vision.num_hidden_layers");
+    c.n_head = (int) gguf_.get_u64("clip.vision.num_attention_heads");
+    c.patch = (int) gguf_.get_u64("clip.vision.patch_size", 14);
+    c.merge = (int) gguf_.get_u64("clip.vision.spatial_merge_size", 2);
+    c.out_dim = (int) gguf_.get_u64("clip.vision.text_hidden_size");
+    c.eps = (float) gguf_.get_f64("clip.vision.layer_norm_epsilon", 1e-5);
+    const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f}, sd[3] = {0.26862954f, 0.26130258f, 0.27577711f};   // CLIP's
+    for (int i = 0; i < 3; ++i) { c.mean[i] = mean[i]; c.std[i] = sd[i]; }
+    break_id = (int) gguf_.get_u64("clip.vision.image_break_token_id", 12);
+    end_id = (int) gguf_.get_u64("clip.vision.image_end_token_id", 13);
+    if (c.head_dim() % 4) throw std::runtime_error("vision: head dim not divisible by 4");
+    const std::string V = "v.vision_encoder.";
+    add_stage({{&gguf_.get(V + "patch_conv.weight"), true}, {&gguf_.get(V + "ln_pre.weight"), false}});
+    for (int il = 0; il < c.n_layer; ++il) {
+        const std::string b = V + "transformer.layers." + std::to_string(il) + ".";
+        auto T = [&](const char * n) { return &gguf_.get(b + n); };
+        // q, k, v back to back (one GEMM gives [q | k | v]); gate (w1) and up (w3) likewise
+        add_stage({{T("attention.wq.weight"), true}, {T("attention.wk.weight"), true}, {T("attention.wv.weight"), true},
+                   {T("attention.wo.weight"), true}, {T("feed_forward.w1.weight"), true}, {T("feed_forward.w3.weight"), true},
+                   {T("feed_forward.w2.weight"), true}, {T("attention_norm.weight"), false}, {T("ffn_norm.weight"), false}});
+        const auto & so = stages_.back().off;
+        const size_t EE = (size_t) c.n_embd * c.n_embd * 2, FE = (size_t) c.n_ff * c.n_embd * 2;
+        if (so[1] != so[0] + EE || so[2] != so[1] + EE || so[5] != so[4] + FE)
+            throw std::runtime_error("vision: q / k / v or gate / up are not adjacent");
+    }
+    const TensorRef & mw = gguf_.get("v.patch_merger.merging_layer.weight"), & wi = gguf_.get("v.vision_language_adapter.w_in.weight"),
+                    & wo = gguf_.get("v.vision_language_adapter.w_out.weight");
+    if (mw.ne[0] != (int64_t) c.n_embd * c.merge * c.merge || mw.ne[1] != c.n_embd || wi.ne[0] != c.n_embd ||
+        wi.ne[1] != c.out_dim || wo.ne[0] != c.out_dim || wo.ne[1] != c.out_dim)
+        throw std::runtime_error("vision: merger / adapter shapes do not match");
+    add_stage({{&gguf_.get("v.pre_mm_projector_norm.weight"), false}, {&mw, true}, {&wi, true}, {&wo, true}});
+}
+
+void VisionEncoder::encode_nemo(const uint8_t * rgb, int H, int W, float * out) {
+    const auto & c = cfg_;
+    const int u = c.unit();
+    if (H % u || W % u || H <= 0 || W <= 0) throw std::runtime_error("vision: image sides must be multiples of " + std::to_string(u));
+    if ((int) markers_.size() != 2 * c.out_dim) throw std::runtime_error("vision: the [IMG_BREAK] / [IMG_END] rows are not set");
+    DeviceScope ds(dev_);
+    const double t0 = now_ms();
+    const int P = c.patch, nvh = H / P, nvw = W / P, N = nvh * nvw, m = c.merge, mm = m * m;
+    int gh, gw;
+    c.grid(H, W, &gh, &gw);
+    const int M = gh * gw, E = c.n_embd, F = c.n_ff, D = c.head_dim(), Hn = c.n_head, K0 = 3 * P * P, O = c.out_dim;
+    const int RB = std::min(N, kDsRowBlock);
+    const int R = std::max(16, std::min(N, (int) (kDsScores / ((size_t) Hn * N * 2))));
+    size_t o_[12];
+    uint8_t * base = (uint8_t *) scratch(ds_carve(N, M, o_));
+    wbuf_[0] = base + o_[0];
+    wbuf_[1] = base + o_[1];
+    float * x = (float *) (base + o_[2]), * y = (float *) (base + o_[4]);
+    half * h = (half *) (base + o_[3]), * q = (half *) (base + o_[5]), * k = (half *) (base + o_[6]), * v = (half *) (base + o_[7]);
+    half * o = (half *) (base + o_[8]), * S = (half *) (base + o_[9]), * uu = (half *) (base + o_[10]), * g = (half *) (base + o_[11]);
+
+    // patches row-major over the grid, each (channel, ky, kx) as the convolution's weight, normalized, fp16
+    std::vector<half> px((size_t) N * K0);
+    for (int p = 0; p < N; ++p) {
+        const int r = p / nvw, cc = p % nvw;
+        half * d = px.data() + (size_t) p * K0;
+        for (int ch = 0; ch < 3; ++ch)
+            for (int ky = 0; ky < P; ++ky)
+                for (int kx = 0; kx < P; ++kx) {
+                    const uint8_t b = rgb[((size_t) (r * P + ky) * W + cc * P + kx) * 3 + ch];
+                    d[(ch * P + ky) * P + kx] = __float2half((b / 255.f - c.mean[ch]) / c.std[ch]);
+                }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(h, px.data(), px.size() * 2, cudaMemcpyHostToDevice, st_));
+    auto gemm = [&](const half * Wm, int mo, int kk, const half * X, int n, float * Y, int ldc) {
+        const float one = 1.f, zero = 0.f;
+        BLAS_CHECK(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, mo, n, kk, &one, Wm, CUDA_R_16F, kk, X, CUDA_R_16F, kk,
+                                &zero, Y, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    };
+    const int ns = (int) stages_.size();
+    fetch(0, 0);
+    for (int s = 0; s < ns; ++s) {
+        const int b = s & 1;
+        if (s + 1 < ns) fetch(s + 1, b ^ 1);
+        CUDA_CHECK(cudaStreamWaitEvent(st_, copied_[b], 0));
+        const uint8_t * w = wbuf_[b];
+        const auto & so = stages_[s].off;
+        auto H16 = [&](int i) { return (const half *) (w + so[i]); };
+        auto F32 = [&](int i) { return (const float *) (w + so[i]); };
+        if (s == 0) {   // the patch embedding, then ln_pre (the residual starts normed)
+            gemm(H16(0), E, K0, h, N, x, E);
+            nemo_rms_inplace_k<<<N, 256, 0, st_>>>(x, F32(1), E, c.eps);
+        } else if (s <= c.n_layer) {
+            // 0 q (1 k, 2 v right after), 3 out, 4 gate (5 up right after), 6 down, 7 attention norm, 8 ffn norm
+            rmsnorm_k<<<N, 256, 0, st_>>>(x, F32(7), h, E, c.eps);
+            for (int r0 = 0; r0 < N; r0 += RB) {
+                const int rn = std::min(RB, N - r0);
+                gemm(H16(0), 3 * E, E, h + (size_t) r0 * E, rn, y, 3 * E);
+                nemo_qkv_rope_k<<<rn, 256, 0, st_>>>(y, q, k, v, E, Hn, nvw, kNemoTheta, r0);
+            }
+            const float scale = 1.f / sqrtf((float) D), one = 1.f, zero = 0.f;
+            for (int r0 = 0; r0 < N; r0 += R) {
+                const int rn = std::min(R, N - r0);
+                BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, N, rn, D, &scale, k, CUDA_R_16F,
+                                                      E, D, q + (size_t) r0 * E, CUDA_R_16F, E, D, &zero, S, CUDA_R_16F,
+                                                      N, (long long) N * rn, Hn, CUBLAS_COMPUTE_32F,
+                                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                softmax_k<<<Hn * rn, 256, 0, st_>>>(S, N);
+                BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_N, CUBLAS_OP_N, D, rn, N, &one, v, CUDA_R_16F, E,
+                                                      D, S, CUDA_R_16F, N, (long long) N * rn, &zero,
+                                                      o + (size_t) r0 * E, CUDA_R_16F, E, D, Hn, CUBLAS_COMPUTE_32F,
+                                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            gemm(H16(3), E, E, o, N, y, E);
+            residual_k<<<nblk((int64_t) N * E, 256), 256, 0, st_>>>(x, y, nullptr, E, (int64_t) N * E);
+            rmsnorm_k<<<N, 256, 0, st_>>>(x, F32(8), h, E, c.eps);
+            for (int r0 = 0; r0 < N; r0 += RB) {
+                const int rn = std::min(RB, N - r0);
+                gemm(H16(4), 2 * F, E, h + (size_t) r0 * E, rn, y, 2 * F);
+                silu_mul_k<<<nblk((int64_t) rn * F, 256), 256, 0, st_>>>(y, o, F, (int64_t) rn * F);
+                gemm(H16(6), E, F, o, rn, y, E);
+                residual_k<<<nblk((int64_t) rn * E, 256), 256, 0, st_>>>(x + (size_t) r0 * E, y, nullptr, E, (int64_t) rn * E);
+            }
+        } else {
+            // 0 the pre-projector norm, 1 the merging layer [E][E mm], 2 w_in [O][E], 3 w_out [O][O]
+            rmsnorm_k<<<N, 256, 0, st_>>>(x, F32(0), h, E, c.eps);
+            unfold_k<<<M, 256, 0, st_>>>(h, uu, E, nvh, nvw, gw, m);
+            gemm(H16(1), E, E * mm, uu, M, y, E);
+            nemo_f2h_k<<<nblk((int64_t) M * E, 256), 256, 0, st_>>>(y, h, (int64_t) M * E);
+            gemm(H16(2), O, E, h, M, y, O);
+            nemo_gelu_tanh_k<<<nblk((int64_t) M * O, 256), 256, 0, st_>>>(y, g, (int64_t) M * O);
+            gemm(H16(3), O, O, g, M, y, O);
+        }
+        CUDA_CHECK(cudaEventRecord(used_[b], st_));
+    }
+    std::vector<float> cells((size_t) M * O);
+    CUDA_CHECK(cudaMemcpyAsync(cells.data(), y, cells.size() * 4, cudaMemcpyDeviceToHost, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    CUDA_CHECK(cudaStreamSynchronize(copy_));
+    // the span: each row's cells, then [IMG_BREAK] ([IMG_END] after the last row)
+    const float * brk = markers_.data(), * end = brk + O;
+    float * dst = out;
+    for (int r = 0; r < gh; ++r) {
+        memcpy(dst, cells.data() + (size_t) r * gw * O, (size_t) gw * O * 4);
+        dst += (size_t) gw * O;
+        memcpy(dst, r + 1 < gh ? brk : end, (size_t) O * 4);
+        dst += O;
+    }
+    release_scratch();
+    ms += now_ms() - t0;
+    ++images;
+    tokens += c.cells(H, W);
 }
 
 }  // namespace bnk

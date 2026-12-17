@@ -21,6 +21,7 @@
 #include "engine/engine_api.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
+#include "vision/images.h"
 
 namespace bnk {
 
@@ -89,6 +90,7 @@ public:
     int cache_resident() const override { return 0; }
     size_t cache_bytes() const override { return 0; }
     size_t kv_bytes_mapped() const override { return kv_bytes_; }
+    ImageStore * images() override { return images_ && images_->enabled() ? images_.get() : nullptr; }
 
     // tests: every prompt row's logits (device, [n][n_vocab]) for rows pos0.. as they are computed
     std::function<void(int pos0, int n, const float * logits)> logits_hook;
@@ -137,6 +139,8 @@ private:
     ChonkConfig cfg_;
     EngineOptions opt_;
     int chunk_ = 512;
+    std::unique_ptr<ImageStore> images_;   // the Pixtral-style encoder (opt.mmproj) on stage 0's GPU
+    std::vector<int32_t> seq_;             // history + the window when it holds image cells
     bool has_head_ = true;   // false: a test load of the first blocks only (BNK_CHONK_BLOCKS)
     size_t kv_bytes_ = 0;
     std::vector<int32_t> history_;

@@ -8,6 +8,12 @@
 // patches (the grid zero-padded to multiples of 3) -> Linear -> GELU -> Linear to the model's width. The language
 // model reads an image as a span of cells: a start cell, then per row of the aligner's grid its cells and a newline
 // cell, then an end cell (learned embeddings for the three markers); encode() returns the whole span.
+// Mistral 5 Nano (projector nemochonk, Pixtral-style; the Mistral vLLM fork's pixtral.py VisionTransformer, PatchMerger,
+// VisionLanguageAdapter): a 30-layer ViT over 14x14 patches (no biases, RMSNorm after the patch embedding and in the
+// blocks, SwiGLU, 2D rotary positions on interleaved pairs), the output RMS-normed, every 2x2 block of patches
+// merged by one matrix, then Linear -> tanh GELU -> Linear to the model's width. The language model reads an image
+// as rows of cells, each row followed by [IMG_BREAK] (the last by [IMG_END]); encode() returns the whole span, the
+// markers' rows being the language model's own embeddings of those tokens (set_markers).
 //
 // The weights stay in page-locked host memory as fp16 and stream to the GPU one layer ahead (about 0.9 GB per
 // image over PCIe), so an idle encoder holds no VRAM; the activations come from the engine's VRAM budget for the
@@ -28,7 +34,7 @@
 
 namespace bnk {
 
-enum class Projector { Qwen3VL, DeepSeek41V, Inkling2V };
+enum class Projector { Qwen3VL, DeepSeek41V, Inkling2V, Nemochonk };
 
 struct VisionConfig {
     Projector kind = Projector::Qwen3VL;
@@ -55,7 +61,7 @@ struct VisionConfig {
     int cells(int H, int W) const {
         int gh, gw;
         grid(H, W, &gh, &gw);
-        return kind == Projector::DeepSeek41V ? gh * (gw + 1) + 2 : gh * gw;
+        return kind == Projector::DeepSeek41V ? gh * (gw + 1) + 2 : kind == Projector::Nemochonk ? gh * (gw + 1) : gh * gw;
     }
 };
 
@@ -74,6 +80,10 @@ public:
     // cache cannot give VRAM back); workspace_bytes() is what an image of up to max_cells cells needs
     size_t workspace_bytes(int max_cells) const;
     void set_workspace(void * p, size_t bytes) { fixed_ = p; fixed_bytes_ = bytes; }
+    // Mistral 5 Nano: the rows of the row-end markers (the language model's embeddings of [IMG_BREAK] and
+    // [IMG_END], 2 x out_dim) and their token ids (break_id / end_id from the mmproj)
+    void set_markers(const std::vector<float> & break_and_end) { markers_ = break_and_end; }
+    int break_id = -1, end_id = -1;
     double ms = 0;
     int64_t images = 0, tokens = 0;
 
@@ -115,6 +125,8 @@ private:
     void load_ink();
     void encode_ink(const uint8_t * rgb, int H, int W, float * out);
     size_t ds_carve(int N, int M, size_t * offs) const;
+    void load_nemo();
+    void encode_nemo(const uint8_t * rgb, int H, int W, float * out);
 };
 
 }  // namespace bnk

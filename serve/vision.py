@@ -79,6 +79,21 @@ def deepseek_grid(w: int, h: int, patch: int = 14, merge: int = 3, max_cells: in
     return gh, gw, bh, bw
 
 
+def mistral_size(w: int, h: int, unit: int, max_size: int, max_tokens: int) -> tuple[int, int]:
+    """mistral_common's ImageEncoder._image_to_num_tokens for a w x h image: (width, height) in pixels, whole
+    unit x unit cells (patch 14 x merge 2); max_tokens (rows x (columns + 1)) shrinks it further when set."""
+    ratio = max(h / max_size, w / max_size)
+    if ratio > 1:
+        w, h = max(round(w / ratio), 1), max(round(h / ratio), 1)
+    gw, gh = (w - 1) // unit + 1, (h - 1) // unit + 1
+    while gh * (gw + 1) > max_tokens and (gw > 1 or gh > 1):   # the server's cap (the reference has none)
+        if gw >= gh:
+            gw -= 1
+        else:
+            gh -= 1
+    return gw * unit, gh * unit
+
+
 def call_order(messages) -> list:
     """DeepSeek-V4.1 renders parallel tool results in the order of the calls (encoding.py
     sort_tool_results_by_call_order): the messages with each run of user and tool messages' tool results put in that
@@ -144,8 +159,12 @@ class Images:
 
     def __init__(self, dir: str, unit: int = 32, min_tokens: int = 8, max_tokens: int = 4096,
                  max_dir_bytes: int = 4 << 30, fetch_urls: bool = True, max_fetch_bytes: int = 32 << 20,
-                 deepseek: dict | None = None, inkling: dict | None = None):
+                 deepseek: dict | None = None, inkling: dict | None = None, mistral: dict | None = None):
         self.dir = dir
+        # Mistral 5 Nano (projector nemochonk): mistral_common's ImageEncoder sizing: the longer side at most
+        # max_size, the merged grid ceil(side / (patch * merge)), the image stretched to exactly fill it; read as rows
+        # of cells each followed by [IMG_BREAK] ([IMG_END] after the last)
+        self.mistral = mistral
         self.deepseek = deepseek   # DeepSeek's grid: {"patch", "merge", "min_pixels"}; max_tokens caps its span
         # Inkling 2: any size (the encoder pads to whole 40-pixel cells with the reference's raw -1); only an image of
         # more than max_tokens cells is scaled down (aspect kept, to whole cells), as llama.cpp's preprocessor does
@@ -209,7 +228,14 @@ class Images:
             bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
             im = Image.alpha_composite(bg, im)
         im = im.convert("RGB")
-        if self.inkling:
+        if self.mistral:
+            u = self.mistral["patch"] * self.mistral["merge"]
+            w, h = mistral_size(im.width, im.height, u, self.mistral["max_size"], self.max_tokens)
+            if (w, h) != (im.width, im.height):   # cv2.INTER_AREA in the reference: box filter shrinking, bilinear growing
+                shrink = w <= im.width and h <= im.height
+                im = im.resize((w, h), Image.BOX if shrink else Image.BILINEAR)
+            cells = (h // u) * (w // u + 1)
+        elif self.inkling:
             u = self.inkling["patch"] * self.inkling["merge"]
             w, h = im.width, im.height
             cells = math.ceil(w / u) * math.ceil(h / u)

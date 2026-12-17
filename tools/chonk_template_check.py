@@ -79,6 +79,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tekken", default=os.path.expanduser("~/.cache/bnk/nemochonk/src/tekken.json"))
     ap.add_argument("--gguf", default="")
+    ap.add_argument("--image", action="append", default=[], help="with --gguf: image files for the image layouts (two)")
     ap.add_argument("--template", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "templates", "nemochonk.jinja"))
     a = ap.parse_args()
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -118,6 +119,24 @@ def main() -> int:
             if not ok:
                 print("  ours:", ids)
                 print("  ref: ", ref)
+    if ours_tok is not None and len(a.image) >= 2:   # images: our [IMG] expanded by the server vs mistral_common's runs
+        import base64
+        import tempfile
+        from serve.vision import Images
+        ims = Images(tempfile.mkdtemp(), mistral={"patch": 14, "merge": 2, "max_size": 1540})
+        url = lambda p: "data:image/png;base64," + base64.b64encode(open(p, "rb").read()).decode()
+        I1, I2 = ({"type": "image_url", "image_url": {"url": url(p)}} for p in a.image[:2])
+        T = lambda s: {"type": "text", "text": s}
+        for parts in ([T("What is this?"), I1], [T("A"), T("B"), I1], [I1, T("A")], [T("A"), I1, T("B")],
+                      [I1, T("and"), I2, T("Compare.")], [T("x"), I1, I2], [I1, I2]):
+            msgs = [{"role": "user", "content": parts}, {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": [T("again"), I2]}]
+            ref = mt.encode_chat_completion(ChatCompletionRequest(messages=msgs)).tokens
+            ids = ours_tok.encode_chat(tpl.render(msgs, add_generation_prompt=True))
+            ids, _ = ims.expand(ids, ours_tok.id_of("[IMG]"), msgs)
+            ok = ["I" if t in (10, 12, 13) else t for t in ref] == ["I" if t < 0 else t for t in ids]
+            bad += not ok
+            print(f"images {[p['type'][:5] for p in parts]!s:44s} {'ids same' if ok else 'IDS DIFFER'}")
     print("all same" if not bad else f"{bad} differences")
     return 1 if bad else 0
 
