@@ -144,12 +144,12 @@ torch unfold order) and Linear (2048 -> 3072), tanh GELU, Linear (3072 -> 3072).
 
 ## Speed (two V100s, 150 W)
 
-* Decode 66-79 tok/s (14.9-15.6 ms a forward, one token; lookup drafts on copied text), no CUDA graphs yet.
-* Prompts ~780 tok/s at 10.8K tokens (chunks of 512, CUDA-core MoE).
+* **v0.7.1 (non-MTP):**
+  * Decode `T=1` (no drafting, `--draft 0`, ctx 1.1K): **112.2 tok/s** (`8.91 ms`/tok, up from `67.6 tok/s` / `14.79 ms` in v0.7.0) via cross-GPU CUDA graphs, R-layout MXFP4 experts, fused wide/GDP/MoE kernels, and zero-replay `commit()` (`0.02 ms`).
+  * Prompts (2-stage pipelined, `chunk=2048`, TC MXFP4 MoE, TC chunked WY GDP, TC DSA): **2,258 tok/s** at 1.1K, **4,546 tok/s** at 10.8K (up from `780 tok/s`, 5.83x), **4,965 tok/s** at 20.5K.
+  * Accuracy (`long1100.npz`, prefill / decode / verify): top-1 `98.09 / 97.55 / 98.36%`, mean KL `0.0025 / 0.0032 / 0.0024`, NLL `2.6441 / 2.6374 / 2.6387` (ref `2.6403`).
 
 ## Not yet
 
-1. CUDA graphs for decode windows (the forward is ~600 launches); fused reads / projections.
-2. The MTP drafter (in the GGUF: `mtp.*`, depth 3).
-3. Tensor-core MoE for prompt chunks (moe_tc is SwiGLU-only; a relu2 variant) and bigger chunks.
-4. More conversation slots and parking.
+1. The MTP drafter (in the GGUF: `mtp.*`, depth 3).
+2. More conversation slots and parking.

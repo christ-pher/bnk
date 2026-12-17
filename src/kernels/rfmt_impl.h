@@ -15,7 +15,7 @@
 namespace bnk {
 
 enum : int { F_Q8_0 = 8, F_Q4_K = 12, F_Q5_K = 13, F_Q6_K = 14, F_IQ2_XXS = 16, F_IQ2_XS = 17, F_IQ3_XXS = 18,
-             F_IQ4_NL = 20, F_IQ3_S = 21, F_IQ2_S = 22, F_IQ4_XS = 23, F_NVFP4 = 40, F_Q2_0 = 42, F_NVFP4_16 = 43 };
+             F_IQ4_NL = 20, F_IQ3_S = 21, F_IQ2_S = 22, F_IQ4_XS = 23, F_MXFP4 = 39, F_NVFP4 = 40, F_Q2_0 = 42, F_NVFP4_16 = 43 };
 
 // NVFP4: sub-block sb is half (sb % 2) of ggml block sb / 2 (36 bytes: 4 UE4M3 scales, 32 code bytes). Its two
 // 16-blocks (byte i: element i low, i + 8 high) become one nibble slot (byte j: element j low, j + 16 high).
@@ -59,9 +59,18 @@ BNK_HD static inline void rfmt_put_nibbles(const uint8_t * code, uint8_t * slot)
 }
 
 BNK_HD static inline void rfmt_repack_row(const RLayout & L, const uint8_t * s, uint8_t * d) {
-    memset(d, 0, L.row_bytes);
     const int n = L.nsb;
     uint8_t * A = d + L.off_a, * B = d + L.off_b, * C = d + L.off_c, * D = d + L.off_d, * E = d + L.off_e;
+    if (L.fmt == F_MXFP4) {
+        for (int sb = 0; sb < n; ++sb) {
+            memcpy(A + 16 * sb, s + 17 * sb + 1, 16);
+            B[sb] = s[17 * sb];
+        }
+        const size_t used = L.off_b + (size_t) n;
+        if (used < L.row_bytes) memset(d + used, 0, L.row_bytes - used);
+        return;
+    }
+    memset(d, 0, L.row_bytes);
     switch (L.fmt) {
         case F_Q4_K:
             for (int sb = 0; sb < n; ++sb) {
@@ -321,6 +330,10 @@ BNK_HD static inline void rfmt_repack_sb(const RLayout & L, const uint8_t * s, u
                 memcpy(A + 8 * sb, blk + 2 + 8 * (sb % 2), 8);
                 if (sb % 2 == 0) memcpy(B + 2 * (sb / 2), blk, 2);
             }
+            break;
+        case F_MXFP4:
+            memcpy(A + 16 * sb, s + 17 * sb + 1, 16);
+            B[sb] = s[17 * sb];
             break;
         case F_NVFP4: rfmt_nvfp4_sb(s, A, B, sb); break;
         case F_NVFP4_16: rfmt_nvfp4_16_sb(s, A, B, sb); break;

@@ -49,6 +49,7 @@ template <> struct RFields<QT_Q5_K> { static constexpr int A = 16, B = 4; };
 template <> struct RFields<QT_Q6_K> { static constexpr int A = 16, B = 8; };
 template <> struct RFields<QT_Q8_0> { static constexpr int A = 32, B = 2; };
 template <> struct RFields<QT_IQ4_XS> { static constexpr int A = 16, B = 1; };
+template <> struct RFields<QT_MXFP4> { static constexpr int A = 16, B = 1; };
 template <> struct RFields<QT_IQ2_S> { static constexpr int A = 4, B = 4; };
 template <> struct RFields<QT_IQ2_XXS> { static constexpr int A = 4, B = 4; };
 template <> struct RFields<QT_IQ2_XS> { static constexpr int A = 8, B = 1; };
