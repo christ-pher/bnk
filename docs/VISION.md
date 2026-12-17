@@ -1,7 +1,8 @@
 # Vision: images in chat requests
 
 The Qwen3.8 models (Flash-Next and the 27B) and DeepSeek-V4.1-Flash were trained with a vision encoder; their GGUF
-repos ship it as a separate `mmproj` file (projectors `qwen3vl_merger` and `deepseek41v`). With it loaded, the server takes images in OpenAI
+repos ship it as a separate `mmproj` file (projectors `qwen3vl_merger` and `deepseek41v`; Mistral 5 Nano's `nemochonk`
+is written by `tools/convert_nemochonk.py`, see `docs/NEMOCHONK.md`). With it loaded, the server takes images in OpenAI
 `image_url` parts and Anthropic `image` blocks, also inside `tool_result`s (a screenshot tool), and the model
 reads them: screenshots, mockups, diagrams, photos, documents.
 
