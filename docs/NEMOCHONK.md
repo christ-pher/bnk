@@ -29,8 +29,7 @@ mixer (`M` Gated DeltaProduct, `*` sparse MQA) and optionally an FFN (`-` dense,
   `sigmoid + bias`, weights `sigmoid / sum * 3.16`. The routed input is projected to a 768-wide latent; 512 experts
   (MXFP4: 768 -> 4096 -> 768, no gate, `relu(16 tanh(x / 16))^2`); the sum is RMS-normed and projected back up. The
   shared expert and the dense FFNs use the same clamped squared ReLU (3072 -> 4096 / 12288 -> 3072).
-* MTP: one more MoE + MQA layer, depth 3 (not run yet). Vision: a Pixtral-style encoder (30 layers, patch 14, 2 x 2
-  merge; converted to the mmproj, not run yet).
+* MTP: one more MoE + MQA layer, depth 3 (not run yet). Vision: a Pixtral-style encoder (below).
 * Chat format (mistral_common 2.0.0rc1, `InstructTokenizerV15`): `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]
   [AVAILABLE_TOOLS][..][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]..[/INST]`,
   answers `[THINK]..[/THINK]text[TOOL_CALLS]name[ARGS]{json}</s>`, results `[TOOL_RESULTS]..[/TOOL_RESULTS]`.
@@ -95,7 +94,34 @@ scale). The embedding stays BF16 because Q8_0's fp16 scale goes subnormal on ~16
   rows run again without the head).
 * Server: `templates/nemochonk.jinja`, `MistralParser` (serve/chat.py), the tekken pre-tokenizer (serve/tokenizer.py),
   effort mapping, snapshots before the first `[INST]` and at the prompt's end (serve/server.py).
-* Config: `configs/Mistral-5-Nano-MXFP4-Q8_0.json` (`./run.sh nano`): 128K context, one slot, the card's sampling.
+* Config: `configs/Mistral-5-Nano-MXFP4-Q8_0.json` (`./run.sh nano`): 128K context, one slot, the card's sampling,
+  the vision encoder (`BNK_VISION=0` serves text only).
+
+## Images
+
+The mmproj (`mmproj-NemoChonk-Nano-F16.gguf`, projector `nemochonk`, 3.34 GB) holds a Pixtral-style encoder
+(`vllm/model_executor/models/pixtral.py`: VisionTransformer, PatchMerger, VisionLanguageAdapter): 14 x 14 patches,
+the patch embedding RMS-normed, 30 blocks of width 2048 (16 heads, RMSNorm, SwiGLU 6144, no biases, 2D RoPE on
+interleaved pairs: the first half of the frequencies on the patch's row, the second on its column, theta 10000),
+full attention over the image, then an RMSNorm, every 2 x 2 block of patches merged by one matrix (8192 -> 2048,
+torch unfold order) and Linear (2048 -> 3072), tanh GELU, Linear (3072 -> 3072).
+
+* Sizing (mistral_common's ImageEncoder, `serve/vision.py` `mistral_size`): the longer side at most 1,540 px, the
+  merged grid `ceil(side / 28)`, the image stretched to fill it exactly (cv2 INTER_AREA in the reference; PIL box
+  filter shrinking, bilinear growing here: same sizes, pixel mean difference 0.01-0.04 of 255); transparency over
+  white; CLIP mean / std. A 1,540-px square is 55 x 55 cells.
+* Prompt: each row of cells is followed by `[IMG_BREAK]`, the last by `[IMG_END]`; the template writes one `[IMG]` per
+  image (mistral_common's rule kept: text chunks then one image put the image first) and the server expands it to
+  the span's placeholder ids (rows x (columns + 1)). The encoder returns the whole span; the markers' rows are the
+  language model's own embeddings of the two tokens.
+* Runs on GPU 0 (`src/vision`, `encode_nemo`): weights fp16 in page-locked host memory streamed a layer ahead,
+  activations in a temporary allocation (~0.5 GB for the largest image). A 1064 x 756 diagram (1,026 cells) encodes
+  in ~0.57 s.
+* Checked: `tools/chonk_vision_ref.py` (fp32 torch from the mmproj) vs `tests/test_chonk_vision`: mean 0.95% per
+  cell, cosine 0.9997; the same reference with BF16 products (how vLLM serves it) is further away (mean 4.2%), the
+  same few low-norm cells being the most sensitive in both. `tools/chonk_template_check.py --image A --image B`:
+  14 image layouts give mistral_common's ids. End to end: the shapes, colours and text of a test card, the labels of
+  a diagram, follow-up questions about it (the prefix with the image reused).
 
 ## Verification (2026-12-17)
 
@@ -126,5 +152,4 @@ scale). The embedding stays BF16 because Q8_0's fp16 scale goes subnormal on ~16
 1. CUDA graphs for decode windows (the forward is ~600 launches); fused reads / projections.
 2. The MTP drafter (in the GGUF: `mtp.*`, depth 3).
 3. Tensor-core MoE for prompt chunks (moe_tc is SwiGLU-only; a relu2 variant) and bigger chunks.
-4. Images (the mmproj is converted; a Pixtral encoder in src/vision).
-5. More conversation slots and parking.
+4. More conversation slots and parking.

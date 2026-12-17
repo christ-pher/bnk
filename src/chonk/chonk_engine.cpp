@@ -172,6 +172,29 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     }
     CUDA_CHECK(cudaSetDevice(stages_[0]->dev));
     CUDA_CHECK(cudaHostAlloc((void **) &h_tok_, (size_t) (W + 1) * 4, cudaHostAllocPortable));
+    if (!opt.mmproj.empty()) {   // images: the encoder on stage 0's GPU (its weights stream from pinned host memory)
+        Stage & s0 = *stages_[0];
+        DeviceScope ds(s0.dev);
+        images_ = std::make_unique<ImageStore>();
+        images_->cache_limit = (size_t) (opt.vision_cache_gib * 1073741824.0);
+        images_->open(opt.mmproj, s0.dev, nullptr, opt.verbose);
+        VisionEncoder & enc = images_->encoder();
+        if (images_->cfg().kind != Projector::Nemochonk || images_->cfg().out_dim != c.E)
+            throw std::runtime_error("vision: " + opt.mmproj + " is not Mistral 5 Nano's encoder (nemochonk, out " +
+                                     std::to_string(c.E) + ")");
+        // the row markers are the language model's own embeddings of [IMG_BREAK] and [IMG_END]
+        DevBuf<int32_t> ids;
+        DevBuf<float> rows;
+        ids.alloc(2);
+        rows.alloc((size_t) 2 * c.E);
+        const int32_t hid[2] = {enc.break_id, enc.end_id};
+        CUDA_CHECK(cudaMemcpy(ids.p, hid, 8, cudaMemcpyHostToDevice));
+        dequant_gather(s0.W.tok_embd, ids, 2, rows, s0.st);
+        std::vector<float> m((size_t) 2 * c.E);
+        CUDA_CHECK(cudaMemcpyAsync(m.data(), rows.p, m.size() * 4, cudaMemcpyDeviceToHost, s0.st));
+        CUDA_CHECK(cudaStreamSynchronize(s0.st));
+        enc.set_markers(m);
+    }
     ckpts_.resize(kCkpts);
     reset();
     if (opt.verbose) {
@@ -460,7 +483,16 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head) {
     const int pos0 = pos();
     if (T < 1 || T > chunk_) throw std::runtime_error("nemochonk: window out of range");
     if (pos0 + T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-    memcpy(h_tok_, tokens, (size_t) T * 4);
+    bool imgs = false;
+    for (int t = 0; t < T; ++t) {
+        imgs |= is_image_id(tokens[t]);
+        h_tok_[t] = is_image_id(tokens[t]) ? 0 : tokens[t];   // an image cell's row is the encoder's (placed below)
+    }
+    if (imgs) {
+        if (!images()) throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
+        seq_.assign(history_.begin(), history_.end());
+        seq_.insert(seq_.end(), tokens, tokens + T);
+    }
     h_tok_[chunk_] = pos0;
     const double t0 = now_ms();
     for (size_t si = 0; si < stages_.size(); ++si) {
@@ -470,6 +502,7 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head) {
         if (si == 0) {
             CUDA_CHECK(cudaMemcpyAsync(s.tok.p, h_tok_, (size_t) T * 4, cudaMemcpyHostToDevice, s.st));
             dequant_gather(s.W.tok_embd, s.tok, T, s.x, s.st);
+            if (imgs) images_->put_rows(seq_, pos0, T, s.x, s.st);
             chonk_wide_init(s.x, s.S, T, c.E, s.st);
         } else {
             Stage & p = *stages_[si - 1];
@@ -514,6 +547,10 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head) {
 
 void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     if (pending_T_) throw std::runtime_error("nemochonk: prefill with a verify window pending");
+    if (images()) {   // encode the prompt's new images first
+        DeviceScope d0(stages_[0]->dev);
+        images_->encode_all(tokens.data(), (int) tokens.size());
+    }
     const double t0 = now_ms();
     if (dump_streams) streams_dump.clear();
     for (size_t i = 0; i < tokens.size(); i += chunk_) {
