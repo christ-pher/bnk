@@ -40,6 +40,9 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = tojson
         self.inkling = is_inkling(source)
+        # Mistral 5 (tekken v15: [INST] turns, [MODEL_SETTINGS] with reasoning_effort low / high / max): the model
+        # opens its own [THINK] block; tool calls [TOOL_CALLS]name[ARGS]{json}
+        self.mistral = "[MODEL_SETTINGS]" in source and "[INST]" in source
         # Qwen4's template: reasoning_effort xhigh / high / low / off, nothing else
         self.qwen4 = "Supported efforts are xhigh, high, low and off" in source
         # Hugging Face's {% generation %} marks (assistant-token masks for training: Inkling's, Qwen4's) are not
@@ -380,8 +383,117 @@ class InklingParser:
         return out, content, self.calls
 
 
+class MistralParser:
+    """OutputParser for Mistral 5 (tekken v15): [THINK]reasoning[/THINK], then the answer, then any tool calls,
+    each [TOOL_CALLS]NAME[ARGS]{json arguments}; the turn ends with </s> (the engine's end of sequence). The model
+    opens its own thinking block, so the parser starts in content and switches on a leading [THINK]."""
+    THINK, END_THINK, CALL, ARGS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"
+    WRAP_CLOSE = "[/THINK]"   # the thinking-loop guard's wrap-up closes the reasoning so
+
+    def __init__(self, thinking: bool, tools=None):
+        self.tools = tools
+        self.mode = "content"
+        self.buf = ""
+        self.content_all = ""
+        self.reasoning_all = ""
+        self.calls_raw = ""
+        self.in_tool = False
+        self.partial_call = ""
+        self.clean_content = ""
+
+    def _emit(self, out, kind, text):
+        if not text:
+            return
+        if kind == "reasoning":
+            self.reasoning_all += text
+        else:
+            self.content_all += text
+        out.append((kind, text))
+
+    def feed(self, text: str):
+        self.buf += text
+        out = []
+        while self.buf:
+            if self.mode == "reasoning":
+                i = self.buf.find(self.END_THINK)
+                if i < 0:
+                    keep = _partial_suffix(self.buf, self.END_THINK)
+                    self._emit(out, "reasoning", self.buf[:len(self.buf) - keep])
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    break
+                self._emit(out, "reasoning", self.buf[:i])
+                self.buf = self.buf[i + len(self.END_THINK):].lstrip("\n")
+                self.mode = "content"
+                continue
+            if self.in_tool:
+                self.calls_raw += self.buf
+                self.buf = ""
+                break
+            if not self.content_all.strip() and self.buf.lstrip().startswith(self.THINK):
+                self.buf = self.buf.lstrip()[len(self.THINK):]
+                self.mode = "reasoning"
+                continue
+            i = self.buf.find(self.CALL)
+            if i >= 0:
+                if self.content_all.strip() or self.buf[:i].strip():
+                    self._emit(out, "content", self.buf[:i] if self.content_all.strip() else self.buf[:i].lstrip())
+                self.calls_raw = self.buf[i:]
+                self.buf = ""
+                self.in_tool = True
+                break
+            if not self.content_all.strip() and not self.buf.strip():
+                break   # only whitespace so far: hold it
+            if not self.content_all.strip():
+                self.buf = self.buf.lstrip()
+            keep = max(_partial_suffix(self.buf, self.THINK), _partial_suffix(self.buf, self.CALL))
+            self._emit(out, "content", self.buf[:len(self.buf) - keep])
+            self.buf = self.buf[len(self.buf) - keep:]
+            break
+        return out
+
+    def _parse_calls(self):
+        calls, bad = [], ""
+        dec = json.JSONDecoder()
+        for part in self.calls_raw.split(self.CALL)[1:]:
+            name, sep, rest = part.partition(self.ARGS)
+            try:
+                if not sep:
+                    raise ValueError("no [ARGS]")
+                args, end = dec.raw_decode(rest.strip())
+                if not isinstance(args, dict) or rest.strip()[end:].strip():
+                    raise ValueError("not one JSON object")
+            except ValueError:
+                bad += self.CALL + part
+                continue
+            calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                          "function": {"name": name.strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
+        return calls, bad
+
+    def finish(self):
+        out = []
+        if self.buf:
+            if self.mode == "reasoning":
+                self._emit(out, "reasoning", self.buf)
+            elif self.in_tool:
+                self.calls_raw += self.buf
+            else:
+                self._emit(out, "content", self.buf)
+            self.buf = ""
+        calls = []
+        if self.in_tool:
+            calls, bad = self._parse_calls()
+            if bad:   # a call cut off (or malformed): kept apart for the server to report
+                self.partial_call = bad
+        self.clean_content = self.content_all
+        return out, self.content_all.strip() if calls else self.content_all, calls
+
+
 def make_parser(template: "ChatTemplate", thinking: bool, tools=None):
-    return InklingParser(thinking, tools) if getattr(template, "inkling", False) else OutputParser(thinking, tools)
+    if getattr(template, "inkling", False):
+        return InklingParser(thinking, tools)
+    if getattr(template, "mistral", False):
+        return MistralParser(thinking, tools)
+    return OutputParser(thinking, tools)
 
 
 def _partial_suffix(s: str, tag: str) -> int:

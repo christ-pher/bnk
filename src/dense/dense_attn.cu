@@ -237,12 +237,12 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
             const int row = r0 + rr;
             if (row >= N) continue;
             const float inv = (i & 2) ? inv1 : inv0;
-            const float * gate = qfull + ((int64_t) row * H + h) * 2 * kD + kD;
+            const float * gate = qfull ? qfull + ((int64_t) row * H + h) * 2 * kD + kD : nullptr;   // null: no gate
             float * orow = out + ((int64_t) row * H + h) * kD;
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
-                orow[d] = o[n][i] * inv * sigmoid_(gate[d]);
+                orow[d] = o[n][i] * inv * (gate ? sigmoid_(gate[d]) : 1.f);
             }
         }
     } else {   // this split's unnormalized O and (m, l) for the combine
@@ -284,8 +284,8 @@ __global__ void attn_tc_combine_k(const float * __restrict__ part_o, const float
         L += l * c;
         o += part_o[((int64_t) s * N * H + th) * kD + i] * c;
     }
-    const float gate = qfull[((int64_t) t * H + h) * 2 * kD + kD + i];
-    out[((int64_t) t * H + h) * kD + i] = (L > 0.f ? o / L : 0.f) * sigmoid_(gate);
+    const float gate = qfull ? sigmoid_(qfull[((int64_t) t * H + h) * 2 * kD + kD + i]) : 1.f;
+    out[((int64_t) t * H + h) * kD + i] = (L > 0.f ? o / L : 0.f) * gate;
 }
 
 template <int G>
@@ -308,6 +308,7 @@ bool dispatch(const float * q, const half * kc, const half * vc, const float * q
         case 4: return launch<4>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
         case 6: return launch<6>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
         case 8: return launch<8>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 16: return launch<16>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);   // MQA (NemoChonk)
         default: return false;
     }
 }

@@ -2,7 +2,8 @@
 
 The design of bnk's first engine (`src/engine`, Qwen3.8-Flash-Next: `qwen4exp`), moved from the README unchanged
 (2026-12-01). The other engines: `docs/DENSE.md` (Qwen3.8-27B), `docs/DEEPSEEK.md` (DeepSeek-V4.1-Flash),
-`docs/INKLING-PLAN.md` (Inkling 2 Mini), `docs/DUAL-GPU.md` (several GPUs), `docs/VISION.md` (images).
+`docs/INKLING-PLAN.md` (Inkling 2 Mini), `docs/NEMOCHONK.md` (Mistral 5 Nano), `docs/DUAL-GPU.md` (several GPUs),
+`docs/VISION.md` (images).
 
 ```
                  ┌────────────────────── V100 32 GB ───────────────────────┐

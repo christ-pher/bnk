@@ -1,0 +1,31 @@
+{
+  "notes": "Mistral 5 Nano Preview (mistralai/NemoChonk-Nano-95B-A7B-Preview, 2026-12-17, Mistral 5 Ecosystem Open-Weight License): 95.2B parameters, 6.7B active, a hybrid of 32 Gated DeltaProduct and 8 sparse-MQA (DSA) blocks, three wide residual streams, a latent shortcut MoE (512 experts, 10 used, MXFP4). No GGUF exists: tools/convert_nemochonk.py writes this one from the consolidated safetensors (experts MXFP4 bit-exact, the trunk Q8_0, the embedding BF16; 55 GB). Through the NemoChonk engine (docs/NEMOCHONK.md): every weight resident, the blocks split between the two V100s as a pipeline, one conversation slot. Thinking: always on; reasoning_effort low / high / max (default high). Sampling is the model card's (temperature 1.0, top_p 1.0, min_p 0.005). Not yet: the MTP drafter, images, more slots.",
+  "aliases": [
+    "nemochonk",
+    "mistral5-nano",
+    "nano"
+  ],
+  "source": {
+    "path": "~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf",
+    "convert": "tools/convert_nemochonk.py (docs/NEMOCHONK.md)"
+  },
+  "chat_template_file": "templates/nemochonk.jinja",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.005
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Mistral-5-Nano",
+    "--max-tokens",
+    "32768",
+    "--slots",
+    "1",
+    "--ctx",
+    "131072"
+  ],
+  "mtp": ""
+}

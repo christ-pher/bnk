@@ -48,8 +48,13 @@ PRE_SEQUENCES = {"joyai-llm": JOYAI_LLM}
 GPT4O = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
-PRE_SINGLE = {"inkling2": GPT4O, "gpt-4o": GPT4O}
-IGNORE_MERGES = {"inkling2"}
+# Mistral's tekken (tekken.json's config.pattern; Mistral 5 Nano, tokenizer v15): tiktoken, so a pre-token that is a
+# vocabulary entry is that token (ignore_merges), and numbers split in right-aligned groups of three
+TEKKEN = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+          r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+          r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+PRE_SINGLE = {"inkling2": GPT4O, "gpt-4o": GPT4O, "tekken": TEKKEN}
+IGNORE_MERGES = {"inkling2", "tekken"}
 
 
 def _split_sequence(text: str, pres: list) -> list[str]:

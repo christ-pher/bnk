@@ -20,7 +20,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .chat import ChatTemplate, InklingParser, OutputParser, dsml_v41_template, make_parser
+from .chat import ChatTemplate, InklingParser, MistralParser, OutputParser, dsml_v41_template, make_parser
 from .console import LEVELS, Console
 from .conversations import Conversations
 from .engine import Engine, EngineError, EnginePair
@@ -78,6 +78,7 @@ class State:
         self.ds_user = self.tok.id_of("<｜User｜>") if self.im_start is None else None
         self.ds_assistant = self.tok.id_of("<｜Assistant｜>") if self.im_start is None else None
         self.ink_user = self.tok.id_of("<|message_user|>")   # Inkling 2's user turns
+        self.mistral_inst = self.tok.id_of("[INST]")          # Mistral 5's user turns
         # images (--mmproj): prepared here, encoded by the engine; their raw pixels go to a folder it reads
         self.images = None
         self.image_pad = self.tok.id_of("<|image_pad|>")
@@ -464,7 +465,8 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
     one long generation no longer holds every other agent up."""
     dec = StreamDecoder(S.tok)
     parser = make_parser(S.template, thinking, tools)
-    wrap_up = WRAP_UP.replace("\n</think>\n\n", InklingParser.WRAP_CLOSE) if S.template.inkling else WRAP_UP
+    wrap_up = (WRAP_UP.replace("\n</think>\n\n", InklingParser.WRAP_CLOSE) if S.template.inkling else
+               WRAP_UP.replace("\n</think>\n\n", MistralParser.WRAP_CLOSE) if S.template.mistral else WRAP_UP)
     guard = ThinkingLoopGuard() if (thinking and S.args.think_guard) else None
     cguard = content_guard() if S.args.content_guard else None
     content_loop = False
@@ -503,6 +505,15 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                     cps.append(first)
             if last > 0:
                 cps.append(last)
+        elif S.template.mistral and allow_guard and ids:
+            # Mistral 5: the prompt ends at the last [/INST] or [/TOOL_RESULTS] (the model opens its own [THINK]): a
+            # snapshot there, and before the first [INST] (after the system prompt, the tools and the settings:
+            # other conversations with the same system prompt)
+            if S.mistral_inst is not None and S.mistral_inst in ids:
+                first = ids.index(S.mistral_inst)
+                if 0 < first < len(ids) - 1:
+                    cps.append(first)
+            cps.append(len(ids))
         elif S.template.inkling and allow_guard and ids:
             # Inkling 2: its prompt ends at the last message (the model writes its own <|message_model|> header):
             # a snapshot there (the next turn re-renders this answer without its thinking, sharing all before it)
@@ -735,6 +746,11 @@ def template_effort(eff):
         if num is not None:
             return min(max(num, 0), 99) / 100
         return eff if eff in ("none", "minimal", "low", "medium", "high", "xhigh", "max") else "high"
+    if S.template.mistral:
+        # Mistral 5: low / high / max (default high); no level turns thinking off
+        if num is not None:
+            return "low" if num <= 50 else "high" if num < 90 else "max"
+        return {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}.get(eff, eff if eff in ("low", "high", "max") else "high")
     if "DSML" in S.tok.chat_template:
         # DeepSeek-V4.1: an integer budget 1-100 or low / high / max (50 / 75 / 100)
         if num is not None:
@@ -787,6 +803,8 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
         kwargs.pop("reasoning_effort", None)   # Qwen4's template refuses a level with enable_thinking false
     if S.template.inkling and not thinking:
         kwargs["reasoning_effort"] = "none"   # Inkling's effort 0 (its card: the minimum still reasons a little)
+    if S.template.mistral and not thinking:
+        kwargs["reasoning_effort"] = "low"    # Mistral 5 always reasons; low is the least
     kwargs["enable_thinking"] = bool(thinking)
     messages = body.get("messages", [])
     if S.template.native_system:   # DeepSeek's order of parallel tool results (and of the images in them)
@@ -797,7 +815,9 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
     thinking = "<think>" in tail and "</think>" not in tail
     if S.template.inkling:   # the model opens its own thinking block; at effort 0 it seldom does
         thinking = kwargs.get("reasoning_effort") not in ("none", 0, 0.0)
-    if title and thinking and not S.template.inkling:   # such a template's title request: an empty think block, as Qwen's own no-think renders
+    if S.template.mistral:   # the model opens its own [THINK] at every level
+        thinking = True
+    if title and thinking and not S.template.inkling and not S.template.mistral:   # such a template's title request: an empty think block, as Qwen's own no-think renders
         text, thinking = text + "\n</think>\n\n", False
     t0 = time.perf_counter()
     ids = S.tok.encode_chat(text)
