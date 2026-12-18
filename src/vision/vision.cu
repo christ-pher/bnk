@@ -76,6 +76,8 @@ __global__ void pos_embed_k(const float * y, const float * bias, const float * t
                                  w11 * t11[i];
 }
 
+__device__ __forceinline__ float sat_h_v(float v) { return fminf(fmaxf(v, -65504.f), 65504.f); }
+
 // LayerNorm of fp32 rows (E wide) -> fp16
 __global__ void layernorm_k(const float * x, const float * w, const float * b, half * y, int E, float eps) {
     __shared__ float sh[32];
@@ -87,7 +89,7 @@ __global__ void layernorm_k(const float * x, const float * w, const float * b, h
     for (int i = threadIdx.x; i < E; i += blockDim.x) { const float d = xr[i] - mean; v += d * d; }
     const float rstd = rsqrtf(block_red<false>(v, sh) / E + eps);
     for (int i = threadIdx.x; i < E; i += blockDim.x)
-        y[(int64_t) blockIdx.x * E + i] = __float2half((xr[i] - mean) * rstd * w[i] + b[i]);
+        y[(int64_t) blockIdx.x * E + i] = __float2half_rn(sat_h_v((xr[i] - mean) * rstd * w[i] + b[i]));
 }
 
 // qkv rows [n][3E] of patches p0.. (fp32, bias not yet added) -> q, k, v [N][E] fp16; q and k rotated by the patch's
@@ -109,11 +111,11 @@ __global__ void qkv_rope_k(const float * qkv, const float * bias, half * q, half
         for (int part = 0; part < 2; ++part) {
             const float x0 = row[part * E + a] + bias[part * E + a], x1 = row[part * E + bb] + bias[part * E + bb];
             half * o = part ? k : q;
-            o[(int64_t) p * E + a] = __float2half(x0 * cs - x1 * sn);
-            o[(int64_t) p * E + bb] = __float2half(x1 * cs + x0 * sn);
+            o[(int64_t) p * E + a] = __float2half_rn(sat_h_v(x0 * cs - x1 * sn));
+            o[(int64_t) p * E + bb] = __float2half_rn(sat_h_v(x1 * cs + x0 * sn));
         }
     }
-    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half(row[2 * E + i] + bias[2 * E + i]);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half_rn(sat_h_v(row[2 * E + i] + bias[2 * E + i]));
 }
 
 // x += y + b (b may be null)
@@ -129,7 +131,7 @@ __global__ void rmsnorm_k(const float * x, const float * w, half * y, int E, flo
     float s = 0.f;
     for (int i = threadIdx.x; i < E; i += blockDim.x) s += xr[i] * xr[i];
     const float r = rsqrtf(block_red<false>(s, sh) / E + eps);
-    for (int i = threadIdx.x; i < E; i += blockDim.x) y[(int64_t) blockIdx.x * E + i] = __float2half(w[i] * (xr[i] * r));
+    for (int i = threadIdx.x; i < E; i += blockDim.x) y[(int64_t) blockIdx.x * E + i] = __float2half_rn(sat_h_v(w[i] * (xr[i] * r)));
 }
 
 // SwiGLU: rows of [gate | up] (fp32, 2F wide) -> silu(gate) * up (fp16, F wide)
@@ -138,7 +140,7 @@ __global__ void silu_mul_k(const float * gu, half * h, int F, int64_t n) {
     if (i >= n) return;
     const int64_t r = i / F, j = i % F;
     const float g = gu[r * 2 * F + j], u = gu[r * 2 * F + F + j];
-    h[i] = __float2half(g / (1.f + __expf(-g)) * u);
+    h[i] = __float2half_rn(sat_h_v(g / (1.f + __expf(-g)) * u));
 }
 
 // the aligner's input: each cell (ly, lx) of the merged grid gets its 3x3 block of normalized patches, ordered as
@@ -160,7 +162,7 @@ __global__ void cols_bias_k(float * y, const float * b, half * o, int ld, int c0
     if (i >= n) return;
     const int64_t r = i / nc, j = i % nc, at = r * ld + c0 + j;
     const float x = y[at] + b[j];
-    if (GELU) o[at] = __float2half(0.5f * x * (1.f + erff(x * 0.70710678f)));
+    if (GELU) o[at] = __float2half_rn(sat_h_v(0.5f * x * (1.f + erff(x * 0.70710678f))));
     else y[at] = x;
 }
 
@@ -172,7 +174,7 @@ __global__ void gelu_k(const float * y, const float * b, half * o, int E, int64_
     const float x = y[i] + b[i % E];
     const float g = TANH ? 0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)))
                          : 0.5f * x * (1.f + erff(x * 0.70710678f));
-    o[i] = __float2half(g);
+    o[i] = __float2half_rn(sat_h_v(g));
 }
 
 __global__ void add_bias_k(float * y, const float * b, int E, int64_t n) {
@@ -186,14 +188,14 @@ __global__ void softmax_k(half * S, int n) {
     half * s = S + (int64_t) blockIdx.x * n;
     float m = -FLT_MAX, l = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float x = __half2float(s[i]);
+        const float x = sat_h_v(__half2float(s[i]));
         if (x > m) { l = l * __expf(m - x) + 1.f; m = x; }
         else l += __expf(x - m);
     }
     const float gm = block_red<true>(m, shm);
     const float gl = block_red<false>(l * __expf(m - gm), shl);
-    const float inv = 1.f / gl;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = __float2half(__expf(__half2float(s[i]) - gm) * inv);
+    const float inv = gl > 0.f ? 1.f / gl : 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = __float2half_rn(sat_h_v(__expf(sat_h_v(__half2float(s[i])) - gm) * inv));
 }
 
 float bf16_to_f32(uint16_t v) {
@@ -1004,23 +1006,23 @@ __global__ void nemo_qkv_rope_k(const float * qkv, half * q, half * k, half * v,
         for (int part = 0; part < 2; ++part) {
             const float x0 = row[part * E + a], x1 = row[part * E + a + 1];
             half * o = part ? k : q;
-            o[(int64_t) p * E + a] = __float2half(x0 * cs - x1 * sn);
-            o[(int64_t) p * E + a + 1] = __float2half(x0 * sn + x1 * cs);
+            o[(int64_t) p * E + a] = __float2half_rn(sat_h_v(x0 * cs - x1 * sn));
+            o[(int64_t) p * E + a + 1] = __float2half_rn(sat_h_v(x0 * sn + x1 * cs));
         }
     }
-    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half(row[2 * E + i]);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half_rn(sat_h_v(row[2 * E + i]));
 }
 
 __global__ void nemo_f2h_k(const float * y, half * o, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) o[i] = __float2half(y[i]);
+    if (i < n) o[i] = __float2half_rn(sat_h_v(y[i]));
 }
 
 __global__ void nemo_gelu_tanh_k(const float * y, half * o, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = y[i];
-    o[i] = __float2half(0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))));
+    o[i] = __float2half_rn(sat_h_v(0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)))));
 }
 
 constexpr float kNemoTheta = 10000.f;
