@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(1024) k_topk_3pass(const float * __restrict__ 
     __shared__ int hist[2048];
     __shared__ int wtot[32];
     __shared__ uint32_t prefix_s;
-    __shared__ int need_s, exact_s, above_s, eq_taken_s;
+    __shared__ int need_s, exact_s, eq_taken_s;
     if (n <= K) {
         for (int i = threadIdx.x; i < K; i += blockDim.x) out[i] = i < n ? i : -1;
         if (threadIdx.x == 0) cnt[t] = n;
@@ -256,14 +256,26 @@ __global__ void __launch_bounds__(1024) k_topk_3pass(const float * __restrict__ 
     const uint32_t thr = prefix_s;
     const int need_eq = need_s;
     const bool exact = exact_s != 0;
-    if (threadIdx.x == 0) { above_s = 0; eq_taken_s = 0; }
+    if (threadIdx.x == 0) eq_taken_s = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += 1024) {
-        const uint32_t v = ord(row[i]);
-        if (exact ? (v >= thr) : (v > thr)) out[atomicAdd(&above_s, 1)] = i;
+    int above = 0;
+    for (int c0 = 0; c0 < n; c0 += 1024) {
+        const int i = c0 + threadIdx.x;
+        const bool take = i < n && (exact ? (ord(row[i]) >= thr) : (ord(row[i]) > thr));
+        const unsigned bal = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wtot[wp] = __popc(bal);
+        __syncthreads();
+        int before = __popc(bal & ((1u << lane) - 1u));
+        int tot = 0;
+        for (int w2 = 0; w2 < 32; ++w2) {
+            const int c = wtot[w2];
+            if (w2 < wp) before += c;
+            tot += c;
+        }
+        if (take) out[above + before] = i;
+        above += tot;
+        __syncthreads();
     }
-    __syncthreads();
-    const int above = above_s;
     if (!exact && need_eq > 0) {
         for (int c0 = 0; c0 < n; c0 += 1024) {
             const int base = eq_taken_s;

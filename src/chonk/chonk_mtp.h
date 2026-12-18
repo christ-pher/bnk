@@ -2,10 +2,11 @@
 // Runs on the last pipeline stage's GPU: shares the main model's output head (or an optional Q4_K draft head /
 // draft-vocab subset) and reads token_embd.weight directly from stage 0 over P2P (zero duplicate embedding VRAM).
 // Single-stream MQA + DSA + Latent-Shortcut MoE block, captured as CUDA graphs (greedy & lossless stochastic)
-// with side-stream overlap between the shared expert and routed MoE.
+// with side-stream overlap between the shared expert and routed MoE. Multi-slot with elastic KV caches.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "chonk/chonk_model.h"
 #include "core/gguf_model.h"
 #include "core/util.h"
+#include "core/vmem.h"
 #include "engine/engine_api.h"
 #include "engine/sampler.h"
 #include "kernels/gemm.h"
@@ -33,22 +35,27 @@ public:
     // Load mtp.* weights onto the current (last-stage) GPU. `tok_embd` may reside on stage 0's GPU if P2P is enabled.
     void load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat & tok_embd, const QMat & main_head,
               int max_ctx, cudaStream_t main_st, bool verbose, const std::string & draft_vocab = "",
-              bool p2p_embd = true);
+              bool p2p_embd = true, VramBudget * budget = nullptr, int slots = 1);
 
     bool loaded() const { return loaded_; }
     size_t vram_bytes() const { return vram_; }
-    size_t kv_bytes() const { return kv_bytes_; }
+    size_t kv_bytes_mapped() const;
     bool raw_mix_input() const { return !use_post_norm_; }
+
+    // Multi-slot selection and elastic KV management (caller holds no device requirement; DeviceScope handled inside)
+    void select(int slot);
+    void ensure_ctx(int slot, int cells);
+    void release_ctx(int slot, int cells);
 
     // Synchronize any async !draft MTP work before touching shared state or resetting.
     void sync_async();
     void reset();
 
     // Fast batched prefill KV/IK feed on `st` using the stage's Gemm & scratch buffers (zero extra VRAM).
-    // Feeds cell `pos0 - 1` if `prev_R` is non-null (pairing prev_R with tok_dev[0]), then cells
-    // `pos0 .. pos0 + n - 2` (pairing R_rows[r] with tok_dev[r + 1]).
+    // Feeds cell `pos0 - 1` if `prev_R` is non-null (pairing prev_R with h_tok[0]), then cells
+    // `pos0 .. pos0 + n - 2` (pairing R_rows[r] with h_tok[r + 1]).
     struct PrefillScratch {
-        int32_t * tok = nullptr;   // [max_n] device tokens (caller fills or we copy from h_tok)
+        int32_t * tok = nullptr;   // [max_n] device tokens
         float * emb = nullptr;     // [max_n][E]
         float * x = nullptr;       // [max_n][E]
         float * proj = nullptr;    // [max_n][2*D + ID]
@@ -68,19 +75,35 @@ public:
         set_sampling(sp);
     }
     void set_sampling(const SamplingParams & sp) override {
-        sp_ = sp;
-        if (sp.seed) draft_sampler_.seed(sp.seed ^ 0x9e3779b97f4a7c15ULL);
+        if (!cur_) return;
+        cur_->sp = sp;
+        if (sp.seed) cur_->draft_sampler.seed(sp.seed ^ 0x9e3779b97f4a7c15ULL);
     }
     const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override {
-        if (slot != 0 || i < 0 || i >= (int) dists_.size() || dists_[i].empty()) return nullptr;
-        return &dists_[i];
+        if (slot < 0 || slot >= (int) slots_.size()) return nullptr;
+        const auto & d = slots_[slot]->dists;
+        if (i < 0 || i >= (int) d.size() || d[i].empty()) return nullptr;
+        return &d[i];
     }
     const std::vector<std::pair<int32_t, float>> * last_dist(int slot) const override {
-        if (slot != 0 || dists_.empty() || dists_.back().empty()) return nullptr;
-        return &dists_.back();
+        if (slot < 0 || slot >= (int) slots_.size()) return nullptr;
+        const auto & d = slots_[slot]->dists;
+        if (d.empty() || d.back().empty()) return nullptr;
+        return &d.back();
     }
 
 private:
+    struct Slot {
+        ElasticBuf kv_k, kv_v, kv_ik;
+        DevBuf<float> R;   // [E] kept draft residual for step()
+        SamplingParams sp;
+        Sampler draft_sampler;
+        std::vector<std::vector<std::pair<int32_t, float>>> dists;
+        // graphs[n][mode][dsa] (mode: 0=!draft, 1=greedy draft, 2=stochastic draft)
+        cudaGraphExec_t graphs[kMaxWin + 1][3][2] = {};
+        cudaGraphExec_t step_graphs[2][2] = {};
+    };
+
     bool loaded_ = false;
     int dev_ = 0;
     int max_ctx_ = 0;
@@ -89,9 +112,9 @@ private:
     bool greedy_draft_ = false;
     bool use_side_stream_ = true;
     bool swap_eh_ = false;
-    bool use_post_norm_ = false;
-    bool step_post_norm_ = false;
-    size_t vram_ = 0, kv_bytes_ = 0;
+    bool use_post_norm_ = true;
+    bool step_post_norm_ = true;
+    size_t vram_ = 0;
 
     ChonkConfig cfg_;
     QMat tok_embd_;
@@ -121,11 +144,14 @@ private:
     const float * head_norm_ = nullptr;
     std::vector<void *> allocs_;
 
-    // KV + indexer key caches [max_ctx]
-    DevBuf<half> kc_, vc_, ikc_;
+    // Per-slot state
+    std::vector<std::unique_ptr<Slot>> slots_;
+    Slot * cur_ = nullptr;
+    int cur_slot_ = 0;
+    std::vector<int> multi_slots_;
 
-    // Decode / draft scratch (sized for kMaxWin)
-    DevBuf<float> Rin_, emb_, x_, R_, h_, sc_, q_, proj_, ao_, u_, u2_;
+    // Shared decode / draft scratch (sized for kMaxWin)
+    DevBuf<float> Rin_, emb_, x_, h_, sc_, q_, proj_, ao_, u_, u2_;
     DevBuf<float> attn_scratch_, iq_, iw_, iscore_, sp_scratch_;
     DevBuf<int32_t> isel_;
     DevBuf<int> icnt_;
@@ -146,7 +172,6 @@ private:
     cudaStream_t main_st_ = nullptr, st_ = nullptr, sb_ = nullptr;
     cudaEvent_t main_ev_ = nullptr, ev_fork_ = nullptr, ev_join_ = nullptr;
     bool async_pending_ = false;
-    // h_io_ layout: [0]: out tok, [4..19]: input tokens (kMaxWin), [20]: cell0, [21]: last cell
     static constexpr int kIoTok = 4;
     static constexpr int kIoCell = 20;
     static constexpr int kIoSize = 24;
@@ -155,23 +180,13 @@ private:
     int32_t * h_tk_ids_ = nullptr;
     float * h_tk_vals_ = nullptr;
 
-    // CUDA graphs:
-    //   graphs_[n][mode][dsa] (mode: 0=!draft, 1=greedy draft, 2=stochastic draft)
-    //   step_graphs_[stoch][dsa]
-    cudaGraphExec_t graphs_[kMaxWin + 1][3][2] = {};
-    cudaGraphExec_t step_graphs_[2][2] = {};
-
-    // Stochastic sampling state
-    SamplingParams sp_;
-    Sampler draft_sampler_;
     std::vector<float> temp_scales_;
-    std::vector<std::vector<std::pair<int32_t, float>>> dists_;
 
-    bool is_stochastic() const { return !greedy_draft_ && !sp_.greedy(); }
+    bool is_stochastic(const Slot & sl) const { return !greedy_draft_ && !sl.sp.greedy(); }
     void after_main();
     int forward(int n, int cell0, bool draft, bool from_R, float * prob);
     void enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_active);
-    int32_t sample_from_topk(int step_idx, const int32_t * ids, const float * vals,
+    int32_t sample_from_topk(Slot & sl, int step_idx, const int32_t * ids, const float * vals,
                              std::vector<std::pair<int32_t, float>> & q, float * conf_out);
 };
 

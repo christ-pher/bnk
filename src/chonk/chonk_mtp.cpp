@@ -36,13 +36,16 @@ ChonkMtp::~ChonkMtp() {
     if (!loaded_) return;
     DeviceScope ds(dev_);
     sync_async();
-    for (int n = 0; n <= kMaxWin; ++n)
-        for (int m = 0; m < 3; ++m)
+    for (auto & sp : slots_) {
+        for (int n = 0; n <= kMaxWin; ++n)
+            for (int m = 0; m < 3; ++m)
+                for (int d = 0; d < 2; ++d)
+                    if (sp->graphs[n][m][d]) cudaGraphExecDestroy(sp->graphs[n][m][d]);
+        for (int s = 0; s < 2; ++s)
             for (int d = 0; d < 2; ++d)
-                if (graphs_[n][m][d]) cudaGraphExecDestroy(graphs_[n][m][d]);
-    for (int s = 0; s < 2; ++s)
-        for (int d = 0; d < 2; ++d)
-            if (step_graphs_[s][d]) cudaGraphExecDestroy(step_graphs_[s][d]);
+                if (sp->step_graphs[s][d]) cudaGraphExecDestroy(sp->step_graphs[s][d]);
+    }
+    slots_.clear();
     for (void * p : allocs_) cudaFree(p);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
@@ -56,7 +59,8 @@ ChonkMtp::~ChonkMtp() {
 }
 
 void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat & tok_embd, const QMat & main_head,
-                    int max_ctx, cudaStream_t main_st, bool verbose, const std::string & draft_vocab, bool p2p_embd) {
+                    int max_ctx, cudaStream_t main_st, bool verbose, const std::string & draft_vocab, bool p2p_embd,
+                    VramBudget * budget, int slots) {
     if (!gguf.find("mtp.linear")) throw std::runtime_error("nemochonk: GGUF has no mtp.* tensors");
     cfg_ = cfg;
     main_head_ = main_head;
@@ -66,8 +70,6 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
 
     greedy_draft_ = getenv("BNK_MTP_GREEDY_DRAFT") && atoi(getenv("BNK_MTP_GREEDY_DRAFT")) != 0;
     use_side_stream_ = !getenv("BNK_MTP_NO_SIDE_STREAM") || atoi(getenv("BNK_MTP_NO_SIDE_STREAM")) == 0;
-    // Verified Mistral 5 Nano MTP wiring: post-output_norm hidden state, [e, h] concat, pre-attention shortcut MoE,
-    // and post-mtp.norm hidden state feedback into step().
     use_post_norm_ = true;
     swap_eh_ = false;
     step_post_norm_ = true;
@@ -194,7 +196,6 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
         const size_t rb = ggml_row_size((ggml_type) dt, cols);
         size_t vfree = 0, vtotal = 0;
         cudaMemGetInfo(&vfree, &vtotal);
-        // Leave >= 1 GiB headroom after allocating the draft head
         if (rb >= ht->row_bytes() || vfree < rb * (size_t) n + (1ULL << 30)) return false;
         std::vector<uint8_t> q(rb * (size_t) n);
         const int nth = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
@@ -240,16 +241,23 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
     const bool want_q4_head = !dhead_.valid() && (!getenv("BNK_MTP_Q4_HEAD") || atoi(getenv("BNK_MTP_Q4_HEAD")) != 0);
     if (want_q4_head) build_q4_head(ht, nullptr);
 
-    // KV + indexer key caches [max_ctx]
-    kc_.alloc((size_t) max_ctx * D);
-    vc_.alloc((size_t) max_ctx * D);
-    kv_bytes_ = (size_t) 2 * max_ctx * D * sizeof(half);
-    if (has_idx_) {
-        ikc_.alloc((size_t) max_ctx * ID);
-        kv_bytes_ += (size_t) max_ctx * ID * sizeof(half);
+    // Per-slot elastic KV + indexer key caches (virtual address reserved for max_ctx, mapped lazily as slots grow)
+    const int nslots = std::max(1, slots);
+    const size_t kv_max_bytes = (size_t) max_ctx * D * sizeof(half);
+    const size_t ik_max_bytes = (size_t) max_ctx * ID * sizeof(half);
+    slots_.clear();
+    for (int s = 0; s < nslots; ++s) {
+        auto sp = std::make_unique<Slot>();
+        sp->kv_k.reserve(kv_max_bytes, budget, "ChonkMTP K");
+        sp->kv_v.reserve(kv_max_bytes, budget, "ChonkMTP V");
+        if (has_idx_) sp->kv_ik.reserve(ik_max_bytes, budget, "ChonkMTP IK");
+        sp->R.alloc(E);
+        slots_.push_back(std::move(sp));
     }
+    cur_slot_ = 0;
+    cur_ = slots_[0].get();
 
-    // Decode / draft scratch (kMaxWin rows)
+    // Shared decode / draft scratch (kMaxWin rows)
     const int W = kMaxWin;
     const int tail_w = 2 * D + (has_idx_ ? ID : 0);
     const int maxk = std::max({2 * E, QD, F_sh_, c.F_exp});
@@ -257,7 +265,6 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
     Rin_.alloc((size_t) W * E);
     emb_.alloc((size_t) W * E);
     x_.alloc((size_t) W * E);
-    R_.alloc(E);
     h_.alloc(E);
     sc_.alloc(E);
     q_.alloc(QD);
@@ -313,10 +320,44 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
 
     loaded_ = true;
     if (verbose)
-        fprintf(stderr, "bnk: nemochonk MTP (depth %d): %.2f GiB weights + %.2f GiB K/V, draft head over %s tokens%s\n",
-                c.mtp_depth, vram_ / 1073741824.0, kv_bytes_ / 1073741824.0,
+        fprintf(stderr, "bnk: nemochonk MTP (depth %d, %d slot%s, elastic K/V): %.2f GiB weights, draft head over %s tokens%s\n",
+                c.mtp_depth, nslots, nslots == 1 ? "" : "s", vram_ / 1073741824.0,
                 n_dvocab_ ? std::to_string(n_dvocab_).c_str() : "all",
-                dhead_.valid() && !n_dvocab_ ? " (Q4_K)" : (dhead_.valid() ? " (Q4_K)" : ""));
+                dhead_.valid() ? " (Q4_K)" : "");
+}
+
+size_t ChonkMtp::kv_bytes_mapped() const {
+    size_t b = 0;
+    for (const auto & sp : slots_) b += sp->kv_k.mapped() + sp->kv_v.mapped() + sp->kv_ik.mapped();
+    return b;
+}
+
+void ChonkMtp::select(int slot) {
+    if (!loaded_) return;
+    if (slot < 0 || slot >= (int) slots_.size()) throw std::runtime_error("nemochonk mtp: bad slot");
+    cur_slot_ = slot;
+    cur_ = slots_[slot].get();
+}
+
+void ChonkMtp::ensure_ctx(int slot, int cells) {
+    if (!loaded_) return;
+    DeviceScope ds(dev_);
+    Slot & sl = *slots_.at(slot);
+    const int n = std::min(max_ctx_, std::max(0, cells));
+    sl.kv_k.ensure((size_t) n * cfg_.head_dim * sizeof(half));
+    sl.kv_v.ensure((size_t) n * cfg_.head_dim * sizeof(half));
+    if (has_idx_) sl.kv_ik.ensure((size_t) n * cfg_.idx_dim * sizeof(half));
+}
+
+void ChonkMtp::release_ctx(int slot, int cells) {
+    if (!loaded_) return;
+    DeviceScope ds(dev_);
+    sync_async();
+    Slot & sl = *slots_.at(slot);
+    const int n = std::min(max_ctx_, std::max(0, cells));
+    sl.kv_k.shrink_to((size_t) n * cfg_.head_dim * sizeof(half));
+    sl.kv_v.shrink_to((size_t) n * cfg_.head_dim * sizeof(half));
+    if (has_idx_) sl.kv_ik.shrink_to((size_t) n * cfg_.idx_dim * sizeof(half));
 }
 
 void ChonkMtp::sync_async() {
@@ -327,8 +368,10 @@ void ChonkMtp::sync_async() {
 }
 
 void ChonkMtp::reset() {
+    if (!loaded_) return;
     sync_async();
-    dists_.clear();
+    cur_->dists.clear();
+    release_ctx(cur_slot_, 0);
 }
 
 void ChonkMtp::after_main() {
@@ -342,9 +385,13 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
                             Gemm & gemm, const PrefillScratch & sc, cudaStream_t st) {
     if (!loaded_ || n <= 0) return;
     sync_async();
+    ensure_ctx(cur_slot_, pos0 + n);
     const ChonkConfig & c = cfg_;
     const int E = c.E, D = c.head_dim, ID = c.idx_dim;
     const int tail_w = 2 * D + (has_idx_ ? ID : 0);
+    half * kc = cur_->kv_k.as<half>();
+    half * vc = cur_->kv_v.as<half>();
+    half * ikc = has_idx_ ? cur_->kv_ik.as<half>() : nullptr;
 
     // 1. Boundary cell pos0 - 1 (1 row: use fast T=1 GEMV so we never invoke cuBLAS/dequant for m=1)
     if (prev_R && pos0 > 0) {
@@ -357,7 +404,7 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
         chonk_mtp_dual_rmsnorm(sc.x, attn_norm_, nullptr, &act_, nullptr, nullptr, nullptr, nullptr, 1, E, c.eps,
                                false, st);
         gemv(kv_ik_, &act_, nullptr, 0, 1, sc.proj, tail_w, false, st);
-        chonk_mqa_kv_ik_store(sc.proj, tail_w, kc_, vc_, has_idx_ ? ikc_.p : nullptr, idx_k_norm_, idx_k_norm_b_,
+        chonk_mqa_kv_ik_store(sc.proj, tail_w, kc, vc, ikc, idx_k_norm_, idx_k_norm_b_,
                               c.idx_eps, nullptr, pos0 - 1, 1, D, ID, st);
     }
 
@@ -375,8 +422,6 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
                                false, st);
         gemv(kv_ik_, &act_, nullptr, 0, m, sc.proj, tail_w, false, st);
     } else {
-        // Pad GEMM batch to multiple of 8 (n is <= chunk_ and chunk_ is a multiple of 8, so m_pad <= chunk_) so
-        // cuBLAS always hits aligned Tensor Core kernels (128x128_tn_align8) instead of slow align1 fallbacks!
         const int m_pad = (m + 7) & ~7;
         chonk_mtp_input_norm(sc.emb, norm_e_, R_rows, norm_h_, m, E, c.eps, swap_eh_, nullptr, gemm.xbuf(), st);
         if (m_pad > m)
@@ -388,11 +433,11 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
             CUDA_CHECK(cudaMemsetAsync(gemm.xbuf() + (size_t) m * E, 0, (size_t) (m_pad - m) * E * sizeof(half), st));
         gemm.run_h(kv_ik_, gemm.xbuf(), E, m_pad, sc.proj, tail_w);
     }
-    chonk_mqa_kv_ik_store(sc.proj, tail_w, kc_, vc_, has_idx_ ? ikc_.p : nullptr, idx_k_norm_, idx_k_norm_b_,
+    chonk_mqa_kv_ik_store(sc.proj, tail_w, kc, vc, ikc, idx_k_norm_, idx_k_norm_b_,
                           c.idx_eps, nullptr, pos0, m, D, ID, st);
 }
 
-int32_t ChonkMtp::sample_from_topk(int step_idx, const int32_t * ids, const float * vals,
+int32_t ChonkMtp::sample_from_topk(Slot & sl, int step_idx, const int32_t * ids, const float * vals,
                                    std::vector<std::pair<int32_t, float>> & q, float * conf_out) {
     std::pair<int32_t, float> top[kDraftK];
     for (int i = 0; i < kDraftK; ++i) top[i] = {ids[i], vals[i]};
@@ -400,7 +445,7 @@ int32_t ChonkMtp::sample_from_topk(int step_idx, const int32_t * ids, const floa
         return a.second > b.second || (a.second == b.second && a.first < b.first);
     });
     const float scale = temp_scales_.empty() ? 1.f : temp_scales_[std::min(step_idx, (int) temp_scales_.size() - 1)];
-    if (sp_.greedy() || scale <= 0.f) {
+    if (sl.sp.greedy() || scale <= 0.f) {
         q.clear();
         if (conf_out) {
             double z = 0.0;
@@ -410,17 +455,17 @@ int32_t ChonkMtp::sample_from_topk(int step_idx, const int32_t * ids, const floa
         }
         return top[0].first;
     }
-    const int k_use = (sp_.top_k > 0 && sp_.top_k < kDraftK) ? sp_.top_k : kDraftK;
+    const int k_use = (sl.sp.top_k > 0 && sl.sp.top_k < kDraftK) ? sl.sp.top_k : kDraftK;
     int32_t sids[kDraftK];
     float svals[kDraftK];
     for (int i = 0; i < k_use; ++i) {
         sids[i] = top[i].first;
         svals[i] = top[i].second;
     }
-    SamplingParams dsp = sp_;
-    dsp.temperature = sp_.temperature * scale;
-    draft_sampler_.distribution_topk(sids, svals, k_use, dsp, q);
-    const int32_t tok = draft_sampler_.draw(q);
+    SamplingParams dsp = sl.sp;
+    dsp.temperature = sl.sp.temperature * scale;
+    sl.draft_sampler.distribution_topk(sids, svals, k_use, dsp, q);
+    const int32_t tok = sl.draft_sampler.draw(q);
     if (conf_out) *conf_out = q.empty() ? 0.f : q[0].second;
     return tok;
 }
@@ -430,11 +475,11 @@ int ChonkMtp::run(const float * R_rows, const int32_t * next_tokens, int n, int 
     if (n < 1 || n > kMaxWin) throw std::runtime_error("nemochonk mtp: bad row count");
     const int E = cfg_.E;
     sync_async();
-    dists_.clear();
+    ensure_ctx(cur_slot_, cell0 + n);
+    cur_->dists.clear();
     after_main();
     CUDA_CHECK(cudaMemcpyAsync(Rin_.p, R_rows, (size_t) n * E * 4, cudaMemcpyDeviceToDevice, st_));
     if (!draft && st_ != main_st_) {
-        // Ensure main_st_ cannot overwrite R_rows before Rin_ copy finishes, allowing !draft to execute asynchronously.
         CUDA_CHECK(cudaEventRecord(main_ev_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(main_st_, main_ev_, 0));
     }
@@ -445,32 +490,48 @@ int ChonkMtp::run(const float * R_rows, const int32_t * next_tokens, int n, int 
 int ChonkMtp::step(int32_t tok, int cell, float * prob) {
     DeviceScope ds(dev_);
     sync_async();
+    ensure_ctx(cur_slot_, cell + 1);
     h_io_[kIoTok] = tok < 0 ? 0 : tok;
     return forward(1, cell, true, true, prob);
 }
 
 void ChonkMtp::run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out) {
-    if (items.size() != 1 || items[0].slot != 0) throw std::runtime_error("nemochonk mtp: one conversation slot");
-    tok_out[0] = run(items[0].R_rows, items[0].tokens, items[0].n, items[0].cell0, true, &prob_out[0]);
+    const int saved = cur_slot_;
+    multi_slots_.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto & it = items[i];
+        multi_slots_[i] = it.slot;
+        select(it.slot);
+        tok_out[i] = run(it.R_rows, it.tokens, it.n, it.cell0, true, &prob_out[i]);
+    }
+    select(saved);
 }
 
 void ChonkMtp::step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out) {
-    if (items.size() != 1) throw std::runtime_error("nemochonk mtp: one conversation slot");
-    tok_out[0] = step(items[0].tok, items[0].cell, &prob_out[0]);
+    const int saved = cur_slot_;
+    std::vector<int> next_slots(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const int sl = multi_slots_.at(items[i].prev);
+        next_slots[i] = sl;
+        select(sl);
+        tok_out[i] = step(items[i].tok, items[i].cell, &prob_out[i]);
+    }
+    multi_slots_ = std::move(next_slots);
+    select(saved);
 }
 
 int ChonkMtp::forward(int n, int cell0, bool draft, bool from_R, float * prob) {
     const double t0 = now_ms();
     if (cell0 + n > max_ctx_) throw std::runtime_error("nemochonk mtp: context full");
-    const bool stoch = draft && is_stochastic();
+    const bool stoch = draft && is_stochastic(*cur_);
     const bool dsa_active = has_idx_ && (cell0 + n > cfg_.idx_topk);
     h_io_[kIoCell] = cell0;
     h_io_[kIoCell + 1] = cell0 + n - 1;
 
     static const bool graphs_on = env_int("BNK_CHONK_MTP_GRAPHS", 1) != 0;
     if (graphs_on) {
-        cudaGraphExec_t & g = from_R ? step_graphs_[stoch ? 1 : 0][dsa_active ? 1 : 0]
-                                     : graphs_[n][!draft ? 0 : (stoch ? 2 : 1)][dsa_active ? 1 : 0];
+        cudaGraphExec_t & g = from_R ? cur_->step_graphs[stoch ? 1 : 0][dsa_active ? 1 : 0]
+                                     : cur_->graphs[n][!draft ? 0 : (stoch ? 2 : 1)][dsa_active ? 1 : 0];
         if (!g) {
             cudaGraph_t gr;
             CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
@@ -494,9 +555,9 @@ int ChonkMtp::forward(int n, int cell0, bool draft, bool from_R, float * prob) {
     async_pending_ = false;
     int32_t tok = -1;
     if (stoch) {
-        const int step_idx = (int) dists_.size();
-        dists_.emplace_back();
-        tok = sample_from_topk(step_idx, h_tk_ids_, h_tk_vals_, dists_.back(), prob);
+        const int step_idx = (int) cur_->dists.size();
+        cur_->dists.emplace_back();
+        tok = sample_from_topk(*cur_, step_idx, h_tk_ids_, h_tk_vals_, cur_->dists.back(), prob);
     } else {
         if (prob) *prob = h_prob_[0];
         tok = h_io_[0];
@@ -510,16 +571,20 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
     const ChonkConfig & c = cfg_;
     const int E = c.E, QD = c.q_dim(), D = c.head_dim, IH = c.idx_heads, ID = c.idx_dim;
     const int tail_w = 2 * D + (has_idx_ ? ID : 0);
-    const float * Rsrc = from_R ? R_.p : Rin_.p;
+    float * slot_R = cur_->R.p;
+    half * kc = cur_->kv_k.as<half>();
+    half * vc = cur_->kv_v.as<half>();
+    half * ikc = has_idx_ ? cur_->kv_ik.as<half>() : nullptr;
+    const float * Rsrc = from_R ? slot_R : Rin_.p;
 
     CUDA_CHECK(cudaMemcpyAsync(pos_dev_.p, h_io_ + kIoCell, 8, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(tok_dev_.p, h_io_ + kIoTok, (size_t) n * 4, cudaMemcpyHostToDevice, st_));
 
-    // 1. Input fusion: [rms(emb)*norm_e | rms(h)*norm_h] -> ActQ8(2*E) -> linear -> x_ (or directly R_ when n == 1)
+    // 1. Input fusion: [rms(emb)*norm_e | rms(h)*norm_h] -> ActQ8(2*E) -> linear -> x_ (or directly slot_R when n == 1)
     dequant_gather(tok_embd_, tok_dev_, n, emb_, st_);
     act_.h = n >= 4 ? acth_.p : nullptr;
     chonk_mtp_input_norm(emb_, norm_e_, Rsrc, norm_h_, n, E, c.eps, swap_eh_, &act_, nullptr, st_);
-    float * xbuf = (n == 1) ? R_.p : x_.p;
+    float * xbuf = (n == 1) ? slot_R : x_.p;
     gemv(linear_, &act_, nullptr, 0, n, xbuf, E, false, st_);
 
     // 2. Dual RMSNorm: attn_norm for all n rows (+ fp32 h_ on last row if DSA active), sc_norm on last row if draft
@@ -542,7 +607,7 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
             gemv(wq_, &act_last, nullptr, 0, 1, q_, QD, false, st_);
         }
     }
-    chonk_mqa_kv_ik_store(proj_, tail_w, kc_, vc_, has_idx_ ? ikc_.p : nullptr, idx_k_norm_, idx_k_norm_b_,
+    chonk_mqa_kv_ik_store(proj_, tail_w, kc, vc, ikc, idx_k_norm_, idx_k_norm_b_,
                           c.idx_eps, pos_dev_.p, 0, n, D, ID, st_);
     if (!draft) return;
 
@@ -556,13 +621,13 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
         chonk_layernorm(h_, E, idx_q_norm_, idx_q_norm_b_, nullptr, E, 1, E, c.idx_eps, st_, &act_);
         gemv(idx_wq_, &act_, nullptr, 0, 1, iq_, IH * ID, false, st_);
         gemv(idx_wts_, nullptr, h_, E, 1, iw_, IH, false, st_);
-        chonk_dsa_select(iq_, iw_, wscale, ikc_, 1, IH, ID, 0, c.idx_topk, iscore_, max_ctx_,
+        chonk_dsa_select(iq_, iw_, wscale, ikc, 1, IH, ID, 0, c.idx_topk, iscore_, max_ctx_,
                          isel_, icnt_, st_, pos_dev_.p + 1, max_ctx_);
-        chonk_sparse_attn(q_, kc_, vc_, isel_, icnt_, c.idx_topk, 1, c.n_head, D, scale, nullptr,
+        chonk_sparse_attn(q_, kc, vc, isel_, icnt_, c.idx_topk, 1, c.n_head, D, scale, nullptr,
                           sp_scratch_, kDsaSplits, st_, QD, &act_);
         ao_quantized = true;
     } else {
-        const bool ok = attention_decode_tc(q_, kc_, vc_, nullptr, ao_, 1, c.n_head, 1, D, pos_dev_.p + 1, scale,
+        const bool ok = attention_decode_tc(q_, kc, vc, nullptr, ao_, 1, c.n_head, 1, D, pos_dev_.p + 1, scale,
                                             attn_scratch_, st_);
         if (!ok) throw std::runtime_error("nemochonk mtp: attention_decode_tc unsupported");
     }
@@ -579,7 +644,6 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
         CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
     }
 
-    // Routed experts on st_
     gemv(router_, nullptr, sc_, E, 1, rlog_, c.n_exp, false, st_);
     gemv(lat_down_, &act_sc_, nullptr, 0, 1, lat_, c.L, false, st_);
     ChonkMoe a;
@@ -612,7 +676,6 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
     chonk_moe(a, st_);
     gemv(lat_up_, &act_sc_, nullptr, 0, 1, u_, E, false, st_);
 
-    // Shared expert on sh_st (reads/overwrites act_ only — zero conflict with st_!)
     gemv(sh_up_, &act_, nullptr, 0, 1, hbuf_, F_sh_, false, sh_st);
     chonk_relu2c_out(hbuf_, F_sh_, 1, F_sh_, c.clamp, &act_, nullptr, sh_st);
     gemv(sh_down_, &act_, nullptr, 0, 1, u2_, E, false, sh_st);
@@ -622,9 +685,9 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
         CUDA_CHECK(cudaStreamWaitEvent(st_, ev_join_, 0));
     }
 
-    // 7. Post-FFN residual add + mtp.norm -> act_ (with act_.s valid for Q4_K draft head!)
-    chonk_mtp_add_rmsnorm(RL, u_, u2_, head_norm_, step_post_norm_ ? R_.p : nullptr, &act_, E, c.eps, st_);
-    if (!step_post_norm_ && n > 1) copy_f32(R_, RL, E, st_);
+    // 7. Post-FFN residual add + mtp.norm -> act_ (and write post-mtp.norm to slot_R for next step())
+    chonk_mtp_add_rmsnorm(RL, u_, u2_, head_norm_, step_post_norm_ ? slot_R : nullptr, &act_, E, c.eps, st_);
+    if (!step_post_norm_ && n > 1) copy_f32(slot_R, RL, E, st_);
 
     // 8. Draft head + greedy argmax or lossless stochastic top-k
     const QMat & head = dhead_.valid() ? dhead_ : main_head_;
