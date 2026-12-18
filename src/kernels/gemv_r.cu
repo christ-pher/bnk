@@ -93,11 +93,20 @@ __global__ void __launch_bounds__(256, 4) gemv_r_k(const uint8_t * __restrict__ 
                         i0 = __dp4a(u.w[1], a0.y, i0);
                         i0 = __dp4a(u.w[2], a0.z, i0);
                         i0 = __dp4a(u.w[3], a0.w, i0);
-                        int i1 = __dp4a(u.w[4], a1.x, 0);
-                        i1 = __dp4a(u.w[5], a1.y, i1);
-                        i1 = __dp4a(u.w[6], a1.z, i1);
-                        i1 = __dp4a(u.w[7], a1.w, i1);
-                        float v = u.d0 * (float) i0 + u.d1 * (float) i1;
+                        float v;
+                        if constexpr (FMT == QT_Q8_0 || FMT == QT_IQ4_NL || FMT == QT_MXFP4) {
+                            i0 = __dp4a(u.w[4], a1.x, i0);
+                            i0 = __dp4a(u.w[5], a1.y, i0);
+                            i0 = __dp4a(u.w[6], a1.z, i0);
+                            i0 = __dp4a(u.w[7], a1.w, i0);
+                            v = u.d0 * (float) i0;
+                        } else {
+                            int i1 = __dp4a(u.w[4], a1.x, 0);
+                            i1 = __dp4a(u.w[5], a1.y, i1);
+                            i1 = __dp4a(u.w[6], a1.z, i1);
+                            i1 = __dp4a(u.w[7], a1.w, i1);
+                            v = u.d0 * (float) i0 + u.d1 * (float) i1;
+                        }
                         if constexpr (RT<FMT>::HAS_MIN) {
                             int s0, s1;
                             if (as_s) {
@@ -393,9 +402,10 @@ static void launch_mma_k(const QMat & W, const void * x, int64_t ldx, int T, flo
                  : FMT == QT_F16 && !XF && nsb >= 64 && W.rows >= 2048 ? 2 : 1;
     const int groups = (int) ((W.rows + 8 * rg - 1) / (8 * rg)), per_block = 8 / ks;
     const ROff o{W.r_off[0], W.r_off[1], W.r_off[2], W.r_off[3], W.r_off[4]};
-    // BNK_GEMV_MMA_U: steps of loads issued together (fp16 weights; 1 = the kernel before 2026-12-04)
-    static const int u_env = getenv("BNK_GEMV_MMA_U") ? atoi(getenv("BNK_GEMV_MMA_U")) : 1;
-    const int u = FMT == QT_F16 && T <= 8 ? u_env : 1;
+    // BNK_GEMV_MMA_U: steps of loads issued together (default: 2 for Q8_0 T<=8 when RG==1, 1 for F16)
+    static const int u_env = getenv("BNK_GEMV_MMA_U") ? atoi(getenv("BNK_GEMV_MMA_U")) : 0;
+    const int u = (FMT == QT_F16 && T <= 8) ? (u_env ? u_env : 1)
+                : (FMT == QT_Q8_0 && T <= 8 && rg == 1) ? (u_env ? u_env : 2) : 1;
     // BNK_GEMV_MMA_CO=1: fp16 weights read coalesced (a row's 4 quad pairs on 64 contiguous bytes)
     static const bool co_env = getenv("BNK_GEMV_MMA_CO") && atoi(getenv("BNK_GEMV_MMA_CO"));
     const bool co = FMT == QT_F16 && co_env;
@@ -663,10 +673,17 @@ static std::pair<int, int> fx_shape(const QMat & W, int T) {
     // bench/qwen4/PLAN.md E2
     const int64_t nch = W.cols / 8;
     if (T == 1) {
-        if (nch >= 256) return W.rows >= 2048 ? std::pair<int, int>{1, 8} : std::pair<int, int>{1, 4};
+        if (nch >= 256) {
+            if (W.rows <= 256) return {1, 8};   // small-row F32 projections (e.g. GDP db [96, 3072]): 96 blocks vs 48
+            return W.rows >= 2048 ? std::pair<int, int>{1, 8} : std::pair<int, int>{1, 4};
+        }
         return {0, 0};   // short rows: v1 (one warp a row) is as fast
     }
-    if (nch >= 256) return W.rows >= 4096 ? std::pair<int, int>{4, 4} : std::pair<int, int>{4, 8};
+    if (nch >= 256) {
+        if (W.rows <= 256) return {1, 8};    // e.g. GDP db [96, 3072]: 96 blocks vs 24 (4x SM utilization)
+        if (W.rows <= 1024) return {1, 4};   // e.g. MoE router [512, 3072]: 256 blocks & per=96=3*32 (0 idle lanes)
+        return W.rows >= 4096 ? std::pair<int, int>{4, 4} : std::pair<int, int>{4, 8};
+    }
     if (nch >= 64) return {4, 2};
     return {2, 1};
 }

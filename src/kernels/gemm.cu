@@ -16,11 +16,28 @@ namespace bnk {
 
 __device__ __forceinline__ float sat_h_gemm(float v) { return fminf(fmaxf(v, -65504.f), 65504.f); }
 
-__global__ void f32_to_f16_k(const float * x, half * y, int64_t n) {
+__global__ void f32_to_f16_k(const float * __restrict__ x, half * __restrict__ y, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = __float2half_rn(sat_h_gemm(x[i]));
 }
+__global__ void f32_to_f16_vec4_k(const float4 * __restrict__ x, uint2 * __restrict__ y, int64_t n4) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = x[i];
+        const half2 a = __floats2half2_rn(sat_h_gemm(v.x), sat_h_gemm(v.y));
+        const half2 b = __floats2half2_rn(sat_h_gemm(v.z), sat_h_gemm(v.w));
+        uint2 out;
+        out.x = *(const uint32_t *) &a;
+        out.y = *(const uint32_t *) &b;
+        y[i] = out;
+    }
+}
 void f32_to_f16(const float * x, half * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 7) == 0)) {
+        const int64_t n4 = n >> 2, b = (n4 + 255) / 256;
+        f32_to_f16_vec4_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>((const float4 *) x, (uint2 *) y, n4);
+        return;
+    }
     const int64_t b = (n + 255) / 256;
     f32_to_f16_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>(x, y, n);
 }
@@ -33,14 +50,18 @@ void f16_to_f32(const half * x, float * y, int64_t n, cudaStream_t s) {
     const int64_t b = (n + 255) / 256;
     f16_to_f32_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>(x, y, n);
 }
-// rows x cols with a row stride: one launch (a per-row loop of launches cost a 2048-row chunk 16,000 launches a layer)
-__global__ void f32_to_f16_rows_k(const float * x, int64_t ldx, int64_t cols, half * y, int64_t n) {
-    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = __float2half_rn(sat_h_gemm(x[(i / cols) * ldx + i % cols]));
+// rows x cols with a row stride: 2D grid avoids 64-bit div/mod
+__global__ void f32_to_f16_rows_k(const float * __restrict__ x, int64_t ldx, int rows, int64_t cols, half * __restrict__ y) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    for (int r = blockIdx.y; r < rows; r += gridDim.y)
+        y[(int64_t) r * cols + c] = __float2half_rn(sat_h_gemm(x[(int64_t) r * ldx + c]));
 }
 void f32_to_f16_rows(const float * x, int64_t ldx, int rows, int64_t cols, half * y, cudaStream_t s) {
-    const int64_t n = (int64_t) rows * cols, b = (n + 255) / 256;
-    f32_to_f16_rows_k<<<(int) (b < 65535 * 4 ? b : 65535 * 4), 256, 0, s>>>(x, ldx, cols, y, n);
+    if (rows <= 0 || cols <= 0) return;
+    const int gx = (int) ((cols + 255) / 256);
+    const int gy = rows < 65535 ? rows : 65535;
+    f32_to_f16_rows_k<<<dim3(gx, gy), 256, 0, s>>>(x, ldx, rows, cols, y);
 }
 
 // grid.x = rows (grid.y is capped at 65535; a chunk of 8192 tokens routes 81920 rows)

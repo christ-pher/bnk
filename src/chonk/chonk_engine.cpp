@@ -259,6 +259,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         for (int b = 0; b < 2; ++b) s.S_buf[b].alloc((size_t) W * kChonkStreams * E);
         s.S_cur = s.S_buf[0].p;
         for (DevBuf<float> * b : {&s.h, &s.sc, &s.u, &s.u2, &s.x}) b->alloc((size_t) W * E);
+        s.u_moe.alloc((size_t) kChonkWin * E);
         s.xh_sc.alloc((size_t) W * E);
         s.proj.alloc((size_t) W * std::max({NZ, qkv_w, c.F_dense}));
         s.cy.alloc((size_t) W * c.gdp_conv_ch());
@@ -1083,20 +1084,64 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
     cudaStream_t st = s.st;
     const int * d_pos_p = s.d_pos.p + buf;
 
+    static const bool moe_side = env_int("BNK_CHONK_MOE_SIDE", 1) != 0;
+    const bool overlap_moe = dec && B.ffn == 'E' && moe_side;
+    float * h_out = (B.mixer == 'M' || (B.idx_wq.valid() && dsa_active)) ? s.h.p : nullptr;
+
     if (B.ffn == 'E') {
         chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2,
-                   B.attn_rd, B.attn_norm, s.h,
+                   B.attn_rd, B.attn_norm, h_out,
                    &B.sc_rd, B.sc_norm, s.sc, c.eps, st,
                    dec ? &s.act : nullptr, dec ? &s.act_sc : nullptr,
                    dec ? nullptr : s.gemm.xbuf(), dec ? nullptr : s.xh_sc.p);
     } else {
         chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2,
-                   B.attn_rd, B.attn_norm, s.h,
+                   B.attn_rd, B.attn_norm, h_out,
                    nullptr, nullptr, nullptr, c.eps, st,
                    dec ? &s.act : nullptr, nullptr,
                    dec ? nullptr : s.gemm.xbuf(), nullptr);
     }
     s.pend_wr = nullptr;
+
+    // Latent-Shortcut MoE reads s.sc / s.act_sc at the block start and has zero dependency on the mixer or shared expert:
+    // launch the entire routed MoE branch on side stream s.sb immediately so it overlaps the entire mixer + shared expert!
+    if (overlap_moe) {
+        CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
+        CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
+        gemv(B.router, nullptr, s.sc, E, T, s.rlog, c.n_exp, false, s.sb);
+        gemv(B.lat_down, &s.act_sc, nullptr, 0, T, s.lat, c.L, false, s.sb);
+        ChonkMoe a;
+        a.logits = s.rlog;
+        a.bias = B.exp_bias;
+        a.w_scale = c.w_scale;
+        a.T = T;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = s.lat;
+        a.up = (const uint8_t *) B.exp_up.data;
+        a.up_rb = B.exp_up.row_bytes;
+        a.up_layout = B.exp_up.layout;
+        a.down = (const uint8_t *) B.exp_down.data;
+        a.down_rb = B.exp_down.row_bytes;
+        a.down_layout = B.exp_down.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+        a.lat_norm = B.lat_norm;
+        a.eps = c.eps;
+        a.out_aq = &s.act_sc;
+        a.out_h = nullptr;
+        a.ids = s.mids;
+        a.w = s.mw;
+        a.plan = s.mplan;
+        a.q = s.mq;
+        a.qd = s.mqd;
+        a.y = s.my;
+        a.out = nullptr;
+        chonk_moe(a, s.sb);
+        gemv(B.lat_up, &s.act_sc, nullptr, 0, T, s.u_moe, E, false, s.sb);
+    }
 
     if (B.mixer == 'M') {
         const int H = c.gdp_h, K = c.gdp_k, V = c.gdp_v, NH = c.gdp_nh, C = c.gdp_conv_ch(), OD = c.gdp_od();
@@ -1206,16 +1251,19 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
         return;
     }
 
-    static const bool moe_side = env_int("BNK_CHONK_MOE_SIDE", 1) != 0;
     if (dec) {
-        cudaStream_t sh_st = moe_side ? s.sb : st;
-        if (moe_side) {
-            CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
-            CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
+        gemv(B.sh_up, &s.act, nullptr, 0, T, s.hbuf, c.F_shared, false, st);
+        chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, &s.act, nullptr, st);
+        gemv(B.sh_down, &s.act, nullptr, 0, T, s.u2, E, false, st);
+
+        if (overlap_moe) {
+            CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
+            CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
+            s.pend_wr = &B.ffn_wr;
+            s.pend_u = s.u_moe;
+            s.pend_u2 = s.u2;
+            return;
         }
-        gemv(B.sh_up, &s.act, nullptr, 0, T, s.hbuf, c.F_shared, false, sh_st);
-        chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, &s.act, nullptr, sh_st);
-        gemv(B.sh_down, &s.act, nullptr, 0, T, s.u2, E, false, sh_st);
 
         mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
         mm_q(s, B.lat_down, s.act_sc, T, s.lat, c.L);
@@ -1250,11 +1298,6 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
         a.out = nullptr;
         chonk_moe(a, st);
         mm_q(s, B.lat_up, s.act_sc, T, s.u, E);
-
-        if (moe_side) {
-            CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
-            CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
-        }
     } else {
         s.gemm.run_h(B.sh_up, s.gemm.xbuf(), E, T, s.hbuf, c.F_shared);
         chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, nullptr, s.gemm.xbuf(), st);
@@ -1319,6 +1362,8 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
     const int lb = bi - s.W.b0, E = c.E;
     cudaStream_t st = s.st;
 
+    static const bool moe_side = env_int("BNK_CHONK_MOE_SIDE", 1) != 0;
+    const bool overlap_moe = B.ffn == 'E' && moe_side;
     s.act.h = T_tot >= 4 ? s.acth.p : nullptr;
     s.act_sc.h = T_tot >= 4 ? s.act_sch.p : nullptr;
     if (B.ffn == 'E') {
@@ -1331,6 +1376,44 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
                    nullptr, nullptr, nullptr, c.eps, st, &s.act, nullptr);
     }
     s.pend_wr = nullptr;
+
+    if (overlap_moe) {
+        CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
+        CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
+        gemv(B.router, nullptr, s.sc, E, T_tot, s.rlog, c.n_exp, false, s.sb);
+        gemv(B.lat_down, &s.act_sc, nullptr, 0, T_tot, s.lat, c.L, false, s.sb);
+        ChonkMoe a;
+        a.logits = s.rlog;
+        a.bias = B.exp_bias;
+        a.w_scale = c.w_scale;
+        a.T = T_tot;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = s.lat;
+        a.up = (const uint8_t *) B.exp_up.data;
+        a.up_rb = B.exp_up.row_bytes;
+        a.up_layout = B.exp_up.layout;
+        a.down = (const uint8_t *) B.exp_down.data;
+        a.down_rb = B.exp_down.row_bytes;
+        a.down_layout = B.exp_down.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+        a.lat_norm = B.lat_norm;
+        a.eps = c.eps;
+        a.out_aq = &s.act_sc;
+        a.out_h = nullptr;
+        a.ids = s.mids;
+        a.w = s.mw;
+        a.plan = s.mplan;
+        a.q = s.mq;
+        a.qd = s.mqd;
+        a.y = s.my;
+        a.out = nullptr;
+        chonk_moe(a, s.sb);
+        gemv(B.lat_up, &s.act_sc, nullptr, 0, T_tot, s.u_moe, E, false, s.sb);
+    }
 
     if (B.mixer == 'M') {
         const int H = c.gdp_h, K = c.gdp_k, V = c.gdp_v, NH = c.gdp_nh, C = c.gdp_conv_ch(), OD = c.gdp_od();
@@ -1410,15 +1493,18 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
         return;
     }
 
-    static const bool moe_side = env_int("BNK_CHONK_MOE_SIDE", 1) != 0;
-    cudaStream_t sh_st = moe_side ? s.sb : st;
-    if (moe_side) {
-        CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
-        CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
+    gemv(B.sh_up, &s.act, nullptr, 0, T_tot, s.hbuf, c.F_shared, false, st);
+    chonk_relu2c_out(s.hbuf, c.F_shared, T_tot, c.F_shared, c.clamp, &s.act, nullptr, st);
+    gemv(B.sh_down, &s.act, nullptr, 0, T_tot, s.u2, E, false, st);
+
+    if (overlap_moe) {
+        CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
+        CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
+        s.pend_wr = &B.ffn_wr;
+        s.pend_u = s.u_moe;
+        s.pend_u2 = s.u2;
+        return;
     }
-    gemv(B.sh_up, &s.act, nullptr, 0, T_tot, s.hbuf, c.F_shared, false, sh_st);
-    chonk_relu2c_out(s.hbuf, c.F_shared, T_tot, c.F_shared, c.clamp, &s.act, nullptr, sh_st);
-    gemv(B.sh_down, &s.act, nullptr, 0, T_tot, s.u2, E, false, sh_st);
 
     mm_f32(s, B.router, s.sc, E, T_tot, s.rlog, c.n_exp);
     mm_q(s, B.lat_down, s.act_sc, T_tot, s.lat, c.L);
@@ -1453,11 +1539,6 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
     a.out = nullptr;
     chonk_moe(a, st);
     mm_q(s, B.lat_up, s.act_sc, T_tot, s.u, E);
-
-    if (moe_side) {
-        CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
-        CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
-    }
     s.pend_wr = &B.ffn_wr;
     s.pend_u = s.u;
     s.pend_u2 = s.u2;

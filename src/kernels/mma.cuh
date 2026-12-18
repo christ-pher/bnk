@@ -52,8 +52,13 @@ __device__ __forceinline__ void mma_weights_u(const Unpacked & u, uint32_t (&w)[
     for (int i = 0; i < 8; ++i) {
         half2 lo, hi;
         i8x4_to_h2((uint32_t) u.w[i], lo, hi);
-        w[2 * i] = h2u(__hfma2(lo, i < 4 ? d0 : d1, i < 4 ? m0 : m1));
-        w[2 * i + 1] = h2u(__hfma2(hi, i < 4 ? d0 : d1, i < 4 ? m0 : m1));
+        if constexpr (MIN) {
+            w[2 * i] = h2u(__hfma2(lo, i < 4 ? d0 : d1, i < 4 ? m0 : m1));
+            w[2 * i + 1] = h2u(__hfma2(hi, i < 4 ? d0 : d1, i < 4 ? m0 : m1));
+        } else {
+            w[2 * i] = h2u(__hmul2(lo, i < 4 ? d0 : d1));
+            w[2 * i + 1] = h2u(__hmul2(hi, i < 4 ? d0 : d1));
+        }
     }
 }
 
@@ -64,6 +69,18 @@ __device__ __forceinline__ void mma_weights(const uint8_t * row, const ROff & o,
         const uint4 * wp = (const uint4 *) (row + (size_t) sb * 64);
 #pragma unroll
         for (int i = 0; i < 4; ++i) ((uint4 *) w)[i] = __ldg(wp + i);
+    } else if constexpr (FMT == QT_Q8_0) {
+        const uint4 a = __ldg((const uint4 *) (row + o.a + 32 * sb));
+        const uint4 b = __ldg((const uint4 *) (row + o.a + 32 * sb + 16));
+        const half2 d0 = __half2half2(__ldg((const half *) (row + o.b + 2 * sb)));
+        const uint32_t ws[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            half2 lo, hi;
+            i8x4_to_h2(ws[i], lo, hi);
+            w[2 * i] = h2u(__hmul2(lo, d0));
+            w[2 * i + 1] = h2u(__hmul2(hi, d0));
+        }
     } else {
         Unpacked u;
         RT<FMT>::unpack(row, o, sb, u);

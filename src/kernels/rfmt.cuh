@@ -100,9 +100,9 @@ template <> struct RT<QT_Q6_K> {
 template <> struct RT<QT_Q8_0> {
     static constexpr bool HAS_MIN = false;
     __device__ static void unpack(const uint8_t * row, const ROff & o, int sb, Unpacked & u) {
-        const uint4 a = *(const uint4 *) (row + o.a + 32 * sb);
-        const uint4 b = *(const uint4 *) (row + o.a + 32 * sb + 16);
-        u.d0 = u.d1 = h2f(*(const uint16_t *) (row + o.b + 2 * sb));
+        const uint4 a = __ldg((const uint4 *) (row + o.a + 32 * sb));
+        const uint4 b = __ldg((const uint4 *) (row + o.a + 32 * sb + 16));
+        u.d0 = u.d1 = h2f(__ldg((const uint16_t *) (row + o.b + 2 * sb)));
         u.m0 = u.m1 = 0.f;
         u.w[0] = a.x; u.w[1] = a.y; u.w[2] = a.z; u.w[3] = a.w;
         u.w[4] = b.x; u.w[5] = b.y; u.w[6] = b.z; u.w[7] = b.w;

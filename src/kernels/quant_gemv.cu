@@ -6,6 +6,7 @@
 #include <string>
 
 #include "kernels/gemv.h"
+#include "kernels/mma.cuh"
 #include "kernels/quant.cuh"
 #include "kernels/rfmt.cuh"
 #include <vector>
@@ -529,11 +530,49 @@ __global__ void dequant_r_k(const uint8_t * __restrict__ W, size_t row_bytes, RO
     store32<O>(u, out + (int64_t) i * cols + sb * 32);
 }
 
+// Coalesced 4-threads-per-subblock Q8_0 R-layout -> FP16 dequantizer:
+// 32 lanes read 256 contiguous int8 bytes (uint2/lane) and write 512 contiguous FP16 bytes (uint4/lane),
+// using i8x4_to_h2 + __hmul2 with 2D grid (zero 64-bit div, zero strided sector replay).
+__global__ void dequant_r_q8_f16_k(const uint8_t * __restrict__ W, size_t row_bytes, ROff o,
+                                   const int32_t * __restrict__ ids, int64_t r0, int n, int64_t cols,
+                                   half * __restrict__ out, float scale) {
+    const int64_t nq8 = cols >> 3;
+    const int64_t q8 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (q8 >= nq8) return;
+    const int64_t sb = q8 >> 2;
+    const bool unit_scale = (scale == 1.f);
+    for (int i = blockIdx.y; i < n; i += gridDim.y) {
+        const int64_t r = ids ? (int64_t) ids[i] : (r0 + i);
+        const uint8_t * row = W + (size_t) r * row_bytes;
+        const uint2 raw = __ldg((const uint2 *) (row + o.a + (size_t) q8 * 8));
+        const half dh = __ldg((const half *) (row + o.b + (size_t) sb * 2));
+        const half2 d = unit_scale ? __half2half2(dh) : __float2half2_rn(__half2float(dh) * scale);
+        half2 h0, h1, h2, h3;
+        i8x4_to_h2(raw.x, h0, h1);
+        i8x4_to_h2(raw.y, h2, h3);
+        uint4 dst;
+        dst.x = h2u(__hmul2(h0, d));
+        dst.y = h2u(__hmul2(h1, d));
+        dst.z = h2u(__hmul2(h2, d));
+        dst.w = h2u(__hmul2(h3, d));
+        *(uint4 *) (out + (int64_t) i * cols + (q8 << 3)) = dst;
+    }
+}
+
 template <typename O>
 static void dequant_launch(const QMat & W, const int32_t * ids, int64_t r0, int n, O * out, cudaStream_t s) {
     if (W.layout == 1) {
-        const int64_t total = (int64_t) n * (W.cols / 32);
         const ROff o{W.r_off[0], W.r_off[1], W.r_off[2], W.r_off[3], W.r_off[4]};
+        if constexpr (sizeof(O) == 2) {
+            if (W.type == QT_Q8_0 && n > 0 && (W.cols & 31) == 0) {
+                const int gx = (int) (((W.cols >> 3) + 255) / 256);
+                const int gy = n < 65535 ? n : 65535;
+                dequant_r_q8_f16_k<<<dim3(gx, gy), 256, 0, s>>>((const uint8_t *) W.data, W.row_bytes, o,
+                                                                 ids, r0, n, W.cols, (half *) out, W.scale);
+                return;
+            }
+        }
+        const int64_t total = (int64_t) n * (W.cols / 32);
         auto f = [&]<int FMT>() {
             dequant_r_k<FMT, O><<<(int) ((total + 127) / 128), 128, 0, s>>>((const uint8_t *) W.data, W.row_bytes, o,
                                                                            ids, r0, n, W.cols, out, W.scale);

@@ -272,6 +272,7 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
     ao_.alloc(QD);
     u_.alloc(E);
     u2_.alloc(E);
+    u_moe_.alloc(E);
     attn_scratch_.alloc(attention_decode_tc_scratch_floats(1, c.n_head, D));
     if (has_idx_) {
         iq_.alloc((size_t) IH * ID);
@@ -615,6 +616,44 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
                            draft ? sc_norm_ : nullptr, draft ? sc_.p : nullptr, draft ? &act_sc_ : nullptr,
                            n, E, c.eps, true, st_);
 
+    // Latent-Shortcut MoE has zero dependency on attention or shared expert: fork onto sb_ immediately!
+    const bool overlap_moe = draft && use_side_stream_;
+    if (overlap_moe) {
+        CUDA_CHECK(cudaEventRecord(ev_fork_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
+        gemv(router_, nullptr, sc_, E, 1, rlog_, c.n_exp, false, sb_);
+        gemv(lat_down_, &act_sc_, nullptr, 0, 1, lat_, c.L, false, sb_);
+        ChonkMoe a;
+        a.logits = rlog_;
+        a.bias = exp_bias_;
+        a.w_scale = c.w_scale;
+        a.T = 1;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = lat_;
+        a.up = (const uint8_t *) exp_up_.data;
+        a.up_rb = exp_up_.row_bytes;
+        a.up_layout = exp_up_.layout;
+        a.down = (const uint8_t *) exp_down_.data;
+        a.down_rb = exp_down_.row_bytes;
+        a.down_layout = exp_down_.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = exp_up_.r_off[i]; a.down_off[i] = exp_down_.r_off[i]; }
+        a.lat_norm = lat_norm_;
+        a.eps = c.eps;
+        a.out_aq = &act_sc_;
+        a.ids = mids_;
+        a.w = mw_;
+        a.plan = mplan_;
+        a.q = mq_;
+        a.qd = mqd_;
+        a.y = my_;
+        chonk_moe(a, sb_);
+        gemv(lat_up_, &act_sc_, nullptr, 0, 1, u_moe_, E, false, sb_);
+    }
+
     // 3. QKV + indexer key projections and KV/IK cache store
     if (draft && n == 1) {
         GemvSplit sp;
@@ -659,56 +698,52 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
     // 5. Post-attention residual add + ffn_norm -> act_
     chonk_mtp_add_rmsnorm(RL, u_, nullptr, ffn_norm_, nullptr, &act_, E, c.eps, st_);
 
-    // 6. Latent-Shortcut MoE: Routed experts on st_ (from sc_ / act_sc_), Shared expert overlapped on sb_ (from act_)
-    cudaStream_t sh_st = use_side_stream_ ? sb_ : st_;
-    if (use_side_stream_) {
-        CUDA_CHECK(cudaEventRecord(ev_fork_, st_));
-        CUDA_CHECK(cudaStreamWaitEvent(sb_, ev_fork_, 0));
-    }
+    // 6. Shared expert on st_; join overlapped routed MoE (or run it serially when side stream is off)
+    gemv(sh_up_, &act_, nullptr, 0, 1, hbuf_, F_sh_, false, st_);
+    chonk_relu2c_out(hbuf_, F_sh_, 1, F_sh_, c.clamp, &act_, nullptr, st_);
+    gemv(sh_down_, &act_, nullptr, 0, 1, u2_, E, false, st_);
 
-    gemv(router_, nullptr, sc_, E, 1, rlog_, c.n_exp, false, st_);
-    gemv(lat_down_, &act_sc_, nullptr, 0, 1, lat_, c.L, false, st_);
-    ChonkMoe a;
-    a.logits = rlog_;
-    a.bias = exp_bias_;
-    a.w_scale = c.w_scale;
-    a.T = 1;
-    a.k = c.n_used;
-    a.n_exp = c.n_exp;
-    a.L = c.L;
-    a.F = c.F_exp;
-    a.clamp = c.clamp;
-    a.x = lat_;
-    a.up = (const uint8_t *) exp_up_.data;
-    a.up_rb = exp_up_.row_bytes;
-    a.up_layout = exp_up_.layout;
-    a.down = (const uint8_t *) exp_down_.data;
-    a.down_rb = exp_down_.row_bytes;
-    a.down_layout = exp_down_.layout;
-    for (int i = 0; i < 5; ++i) { a.up_off[i] = exp_up_.r_off[i]; a.down_off[i] = exp_down_.r_off[i]; }
-    a.lat_norm = lat_norm_;
-    a.eps = c.eps;
-    a.out_aq = &act_sc_;
-    a.ids = mids_;
-    a.w = mw_;
-    a.plan = mplan_;
-    a.q = mq_;
-    a.qd = mqd_;
-    a.y = my_;
-    chonk_moe(a, st_);
-    gemv(lat_up_, &act_sc_, nullptr, 0, 1, u_, E, false, st_);
-
-    gemv(sh_up_, &act_, nullptr, 0, 1, hbuf_, F_sh_, false, sh_st);
-    chonk_relu2c_out(hbuf_, F_sh_, 1, F_sh_, c.clamp, &act_, nullptr, sh_st);
-    gemv(sh_down_, &act_, nullptr, 0, 1, u2_, E, false, sh_st);
-
-    if (use_side_stream_) {
+    const float * moe_out = u_.p;
+    if (overlap_moe) {
         CUDA_CHECK(cudaEventRecord(ev_join_, sb_));
         CUDA_CHECK(cudaStreamWaitEvent(st_, ev_join_, 0));
+        moe_out = u_moe_.p;
+    } else {
+        gemv(router_, nullptr, sc_, E, 1, rlog_, c.n_exp, false, st_);
+        gemv(lat_down_, &act_sc_, nullptr, 0, 1, lat_, c.L, false, st_);
+        ChonkMoe a;
+        a.logits = rlog_;
+        a.bias = exp_bias_;
+        a.w_scale = c.w_scale;
+        a.T = 1;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = lat_;
+        a.up = (const uint8_t *) exp_up_.data;
+        a.up_rb = exp_up_.row_bytes;
+        a.up_layout = exp_up_.layout;
+        a.down = (const uint8_t *) exp_down_.data;
+        a.down_rb = exp_down_.row_bytes;
+        a.down_layout = exp_down_.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = exp_up_.r_off[i]; a.down_off[i] = exp_down_.r_off[i]; }
+        a.lat_norm = lat_norm_;
+        a.eps = c.eps;
+        a.out_aq = &act_sc_;
+        a.ids = mids_;
+        a.w = mw_;
+        a.plan = mplan_;
+        a.q = mq_;
+        a.qd = mqd_;
+        a.y = my_;
+        chonk_moe(a, st_);
+        gemv(lat_up_, &act_sc_, nullptr, 0, 1, u_, E, false, st_);
     }
 
     // 7. Post-FFN residual add + mtp.norm -> act_ (and write post-mtp.norm to slot_R for next step())
-    chonk_mtp_add_rmsnorm(RL, u_, u2_, head_norm_, step_post_norm_ ? slot_R : nullptr, &act_, E, c.eps, st_);
+    chonk_mtp_add_rmsnorm(RL, moe_out, u2_, head_norm_, step_post_norm_ ? slot_R : nullptr, &act_, E, c.eps, st_);
     if (!step_post_norm_ && n > 1) copy_f32(slot_R, RL, E, st_);
 
     // 8. Draft head + greedy argmax or lossless stochastic top-k

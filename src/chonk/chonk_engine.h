@@ -145,7 +145,7 @@ private:
         DevBuf<float> S_buf[2];
         float * S_cur = nullptr;
         // activations (chunk rows)
-        DevBuf<float> h, sc, u, u2, x;
+        DevBuf<float> h, sc, u, u2, u_moe, x;
         DevBuf<half> xh_sc;   // prefill fp16 shortcut read [W][E]
         DevBuf<float> proj, cy, dbb, o, q, ao, attn_scratch;
         DevBuf<float> rlog, lat, hbuf;
