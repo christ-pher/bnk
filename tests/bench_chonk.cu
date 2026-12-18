@@ -1,6 +1,6 @@
 // Microbenchmark & accuracy verification of NemoChonk kernels (MoE decode & prefill TC, GDP fused vs unfused,
 // wide residual, DSA indexer TC & sparse MQA TC, and 4-block decode/verify/prefill end-to-end).
-//   CUDA_VISIBLE_DEVICES=1 build/bench_chonk ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf
+//   CUDA_VISIBLE_DEVICES=1 build/bench_chonk ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
