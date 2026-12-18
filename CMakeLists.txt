@@ -87,6 +87,7 @@ add_library(bnk_core STATIC
   src/chonk/chonk_model.cpp
   src/chonk/chonk_ops.cu
   src/chonk/chonk_dsa.cu
+  src/chonk/chonk_mtp.cpp
   src/chonk/chonk_engine.cpp
 )
 target_include_directories(bnk_core PUBLIC src third_party/ggml/include third_party/ggml/src)

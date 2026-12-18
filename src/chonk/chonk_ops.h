@@ -29,11 +29,26 @@ struct WideWr {
 // no write), then up to two reads out_i = rms_norm(sum_s f_s S_s) * norm_i.
 // Optional fused outputs: q1 / q2 write quantized ActQ8 (decode) and h1 / h2 write fp16 (prefill) straight from
 // registers; out1 / out2 may be null when only the fused output is needed (e.g. FFN read).
+// Special case: when rd2 == nullptr && out2 != nullptr, out2 receives the raw un-normed mix sum_s rd1.f[s] * S_s
+// (for MTP residual capture with zero extra pass; norm1/out1/q1/h1 may all be null if only the raw mix is needed).
 void chonk_wide(float * S, int T, int E, const WideWr * ww, const float * u, const float * u2, const WideRd & rd1,
                 const float * norm1, float * out1, const WideRd * rd2, const float * norm2, float * out2, float eps,
                 cudaStream_t s, ActQ8 * q1 = nullptr, ActQ8 * q2 = nullptr, half * h1 = nullptr, half * h2 = nullptr);
 // S[t][s][:] = x[t][:] for the three streams
 void chonk_wide_init(const float * x, float * S, int T, int E, cudaStream_t s);
+
+// ---- single-stream MTP fused kernels
+// Fused [rms(emb)*norm_e | rms(h)*norm_h] (or swapped if swap_eh) -> ActQ8 (decode, 2*E cols) and/or half (prefill).
+void chonk_mtp_input_norm(const float * emb, const float * norm_e, const float * h, const float * norm_h, int T, int E,
+                          float eps, bool swap_eh, ActQ8 * aq, half * yh, cudaStream_t s);
+// Fused single-stream RMSNorm of x [T][E] with attn_norm (w1 -> out1/aq1/h1) and optional sc_norm (w2 -> out2/aq2).
+// When last_only is true, out1 (fp32) and w2/out2/aq2 are written only for row T-1 into output row 0.
+void chonk_mtp_dual_rmsnorm(const float * x, const float * w1, float * out1, ActQ8 * aq1, half * h1,
+                            const float * w2, float * out2, ActQ8 * aq2, int T, int E, float eps, bool last_only,
+                            cudaStream_t s);
+// Single-row fused residual add (x += u1 [+ u2]) + RMSNorm(x) * w -> optional fp32 out + ActQ8 aq.
+void chonk_mtp_add_rmsnorm(float * x, const float * u1, const float * u2, const float * w, float * out, ActQ8 * aq,
+                           int E, float eps, cudaStream_t s);
 
 // ---- Gated DeltaProduct
 // y[t][c] = silu(sum_i w[c][i] x[t - 3 + i][c]) over the C channels of x rows (stride ldx), with the 3 inputs
