@@ -89,14 +89,14 @@ scale). The embedding stays BF16 because Q8_0's fp16 scale goes subnormal on ~16
   ordered scan), and MQA over the selected keys (a warp per head, keys in tiles of 32, split-K for decode). The
   indexer keys of every token are cached (fp16); while a query sees at most 2,048 keys, every key is selected and
   the dense tensor-core attention runs (`dense/dense_attn.cu`, now with 16 heads per KV head and no gate).
-* `chonk_engine`: the forward over a window (up to 16 rows) or a prompt chunk (512), stage 0 handing the streams
-  to stage 1 by a peer copy. One conversation slot; checkpoints of the GDP states on the host (the server's
-  snapshots), and verify windows committed in part are replayed (the states saved before the window, the kept
-  rows run again without the head).
+* `chonk_engine`: supports `N >= 2` GPU pipeline splits (`--split` or `BNK_CHONK_SPLIT` overrides), multiple
+  conversation slots (`--slots`), elastic FP16 KV/IK caches (`ElasticBuf` + per-stage `VramBudget`), batched
+  multi-slot decode (`forward_batch`), and CUDA-graphed two-lane pipelined decode on 2 GPUs (`forward_pipe`).
+  Checkpoints of the GDP states live on the host (server snapshots), and partial verify windows commit directly
+  from per-step GDP snapshots saved during the verify pass.
 * Server: `templates/nemochonk.jinja`, `MistralParser` (serve/chat.py), the tekken pre-tokenizer (serve/tokenizer.py),
   effort mapping, snapshots before the first `[INST]` and at the prompt's end (serve/server.py).
-* Config: `configs/Mistral-5-Nano-MXFP4-Q8_0.json` (`./run.sh nano`): 128K context, one slot, the card's sampling,
-  the vision encoder (`BNK_VISION=0` serves text only).
+* Config: `configs/Mistral-5-Nano-MXFP4-Q8_0.json` (`./run.sh nano`): 2 slots × 256K elastic FP16 context, built-in depth-3 MTP (`draft=4, min_p=0.5`), the card's sampling, and the vision encoder (`BNK_VISION=0` serves text only).
 
 ## Images
 
@@ -154,6 +154,10 @@ torch unfold order) and Linear (2048 -> 3072), tanh GELU, Linear (3072 -> 3072).
   * Prompts (2-stage pipelined, `chunk=2048`, MTP KV feed included): **2,269 tok/s** at 1.1K, **3,991 tok/s** at 10.8K (`4,507 tok/s` without MTP), **4,571 tok/s** at 20.5K (`4,961 tok/s` without MTP; steady-state MTP prefill overhead ~2.4%).
   * Accuracy (`long1100.npz`, prefill / decode / verify): top-1 `98.09 / 97.55 / 98.36%`, mean KL `0.0025 / 0.0032 / 0.0024`, NLL `2.6441 / 2.6374 / 2.6387` (ref `2.6403`).
 
+* **v0.7.3 (multi-slot + elastic FP16 KV + two-lane pipelined decode + N-GPU split):**
+  * 2 concurrent slots (`--slots 2 --ctx 262144` + `mmproj` + MTP, `--pipe` two-lane CUDA graphs): **239.3 tok/s** aggregate greedy (**119.6 tok/s** per conversation; `7.09 ms`/fwd), **238.7 tok/s** stochastic (`T=1.0, min_p=0.005`), **234.1 tok/s** mixed DSA (`3.3K` ctx) + dense — **100% bit-for-bit identical** to solo decoding on both dense and DSA slots (with deterministic warp-ballot top-k in `k_topk_3pass`).
+  * Elastic FP16 KV/IK caches (`ElasticBuf` + `VramBudget`) map physical VRAM lazily in 2 MiB pages as conversations grow and unmap on reset/rollback, enabling `2 × 256K` with full FP16 precision, MTP, and vision encoder headroom (`900 MiB` GPU 0 reserve) on 2× V100 32GB (and automatic 3+ GPU splitting when more GPUs are present).
+
 ## Not yet
 
-1. More conversation slots and parking.
+1. Host RAM conversation parking (`--park-gib`).
