@@ -360,6 +360,28 @@ void ChonkMtp::release_ctx(int slot, int cells) {
     if (has_idx_) sl.kv_ik.shrink_to((size_t) n * cfg_.idx_dim * sizeof(half));
 }
 
+size_t ChonkMtp::kv_bytes_needed(int slot, int cells) const {
+    if (!loaded_ || cells <= 0) return 0;
+    const Slot & sl = *slots_.at(slot);
+    const int n = std::min(max_ctx_, cells);
+    const size_t kv = vmem_round((size_t) n * cfg_.head_dim * sizeof(half));
+    const size_t ik = has_idx_ ? vmem_round((size_t) n * cfg_.idx_dim * sizeof(half)) : 0;
+    size_t need = 0;
+    if (kv > sl.kv_k.mapped()) need += kv - sl.kv_k.mapped();
+    if (kv > sl.kv_v.mapped()) need += kv - sl.kv_v.mapped();
+    if (has_idx_ && ik > sl.kv_ik.mapped()) need += ik - sl.kv_ik.mapped();
+    return need;
+}
+
+void ChonkMtp::each_ctx_of(int slot, int cells, const std::function<void(void *, size_t)> & fn) const {
+    if (!loaded_ || cells <= 0) return;
+    const Slot & sl = *slots_.at(slot);
+    const size_t kv = (size_t) cells * cfg_.head_dim * sizeof(half);
+    fn(sl.kv_k.ptr(), kv);
+    fn(sl.kv_v.ptr(), kv);
+    if (has_idx_) fn(sl.kv_ik.ptr(), (size_t) cells * cfg_.idx_dim * sizeof(half));
+}
+
 void ChonkMtp::sync_async() {
     if (!async_pending_) return;
     DeviceScope ds(dev_);

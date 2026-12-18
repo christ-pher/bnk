@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,6 +47,8 @@ public:
     void select(int slot);
     void ensure_ctx(int slot, int cells);
     void release_ctx(int slot, int cells);
+    size_t kv_bytes_needed(int slot, int cells) const;
+    void each_ctx_of(int slot, int cells, const std::function<void(void *, size_t)> & fn) const;
 
     // Synchronize any async !draft MTP work before touching shared state or resetting.
     void sync_async();
