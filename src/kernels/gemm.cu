@@ -14,9 +14,11 @@ namespace bnk {
         if (s_ != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS error " + std::to_string(s_)); \
     } while (0)
 
+__device__ __forceinline__ float sat_h_gemm(float v) { return fminf(fmaxf(v, -65504.f), 65504.f); }
+
 __global__ void f32_to_f16_k(const float * x, half * y, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = __float2half(x[i]);
+        y[i] = __float2half_rn(sat_h_gemm(x[i]));
 }
 void f32_to_f16(const float * x, half * y, int64_t n, cudaStream_t s) {
     const int64_t b = (n + 255) / 256;
@@ -34,7 +36,7 @@ void f16_to_f32(const half * x, float * y, int64_t n, cudaStream_t s) {
 // rows x cols with a row stride: one launch (a per-row loop of launches cost a 2048-row chunk 16,000 launches a layer)
 __global__ void f32_to_f16_rows_k(const float * x, int64_t ldx, int64_t cols, half * y, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = __float2half(x[(i / cols) * ldx + i % cols]);
+        y[i] = __float2half_rn(sat_h_gemm(x[(i / cols) * ldx + i % cols]));
 }
 void f32_to_f16_rows(const float * x, int64_t ldx, int rows, int64_t cols, half * y, cudaStream_t s) {
     const int64_t n = (int64_t) rows * cols, b = (n + 255) / 256;
@@ -46,7 +48,7 @@ __global__ void gather_rows_f16_k(const float * x, int64_t cols, const int32_t *
     const int i = blockIdx.x;
     const float * src = x + (int64_t) rows[i] * cols;
     for (int64_t c = blockIdx.y * blockDim.x + threadIdx.x; c < cols; c += gridDim.y * blockDim.x)
-        y[(int64_t) i * cols + c] = __float2half(src[c]);
+        y[(int64_t) i * cols + c] = __float2half_rn(sat_h_gemm(src[c]));
 }
 void gather_rows_f16(const float * x, int64_t cols, const int32_t * rows, int n, half * y, cudaStream_t s) {
     if (n <= 0) return;

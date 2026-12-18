@@ -1057,8 +1057,8 @@ __global__ void k_kv_store(const float * k, const float * v, int64_t ld, half * 
     const int t = blockIdx.x;
     const int p = (pos0_dev ? *pos0_dev : pos0) + t;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        K[(int64_t) p * D + d] = __float2half_rn(k[(int64_t) t * ld + d]);
-        V[(int64_t) p * D + d] = __float2half_rn(v[(int64_t) t * ld + d]);
+        K[(int64_t) p * D + d] = __float2half_rn(sat_h(k[(int64_t) t * ld + d]));
+        V[(int64_t) p * D + d] = __float2half_rn(sat_h(v[(int64_t) t * ld + d]));
     }
 }
 
@@ -1074,8 +1074,8 @@ __global__ void __launch_bounds__(256) k_mqa_kv_ik_store(const float * __restric
     const int p = (pos0_dev ? *pos0_dev : pos0) + t;
     const float * row = kv_ik + (int64_t) t * ld;
     if (d < D) {
-        K[(int64_t) p * D + d] = __float2half_rn(row[d]);
-        V[(int64_t) p * D + d] = __float2half_rn(row[D + d]);
+        K[(int64_t) p * D + d] = __float2half_rn(sat_h(row[d]));
+        V[(int64_t) p * D + d] = __float2half_rn(sat_h(row[D + d]));
     }
     if (!IK) return;
     const int lane = d & 31, wp = d >> 5;
@@ -1093,7 +1093,7 @@ __global__ void __launch_bounds__(256) k_mqa_kv_ik_store(const float * __restric
         const float mean = s / (float) ID;
         const float var = fmaxf(ss / (float) ID - mean * mean, 0.f);
         const float inv = rsqrtf(var + idx_eps);
-        IK[(int64_t) p * ID + d] = __float2half_rn((v - mean) * inv * ik_w[d] + ik_b[d]);
+        IK[(int64_t) p * ID + d] = __float2half_rn(sat_h((v - mean) * inv * ik_w[d] + ik_b[d]));
     }
 }
 
@@ -1166,12 +1166,13 @@ __device__ __forceinline__ void route_warp(const float * logits, const float * b
             if (lane + 32 * i == be) { pv = p[i]; sel[i] = -FLT_MAX; }
         }
         pv = __shfl_sync(0xffffffffu, pv, be & 31);
+        if ((unsigned) be >= (unsigned) n_exp) { be = jj; pv = 0.f; }
         if (lane == jj) { mine = pv; my_e = be; }
         sum += pv;
     }
     if (lane < k) {
         ids_out[(int64_t) t * k + lane] = my_e;
-        w_out[(int64_t) t * k + lane] = mine / sum * w_scale;
+        w_out[(int64_t) t * k + lane] = sum > 0.f ? (mine / sum * w_scale) : 0.f;
     }
 }
 
@@ -1215,6 +1216,7 @@ __global__ void __launch_bounds__(256) k_route_quant_t1_fast(const float * __res
         if (be == e0) s0 = -FLT_MAX;
         else if (be == e1) s1 = -FLT_MAX;
         if (lane == 0) {
+            if ((unsigned) be >= (unsigned) n_exp) { be = warp * 64 + jj; bp = 0.f; bv = -FLT_MAX; }
             cs[warp * k + jj] = bv;
             cp[warp * k + jj] = bp;
             ce[warp * k + jj] = be;
@@ -1246,12 +1248,13 @@ __global__ void __launch_bounds__(256) k_route_quant_t1_fast(const float * __res
             if (be == me0) ms0 = -FLT_MAX;
             else if (be == me1) ms1 = -FLT_MAX;
             else if (be == me2) ms2 = -FLT_MAX;
+            if ((unsigned) be >= (unsigned) n_exp) { be = jj; bp = 0.f; }
             if (lane == jj) { mine = bp; my_e = be; }
             sum += bp;
         }
         if (lane < k) {
             ids[lane] = my_e;
-            w[lane] = mine / sum * w_scale;
+            w[lane] = sum > 0.f ? (mine / sum * w_scale) : 0.f;
         }
     }
 }
@@ -1299,7 +1302,10 @@ __global__ void __launch_bounds__(256) k_route_plan_quant(const float * __restri
     __syncthreads();
     // 3. Histogram active experts
     const int P = T * k;
-    for (int p = tid; p < P; p += 256) atomicAdd(&cnt[ids[p]], 1);
+    for (int p = tid; p < P; p += 256) {
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        atomicAdd(&cnt[e], 1);
+    }
     __syncthreads();
     // 4. Parallel 512-expert prefix scan (2 experts/thread, warp shuffle + 8-warp register sum)
     Plan pl = plan_of(pbuf, P, n_exp);
@@ -1342,7 +1348,8 @@ __global__ void __launch_bounds__(256) k_route_plan_quant(const float * __restri
     __syncthreads();
     // 5. Scatter token-expert pairs into grouped slots
     for (int p = tid; p < P; p += 256) {
-        const int slot = atomicAdd(&cnt[ids[p]], 1);
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        const int slot = atomicAdd(&cnt[e], 1);
         pl.tok[slot] = p / k;
         pl.wt[slot] = w[p];
         pl.pair_slot[p] = slot;
@@ -1358,7 +1365,10 @@ __global__ void __launch_bounds__(256) k_route_plan(const float * logits, const 
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
     __syncthreads();
     const int P = T * k;
-    for (int p = threadIdx.x; p < P; p += blockDim.x) atomicAdd(&cnt[ids[p]], 1);
+    for (int p = threadIdx.x; p < P; p += blockDim.x) {
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        atomicAdd(&cnt[e], 1);
+    }
     __syncthreads();
     Plan pl = plan_of(pbuf, P, n_exp);
     if (threadIdx.x == 0) {
@@ -1378,7 +1388,8 @@ __global__ void __launch_bounds__(256) k_route_plan(const float * logits, const 
     }
     __syncthreads();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
-        const int slot = atomicAdd(&cnt[ids[p]], 1);
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        const int slot = atomicAdd(&cnt[e], 1);
         pl.tok[slot] = p / k;
         pl.wt[slot] = w[p];
         pl.pair_slot[p] = slot;
@@ -1389,7 +1400,10 @@ __global__ void k_plan(const int32_t * ids, const float * w, int P, int k, int n
     Plan pl = plan_of(pbuf, P, n_exp);
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) pl.fill[e] = 0;
     __syncthreads();
-    for (int p = threadIdx.x; p < P; p += blockDim.x) atomicAdd(&pl.fill[ids[p]], 1);
+    for (int p = threadIdx.x; p < P; p += blockDim.x) {
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        atomicAdd(&pl.fill[e], 1);
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         int nu = 0, off = 0;
@@ -1408,7 +1422,8 @@ __global__ void k_plan(const int32_t * ids, const float * w, int P, int k, int n
     }
     __syncthreads();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
-        const int slot = atomicAdd(&pl.fill[ids[p]], 1);
+        const int e = (unsigned) ids[p] < (unsigned) n_exp ? ids[p] : 0;
+        const int slot = atomicAdd(&pl.fill[e], 1);
         pl.tok[slot] = p / k;
         pl.wt[slot] = w[p];
         pl.pair_slot[p] = slot;
@@ -1986,7 +2001,10 @@ __global__ void __launch_bounds__(1024) k_chonk_tc_plan(const int32_t * __restri
     __shared__ int total_blocks;
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     __syncthreads();
-    for (int i = threadIdx.x; i < P; i += blockDim.x) atomicAdd(&cnt[ids[i]], 1);
+    for (int i = threadIdx.x; i < P; i += blockDim.x) {
+        const int e = (unsigned) ids[i] < (unsigned) n_exp ? ids[i] : 0;
+        atomicAdd(&cnt[e], 1);
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         int p = 0, it = 0, b = 0;
@@ -2013,7 +2031,7 @@ __global__ void __launch_bounds__(1024) k_chonk_tc_plan(const int32_t * __restri
     }
     for (int b = total_blocks + threadIdx.x; b < max_blocks; b += blockDim.x) blocks[b] = TcBlock{-1, 0};
     for (int i = threadIdx.x; i < P; i += blockDim.x) {
-        const int e = ids[i];
+        const int e = (unsigned) ids[i] < (unsigned) n_exp ? ids[i] : 0;
         const int p = start[e] + atomicAdd(&fill[e], 1);
         perm[p] = i / k;
         inv[i] = p;

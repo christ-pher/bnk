@@ -104,7 +104,7 @@ __global__ void k_layernorm(const float * x, int64_t ldx, const float * w, const
 __global__ void k_store_h(const float * x, int64_t ldx, half * dst, const int * pos0_dev, int pos0, int D) {
     const int t = blockIdx.x;
     const int p = (pos0_dev ? *pos0_dev : pos0) + t;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) dst[(int64_t) p * D + d] = __float2half_rn(x[(int64_t) t * ldx + d]);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) dst[(int64_t) p * D + d] = __float2half_rn(sat_h(x[(int64_t) t * ldx + d]));
 }
 
 // ------------------------------------------------------------------------------------------------ Indexer scores
