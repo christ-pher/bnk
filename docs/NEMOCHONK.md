@@ -158,6 +158,11 @@ torch unfold order) and Linear (2048 -> 3072), tanh GELU, Linear (3072 -> 3072).
   * 2 concurrent slots (`--slots 2 --ctx 262144` + `mmproj` + MTP, `--pipe` two-lane CUDA graphs): **239.3 tok/s** aggregate greedy (**119.6 tok/s** per conversation; `7.09 ms`/fwd), **238.7 tok/s** stochastic (`T=1.0, min_p=0.005`), **234.1 tok/s** mixed DSA (`3.3K` ctx) + dense — **100% bit-for-bit identical** to solo decoding on both dense and DSA slots (with deterministic warp-ballot top-k in `k_topk_3pass`).
   * Elastic FP16 KV/IK caches (`ElasticBuf` + `VramBudget`) map physical VRAM lazily in 2 MiB pages as conversations grow and unmap on reset/rollback, enabling `2 × 256K` with full FP16 precision, MTP, and vision encoder headroom (`900 MiB` GPU 0 reserve) on 2× V100 32GB (and automatic 3+ GPU splitting when more GPUs are present).
 
+* **v0.7.6 (host-RAM conversation parking, prefix forking, periodic checkpoints):**
+  * Host-RAM conversation parking (`--park-gib`, pinned reusable DMA buffers): parks idle/displaced conversations (~1.5 GiB for 130K tokens) in ~150 ms across both GPUs concurrently and restores them on return, plus automatic idle-slot VRAM eviction to RAM when two large conversations exceed combined VRAM.
+  * Prefix forking (`can_fork()`, `BNK_FORK_MIN=64`): new conversations and subagents sharing a system prompt fork the prefix from a live or parked slot via D2D/H2D copy (~2 ms) without rewinding the parent conversation; the earliest (system-prompt) checkpoint stays pinned across long sessions (`kCkpts=16`).
+  * Periodic mid-prompt checkpoints (`snap_every()=8192`, `BNK_SNAP_EVERY`): long prompts drop evenly spaced snapshots so mid-conversation edits resume near the divergence point instead of re-reading from the start.
+
 ## Not yet
 
-1. Host RAM conversation parking (`--park-gib`).
+(Feature-complete for multi-slot agentic serving.)

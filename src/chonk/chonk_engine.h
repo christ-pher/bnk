@@ -57,12 +57,18 @@ public:
     void checkpoint() override;
     int rollback(int max_pos) override;
     using EngineApi::select_conversation;
-    void select_conversation(const std::vector<int32_t> &) override {}
+    void select_conversation(const std::vector<int32_t> & prompt) override;
     int reusable(const std::vector<int32_t> & prompt) const override;
+    bool can_fork() const override;
+    int park_min() const override { return opt_.park_min; }
+    int snap_every() const override {
+        static const int n = getenv("BNK_SNAP_EVERY") ? atoi(getenv("BNK_SNAP_EVERY")) : 8192;
+        return n;
+    }
     void set_busy(const std::vector<int> & slots) override { busy_slots_ = slots; }
-    int parked() const override { return 0; }
-    size_t parked_bytes() const override { return 0; }
-    void drop_parked_all() override {}
+    int parked() const override { return (int) parked_.size(); }
+    size_t parked_bytes() const override;
+    void drop_parked_all() override;
     void save_counts() override {}
 
     void prefill(const std::vector<int32_t> & tokens) override;
@@ -189,6 +195,21 @@ private:
         cudaGraphExec_t s1_graphs[2][kChonkWin + 1][2][2] = {};  // forward_pipe stage 1 [lane][T][dsa][commit_all]
     };
 
+    struct Pinned {
+        uint8_t * p = nullptr;
+        size_t cap = 0;
+    };
+
+    struct Parked {
+        uint64_t used = 0;
+        std::vector<int32_t> history;
+        int mtp_cell = -1;
+        std::vector<float> mtp_R;
+        std::vector<Ckpt> ckpts;
+        std::vector<Pinned> stage_bufs;
+        size_t bytes = 0;
+    };
+
     std::vector<std::unique_ptr<Stage>> stages_;
     GgufModel gguf_;
     ChonkConfig cfg_;
@@ -202,6 +223,12 @@ private:
     std::vector<std::unique_ptr<ConvSlot>> convs_;
     int cur_slot_ = 0;
     std::vector<int> busy_slots_;
+    std::vector<Parked> parked_;
+    std::vector<Pinned> spare_;
+    uint64_t park_age_ = 0;
+    uint64_t restoring_id_ = 0;
+    int protect_slot_ = -1;
+    int fork_min_ = 64;
     int32_t * h_tok_[2] = {nullptr, nullptr};   // double-buffered pinned tokens + pos0
     int logits_rows_ = 0;
     int64_t ckpt_age_ = 0;
@@ -209,6 +236,19 @@ private:
 
     void ensure_ctx(int slot, int cells);
     void release_ctx(int slot, int cells);
+    void evict_idle_for_stage(size_t si, int keep_slot, size_t need);
+    void each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const;
+    void each_stage_state(size_t si, int slot, const std::function<void(float *, size_t)> & fn) const;
+    size_t stage_park_bytes(size_t si, int cells) const;
+    size_t spare_bytes() const;
+    void trim_spares(size_t extra = 0);
+    uint8_t * pinned_take(size_t bytes, size_t * cap);
+    void pinned_give(uint8_t * p, size_t cap);
+    void drop_parked(size_t idx);
+    uint64_t park_slot(int slot, uint64_t keep_id, bool move_ckpts);
+    void restore_parked(uint64_t id);
+    void fork_parked(uint64_t id, int pos);
+    void fork_slot(int src, int pos);
     void enqueue_stage(size_t si, int slot, int T, int pos0, int buf, bool with_head, bool commit_all, bool imgs,
                        bool graph_mode, bool dsa_active, bool feed_mtp = false, bool wait_prev = true,
                        bool push_next = true);

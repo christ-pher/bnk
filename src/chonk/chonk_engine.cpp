@@ -8,6 +8,7 @@
 
 #include <cublas_v2.h>
 
+#include "core/pinned.h"
 #include "dense/dense_attn.h"
 #include "kernels/gemm.h"
 #include "kernels/ops.h"
@@ -15,13 +16,38 @@
 namespace bnk {
 
 namespace {
-constexpr int kCkpts = 8;      // snapshots of the recurrent states kept on the host (~31 MB each)
+constexpr int kCkpts = 16;     // snapshots of the recurrent states kept on the host (~25 MB each)
 constexpr int kDsaRows = 64;   // queries whose indexer scores are computed at once (a [rows][context] fp32 buffer)
 constexpr int kDsaSplits = 16; // a decode window's selected keys split over this many blocks per query
+
+template <typename C>
+int reuse_of(const std::vector<int32_t> & h, const std::vector<C> & ckpts, const std::vector<int32_t> & prompt) {
+    size_t common = 0;
+    while (common < h.size() && common < prompt.size() && h[common] == prompt[common]) ++common;
+    if (!h.empty() && common == h.size() && h.size() < prompt.size()) return (int) h.size();
+    if (common == 0) return 0;
+    const int lim = (int) std::min(common, prompt.size() - 1);
+    int best = 0;
+    for (const auto & k : ckpts)
+        if (k.pos >= 0 && k.pos <= lim && k.pos <= (int) h.size()) best = std::max(best, k.pos);
+    return best;
+}
+
+bool extends_history(const std::vector<int32_t> & h, const std::vector<int32_t> & prompt) {
+    return !h.empty() && h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin());
+}
+
+int fork_min_env(int dflt) {
+    static const int v = getenv("BNK_FORK_MIN") ? atoi(getenv("BNK_FORK_MIN")) : dflt;
+    return v;
+}
 }
 
 ChonkEngine::~ChonkEngine() {
     if (mtp_.loaded()) mtp_.sync_async();
+    drop_parked_all();
+    for (const auto & s : spare_) unpin_host(s.p, s.cap);
+    spare_.clear();
     if (!stages_.empty()) {
         for (auto & cs : convs_) {
             {
@@ -381,6 +407,35 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
 }
 
 // ------------------------------------------------------------------------------------------------ elastic KV & state
+void ChonkEngine::evict_idle_for_stage(size_t si, int keep_slot, size_t need) {
+    Stage & st = *stages_[si];
+    auto room = [&]() {
+        DeviceScope ds(st.dev);
+        return st.budget.make_room(need);
+    };
+    auto is_busy = [&](int s) {
+        return std::find(busy_slots_.begin(), busy_slots_.end(), s) != busy_slots_.end();
+    };
+    while (!room()) {
+        int bi = -1;
+        for (int i = 0; i < (int) convs_.size(); ++i) {
+            if (i == keep_slot || i == protect_slot_ || is_busy(i) || convs_[i]->ctx_mapped <= 0) continue;
+            if (bi < 0 || convs_[i]->ctx_mapped > convs_[bi]->ctx_mapped) bi = i;
+        }
+        if (bi < 0) break;
+        const int n = (int) convs_[bi]->history.size();
+        const size_t before = parked_.size();
+        if (opt_.park_gib > 0 && n >= opt_.park_min) park_slot(bi, restoring_id_, true);
+        if (opt_.verbose)
+            fprintf(stderr, "bnk: nemochonk: VRAM is short on GPU %d: moved an idle conversation of %d tokens off the GPU (slot %d, %s)\n",
+                    st.dev, n, bi, parked_.size() > before ? "parked in RAM" : "not parked: its next turn reads it again");
+        const int saved = cur_slot_;
+        select(bi);
+        reset();
+        select(saved);
+    }
+}
+
 void ChonkEngine::ensure_ctx(int slot, int cells) {
     ConvSlot & cs = *convs_.at(slot);
     const int need = std::min(opt_.max_ctx, std::max(0, cells));
@@ -389,6 +444,21 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
     const int target = std::min(opt_.max_ctx, std::max(need, (need + 4095) / 4096 * 4096));
     const size_t kv_bytes = (size_t) target * cfg_.head_dim * sizeof(half);
     const size_t ik_bytes = (size_t) target * cfg_.idx_dim * sizeof(half);
+    const size_t kv_rnd = vmem_round(kv_bytes);
+    const size_t ik_rnd = vmem_round(ik_bytes);
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        Stage & s = *stages_[si];
+        SlotState & sl = *s.slots[slot];
+        size_t stage_need = 0;
+        for (size_t b = 0; b < s.W.blocks.size(); ++b) {
+            if (s.W.blocks[b].mixer != '*') continue;
+            if (kv_rnd > sl.kc[b].mapped()) stage_need += kv_rnd - sl.kc[b].mapped();
+            if (kv_rnd > sl.vc[b].mapped()) stage_need += kv_rnd - sl.vc[b].mapped();
+            if (s.W.blocks[b].idx_wq.valid() && ik_rnd > sl.ikc[b].mapped()) stage_need += ik_rnd - sl.ikc[b].mapped();
+        }
+        if (si + 1 == stages_.size() && mtp_.loaded()) stage_need += mtp_.kv_bytes_needed(slot, target);
+        if (stage_need > 0) evict_idle_for_stage(si, slot, stage_need);
+    }
     for (auto & sp : stages_) {
         DeviceScope ds(sp->dev);
         SlotState & sl = *sp->slots[slot];
@@ -463,8 +533,16 @@ void ChonkEngine::checkpoint() {
     int idx = -1;
     for (int i = 0; i < (int) cs.ckpts.size(); ++i)
         if (cs.ckpts[i].pos < 0) { idx = i; break; }
-    if (idx < 0)
-        idx = (int) (std::min_element(cs.ckpts.begin(), cs.ckpts.end(), [](const Ckpt & a, const Ckpt & b) { return a.age < b.age; }) - cs.ckpts.begin());
+    if (idx < 0) {
+        // Keep the earliest-position snapshot (the system-prompt prefix) so subagent forks stay hot across long sessions
+        int keep = 0;
+        for (int i = 1; i < (int) cs.ckpts.size(); ++i)
+            if (cs.ckpts[i].pos < cs.ckpts[keep].pos) keep = i;
+        for (int i = 0; i < (int) cs.ckpts.size(); ++i) {
+            if (i == keep && cs.ckpts.size() > 1) continue;
+            if (idx < 0 || cs.ckpts[i].age < cs.ckpts[idx].age) idx = i;
+        }
+    }
     Ckpt & k = cs.ckpts[idx];
     size_t n = 0;
     for (auto & sp : stages_) {
@@ -539,16 +617,435 @@ int ChonkEngine::rollback(int max_pos) {
 
 int ChonkEngine::reusable(const std::vector<int32_t> & prompt) const {
     const auto & cs = *convs_[cur_slot_];
-    const auto & h = cs.history;
-    size_t common = 0;
-    while (common < h.size() && common < prompt.size() && h[common] == prompt[common]) ++common;
-    if (!h.empty() && common == h.size() && h.size() < prompt.size()) return (int) h.size();
-    if (common == 0) return 0;
-    const int lim = (int) std::min(common, prompt.size() - 1);
-    int best = 0;
+    return reuse_of(cs.history, cs.ckpts, prompt);
+}
+
+bool ChonkEngine::can_fork() const { return fork_min_env(fork_min_) > 0; }
+
+// ------------------------------------------------------------------------------------------------ parking & forking
+void ChonkEngine::each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const {
+    if (cells <= 0) return;
+    const Stage & s = *stages_[si];
+    const SlotState & sl = *s.slots[slot];
+    const size_t kv = (size_t) cells * cfg_.head_dim * sizeof(half);
+    const size_t ik = (size_t) cells * cfg_.idx_dim * sizeof(half);
+    for (size_t b = 0; b < s.W.blocks.size(); ++b) {
+        if (s.W.blocks[b].mixer != '*') continue;
+        fn(sl.kc[b].ptr(), kv);
+        fn(sl.vc[b].ptr(), kv);
+        if (s.W.blocks[b].idx_wq.valid()) fn(sl.ikc[b].ptr(), ik);
+    }
+    if (si + 1 == stages_.size() && mtp_.loaded()) mtp_.each_ctx_of(slot, cells, fn);
+}
+
+void ChonkEngine::each_stage_state(size_t si, int slot, const std::function<void(float *, size_t)> & fn) const {
+    const SlotState & sl = *stages_[si]->slots[slot];
+    for (size_t b = 0; b < sl.conv.size(); ++b) {
+        if (sl.conv[b].n) fn(sl.conv[b].p, sl.conv[b].n);
+        if (sl.ssm[b].n) fn(sl.ssm[b].p, sl.ssm[b].n);
+    }
+}
+
+size_t ChonkEngine::stage_park_bytes(size_t si, int cells) const {
+    size_t b = 0;
+    each_stage_ctx(si, 0, cells, [&](void *, size_t n) { b += n; });
+    each_stage_state(si, 0, [&](float *, size_t f) { b += f * 4; });
+    return b;
+}
+
+size_t ChonkEngine::parked_bytes() const {
+    size_t b = 0;
+    for (const auto & p : parked_) b += p.bytes;
+    return b;
+}
+
+size_t ChonkEngine::spare_bytes() const {
+    size_t b = 0;
+    for (const auto & s : spare_) b += s.cap;
+    return b;
+}
+
+void ChonkEngine::trim_spares(size_t extra) {
+    const size_t limit = (size_t) (opt_.park_gib * 1073741824.0);
+    while (!spare_.empty() && parked_bytes() + spare_bytes() + extra > limit) {
+        auto it = std::min_element(spare_.begin(), spare_.end(), [](const Pinned & a, const Pinned & b) { return a.cap < b.cap; });
+        unpin_host(it->p, it->cap);
+        spare_.erase(it);
+    }
+}
+
+uint8_t * ChonkEngine::pinned_take(size_t bytes, size_t * cap) {
+    if (bytes == 0) { *cap = 0; return nullptr; }
+    size_t best = spare_.size();
+    for (size_t i = 0; i < spare_.size(); ++i)
+        if (spare_[i].cap >= bytes && (best == spare_.size() || spare_[i].cap < spare_[best].cap)) best = i;
+    if (best < spare_.size()) {
+        uint8_t * p = spare_[best].p;
+        *cap = spare_[best].cap;
+        spare_.erase(spare_.begin() + (long) best);
+        return p;
+    }
+    const size_t step = 64ull << 20;
+    *cap = (bytes + bytes / 4 + step - 1) / step * step;
+    trim_spares(*cap);
+    uint8_t * p = nullptr;
+    while (!(p = (uint8_t *) pin_host(*cap))) {
+        if (spare_.empty()) return nullptr;
+        unpin_host(spare_.back().p, spare_.back().cap);
+        spare_.pop_back();
+    }
+    return p;
+}
+
+void ChonkEngine::pinned_give(uint8_t * p, size_t cap) {
+    if (!p || !cap) return;
+    spare_.push_back({p, cap});
+    trim_spares();
+}
+
+void ChonkEngine::drop_parked(size_t idx) {
+    Parked & p = parked_[idx];
+    for (const auto & b : p.stage_bufs) pinned_give(b.p, b.cap);
+    parked_.erase(parked_.begin() + (long) idx);
+}
+
+void ChonkEngine::drop_parked_all() {
+    while (!parked_.empty()) drop_parked(parked_.size() - 1);
+}
+
+uint64_t ChonkEngine::park_slot(int slot, uint64_t keep_id, bool move_ckpts) {
+    if (mtp_.loaded()) mtp_.sync_async();
+    ConvSlot & cs = *convs_.at(slot);
+    const int n = (int) cs.history.size();
+    if (n <= 0 || opt_.park_gib <= 0) return 0;
+    const double t0 = now_ms();
+    // One entry per conversation: supersede any older parked prefix of this history
+    for (size_t i = parked_.size(); i-- > 0;) {
+        const auto & h = parked_[i].history;
+        if (parked_[i].used != keep_id && h.size() <= cs.history.size() &&
+            std::equal(h.begin(), h.end(), cs.history.begin()))
+            drop_parked(i);
+    }
+    size_t stage_total = 0;
+    std::vector<size_t> sb(stages_.size(), 0);
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        sb[si] = stage_park_bytes(si, n);
+        stage_total += sb[si];
+    }
+    size_t ck_bytes = 0;
     for (const auto & k : cs.ckpts)
-        if (k.pos >= 0 && k.pos <= lim && k.pos <= (int) h.size()) best = std::max(best, k.pos);
-    return best;
+        if (k.pos >= 0) ck_bytes += k.data.size() * sizeof(float) + k.mtp_R.size() * sizeof(float);
+    const size_t need_total = stage_total + ck_bytes;
+    const size_t limit = (size_t) (opt_.park_gib * 1073741824.0);
+    if (need_total > limit) return 0;
+    while (parked_bytes() + need_total > limit) {
+        size_t lru = parked_.size();
+        for (size_t i = 0; i < parked_.size(); ++i)
+            if (parked_[i].used != keep_id && (lru == parked_.size() || parked_[i].used < parked_[lru].used)) lru = i;
+        if (lru == parked_.size()) return 0;
+        drop_parked(lru);
+        park_stats.evictions++;
+    }
+    Parked p;
+    p.used = ++park_age_;
+    p.history = cs.history;
+    p.mtp_cell = cs.mtp_pending_cell;
+    p.bytes = need_total;
+    p.stage_bufs.resize(stages_.size());
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        size_t cap = 0;
+        uint8_t * ptr = pinned_take(sb[si], &cap);
+        if (sb[si] > 0 && !ptr) {
+            for (size_t j = 0; j < si; ++j)
+                if (p.stage_bufs[j].p) unpin_host(p.stage_bufs[j].p, p.stage_bufs[j].cap);
+            if (opt_.verbose) fprintf(stderr, "bnk: nemochonk: could not pin host RAM to park a conversation\n");
+            return 0;
+        }
+        p.stage_bufs[si] = {ptr, cap};
+    }
+    // Launch D2H copies on all stages concurrently (each GPU uses its own PCIe link)
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        Stage & s = *stages_[si];
+        DeviceScope ds(s.dev);
+        size_t off = 0;
+        uint8_t * dst = p.stage_bufs[si].p;
+        each_stage_ctx(si, slot, n, [&](void * d, size_t b) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + off, d, b, cudaMemcpyDeviceToHost, s.st));
+            off += b;
+        });
+        each_stage_state(si, slot, [&](float * d, size_t f) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + off, d, f * 4, cudaMemcpyDeviceToHost, s.st));
+            off += f * 4;
+        });
+    }
+    if (mtp_.loaded() && cs.mtp_pending_cell >= 0) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        p.mtp_R.resize(cfg_.E);
+        CUDA_CHECK(cudaMemcpyAsync(p.mtp_R.data(), cs.mtp_pending_R.p, (size_t) cfg_.E * 4, cudaMemcpyDeviceToHost, last.st));
+    }
+    for (auto & sp : stages_) {
+        DeviceScope ds(sp->dev);
+        CUDA_CHECK(cudaStreamSynchronize(sp->st));
+    }
+    for (auto & k : cs.ckpts) {
+        if (k.pos < 0) continue;
+        if (move_ckpts) {
+            p.ckpts.push_back(std::move(k));
+            k = Ckpt{};
+        } else {
+            p.ckpts.push_back(k);
+        }
+    }
+    const uint64_t id = p.used;
+    parked_.push_back(std::move(p));
+    const double dt = now_ms() - t0;
+    park_stats.parks++;
+    park_stats.park_ms += dt;
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: nemochonk: parked a conversation of %d tokens (%.2f GiB) in %.0f ms; %zu parked, %.2f GiB\n",
+                n, need_total / 1073741824.0, dt, parked_.size(), parked_bytes() / 1073741824.0);
+    return id;
+}
+
+void ChonkEngine::restore_parked(uint64_t id) {
+    if (mtp_.loaded()) mtp_.sync_async();
+    const double t0 = now_ms();
+    auto find_id = [&]() -> size_t {
+        for (size_t i = 0; i < parked_.size(); ++i)
+            if (parked_[i].used == id) return i;
+        return parked_.size();
+    };
+    size_t idx = find_id();
+    if (idx == parked_.size()) throw std::runtime_error("nemochonk restore: parked conversation not found");
+    const int n = (int) parked_[idx].history.size();
+    restoring_id_ = id;
+    try {
+        ensure_ctx(cur_slot_, n + kChonkWin);
+    } catch (...) {
+        restoring_id_ = 0;
+        throw;
+    }
+    restoring_id_ = 0;
+    idx = find_id();
+    if (idx == parked_.size()) throw std::runtime_error("nemochonk restore: parked conversation evicted");
+    Parked & p = parked_[idx];
+    ConvSlot & cs = *convs_[cur_slot_];
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        Stage & s = *stages_[si];
+        DeviceScope ds(s.dev);
+        size_t off = 0;
+        const uint8_t * src = p.stage_bufs[si].p;
+        each_stage_ctx(si, cur_slot_, n, [&](void * d, size_t b) {
+            CUDA_CHECK(cudaMemcpyAsync(d, src + off, b, cudaMemcpyHostToDevice, s.st));
+            off += b;
+        });
+        each_stage_state(si, cur_slot_, [&](float * d, size_t f) {
+            CUDA_CHECK(cudaMemcpyAsync(d, src + off, f * 4, cudaMemcpyHostToDevice, s.st));
+            off += f * 4;
+        });
+    }
+    if (mtp_.loaded() && p.mtp_cell >= 0 && (int) p.mtp_R.size() == cfg_.E) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        CUDA_CHECK(cudaMemcpyAsync(cs.mtp_pending_R.p, p.mtp_R.data(), (size_t) cfg_.E * 4, cudaMemcpyHostToDevice, last.st));
+    }
+    for (auto & sp : stages_) {
+        DeviceScope ds(sp->dev);
+        CUDA_CHECK(cudaStreamSynchronize(sp->st));
+    }
+    cs.history = std::move(p.history);
+    cs.mtp_pending_cell = p.mtp_cell;
+    cs.pending_T = 0;
+    for (auto & k : cs.ckpts) k = Ckpt{};
+    for (size_t i = 0; i < p.ckpts.size() && i < cs.ckpts.size(); ++i) {
+        cs.ckpts[i] = std::move(p.ckpts[i]);
+        cs.ckpts[i].age = ++ckpt_age_;
+    }
+    drop_parked(idx);
+    if (cs.ctx_mapped > n + kChonkWin + 8192) release_ctx(cur_slot_, n + kChonkWin);
+    const double dt = now_ms() - t0;
+    park_stats.restores++;
+    park_stats.restore_ms += dt;
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: nemochonk: resumed a parked conversation of %d tokens in %.0f ms; %zu parked\n",
+                n, dt, parked_.size());
+}
+
+void ChonkEngine::fork_parked(uint64_t id, int pos) {
+    if (mtp_.loaded()) mtp_.sync_async();
+    const double t0 = now_ms();
+    auto find_id = [&]() -> size_t {
+        for (size_t i = 0; i < parked_.size(); ++i)
+            if (parked_[i].used == id) return i;
+        return parked_.size();
+    };
+    restoring_id_ = id;
+    try {
+        ensure_ctx(cur_slot_, pos + kChonkWin);
+    } catch (...) {
+        restoring_id_ = 0;
+        throw;
+    }
+    restoring_id_ = 0;
+    const size_t idx = find_id();
+    if (idx == parked_.size()) throw std::runtime_error("nemochonk fork: parked conversation not found");
+    const Parked & p = parked_[idx];
+    const Ckpt * c = nullptr;
+    for (const auto & k : p.ckpts)
+        if (k.pos == pos) { c = &k; break; }
+    if (!c) throw std::runtime_error("nemochonk fork: parked conversation has no snapshot at " + std::to_string(pos));
+    const int n_full = (int) p.history.size();
+    ConvSlot & cs = *convs_[cur_slot_];
+    size_t state_off = 0;
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        Stage & s = *stages_[si];
+        DeviceScope ds(s.dev);
+        std::vector<size_t> full;
+        each_stage_ctx(si, cur_slot_, n_full, [&](void *, size_t b) { full.push_back(b); });
+        size_t off = 0, k = 0;
+        const uint8_t * src = p.stage_bufs[si].p;
+        each_stage_ctx(si, cur_slot_, pos, [&](void * d, size_t b) {
+            CUDA_CHECK(cudaMemcpyAsync(d, src + off, b, cudaMemcpyHostToDevice, s.st));
+            off += full[k++];
+        });
+        each_stage_state(si, cur_slot_, [&](float * d, size_t f) {
+            CUDA_CHECK(cudaMemcpyAsync(d, c->data.data() + state_off, f * 4, cudaMemcpyHostToDevice, s.st));
+            state_off += f;
+        });
+    }
+    if (mtp_.loaded() && c->mtp_cell >= 0 && (int) c->mtp_R.size() == cfg_.E) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        CUDA_CHECK(cudaMemcpyAsync(cs.mtp_pending_R.p, c->mtp_R.data(), (size_t) cfg_.E * 4, cudaMemcpyHostToDevice, last.st));
+    }
+    for (auto & sp : stages_) {
+        DeviceScope ds(sp->dev);
+        CUDA_CHECK(cudaStreamSynchronize(sp->st));
+    }
+    cs.history.assign(p.history.begin(), p.history.begin() + pos);
+    cs.mtp_pending_cell = c->mtp_cell;
+    cs.pending_T = 0;
+    for (auto & k : cs.ckpts) k = Ckpt{};
+    cs.ckpts[0] = *c;
+    cs.ckpts[0].age = ++ckpt_age_;
+    if (cs.ctx_mapped > pos + kChonkWin + 8192) release_ctx(cur_slot_, pos + kChonkWin);
+    const double dt = now_ms() - t0;
+    park_stats.forks++;
+    park_stats.fork_ms += dt;
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: nemochonk: forked a conversation from a parked one's first %d tokens in %.0f ms\n", pos, dt);
+}
+
+void ChonkEngine::fork_slot(int src, int pos) {
+    if (mtp_.loaded()) mtp_.sync_async();
+    const double t0 = now_ms();
+    const ConvSlot & qs = *convs_.at(src);
+    const Ckpt * c = nullptr;
+    for (const auto & k : qs.ckpts)
+        if (k.pos == pos) { c = &k; break; }
+    if (!c) throw std::runtime_error("nemochonk fork: slot " + std::to_string(src) + " has no snapshot at " + std::to_string(pos));
+    protect_slot_ = src;
+    bool ok = true;
+    try {
+        ensure_ctx(cur_slot_, pos + kChonkWin);
+    } catch (...) {
+        ok = false;
+        protect_slot_ = -1;
+        const bool src_busy = std::find(busy_slots_.begin(), busy_slots_.end(), src) != busy_slots_.end();
+        if (!src_busy && opt_.park_gib > 0) {
+            // Too little free VRAM to hold both slots simultaneously: park src to RAM, free it, then fork from RAM
+            const uint64_t pid = park_slot(src, 0, true);
+            if (pid) {
+                const int saved = cur_slot_;
+                select(src);
+                reset();
+                select(saved);
+                fork_parked(pid, pos);
+                return;
+            }
+        }
+        throw;
+    }
+    protect_slot_ = -1;
+    (void) ok;
+    ConvSlot & cs = *convs_[cur_slot_];
+    size_t state_off = 0;
+    for (size_t si = 0; si < stages_.size(); ++si) {
+        Stage & s = *stages_[si];
+        DeviceScope ds(s.dev);
+        std::vector<void *> dst;
+        each_stage_ctx(si, cur_slot_, pos, [&](void * d, size_t) { dst.push_back(d); });
+        size_t k = 0;
+        each_stage_ctx(si, src, pos, [&](void * sp, size_t b) {
+            CUDA_CHECK(cudaMemcpyAsync(dst.at(k++), sp, b, cudaMemcpyDeviceToDevice, s.st));
+        });
+        each_stage_state(si, cur_slot_, [&](float * d, size_t f) {
+            CUDA_CHECK(cudaMemcpyAsync(d, c->data.data() + state_off, f * 4, cudaMemcpyHostToDevice, s.st));
+            state_off += f;
+        });
+    }
+    if (mtp_.loaded() && c->mtp_cell >= 0 && (int) c->mtp_R.size() == cfg_.E) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        CUDA_CHECK(cudaMemcpyAsync(cs.mtp_pending_R.p, c->mtp_R.data(), (size_t) cfg_.E * 4, cudaMemcpyHostToDevice, last.st));
+    }
+    for (auto & sp : stages_) {
+        DeviceScope ds(sp->dev);
+        CUDA_CHECK(cudaStreamSynchronize(sp->st));
+    }
+    cs.history.assign(qs.history.begin(), qs.history.begin() + pos);
+    cs.mtp_pending_cell = c->mtp_cell;
+    cs.pending_T = 0;
+    for (auto & k : cs.ckpts) k = Ckpt{};
+    cs.ckpts[0] = *c;
+    cs.ckpts[0].age = ++ckpt_age_;
+    if (cs.ctx_mapped > pos + kChonkWin + 8192) release_ctx(cur_slot_, pos + kChonkWin);
+    const double dt = now_ms() - t0;
+    park_stats.forks++;
+    park_stats.fork_ms += dt;
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: nemochonk: forked a conversation from slot %d's first %d tokens in %.0f ms\n", src, pos, dt);
+}
+
+void ChonkEngine::select_conversation(const std::vector<int32_t> & prompt) {
+    if (prompt.empty()) return;
+    const ConvSlot & cur = *convs_[cur_slot_];
+    const int fork_min = fork_min_env(fork_min_);
+    const int live = reuse_of(cur.history, cur.ckpts, prompt);
+    int bestp = -1, bestp_r = live;
+    bool bestp_ext = false;
+    if (opt_.park_gib > 0) {
+        for (size_t i = 0; i < parked_.size(); ++i) {
+            const int r = reuse_of(parked_[i].history, parked_[i].ckpts, prompt);
+            if (r > bestp_r) {
+                bestp = (int) i;
+                bestp_r = r;
+                bestp_ext = extends_history(parked_[i].history, prompt);
+            }
+        }
+    }
+    int bests = -1, bests_r = std::max(live, bestp_r);
+    if (fork_min > 0) {
+        for (int i = 0; i < (int) convs_.size(); ++i) {
+            if (i == cur_slot_) continue;
+            const ConvSlot & q = *convs_[i];
+            if (q.history.empty() || extends_history(q.history, prompt)) continue;
+            // Prefix K/V rows [0..r) and host GDP checkpoints are immutable even if slot i is busy decoding
+            const int r = reuse_of(q.history, q.ckpts, prompt);
+            if (r > bests_r) { bests = i; bests_r = r; }
+        }
+    }
+    const bool fork_s = bests >= 0 && bests_r >= fork_min;
+    const bool take_p = !fork_s && bestp >= 0 && (bestp_ext || (fork_min > 0 && bestp_r >= fork_min));
+    const bool replace = fork_s || take_p;
+    const uint64_t keep_id = take_p ? parked_[bestp].used : 0;
+    const int lost = replace ? (int) cur.history.size() : ((int) cur.history.size() - live);
+    if (lost > 0 && lost >= opt_.park_min && opt_.park_gib > 0) park_slot(cur_slot_, keep_id, replace);
+    if (!replace) return;
+    if (fork_s) fork_slot(bests, bests_r);
+    else if (bestp_ext) restore_parked(keep_id);
+    else fork_parked(keep_id, bestp_r);
 }
 
 // ------------------------------------------------------------------------------------------------ pieces
