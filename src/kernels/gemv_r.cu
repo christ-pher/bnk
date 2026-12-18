@@ -402,10 +402,10 @@ static void launch_mma_k(const QMat & W, const void * x, int64_t ldx, int T, flo
                  : FMT == QT_F16 && !XF && nsb >= 64 && W.rows >= 2048 ? 2 : 1;
     const int groups = (int) ((W.rows + 8 * rg - 1) / (8 * rg)), per_block = 8 / ks;
     const ROff o{W.r_off[0], W.r_off[1], W.r_off[2], W.r_off[3], W.r_off[4]};
-    // BNK_GEMV_MMA_U: steps of loads issued together (default: 2 for Q8_0 T<=8 when RG==1, 1 for F16)
+    // BNK_GEMV_MMA_U: steps of loads issued together (default 1: 64 regs = 4 blocks/SM on V100; U=2 halves occupancy)
     static const int u_env = getenv("BNK_GEMV_MMA_U") ? atoi(getenv("BNK_GEMV_MMA_U")) : 0;
     const int u = (FMT == QT_F16 && T <= 8) ? (u_env ? u_env : 1)
-                : (FMT == QT_Q8_0 && T <= 8 && rg == 1) ? (u_env ? u_env : 2) : 1;
+                : (FMT == QT_Q8_0 && T <= 8 && rg == 1) ? (u_env ? u_env : 1) : 1;
     // BNK_GEMV_MMA_CO=1: fp16 weights read coalesced (a row's 4 quad pairs on 64 contiguous bytes)
     static const bool co_env = getenv("BNK_GEMV_MMA_CO") && atoi(getenv("BNK_GEMV_MMA_CO"));
     const bool co = FMT == QT_F16 && co_env;

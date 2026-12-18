@@ -36,9 +36,10 @@ public:
     // Load mtp.* weights onto the current (last-stage) GPU. `tok_embd` may reside on stage 0's GPU if P2P is enabled.
     void load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat & tok_embd, const QMat & main_head,
               int max_ctx, cudaStream_t main_st, bool verbose, const std::string & draft_vocab = "",
-              bool p2p_embd = true, VramBudget * budget = nullptr, int slots = 1);
+              bool p2p_embd = true, VramBudget * budget = nullptr, int slots = 1, int main_dev = -1);
 
     bool loaded() const { return loaded_; }
+    int device() const { return dev_; }
     size_t vram_bytes() const { return vram_; }
     size_t kv_bytes_mapped() const;
     bool raw_mix_input() const { return !use_post_norm_; }
@@ -109,6 +110,7 @@ private:
 
     bool loaded_ = false;
     int dev_ = 0;
+    int main_dev_ = 0;
     int max_ctx_ = 0;
     int F_sh_ = 0;
     bool has_idx_ = false;

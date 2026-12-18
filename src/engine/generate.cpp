@@ -545,12 +545,12 @@ std::vector<int32_t> Generator::finish(bool draft) {
         lookup_drafts(bonus);
         choose_drafts(-1, 0.f);
     }
-    if (mtp_ && !draft) {   // left for draft_batch(): the residual rows stay valid until the next forward
+    if (mtp_ && !draft) {   // left for draft_batch() / run_deferred_draft(): residuals stay valid until next forward
         std::vector<int32_t> nxt(win.begin() + 1, win.begin() + 1 + a);
         nxt.push_back(bonus);
         const float * R = eng_.residual_dev() + (size_t) r0 * eng_.res_dim();
         eng_.set_mtp_pending(R + (size_t) a * eng_.res_dim(), P + a);
-        job_ = DraftJob{opt_.max_draft > 0, R, nxt, P};
+        job_ = DraftJob{true, R, nxt, P};
         return out;
     }
     if (mtp_) {
@@ -585,6 +585,36 @@ std::vector<int32_t> Generator::finish(bool draft) {
         stats.draft_ms += now_ms() - t0;
     }
     return out;
+}
+
+void Generator::run_deferred_draft() {
+    if (!job_.pending || !mtp_) return;
+    job_.pending = false;
+    use_slot();
+    const double t0 = now_ms();
+    float pr = 0.f;
+    const bool need_draft = opt_.max_draft > 0 && (lookup_.empty() || lookup_ctx_ < opt_.lookup_agree);
+    int d = mtp_->run(job_.R, job_.next.data(), (int) job_.next.size(), job_.cell0, need_draft, &pr);
+    stats.draft_run_ms += now_ms() - t0;
+    int cell = job_.cell0 + (int) job_.next.size();
+    la_conf_ = drafts_from_lookup_ ? 1.0 : 0.0;
+    if (opt_.max_draft > 0 && choose_drafts(d, pr)) {
+        double surv = step_accept_est(0, pr);
+        la_conf_ = surv;
+        while (want_more_draft((int) drafts_.size(), pr, surv)) {
+            const int step_idx = (int) drafts_.size();
+            d = mtp_->step(d, cell++, &pr);
+            if (d < 0) break;
+            drafts_.push_back(d);
+            stats.draft_steps++;
+            surv *= step_accept_est(step_idx, pr);
+            la_conf_ = surv;
+        }
+        if (probing_) probe_ = mtp_->step(d, cell++, &pr);
+    }
+    la_cell_ = cell;
+    la_last_ = drafts_.empty() ? pending_ : drafts_.back();
+    stats.draft_ms += now_ms() - t0;
 }
 
 // ------------------------------------------------------------------------------------------------- lookahead

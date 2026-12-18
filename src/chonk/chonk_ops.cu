@@ -2083,6 +2083,7 @@ __global__ void __launch_bounds__(192) k_moe_sum_rmsnorm_quant(const int32_t * _
     }
     if (out_f32) ((float4 *) (out_f32 + (size_t) t * L))[tid] = acc;
     if (aq.q) quant4_store(acc, (int64_t) t * L + tid * 4, aq);
+    else if (aq.h) ((uint2 *) (aq.h + (int64_t) t * L))[tid] = f4_to_h4(acc);
 }
 
 // ------------------------------------------------------------------------------------------------ MoE prefill (Tensor Core R-layout MXFP4)
@@ -2204,14 +2205,14 @@ __device__ __forceinline__ void mxfp4_tc_prefetch(const uint8_t * row, const ROf
 // Grid: (nrows / (64*RG), nb_max) so all row tiles of the same expert run concurrently and share xh/hh in L2!
 // Epilogue stages raw float c into xs SMEM and runs relu2c + coalesced 128-bit uint4 stores across ALL 256 threads!
 template <int Tile, int RG, bool UP_ACT>
-__global__ void __launch_bounds__(256, (RG == 1 || Tile == 32) ? 2 : 1) k_chonk_moe_tc(
+__global__ void __launch_bounds__(256, RG == 1 ? 2 : 1) k_chonk_moe_tc(
     const TcItem * __restrict__ items, const TcBlock * __restrict__ blocks,
     size_t rowb, int nrows, int ncols, const half * __restrict__ x, int64_t ldx,
     const int32_t * __restrict__ perm, half * __restrict__ out, int64_t ldo, ROff ro, float clamp) {
     constexpr int kTcK = 128, kTcLd = kTcK + 8, kTcRows = 64, kOutRows = RG * kTcRows;
     constexpr int kTcFill = Tile * 16 / 256;
     constexpr int kGroups = Tile / 8;
-    constexpr bool kLightRegs = (Tile == 32 && RG == 2);
+    constexpr bool kLightRegs = false;
     __shared__ __align__(16) half xs[2][Tile * kTcLd];
     __shared__ int s_row[Tile];
     const int row_blk = blockIdx.x;
@@ -2581,6 +2582,13 @@ void launch_moe_dec_r(const ChonkMoe & a, int P, int groups, const ActQ8 & aq_in
         a.out_aq->T = a.T;
         a.out_aq->cols = a.out_aq->cols_pad = a.L;
         oaq = *a.out_aq;
+        if (a.out_h) {
+            oaq.q = nullptr;
+            oaq.d = nullptr;
+            oaq.h = a.out_h;
+        }
+    } else if (a.out_h) {
+        oaq.h = a.out_h;
     }
     k_moe_sum_rmsnorm_quant<DIRECT><<<a.T, 192, 0, s>>>(a.plan, P, a.n_exp, a.w, a.y, a.k, a.L, a.lat_norm, a.eps,
                                                         a.out, oaq);

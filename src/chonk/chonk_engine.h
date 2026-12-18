@@ -76,6 +76,11 @@ public:
     void forward_batch(const std::vector<BatchWin> & wins) override;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
+    bool mtp_overlaps_stage1() const override {
+        return mtp_.loaded() && stages_.size() == 2 && mtp_stage_ == 0 && stages_[0]->dev != stages_[1]->dev;
+    }
+    void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
+                              const std::vector<BatchWin> & second, int second_lane) override;
     bool lookahead_ok() const override;
     bool spec_pending() const override { return convs_[cur_slot_]->spec_T > 0; }
     int spec_lane() const override { return convs_[cur_slot_]->spec_lane; }
@@ -86,7 +91,11 @@ public:
     void spec_abort() override;
     int row0_of(int slot) const override { return convs_.at(slot)->row0; }
     void commit(int c) override;
-    const float * residual_dev() const override { return stages_.empty() ? nullptr : stages_.back()->res_out.p; }
+    const float * residual_dev() const override {
+        if (stages_.empty()) return nullptr;
+        if (mtp_.loaded() && mtp_stage_ == 0 && stages_.size() > 1) return stages_[0]->res_stage.p;
+        return stages_.back()->res_out.p;
+    }
     void set_mtp_pending(const float * R_row_dev, int cell) override;
     const float * mtp_pending_R() const override {
         const auto & cs = *convs_[cur_slot_];
@@ -141,6 +150,7 @@ private:
         cudaEvent_t done[2] = {nullptr, nullptr};      // stage finished S_buf[buf]
         cudaEvent_t copied[2] = {nullptr, nullptr};    // next stage finished copying S_buf[buf] from previous stage
         cudaEvent_t chunk_done[2] = {nullptr, nullptr};// last stage finished chunk in slot buf
+        cudaEvent_t r_copied[2] = {nullptr, nullptr};  // last stage copy_st finished DMA'ing R_rows to stage 0 R_buf[buf]
         VramBudget budget;
         ChonkWeights W;
         Gemm gemm;
@@ -155,6 +165,8 @@ private:
         // double-buffered streams for pipelined prefill & two-lane decode (S_cur points to S_buf[buf])
         DevBuf<float> S_buf[2];
         DevBuf<float> emb_buf[2];                       // double-buffered [W][E] embeddings for zero-P2P-gather MTP prefill
+        DevBuf<float> R_buf[2];                         // stage 0: double-buffered [W][E] R_rows DMA'd from stage 1 for MTP prefill
+        DevBuf<float> res_stage;                        // stage 0: [kChonkWin][E] staged decode residuals for GPU 0 MTP
         float * S_cur = nullptr;
         // activations (chunk rows)
         DevBuf<float> h, sc, u, u2, u_moe, x;
@@ -252,7 +264,11 @@ private:
     double * h_topk_z_ = nullptr;
     int logits_rows_ = 0;
     int64_t ckpt_age_ = 0;
+    int mtp_stage_ = 0;
     ChonkMtp mtp_;
+
+    void stage_res_to_mtp(int T);
+    void feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0);
 
     void ensure_ctx(int slot, int cells);
     void release_ctx(int slot, int cells);

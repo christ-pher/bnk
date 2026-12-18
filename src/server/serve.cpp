@@ -604,7 +604,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     static const bool pipe_decode = eng.stages() == 2 &&
                                     (getenv("BNK_PIPE_DECODE") ? atoi(getenv("BNK_PIPE_DECODE")) != 0
                                                                : eng.device() != eng.last_device());
-    struct Lane { std::vector<Active *> reqs; std::vector<EngineApi::BatchWin> wins; };
+    struct Lane { std::vector<Active *> reqs; std::vector<EngineApi::BatchWin> wins; bool draft_pending = false; };
     Lane lanes[2];
     int mid = -1;         // the lane whose batch went through the first GPU only
     bool piped = false;   // lanes formed
@@ -622,8 +622,26 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         piped = false;
         mark_busy(-1);
     };
-    // verify, commit and draft lane l's requests after their batch went through both GPUs, then deliver
-    auto lane_finish = [&](int l) {
+    auto lane_run_deferred_draft = [&](int l) {
+        if (!lanes[l].draft_pending) return;
+        lanes[l].draft_pending = false;
+        if (lanes[l].reqs.empty()) return;
+        if (lane_draft_batch && lanes[l].reqs.size() > 1) {
+            std::vector<Generator *> gens;
+            for (Active * a : lanes[l].reqs) gens.push_back(a->gen.get());
+            Generator::draft_batch(gens);
+        } else {
+            for (Active * a : lanes[l].reqs) a->gen->run_deferred_draft();
+        }
+    };
+    // verify, commit and (optionally) draft lane l's requests after their batch went through both GPUs, then deliver
+    auto lane_finish = [&](int l, bool defer_draft = false) {
+        if (defer_draft) {
+            for (Active * a : lanes[l].reqs) a->out = a->gen->finish(false);
+            lanes[l].draft_pending = true;
+            for (Active * a : lanes[l].reqs) deliver(*a);
+            return;
+        }
         const bool batch = lane_draft_batch && lanes[l].reqs.size() > 1;
         std::vector<Generator *> gens;
         for (Active * a : lanes[l].reqs) {
@@ -631,6 +649,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             gens.push_back(a->gen.get());
         }
         if (batch) Generator::draft_batch(gens);
+        lanes[l].draft_pending = false;
         for (Active * a : lanes[l].reqs) deliver(*a);
     };
     // requests of lane l that are done leave
@@ -649,12 +668,15 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     auto pipe_drain = [&]() {
         if (!piped) return;
         try {
+            // Complete any deferred draft on the non-mid lane BEFORE Stage 1 overwrites staged residuals
+            for (int l = 0; l < 2; ++l)
+                if (l != mid && lanes[l].draft_pending) lane_run_deferred_draft(l);
             if (mid >= 0) {
                 const double f0 = now_ms();
                 eng.forward_pipe({}, 0, lanes[mid].wins, mid);
                 const double f1 = now_ms();
                 for (Active * a : lanes[mid].reqs) a->gen->stats.verify_ms += f1 - f0;
-                lane_finish(mid);
+                lane_finish(mid, false);
                 lane_retire(mid);
             }
         } catch (const std::exception & e) {
@@ -677,17 +699,34 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         }
         const int x = mid == 0 ? 1 : 0;   // the lane whose next windows are ready
         try {
-            std::vector<Generator *> gens;
-            for (Active * a : lanes[x].reqs) gens.push_back(a->gen.get());
-            const std::vector<int> rows = Generator::share_rows(gens);
             std::vector<EngineApi::BatchWin> wins;
-            for (size_t i = 0; i < lanes[x].reqs.size(); ++i) {
-                Active * a = lanes[x].reqs[i];
-                const auto & w = a->gen->window(rows[i]);
-                wins.push_back({a->slot, w.data(), (int) w.size(), w.size() == 1});
-            }
+            const bool overlap = eng.mtp_overlaps_stage1() && mid >= 0 && lanes[x].draft_pending;
             const double f0 = now_ms();
-            eng.forward_pipe(wins, x, mid >= 0 ? lanes[mid].wins : std::vector<EngineApi::BatchWin>{}, mid >= 0 ? mid : 1 - x);
+            if (overlap) {
+                eng.forward_pipe_overlap([&]() -> std::vector<EngineApi::BatchWin> {
+                    lane_run_deferred_draft(x);
+                    std::vector<Generator *> gens;
+                    for (Active * a : lanes[x].reqs) gens.push_back(a->gen.get());
+                    const std::vector<int> rows = Generator::share_rows(gens);
+                    for (size_t i = 0; i < lanes[x].reqs.size(); ++i) {
+                        Active * a = lanes[x].reqs[i];
+                        const auto & w = a->gen->window(rows[i]);
+                        wins.push_back({a->slot, w.data(), (int) w.size(), w.size() == 1});
+                    }
+                    return wins;
+                }, x, lanes[mid].wins, mid);
+            } else {
+                if (lanes[x].draft_pending) lane_run_deferred_draft(x);
+                std::vector<Generator *> gens;
+                for (Active * a : lanes[x].reqs) gens.push_back(a->gen.get());
+                const std::vector<int> rows = Generator::share_rows(gens);
+                for (size_t i = 0; i < lanes[x].reqs.size(); ++i) {
+                    Active * a = lanes[x].reqs[i];
+                    const auto & w = a->gen->window(rows[i]);
+                    wins.push_back({a->slot, w.data(), (int) w.size(), w.size() == 1});
+                }
+                eng.forward_pipe(wins, x, mid >= 0 ? lanes[mid].wins : std::vector<EngineApi::BatchWin>{}, mid >= 0 ? mid : 1 - x);
+            }
             const double f1 = now_ms();
             for (Active * a : lanes[x].reqs) a->gen->stats.verify_ms += (f1 - f0) / 2;
             const int done = mid;
@@ -695,9 +734,12 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             mid = x;
             if (done >= 0) {
                 for (Active * a : lanes[done].reqs) a->gen->stats.verify_ms += (f1 - f0) / 2;
-                lane_finish(done);
+                lane_finish(done, eng.mtp_overlaps_stage1());
                 lane_retire(done);
-                if (lanes[done].reqs.empty()) pipe_drain();   // one lane left: back to one batch per round
+                if (lanes[done].reqs.empty()) {
+                    lanes[done].draft_pending = false;
+                    pipe_drain();   // one lane left: back to one batch per round
+                }
             }
         } catch (const std::exception & e) {
             pipe_fail(e);

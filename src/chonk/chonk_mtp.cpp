@@ -60,13 +60,14 @@ ChonkMtp::~ChonkMtp() {
 
 void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat & tok_embd, const QMat & main_head,
                     int max_ctx, cudaStream_t main_st, bool verbose, const std::string & draft_vocab, bool p2p_embd,
-                    VramBudget * budget, int slots) {
+                    VramBudget * budget, int slots, int main_dev) {
     if (!gguf.find("mtp.linear")) throw std::runtime_error("nemochonk: GGUF has no mtp.* tensors");
     cfg_ = cfg;
     main_head_ = main_head;
     main_st_ = main_st;
     max_ctx_ = max_ctx;
     CUDA_CHECK(cudaGetDevice(&dev_));
+    main_dev_ = main_dev >= 0 ? main_dev : dev_;
 
     greedy_draft_ = getenv("BNK_MTP_GREEDY_DRAFT") && atoi(getenv("BNK_MTP_GREEDY_DRAFT")) != 0;
     use_side_stream_ = !getenv("BNK_MTP_NO_SIDE_STREAM") || atoi(getenv("BNK_MTP_NO_SIDE_STREAM")) == 0;
@@ -89,7 +90,7 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
         temp_scales_ = {0.95f, 0.85f, 0.75f};
     }
 
-    if (getenv("BNK_MTP_OWN_STREAM") && atoi(getenv("BNK_MTP_OWN_STREAM")) == 0) st_ = main_st;
+    if (dev_ == main_dev_ && getenv("BNK_MTP_OWN_STREAM") && atoi(getenv("BNK_MTP_OWN_STREAM")) == 0) st_ = main_st;
     else CUDA_CHECK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamCreateWithFlags(&sb_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&main_ev_, cudaEventDisableTiming));
@@ -322,8 +323,8 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
 
     loaded_ = true;
     if (verbose)
-        fprintf(stderr, "bnk: nemochonk MTP (depth %d, %d slot%s, elastic K/V): %.2f GiB weights, draft head over %s tokens%s\n",
-                c.mtp_depth, nslots, nslots == 1 ? "" : "s", vram_ / 1073741824.0,
+        fprintf(stderr, "bnk: nemochonk MTP (GPU %d, depth %d, %d slot%s, elastic K/V): %.2f GiB weights, draft head over %s tokens%s\n",
+                dev_, c.mtp_depth, nslots, nslots == 1 ? "" : "s", vram_ / 1073741824.0,
                 n_dvocab_ ? std::to_string(n_dvocab_).c_str() : "all",
                 dhead_.valid() ? " (Q4_K)" : "");
 }
@@ -399,7 +400,7 @@ void ChonkMtp::reset() {
 }
 
 void ChonkMtp::after_main() {
-    if (st_ == main_st_) return;
+    if (st_ == main_st_ || dev_ != main_dev_) return;
     CUDA_CHECK(cudaEventRecord(main_ev_, main_st_));
     CUDA_CHECK(cudaStreamWaitEvent(st_, main_ev_, 0));
 }
@@ -510,7 +511,7 @@ int ChonkMtp::run(const float * R_rows, const int32_t * next_tokens, int n, int 
     cur_->dists.clear();
     after_main();
     CUDA_CHECK(cudaMemcpyAsync(Rin_.p, R_rows, (size_t) n * E * 4, cudaMemcpyDeviceToDevice, st_));
-    if (!draft && st_ != main_st_) {
+    if (!draft && st_ != main_st_ && dev_ == main_dev_) {
         CUDA_CHECK(cudaEventRecord(main_ev_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(main_st_, main_ev_, 0));
     }

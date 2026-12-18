@@ -176,6 +176,14 @@ public:
     virtual void forward_batch(const std::vector<BatchWin> & wins) = 0;
     virtual void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                               int second_lane) = 0;
+    // True when the built-in drafter lives on stage 0's GPU (separate from stage 1), so 2-slot pipelining can
+    // overlap GPU 0 drafting of the previous lane with GPU 1 Stage 1 of the current lane.
+    virtual bool mtp_overlaps_stage1() const { return false; }
+    virtual void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
+                                      const std::vector<BatchWin> & second, int second_lane) {
+        auto first = build_first ? build_first() : std::vector<BatchWin>{};
+        forward_pipe(first, first_lane, second, second_lane);
+    }
     virtual int row0_of(int slot) const = 0;
     virtual void commit(int c) = 0;
     virtual const float * residual_dev() const = 0;

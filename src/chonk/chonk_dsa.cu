@@ -1212,6 +1212,9 @@ __global__ void __launch_bounds__(256) k_sparse_combine(const float * __restrict
             aq.q[(int64_t) t * aq.cols_pad + col] = (int8_t) __float2int_rn(v * id);
             if (aq.h) aq.h[(int64_t) t * aq.cols_pad + col] = __float2half_rn(sat_h(v));
             if (lane == 0) aq.d[(int64_t) t * (aq.cols_pad >> 5) + (col >> 5)] = dd;
+        } else if (aq.h) {
+            const int64_t col = (int64_t) h * kD + d;
+            aq.h[(int64_t) t * aq.cols_pad + col] = __float2half_rn(sat_h(v));
         }
         return;
     }
@@ -1241,6 +1244,9 @@ __global__ void __launch_bounds__(256) k_sparse_combine(const float * __restrict
         aq.q[(int64_t) t * aq.cols_pad + col] = (int8_t) __float2int_rn(v * id);
         if (aq.h) aq.h[(int64_t) t * aq.cols_pad + col] = __float2half_rn(sat_h(v));
         if (lane == 0) aq.d[(int64_t) t * (aq.cols_pad >> 5) + (col >> 5)] = dd;
+    } else if (aq.h) {
+        const int64_t col = (int64_t) h * kD + d;
+        aq.h[(int64_t) t * aq.cols_pad + col] = __float2half_rn(sat_h(v));
     }
 }
 
@@ -1439,6 +1445,7 @@ void chonk_sparse_attn(const float * q, const half * K, const half * V, const in
     if (nsplit > 1) {
         ActQ8 qout{};
         if (aq) { aq->T = T; aq->cols = aq->cols_pad = (int64_t) H * D; qout = *aq; }
+        else if (out_h) { qout.T = T; qout.cols = qout.cols_pad = (int64_t) H * D; qout.h = out_h; }
         k_sparse_combine<<<T * H, kD, 0, s>>>(scratch, T, H, nsplit, out, qout);
     }
     check_launch("chonk_sparse_attn");

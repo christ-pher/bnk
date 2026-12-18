@@ -102,6 +102,7 @@ public:
     // draft = false: verify and commit only; the next drafts come from draft_batch() (several generators' drafter
     // passes in one forward)
     std::vector<int32_t> finish(bool draft = true);
+    void run_deferred_draft();
     static void draft_batch(const std::vector<Generator *> & gens);
     int slot() const { return slot_; }
     int drafts() const { return (int) drafts_.size(); }

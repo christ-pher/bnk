@@ -565,9 +565,9 @@ static void dequant_launch(const QMat & W, const int32_t * ids, int64_t r0, int 
         const ROff o{W.r_off[0], W.r_off[1], W.r_off[2], W.r_off[3], W.r_off[4]};
         if constexpr (sizeof(O) == 2) {
             if (W.type == QT_Q8_0 && n > 0 && (W.cols & 31) == 0) {
-                const int gx = (int) (((W.cols >> 3) + 255) / 256);
+                const int gx = (int) (((W.cols >> 3) + 127) / 128);
                 const int gy = n < 65535 ? n : 65535;
-                dequant_r_q8_f16_k<<<dim3(gx, gy), 256, 0, s>>>((const uint8_t *) W.data, W.row_bytes, o,
+                dequant_r_q8_f16_k<<<dim3(gx, gy), 128, 0, s>>>((const uint8_t *) W.data, W.row_bytes, o,
                                                                  ids, r0, n, W.cols, (half *) out, W.scale);
                 return;
             }
