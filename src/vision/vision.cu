@@ -1071,20 +1071,12 @@ __global__ void __launch_bounds__(256, 2) nemo_flash_attn_d128_k(const half * __
     const int my_row = min(r0 + j, N - 1);
     const int hoff = h * kD;
     const float sc2 = scale * 1.4426950408889634f;
-    const half2 hsc2 = __float2half2_rn(sc2);
-    // Load Q fragment for row my_row, dims qp*32 .. qp*32+31 (4 uint4s = 16 half2s = 32 halves)
+    // Load unscaled FP16 Q fragment for row my_row, dims qp*32 .. qp*32+31 (scale applied in FP32 after QK^T!)
     uint32_t qa[16];
     {
         const uint4 * qp_in = (const uint4 *) (Q + (int64_t) my_row * E + hoff + qp * 32);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint4 raw = __ldg(qp_in + i);
-            const half2 * h2 = (const half2 *) &raw;
-            qa[4 * i + 0] = h2u(__hmul2(h2[0], hsc2));
-            qa[4 * i + 1] = h2u(__hmul2(h2[1], hsc2));
-            qa[4 * i + 2] = h2u(__hmul2(h2[2], hsc2));
-            qa[4 * i + 3] = h2u(__hmul2(h2[3], hsc2));
-        }
+        for (int i = 0; i < 4; ++i) ((uint4 *) qa)[i] = __ldg(qp_in + i);
     }
     const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
     float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.f, l1 = 0.f;
@@ -1125,6 +1117,7 @@ __global__ void __launch_bounds__(256, 2) nemo_flash_attn_d128_k(const half * __
             for (int i = 0; i < 8; ++i) {
                 s[st][i] += __shfl_xor_sync(0xffffffffu, s[st][i], 4);
                 s[st][i] += __shfl_xor_sync(0xffffffffu, s[st][i], 8);
+                s[st][i] *= sc2;
             }
         if (k0 + kKeys > N) {
 #pragma unroll
