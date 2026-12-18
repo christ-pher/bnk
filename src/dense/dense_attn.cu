@@ -41,19 +41,21 @@ struct Pos0 {
     __device__ __forceinline__ int get() const { return dev ? *dev : value; }
 };
 
-template <int G, bool Q8>
-__global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q, const half * __restrict__ kc,
+template <int G, bool Q8, int H_SPLIT = 1>
+__global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q, int64_t ldq, const half * __restrict__ kc,
                                                     const half * __restrict__ vc, const float * __restrict__ qfull,
-                                                    float * __restrict__ out, float * __restrict__ part_o,
-                                                    float * __restrict__ part_ml, int N, int H, int Hkv, Pos0 p0,
-                                                    float scale, int nsplit) {
+                                                    float * __restrict__ out, half * __restrict__ out_h,
+                                                    float * __restrict__ part_o, float * __restrict__ part_ml,
+                                                    int N, int H, int Hkv, Pos0 p0, float scale, int nsplit) {
     __shared__ __align__(16) half ks[kKeys * kKS];       // the K tile [key][d]
-    __shared__ __align__(16) half vt[kD * kVS];          // the V tile transposed [d][key]
+    __shared__ __align__(16) half vs[kKeys * kKS];       // the V tile [key][d] row-major (coalesced load, zero transpose!)
     __shared__ __align__(16) half ps[G][kRows * kKeys];  // each warp's P tile [row][key]
     constexpr int kThreads = 32 * G;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
-    const int hk = blockIdx.y, h = hk * G + warp, split = blockIdx.z;
+    const int hk = blockIdx.y / H_SPLIT;
+    const int hsub = blockIdx.y % H_SPLIT;
+    const int h = (hk * H_SPLIT + hsub) * G + warp, split = blockIdx.z;
     const int pos0 = p0.get();
     const int r0 = blockIdx.x * kRows;                   // the block's first query row
     const int my_row = r0 + j;                           // the row this thread's A fragments stand for
@@ -79,7 +81,7 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
     uint32_t qa[2][16];
     {
         const int rr = min(my_row, N - 1);
-        const float * qr = q + ((int64_t) rr * H + h) * kD;
+        const float * qr = q + (int64_t) rr * ldq + (int64_t) h * kD;
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
             const int d0 = (qp + 4 * b) * 32;
@@ -109,14 +111,7 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
             const int key = idx / (kD / 8), c8 = idx % (kD / 8);
             const int kk = min(k0 + key, kend - 1);
             *(uint4 *) (ks + key * kKS + c8 * 8) = kv_load8<Q8>(kc, (int64_t) kk * Hkv + hk, kD, c8 * 8);
-        }
-        for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
-            const int key = idx % kKeys, c8 = idx / kKeys;
-            const int kk = min(k0 + key, kend - 1);
-            const uint4 v = kv_load8<Q8>(vc, (int64_t) kk * Hkv + hk, kD, c8 * 8);
-            const half * vh = (const half *) &v;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) vt[(c8 * 8 + i) * kVS + key] = vh[i];
+            *(uint4 *) (vs + key * kKS + c8 * 8) = kv_load8<Q8>(vc, (int64_t) kk * Hkv + hk, kD, c8 * 8);
         }
         __syncthreads();
         // ---- S = Q K^T for the 4 sub-tiles of 8 keys (two chains interleaved): thread j's B fragments are key
@@ -210,7 +205,7 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
                 }
         }
         __syncwarp();
-        // ---- O += P V: A = P[row j][4 keys per step], B = V^T[column j of tile n][4 keys], 8 steps of 4 keys
+        // ---- O += P V: A = P[row j][4 keys per step], B = V[4 keys][col tile n] row-major via mma884_rr (zero transpose!)
         uint32_t pa[8][2];
 #pragma unroll
         for (int sstep = 0; sstep < 8; ++sstep) {
@@ -218,13 +213,14 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
             pa[sstep][0] = v.x;
             pa[sstep][1] = v.y;
         }
+        const int b_row = lane & 3, b_col4 = (lane >> 4) * 4;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
-            const half * vr = vt + ((qp + 4 * n) * 8 + j) * kVS;
+            const int vc0 = (qp + 4 * n) * 8 + b_col4;
 #pragma unroll
             for (int sstep = 0; sstep < 8; ++sstep) {
-                const uint2 b = *(const uint2 *) (vr + sstep * 4);
-                mma884(o[n], pa[sstep][0], pa[sstep][1], b.x, b.y);
+                const uint2 b = *(const uint2 *) (vs + (sstep * 4 + b_row) * kKS + vc0);
+                mma884_rr(o[n], pa[sstep][0], pa[sstep][1], b.x, b.y);
             }
         }
     }
@@ -238,11 +234,14 @@ __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q
             if (row >= N) continue;
             const float inv = (i & 2) ? inv1 : inv0;
             const float * gate = qfull ? qfull + ((int64_t) row * H + h) * 2 * kD + kD : nullptr;   // null: no gate
-            float * orow = out + ((int64_t) row * H + h) * kD;
+            float * orow = out ? out + ((int64_t) row * H + h) * kD : nullptr;
+            half * hrow = out_h ? out_h + ((int64_t) row * H + h) * kD : nullptr;
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
-                orow[d] = o[n][i] * inv * (gate ? sigmoid_(gate[d]) : 1.f);
+                const float val = o[n][i] * inv * (gate ? sigmoid_(gate[d]) : 1.f);
+                if (orow) orow[d] = val;
+                if (hrow) hrow[d] = __float2half_rn(sat_h(val));
             }
         }
     } else {   // this split's unnormalized O and (m, l) for the combine
@@ -288,27 +287,28 @@ __global__ void attn_tc_combine_k(const float * __restrict__ part_o, const float
     out[((int64_t) t * H + h) * kD + i] = (L > 0.f ? o / L : 0.f) * gate;
 }
 
-template <int G>
-bool launch(const float * q, const half * kc, const half * vc, const float * qfull, float * out, float * part_o,
-            float * part_ml, int N, int H, int Hkv, Pos0 p0, float scale, int nsplit, cudaStream_t s) {
-    const dim3 grid((N + kRows - 1) / kRows, Hkv, nsplit);
-    if (kv_q8()) attn_tc_k<G, true><<<grid, 32 * G, 0, s>>>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit);
-    else attn_tc_k<G, false><<<grid, 32 * G, 0, s>>>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit);
+template <int G, int H_SPLIT = 1>
+bool launch(const float * q, int64_t ldq, const half * kc, const half * vc, const float * qfull, float * out, half * out_h,
+            float * part_o, float * part_ml, int N, int H, int Hkv, Pos0 p0, float scale, int nsplit, cudaStream_t s) {
+    const dim3 grid((N + kRows - 1) / kRows, Hkv * H_SPLIT, nsplit);
+    if (kv_q8()) attn_tc_k<G, true, H_SPLIT><<<grid, 32 * G, 0, s>>>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit);
+    else attn_tc_k<G, false, H_SPLIT><<<grid, 32 * G, 0, s>>>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit);
     if (nsplit > 1) attn_tc_combine_k<<<N * H, kD, 0, s>>>(part_o, part_ml, qfull, out, N, H, nsplit);
     return true;
 }
 
-bool dispatch(const float * q, const half * kc, const half * vc, const float * qfull, float * out, float * part_o,
-              float * part_ml, int N, int H, int Hkv, int D, Pos0 p0, float scale, int nsplit, cudaStream_t s) {
+bool dispatch(const float * q, int64_t ldq, const half * kc, const half * vc, const float * qfull, float * out, half * out_h,
+              float * part_o, float * part_ml, int N, int H, int Hkv, int D, Pos0 p0, float scale, int nsplit, cudaStream_t s) {
     if (D != kD || H % Hkv != 0 || N < 1) return false;
+    if (ldq <= 0) ldq = (int64_t) H * D;
     switch (H / Hkv) {
-        case 1: return launch<1>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 2: return launch<2>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 3: return launch<3>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 4: return launch<4>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 6: return launch<6>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 8: return launch<8>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
-        case 16: return launch<16>(q, kc, vc, qfull, out, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);   // MQA (NemoChonk)
+        case 1: return launch<1>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 2: return launch<2>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 3: return launch<3>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 4: return launch<4>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 6: return launch<6>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 8: return launch<8>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);
+        case 16: return launch<8, 2>(q, ldq, kc, vc, qfull, out, out_h, part_o, part_ml, N, H, Hkv, p0, scale, nsplit, s);   // MQA (NemoChonk): 2x8 warps avoids 512-thread register spilling!
         default: return false;
     }
 }
@@ -316,8 +316,9 @@ bool dispatch(const float * q, const half * kc, const half * vc, const float * q
 }  // namespace
 
 bool attention_prefill_tc(const float * q, const half * kcache, const half * vcache, const float * qfull_gate, float * out,
-                          int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s) {
-    return dispatch(q, kcache, vcache, qfull_gate, out, nullptr, nullptr, N, H, Hkv, D, Pos0{pos0, nullptr}, scale, 1, s);
+                          int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s,
+                          int64_t ldq, half * out_h) {
+    return dispatch(q, ldq, kcache, vcache, qfull_gate, out, out_h, nullptr, nullptr, N, H, Hkv, D, Pos0{pos0, nullptr}, scale, 1, s);
 }
 
 int decode_splits() {
@@ -336,7 +337,7 @@ bool attention_decode_tc(const float * q, const half * kcache, const half * vcac
     const int ns = decode_splits();
     float * part_o = scratch;
     float * part_ml = scratch + (size_t) ns * T * H * D;
-    return dispatch(q, kcache, vcache, qfull_gate, out, part_o, part_ml, T, H, Hkv, D, Pos0{0, pos0}, scale, ns, s);
+    return dispatch(q, 0, kcache, vcache, qfull_gate, out, nullptr, part_o, part_ml, T, H, Hkv, D, Pos0{0, pos0}, scale, ns, s);
 }
 
 }  // namespace bnk

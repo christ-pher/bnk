@@ -33,8 +33,11 @@ void Generator::gpu_candidates(int row0, int T) {
     const int K = gpu_k();
     topk_ids_.resize((size_t) T * K);
     topk_vals_.resize((size_t) T * K);
-    topk_z_.resize(T);
-    eng_.topk_rows_host(row0, T, K, topk_ids_.data(), topk_vals_.data(), sp_.top_k > 0 ? nullptr : topk_z_.data(),
+    topk_z_.assign(T, 1.0);
+    // When top_p >= 1 and min_p > 0 (e.g. Mistral 5 Nano model card: temp=1, top_p=1, min_p=0.005), the min_p cutoff
+    // exp((l-mx)/temp)/z < min_p/z is independent of z and final renormalization cancels 1/z identically: skip row_expsum!
+    const bool need_z = sp_.top_k == 0 && !(sp_.top_p >= 1.f && sp_.min_p > 0.f);
+    eng_.topk_rows_host(row0, T, K, topk_ids_.data(), topk_vals_.data(), need_z ? topk_z_.data() : nullptr,
                         std::max(sp_.temperature, 1e-4f));
 }
 
@@ -700,13 +703,18 @@ std::vector<int32_t> Generator::next_lookahead() {
         std::vector<int32_t> nxt = nxt_rows;
         nxt.push_back(bonus);
         float pr = 0.f;
-        int d = mtp_->run(R, nxt.data(), a + 1, P, true, &pr);
+        const bool need_draft = !spec_from_lookup;
+        int d = mtp_->run(R, nxt.data(), a + 1, P, need_draft, &pr);
         eng_.set_mtp_pending(R + (size_t) a * eng_.res_dim(), P + a);
         int cell = P + a + 1;
-        la_conf_ = spec_from_lookup ? 1.0 : 1.0;
-        for (size_t i = 1; i < spec_tokens.size(); ++i) {
-            d = mtp_->step(spec_tokens[i], cell++, &pr);
-            if (!spec_from_lookup) la_conf_ *= step_accept_est((int) i, pr);   // how sure the drafter is of the chained drafts it is now verifying
+        la_conf_ = 1.0;
+        if (need_draft) {
+            for (size_t i = 1; i < spec_tokens.size(); ++i) {
+                d = mtp_->step(spec_tokens[i], cell++, &pr);
+                la_conf_ *= step_accept_est((int) i, pr);   // how sure the drafter is of the chained drafts it is now verifying
+            }
+        } else {
+            cell += (int) spec_tokens.size() - 1;
         }
         (void) d;
         la_cell_ = cell;

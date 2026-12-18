@@ -105,20 +105,22 @@ void chonk_layernorm(const float * x, int64_t ldx, const float * w, const float 
                      float eps, cudaStream_t s, ActQ8 * aq = nullptr, half * yh = nullptr);
 // fp16 cache rows: dst[pos0 + t][:] = x[t][:] (D values)
 void chonk_store_h(const float * x, int64_t ldx, half * dst, const int * pos0_dev, int pos0, int T, int D, cudaStream_t s);
+// Scratch size (in int32 elements) for multi-block exact DSA top-k selection on decode windows up to max_T rows.
+size_t chonk_dsa_topk_scratch_ints(int max_T);
 // The indexer's selection for T queries at positions pos0.. (or *pos0_dev when pos0_dev != nullptr, graph-safe).
 void chonk_dsa_select(const float * q, const float * w, float wscale, const half * IK, int T, int H, int D, int pos0, int topk,
                       float * score, int64_t ld, int32_t * idx, int * cnt, cudaStream_t s,
-                      const int * pos0_dev = nullptr, int max_keys = 0);
-// Prefill tensor-core indexer selection via cuBLAS Gemm::raw + fused ReLU/weight reduce + 3-pass radix top-k.
+                      const int * pos0_dev = nullptr, int max_keys = 0, int32_t * topk_scratch = nullptr);
+// Prefill tensor-core indexer selection via fused mma.m8n8k4 ReLU/weight scorer + 3-pass radix top-k.
 void chonk_dsa_select_tc(Gemm & gemm, const float * q, const float * w, float wscale, const half * IK, int T, int H, int D,
                          int pos0, int topk, float * score, int64_t ld, half * qh_scratch, float * dots_scratch,
                          int dots_cap_floats, int32_t * idx, int * cnt, cudaStream_t s);
 // MQA over each query's selected keys: q [T][ldq] (default H*256), K / V caches [cell][256] fp16, out [T][H][256];
-// optional fused ActQ8 output (aq) for decode; nsplit > 1 splits each query's keys over blocks through scratch.
+// optional fused ActQ8 output (aq) for decode or fp16 output (out_h) for prefill; nsplit > 1 splits keys across blocks.
 size_t chonk_sparse_attn_scratch_floats(int T, int H, int nsplit);
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
                        int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
-                       int64_t ldq = 0, ActQ8 * aq = nullptr);
+                       int64_t ldq = 0, ActQ8 * aq = nullptr, half * out_h = nullptr);
 
 // ---- the MoE: routed pairs grouped by expert on the device (any number of rows)
 struct ChonkMoe {

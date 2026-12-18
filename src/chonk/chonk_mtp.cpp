@@ -279,8 +279,9 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
         iw_.alloc(IH);
         iscore_.alloc((size_t) max_ctx);
         isel_.alloc(c.idx_topk);
+        dsa_topk_scratch_.alloc(chonk_dsa_topk_scratch_ints(1));
         icnt_.alloc(1);
-        sp_scratch_.alloc(chonk_sparse_attn_scratch_floats(1, c.n_head, kDsaSplits));
+        sp_scratch_.alloc(chonk_sparse_attn_scratch_floats(1, c.n_head, 64));
     }
     rlog_.alloc(c.n_exp);
     lat_.alloc(c.L);
@@ -683,9 +684,9 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
         gemv(idx_wq_, &act_, nullptr, 0, 1, iq_, IH * ID, false, st_);
         gemv(idx_wts_, nullptr, h_, E, 1, iw_, IH, false, st_);
         chonk_dsa_select(iq_, iw_, wscale, ikc, 1, IH, ID, 0, c.idx_topk, iscore_, max_ctx_,
-                         isel_, icnt_, st_, pos_dev_.p + 1, max_ctx_);
+                         isel_, icnt_, st_, pos_dev_.p + 1, max_ctx_, dsa_topk_scratch_.p);
         chonk_sparse_attn(q_, kc, vc, isel_, icnt_, c.idx_topk, 1, c.n_head, D, scale, nullptr,
-                          sp_scratch_, kDsaSplits, st_, QD, &act_);
+                          sp_scratch_, 64, st_, QD, &act_);
         ao_quantized = true;
     } else {
         const bool ok = attention_decode_tc(q_, kc, vc, nullptr, ao_, 1, c.n_head, 1, D, pos_dev_.p + 1, scale,

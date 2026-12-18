@@ -156,7 +156,7 @@ private:
     // Shared decode / draft scratch (sized for kMaxWin)
     DevBuf<float> Rin_, emb_, x_, h_, sc_, q_, proj_, ao_, u_, u2_, u_moe_;
     DevBuf<float> attn_scratch_, iq_, iw_, iscore_, sp_scratch_;
-    DevBuf<int32_t> isel_;
+    DevBuf<int32_t> isel_, dsa_topk_scratch_;
     DevBuf<int> icnt_;
     DevBuf<float> rlog_, lat_, hbuf_;
     DevBuf<int32_t> mids_, mplan_;

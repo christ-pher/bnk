@@ -8,6 +8,7 @@
 
 #include "core/util.h"
 #include "ggml.h"
+#include "kernels/mma.cuh"
 
 namespace bnk {
 
@@ -363,7 +364,7 @@ void * VisionEncoder::scratch(size_t bytes) {
                                      std::to_string(fixed_bytes_ >> 20));
         return fixed_;
     }
-    if (budget_ && cfg_.kind == Projector::Qwen3VL) {
+    if (budget_ && cfg_.kind != Projector::DeepSeek41V) {
         arena_.ensure(bytes);
         return arena_.ptr();
     }
@@ -377,7 +378,7 @@ void * VisionEncoder::scratch(size_t bytes) {
 }
 
 void VisionEncoder::release_scratch() {
-    if (budget_ && !fixed_ && cfg_.kind == Projector::Qwen3VL) arena_.shrink_to(0);
+    if (budget_ && !fixed_ && cfg_.kind != Projector::DeepSeek41V) arena_.shrink_to(0);
     else if (!fixed_ && plain_) {
         DeviceScope ds(dev_);
         cudaFree(plain_);
@@ -989,6 +990,231 @@ __global__ void nemo_rms_inplace_k(float * x, const float * w, int E, float eps)
     for (int i = threadIdx.x; i < E; i += blockDim.x) xr[i] = w[i] * (xr[i] * r);
 }
 
+// GPU patch extraction & CLIP normalization directly from uploaded raw uint8 RGB: eliminates single-threaded CPU loop
+// and halves H2D transfer size (H*W*3 bytes instead of FP16 patches).
+__global__ void nemo_rgb_to_patches_k(const uint8_t * __restrict__ rgb, half * __restrict__ out,
+                                      int H, int W, int P, int nvw, int N,
+                                      float m0, float m1, float m2, float s0, float s1, float s2) {
+    const int K0 = 3 * P * P;
+    const int p = blockIdx.x;
+    if (p >= N) return;
+    const int r = p / nvw, cc = p % nvw;
+    const float mean[3] = {m0, m1, m2}, inv_sd[3] = {1.f / s0, 1.f / s1, 1.f / s2};
+    half * dst = out + (size_t) p * K0;
+    for (int j = threadIdx.x; j < K0; j += blockDim.x) {
+        const int ch = j / (P * P), rem = j % (P * P), ky = rem / P, kx = rem % P;
+        const uint8_t b = rgb[((size_t) (r * P + ky) * W + cc * P + kx) * 3 + ch];
+        dst[j] = __float2half_rn(sat_h_v((b * (1.f / 255.f) - mean[ch]) * inv_sd[ch]));
+    }
+}
+
+// Precompute 2D RoPE (sin, cos) tables once per image: row_cs[nvh][D/4], col_cs[nvw][D/4]
+__global__ void nemo_rope_table_k(float2 * __restrict__ row_cs, float2 * __restrict__ col_cs,
+                                  int nvh, int nvw, int D, float theta) {
+    const int quarter = D / 4;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n_row = nvh * quarter;
+    if (idx < n_row) {
+        const int r = idx / quarter, i = idx % quarter;
+        const float ang = (float) r * powf(theta, -4.f * i / (float) D);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        row_cs[idx] = make_float2(sn, cs);
+    } else {
+        const int cidx = idx - n_row;
+        if (cidx < nvw * quarter) {
+            const int c = cidx / quarter, i = cidx % quarter;
+            const float ang = (float) c * powf(theta, -(4.f * i + 2.f) / (float) D);
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            col_cs[cidx] = make_float2(sn, cs);
+        }
+    }
+}
+
+// Fast 2D RoPE QKV split using precomputed (sin, cos) table (zero powf/sincosf in layer loop!)
+__global__ void nemo_qkv_rope_lut_k(const float * __restrict__ qkv, const float2 * __restrict__ row_cs,
+                                    const float2 * __restrict__ col_cs,
+                                    half * __restrict__ q, half * __restrict__ k, half * __restrict__ v,
+                                    int E, int H, int gw, int p0) {
+    const int p = p0 + blockIdx.x, r = p / gw, c = p % gw;
+    const int D = E / H, npair = D / 2, quarter = D / 4;
+    const float * row = qkv + (int64_t) blockIdx.x * 3 * E;
+    for (int j = threadIdx.x; j < H * npair; j += blockDim.x) {
+        const int h = j / npair, i = j % npair;
+        const float2 sc = i < quarter ? __ldg(row_cs + r * quarter + i) : __ldg(col_cs + c * quarter + (i - quarter));
+        const float sn = sc.x, cs = sc.y;
+        const int a = h * D + 2 * i;
+        for (int part = 0; part < 2; ++part) {
+            const float x0 = row[part * E + a], x1 = row[part * E + a + 1];
+            half * o = part ? k : q;
+            o[(int64_t) p * E + a] = __float2half_rn(sat_h_v(x0 * cs - x1 * sn));
+            o[(int64_t) p * E + a + 1] = __float2half_rn(sat_h_v(x0 * sn + x1 * cs));
+        }
+    }
+    for (int i = threadIdx.x; i < E; i += blockDim.x) v[(int64_t) p * E + i] = __float2half_rn(sat_h_v(row[2 * E + i]));
+}
+
+// Non-causal D = 128 FP16 Tensor-Core FlashAttention (mma884 + mma884_rr, FP32 softmax & accumulators):
+// 8 warps = 256 threads/block (64 query rows/block x 1 head), 21.4 KB SMEM, zero materialized S matrix!
+__global__ void __launch_bounds__(256, 2) nemo_flash_attn_d128_k(const half * __restrict__ Q, const half * __restrict__ K,
+                                                                 const half * __restrict__ V, half * __restrict__ O,
+                                                                 int N, int E, float scale) {
+    constexpr int kD = 128, kKeys = 32, kLd = kD + 8;   // 136 halves (bank-conflict-free)
+    __shared__ __align__(16) half ks[kKeys * kLd];      // 32 * 136 * 2 = 8704 B
+    __shared__ __align__(16) half vs[kKeys * kLd];      // 32 * 136 * 2 = 8704 B
+    __shared__ __align__(16) half ps[8][8 * kKeys];     // 8 * 256 * 2  = 4096 B (total 21.5 KB)
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int h = blockIdx.y;
+    const int r0 = blockIdx.x * 64 + warp * 8;
+    const int my_row = min(r0 + j, N - 1);
+    const int hoff = h * kD;
+    const float sc2 = scale * 1.4426950408889634f;
+    const half2 hsc2 = __float2half2_rn(sc2);
+    // Load Q fragment for row my_row, dims qp*32 .. qp*32+31 (4 uint4s = 16 half2s = 32 halves)
+    uint32_t qa[16];
+    {
+        const uint4 * qp_in = (const uint4 *) (Q + (int64_t) my_row * E + hoff + qp * 32);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4 raw = __ldg(qp_in + i);
+            const half2 * h2 = (const half2 *) &raw;
+            qa[4 * i + 0] = h2u(__hmul2(h2[0], hsc2));
+            qa[4 * i + 1] = h2u(__hmul2(h2[1], hsc2));
+            qa[4 * i + 2] = h2u(__hmul2(h2[2], hsc2));
+            qa[4 * i + 3] = h2u(__hmul2(h2[3], hsc2));
+        }
+    }
+    const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
+    float m0 = -FLT_MAX, m1 = -FLT_MAX, l0 = 0.f, l1 = 0.f;
+    float o[4][8];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[n][i] = 0.f;
+
+    const int b_row = lane & 3, b_col4 = (lane >> 4) * 4;
+    for (int k0 = 0; k0 < N; k0 += kKeys) {
+        // Coalesced 16-byte loads of K and V (32 keys x 16 uint4s = 512 uint4s -> 2 uint4s/thread)
+        for (int idx = tid; idx < kKeys * 16; idx += 256) {
+            const int key = idx >> 4, c8 = (idx & 15) * 8;
+            const int kk = min(k0 + key, N - 1);
+            *(uint4 *) (ks + key * kLd + c8) = __ldg((const uint4 *) (K + (int64_t) kk * E + hoff + c8));
+            *(uint4 *) (vs + key * kLd + c8) = __ldg((const uint4 *) (V + (int64_t) kk * E + hoff + c8));
+        }
+        __syncthreads();
+        float s[4][8];
+#pragma unroll
+        for (int st = 0; st < 4; ++st)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[st][i] = 0.f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint4 * kp = (const uint4 *) (ks + (st * 8 + j) * kLd + qp * 32);
+            uint32_t kb[16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) kb)[i] = kp[i];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                mma884(s[st], qa[2 * kk], qa[2 * kk + 1], kb[2 * kk], kb[2 * kk + 1]);
+        }
+#pragma unroll
+        for (int st = 0; st < 4; ++st)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s[st][i] += __shfl_xor_sync(0xffffffffu, s[st][i], 4);
+                s[st][i] += __shfl_xor_sync(0xffffffffu, s[st][i], 8);
+            }
+        if (k0 + kKeys > N) {
+#pragma unroll
+            for (int st = 0; st < 4; ++st)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int key = k0 + st * 8 + (i & 4) + (lane & 2) + (i & 1);
+                    if (key >= N) s[st][i] = -FLT_MAX;
+                }
+        }
+        float tm0 = -FLT_MAX, tm1 = -FLT_MAX;
+#pragma unroll
+        for (int st = 0; st < 4; ++st)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i & 2) tm1 = fmaxf(tm1, s[st][i]); else tm0 = fmaxf(tm0, s[st][i]);
+            }
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+        const float mn0 = fmaxf(m0, tm0), mn1 = fmaxf(m1, tm1);
+        const float c0 = mn0 == -FLT_MAX ? 1.f : exp2f(m0 - mn0);
+        const float c1 = mn1 == -FLT_MAX ? 1.f : exp2f(m1 - mn1);
+        float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const bool r1 = (i & 2) != 0;
+                const float mn = r1 ? mn1 : mn0;
+                const float p = (s[st][i] == -FLT_MAX || mn == -FLT_MAX) ? 0.f : exp2f(s[st][i] - mn);
+                s[st][i] = p;
+                if (r1) sum1 += p; else sum0 += p;
+            }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        l0 = l0 * c0 + sum0;
+        l1 = l1 * c1 + sum1;
+        m0 = mn0;
+        m1 = mn1;
+        if (!__all_sync(0xffffffffu, c0 == 1.f && c1 == 1.f)) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[n][i] *= (i & 2) ? c1 : c0;
+        }
+        if (qp == 0) {
+#pragma unroll
+            for (int st = 0; st < 4; ++st)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int rr = (i & 2) ? crow1 : crow0;
+                    const int key = st * 8 + (i & 4) + (lane & 2) + (i & 1);
+                    ps[warp][rr * kKeys + key] = __float2half_rn(s[st][i]);
+                }
+        }
+        __syncwarp();
+        uint32_t pa[8][2];
+#pragma unroll
+        for (int sstep = 0; sstep < 8; ++sstep) {
+            const uint2 v = *(const uint2 *) (ps[warp] + j * kKeys + sstep * 4);
+            pa[sstep][0] = v.x;
+            pa[sstep][1] = v.y;
+        }
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int vc0 = (qp + 4 * n) * 8 + b_col4;
+#pragma unroll
+            for (int sstep = 0; sstep < 8; ++sstep) {
+                const uint2 b = *(const uint2 *) (vs + (sstep * 4 + b_row) * kLd + vc0);
+                mma884_rr(o[n], pa[sstep][0], pa[sstep][1], b.x, b.y);
+            }
+        }
+        __syncthreads();
+    }
+    const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int rr = (i & 2) ? crow1 : crow0;
+        const int row = r0 + rr;
+        if (row >= N) continue;
+        const float inv = (i & 2) ? inv1 : inv0;
+        half * orow = O + (int64_t) row * E + hoff;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
+            orow[d] = __float2half_rn(sat_h_v(o[n][i] * inv));
+        }
+    }
+}
+
 // qkv rows [n][3E] of patches p0.. (row-major over a grid gw wide) -> q, k, v [N][E] fp16; q and k rotated on
 // interleaved pairs (2i, 2i + 1): pairs i < D/4 by the patch's row at frequency theta^(-4i/D), the others by its
 // column at theta^(-(4(i - D/4) + 2)/D) (pixtral.py precompute_freqs_cis_2d: freqs[::2] rows, freqs[1::2] columns)
@@ -1078,7 +1304,8 @@ void VisionEncoder::encode_nemo(const uint8_t * rgb, int H, int W, float * out) 
     int gh, gw;
     c.grid(H, W, &gh, &gw);
     const int M = gh * gw, E = c.n_embd, F = c.n_ff, D = c.head_dim(), Hn = c.n_head, K0 = 3 * P * P, O = c.out_dim;
-    const int RB = std::min(N, kDsRowBlock);
+    const int n_rb = (N + kDsRowBlock - 1) / kDsRowBlock;
+    const int RB = (N + n_rb - 1) / n_rb;   // balanced split: avoids tiny tail passes (e.g. 4104 -> 3x1368 instead of 2048+2048+8)
     const int R = std::max(16, std::min(N, (int) (kDsScores / ((size_t) Hn * N * 2))));
     size_t o_[12];
     uint8_t * base = (uint8_t *) scratch(ds_carve(N, M, o_));
@@ -1088,26 +1315,31 @@ void VisionEncoder::encode_nemo(const uint8_t * rgb, int H, int W, float * out) 
     half * h = (half *) (base + o_[3]), * q = (half *) (base + o_[5]), * k = (half *) (base + o_[6]), * v = (half *) (base + o_[7]);
     half * o = (half *) (base + o_[8]), * S = (half *) (base + o_[9]), * uu = (half *) (base + o_[10]), * g = (half *) (base + o_[11]);
 
-    // patches row-major over the grid, each (channel, ky, kx) as the convolution's weight, normalized, fp16
-    std::vector<half> px((size_t) N * K0);
-    for (int p = 0; p < N; ++p) {
-        const int r = p / nvw, cc = p % nvw;
-        half * d = px.data() + (size_t) p * K0;
-        for (int ch = 0; ch < 3; ++ch)
-            for (int ky = 0; ky < P; ++ky)
-                for (int kx = 0; kx < P; ++kx) {
-                    const uint8_t b = rgb[((size_t) (r * P + ky) * W + cc * P + kx) * 3 + ch];
-                    d[(ch * P + ky) * P + kx] = __float2half((b / 255.f - c.mean[ch]) / c.std[ch]);
-                }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(h, px.data(), px.size() * 2, cudaMemcpyHostToDevice, st_));
-    auto gemm = [&](const half * Wm, int mo, int kk, const half * X, int n, float * Y, int ldc) {
-        const float one = 1.f, zero = 0.f;
-        BLAS_CHECK(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, mo, n, kk, &one, Wm, CUDA_R_16F, kk, X, CUDA_R_16F, kk,
-                                &zero, Y, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    };
+    // Start fetching stage 0 immediately so H2D weights overlap with raw uint8 RGB upload + GPU patch extraction!
     const int ns = (int) stages_.size();
     fetch(0, 0);
+
+    // Precompute 2D RoPE (sin, cos) table once in S (only ~56 KB, unused during FlashAttention D==128!)
+    const bool use_flash = (D == 128) && !(getenv("BNK_VISION_FLASH") && atoi(getenv("BNK_VISION_FLASH")) == 0);
+    const int quarter = D / 4;
+    const size_t rope_bytes = (size_t) (nvh + nvw) * quarter * sizeof(float2);
+    float2 * row_cs = use_flash ? (float2 *) S : nullptr;
+    float2 * col_cs = use_flash ? (row_cs + (size_t) nvh * quarter) : nullptr;
+    if (use_flash) {
+        const int tot_cs = (nvh + nvw) * quarter;
+        nemo_rope_table_k<<<nblk(tot_cs, 256), 256, 0, st_>>>(row_cs, col_cs, nvh, nvw, D, kNemoTheta);
+    }
+    // Upload raw uint8 RGB into y (completely free until patch_conv finishes; 2x smaller than FP16 patches)
+    const size_t rgb_bytes = (size_t) H * W * 3;
+    uint8_t * d_rgb = (uint8_t *) y;
+    CUDA_CHECK(cudaMemcpyAsync(d_rgb, rgb, rgb_bytes, cudaMemcpyHostToDevice, st_));
+    nemo_rgb_to_patches_k<<<N, 256, 0, st_>>>(d_rgb, h, H, W, P, nvw, N,
+                                              c.mean[0], c.mean[1], c.mean[2], c.std[0], c.std[1], c.std[2]);
+    auto gemm = [&](const half * Wm, int mo, int kk, const half * X, int n, float * Y, int ldc, float beta = 0.f) {
+        const float one = 1.f;
+        BLAS_CHECK(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, mo, n, kk, &one, Wm, CUDA_R_16F, kk, X, CUDA_R_16F, kk,
+                                &beta, Y, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    };
     for (int s = 0; s < ns; ++s) {
         const int b = s & 1;
         if (s + 1 < ns) fetch(s + 1, b ^ 1);
@@ -1125,30 +1357,35 @@ void VisionEncoder::encode_nemo(const uint8_t * rgb, int H, int W, float * out) 
             for (int r0 = 0; r0 < N; r0 += RB) {
                 const int rn = std::min(RB, N - r0);
                 gemm(H16(0), 3 * E, E, h + (size_t) r0 * E, rn, y, 3 * E);
-                nemo_qkv_rope_k<<<rn, 256, 0, st_>>>(y, q, k, v, E, Hn, nvw, kNemoTheta, r0);
+                if (use_flash) nemo_qkv_rope_lut_k<<<rn, 256, 0, st_>>>(y, row_cs, col_cs, q, k, v, E, Hn, nvw, r0);
+                else nemo_qkv_rope_k<<<rn, 256, 0, st_>>>(y, q, k, v, E, Hn, nvw, kNemoTheta, r0);
             }
             const float scale = 1.f / sqrtf((float) D), one = 1.f, zero = 0.f;
-            for (int r0 = 0; r0 < N; r0 += R) {
-                const int rn = std::min(R, N - r0);
-                BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, N, rn, D, &scale, k, CUDA_R_16F,
-                                                      E, D, q + (size_t) r0 * E, CUDA_R_16F, E, D, &zero, S, CUDA_R_16F,
-                                                      N, (long long) N * rn, Hn, CUBLAS_COMPUTE_32F,
-                                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                softmax_k<<<Hn * rn, 256, 0, st_>>>(S, N);
-                BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_N, CUBLAS_OP_N, D, rn, N, &one, v, CUDA_R_16F, E,
-                                                      D, S, CUDA_R_16F, N, (long long) N * rn, &zero,
-                                                      o + (size_t) r0 * E, CUDA_R_16F, E, D, Hn, CUBLAS_COMPUTE_32F,
-                                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            if (use_flash) {
+                (void) rope_bytes;
+                nemo_flash_attn_d128_k<<<dim3((N + 63) / 64, Hn), 256, 0, st_>>>(q, k, v, o, N, E, scale);
+            } else {
+                for (int r0 = 0; r0 < N; r0 += R) {
+                    const int rn = std::min(R, N - r0);
+                    BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, N, rn, D, &scale, k, CUDA_R_16F,
+                                                          E, D, q + (size_t) r0 * E, CUDA_R_16F, E, D, &zero, S, CUDA_R_16F,
+                                                          N, (long long) N * rn, Hn, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    softmax_k<<<Hn * rn, 256, 0, st_>>>(S, N);
+                    BLAS_CHECK(cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_N, CUBLAS_OP_N, D, rn, N, &one, v, CUDA_R_16F, E,
+                                                          D, S, CUDA_R_16F, N, (long long) N * rn, &zero,
+                                                          o + (size_t) r0 * E, CUDA_R_16F, E, D, Hn, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                }
             }
-            gemm(H16(3), E, E, o, N, y, E);
-            residual_k<<<nblk((int64_t) N * E, 256), 256, 0, st_>>>(x, y, nullptr, E, (int64_t) N * E);
+            // Fused residual add directly into x via cublasGemmEx beta=1.f (eliminates residual_k & y roundtrip!)
+            gemm(H16(3), E, E, o, N, x, E, 1.f);
             rmsnorm_k<<<N, 256, 0, st_>>>(x, F32(8), h, E, c.eps);
             for (int r0 = 0; r0 < N; r0 += RB) {
                 const int rn = std::min(RB, N - r0);
                 gemm(H16(4), 2 * F, E, h + (size_t) r0 * E, rn, y, 2 * F);
                 silu_mul_k<<<nblk((int64_t) rn * F, 256), 256, 0, st_>>>(y, o, F, (int64_t) rn * F);
-                gemm(H16(6), E, F, o, rn, y, E);
-                residual_k<<<nblk((int64_t) rn * E, 256), 256, 0, st_>>>(x + (size_t) r0 * E, y, nullptr, E, (int64_t) rn * E);
+                gemm(H16(6), E, F, o, rn, x + (size_t) r0 * E, E, 1.f);
             }
         } else {
             // 0 the pre-projector norm, 1 the merging layer [E][E mm], 2 w_in [O][E], 3 w_out [O][O]

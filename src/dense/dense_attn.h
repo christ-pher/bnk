@@ -12,7 +12,8 @@ namespace bnk {
 // second half of each head; null: no gate), kcache / vcache [pos][Hkv][D] (fp16, or 8-bit cells when kv_q8()). False
 // when unsupported (D != 256, a GQA ratio other than 1-4, 6, 8, 16): run attention_prefill then.
 bool attention_prefill_tc(const float * q, const half * kcache, const half * vcache, const float * qfull_gate, float * out,
-                          int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s);
+                          int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s,
+                          int64_t ldq = 0, half * out_h = nullptr);
 
 // The same for a decode window of T <= 16 rows, pos0 in device memory (graph-friendly): the keys are split over
 // decode_splits() blocks per KV head (BNK_DEC_SPLITS, default 64: 85 / 84 / 81 tok/s at 64K for 64 / 128 / 256; at most kDecodeSplitsMax), combined through

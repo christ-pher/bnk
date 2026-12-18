@@ -564,7 +564,8 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                     const double f1 = now_ms();
                     // verify and commit every request, then all their drafts in one drafter pass (BNK_DRAFT_BATCH=0:
                     // each request drafts on its own)
-                    static const bool draft_batch = !getenv("BNK_DRAFT_BATCH") || atoi(getenv("BNK_DRAFT_BATCH")) != 0;
+                    static const bool draft_batch_env = !getenv("BNK_DRAFT_BATCH") || atoi(getenv("BNK_DRAFT_BATCH")) != 0;
+                    const bool draft_batch = draft_batch_env && active.size() > 1;
                     for (auto & a : active) {
                         a->gen->stats.verify_ms += f1 - f0;
                         a->out = a->gen->finish(!draft_batch);
@@ -623,12 +624,13 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     };
     // verify, commit and draft lane l's requests after their batch went through both GPUs, then deliver
     auto lane_finish = [&](int l) {
+        const bool batch = lane_draft_batch && lanes[l].reqs.size() > 1;
         std::vector<Generator *> gens;
         for (Active * a : lanes[l].reqs) {
-            a->out = a->gen->finish(!lane_draft_batch);
+            a->out = a->gen->finish(!batch);
             gens.push_back(a->gen.get());
         }
-        if (lane_draft_batch) Generator::draft_batch(gens);
+        if (batch) Generator::draft_batch(gens);
         for (Active * a : lanes[l].reqs) deliver(*a);
     };
     // requests of lane l that are done leave

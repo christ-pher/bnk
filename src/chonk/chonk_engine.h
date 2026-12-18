@@ -150,7 +150,7 @@ private:
         DevBuf<float> proj, cy, dbb, o, q, ao, attn_scratch;
         DevBuf<float> rlog, lat, hbuf;
         DevBuf<float> iq, iw, iscore, sp_scratch;   // DSA: indexer queries / head weights, scores
-        DevBuf<int32_t> isel;
+        DevBuf<int32_t> isel, dsa_topk_scratch;
         DevBuf<int> icnt;
         DevBuf<int32_t> tok, mids, mplan, mperm, minv;
         DevBuf<float> mw, my, mqd;
@@ -230,6 +230,11 @@ private:
     int protect_slot_ = -1;
     int fork_min_ = 64;
     int32_t * h_tok_[2] = {nullptr, nullptr};   // double-buffered pinned tokens + pos0
+    int32_t * h_pos_batch_ = nullptr;           // pinned per-span pos0 for forward_batch
+    int32_t * h_argmax_ = nullptr;              // pinned D2H staging for argmax_all
+    int32_t * h_topk_ids_ = nullptr;            // pinned D2H staging for topk_rows_host
+    float * h_topk_vals_ = nullptr;
+    double * h_topk_z_ = nullptr;
     int logits_rows_ = 0;
     int64_t ckpt_age_ = 0;
     ChonkMtp mtp_;

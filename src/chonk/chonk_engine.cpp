@@ -89,6 +89,11 @@ ChonkEngine::~ChonkEngine() {
     }
     for (int b = 0; b < 2; ++b)
         if (h_tok_[b]) cudaFreeHost(h_tok_[b]);
+    if (h_pos_batch_) cudaFreeHost(h_pos_batch_);
+    if (h_argmax_) cudaFreeHost(h_argmax_);
+    if (h_topk_ids_) cudaFreeHost(h_topk_ids_);
+    if (h_topk_vals_) cudaFreeHost(h_topk_vals_);
+    if (h_topk_z_) cudaFreeHost(h_topk_z_);
 }
 
 std::vector<int> ChonkEngine::devices() const {
@@ -273,6 +278,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         s.iw.alloc((size_t) W * c.idx_heads);
         s.iscore.alloc((size_t) kDsaRows * opt.max_ctx);
         s.isel.alloc((size_t) W * c.idx_topk);
+        s.dsa_topk_scratch.alloc(chonk_dsa_topk_scratch_ints(kChonkWin));
         s.icnt.alloc(W);
         s.sp_scratch.alloc(chonk_sparse_attn_scratch_floats(kChonkWin, c.n_head, kDsaSplits));
         s.lat.alloc((size_t) W * c.L);
@@ -330,6 +336,11 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     CUDA_CHECK(cudaSetDevice(stages_[0]->dev));
     for (int b = 0; b < 2; ++b)
         CUDA_CHECK(cudaHostAlloc((void **) &h_tok_[b], (size_t) (W + 1) * 4, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_pos_batch_, (size_t) kChonkWin * 4, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_argmax_, (size_t) kChonkWin * 4, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_topk_ids_, (size_t) kChonkWin * kTopkMax * 4, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_topk_vals_, (size_t) kChonkWin * kTopkMax * 4, cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &h_topk_z_, (size_t) kChonkWin * sizeof(double), cudaHostAllocPortable));
 
     // 4. Built-in depth-3 MTP on the last stage
     if (want_mtp) {
@@ -1190,37 +1201,37 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
             else s.gemm.run_h(B.idx_wq, s.gemm.xbuf(), E, T, s.iq, IH * ID);
             mm_f32(s, B.idx_wts, s.h, E, T, s.iw, IH);
             if (dec) {
+                const int sp_n = T == 1 ? 64 : (T <= 4 ? 32 : kDsaSplits);
                 chonk_dsa_select(s.iq, s.iw, wscale, ikc, T, IH, ID, pos0, K, s.iscore, opt_.max_ctx,
-                                 s.isel, s.icnt, st, graph_mode ? d_pos_p : nullptr, opt_.max_ctx);
+                                 s.isel, s.icnt, st, graph_mode ? d_pos_p : nullptr, opt_.max_ctx, s.dsa_topk_scratch.p);
                 chonk_sparse_attn(s.q, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
-                                  s.sp_scratch, kDsaSplits, st, QD, &s.act);
+                                  s.sp_scratch, sp_n, st, QD, &s.act);
                 ao_quantized = true;
             } else {
-                for (int r0 = 0; r0 < T; r0 += kDsaRows) {
-                    const int n = std::min(kDsaRows, T - r0);
+                const int active_ld = ((pos0 + T) + 31) & ~31;
+                const int step_rows = std::max(1, std::min(T, (int) (s.iscore.n / (size_t) active_ld)));
+                for (int r0 = 0; r0 < T; r0 += step_rows) {
+                    const int n = std::min(step_rows, T - r0);
                     chonk_dsa_select_tc(s.gemm, s.iq.p + (size_t) r0 * IH * ID, s.iw.p + (size_t) r0 * IH, wscale,
-                                        ikc, n, IH, ID, pos0 + r0, K, s.iscore, opt_.max_ctx, s.gemm.xbuf(),
+                                        ikc, n, IH, ID, pos0 + r0, K, s.iscore, active_ld, s.gemm.xbuf(),
                                         s.hbuf.p, (int) s.hbuf.n, s.isel.p + (size_t) r0 * K, s.icnt.p + r0, st);
                 }
-                chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, s.ao,
-                                  s.sp_scratch, 1, st, W_all, nullptr);
+                chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
+                                  s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf());
             }
         } else {
-            if (!dec) {
-                CUDA_CHECK(cudaMemcpy2DAsync(s.q.p, (size_t) QD * 4, s.proj.p, (size_t) W_all * 4, (size_t) QD * 4, T,
-                                             cudaMemcpyDeviceToDevice, st));
-            }
             const bool ok = dec
                                 ? attention_decode_tc(s.q, kc, vc, nullptr, s.ao, T, c.n_head, 1, D, d_pos_p, scale,
                                                       s.attn_scratch, st)
-                                : attention_prefill_tc(s.q, kc, vc, nullptr, s.ao, T, c.n_head, 1, D, pos0, scale, st);
+                                : attention_prefill_tc(s.proj, kc, vc, nullptr, nullptr, T, c.n_head, 1, D, pos0, scale,
+                                                       st, W_all, s.gemm.xbuf());
             if (!ok) throw std::runtime_error("nemochonk: attention kernel unsupported");
         }
         if (dec) {
             if (!ao_quantized) quantize_act(s.ao, QD, T, QD, s.act, st);
             mm_q(s, B.attn_out, s.act, T, s.u, E);
         } else {
-            s.gemm.run(B.attn_out, s.ao, QD, T, s.u, E);
+            s.gemm.run_h(B.attn_out, s.gemm.xbuf(), QD, T, s.u, E);
         }
     }
 
@@ -1458,9 +1469,10 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
                 mm_q(s, B.idx_wq, s.act, w.T, s.iq, IH * ID);
                 mm_f32(s, B.idx_wts, s.h.p + (size_t) w.r0 * E, E, w.T, s.iw, IH);
                 chonk_dsa_select(s.iq, s.iw, wscale, ikc, w.T, IH, ID, w.pos0, c.idx_topk, s.iscore, opt_.max_ctx,
-                                 s.isel, s.icnt, st);
+                                 s.isel, s.icnt, st, nullptr, opt_.max_ctx, s.dsa_topk_scratch.p);
+                const int sp_n = w.T == 1 ? 64 : (w.T <= 4 ? 32 : kDsaSplits);
                 chonk_sparse_attn(s.q.p + (size_t) w.r0 * QD, kc, vc, s.isel, s.icnt, c.idx_topk, w.T, c.n_head, D,
-                                  scale, s.ao.p + (size_t) w.r0 * QD, s.sp_scratch, kDsaSplits, st, QD, nullptr);
+                                  scale, s.ao.p + (size_t) w.r0 * QD, s.sp_scratch, sp_n, st, QD, nullptr);
             } else {
                 const bool ok = attention_decode_tc(s.q.p + (size_t) w.r0 * QD, kc, vc, nullptr,
                                                     s.ao.p + (size_t) w.r0 * QD, w.T, c.n_head, 1, D,
@@ -1670,9 +1682,8 @@ void ChonkEngine::enqueue_stage_batch(size_t si, const std::vector<WinSpan> & sp
     s.S_cur = s.S_buf[buf].p;
     s.act.h = T_tot >= 4 ? s.acth.p : nullptr;
     s.act_sc.h = T_tot >= 4 ? s.act_sch.p : nullptr;
-    std::vector<int> pos_h(spans.size());
-    for (size_t i = 0; i < spans.size(); ++i) pos_h[i] = spans[i].pos0;
-    CUDA_CHECK(cudaMemcpyAsync(s.d_pos_batch.p, pos_h.data(), spans.size() * 4, cudaMemcpyHostToDevice, s.st));
+    for (size_t i = 0; i < spans.size(); ++i) h_pos_batch_[i] = spans[i].pos0;
+    CUDA_CHECK(cudaMemcpyAsync(s.d_pos_batch.p, h_pos_batch_, spans.size() * 4, cudaMemcpyHostToDevice, s.st));
     if (si == 0) {
         CUDA_CHECK(cudaMemcpyAsync(s.tok.p, h_tok_[buf], (size_t) T_tot * 4, cudaMemcpyHostToDevice, s.st));
         dequant_gather(s.W.tok_embd, s.tok, T_tot, s.x, s.st);
@@ -2094,8 +2105,9 @@ void ChonkEngine::argmax_all(int T, int32_t * out, int row0) {
     DeviceScope ds(s.dev);
     const int V = cfg_.n_vocab;
     argmax_rows(s.logits.p + (size_t) row0 * V, T, V, s.argmax_dev, s.st);
-    CUDA_CHECK(cudaMemcpyAsync(out, s.argmax_dev.p, (size_t) T * 4, cudaMemcpyDeviceToHost, s.st));
+    CUDA_CHECK(cudaMemcpyAsync(h_argmax_, s.argmax_dev.p, (size_t) T * 4, cudaMemcpyDeviceToHost, s.st));
     CUDA_CHECK(cudaStreamSynchronize(s.st));
+    memcpy(out, h_argmax_, (size_t) T * 4);
 }
 
 void ChonkEngine::topk_rows_host(int row0, int T, int K, int32_t * ids, float * vals, double * z, float temp) {
@@ -2108,14 +2120,17 @@ void ChonkEngine::topk_rows_host(int row0, int T, int K, int32_t * ids, float * 
     }
     const int V = cfg_.n_vocab;
     topk_rows(s.logits.p + (size_t) row0 * V, T, V, K, s.topk_ids, s.topk_vals, s.st);
-    CUDA_CHECK(cudaMemcpyAsync(ids, s.topk_ids.p, (size_t) T * K * 4, cudaMemcpyDeviceToHost, s.st));
-    CUDA_CHECK(cudaMemcpyAsync(vals, s.topk_vals.p, (size_t) T * K * 4, cudaMemcpyDeviceToHost, s.st));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_, s.topk_ids.p, (size_t) T * K * 4, cudaMemcpyDeviceToHost, s.st));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_vals_, s.topk_vals.p, (size_t) T * K * 4, cudaMemcpyDeviceToHost, s.st));
     if (z) {
         if (!s.topk_z.p) s.topk_z.alloc(kChonkWin);
         row_expsum(s.logits.p + (size_t) row0 * V, T, V, temp, s.topk_z.p, s.st);
-        CUDA_CHECK(cudaMemcpyAsync(z, s.topk_z.p, (size_t) T * sizeof(double), cudaMemcpyDeviceToHost, s.st));
+        CUDA_CHECK(cudaMemcpyAsync(h_topk_z_, s.topk_z.p, (size_t) T * sizeof(double), cudaMemcpyDeviceToHost, s.st));
     }
     CUDA_CHECK(cudaStreamSynchronize(s.st));
+    memcpy(ids, h_topk_ids_, (size_t) T * K * 4);
+    memcpy(vals, h_topk_vals_, (size_t) T * K * 4);
+    if (z) memcpy(z, h_topk_z_, (size_t) T * sizeof(double));
 }
 
 void ChonkEngine::logits_rows_host(int T, float * out, int row0) {
