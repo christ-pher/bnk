@@ -21,6 +21,7 @@ constexpr int kDsaSplits = 16; // a decode window's selected keys split over thi
 }
 
 ChonkEngine::~ChonkEngine() {
+    if (mtp_.loaded()) mtp_.sync_async();
     if (!stages_.empty()) {
         DeviceScope ds(stages_[0]->dev);
         for (int t = 0; t <= kChonkWin; ++t)
@@ -35,6 +36,9 @@ ChonkEngine::~ChonkEngine() {
             if (sp->copied[b]) cudaEventDestroy(sp->copied[b]);
             if (sp->chunk_done[b]) cudaEventDestroy(sp->chunk_done[b]);
         }
+        if (sp->ev_fork) cudaEventDestroy(sp->ev_fork);
+        if (sp->ev_join) cudaEventDestroy(sp->ev_join);
+        if (sp->sb) cudaStreamDestroy(sp->sb);
         if (sp->st) cudaStreamDestroy(sp->st);
     }
     for (int b = 0; b < 2; ++b)
@@ -97,6 +101,8 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     graphs_on_ = opt.use_graphs && env_int("BNK_CHONK_GRAPHS", 1) != 0;
 
     // Load weights & caches first so we can auto-size chunk_ cleanly to available VRAM if needed
+    const bool want_mtp = has_head_ && !opt.mtp.empty() && opt.mtp != "none" && opt.mtp != "off" &&
+                          gguf_.find("mtp.linear") != nullptr;
     const int chunk_req = env_int("BNK_CHONK_CHUNK", 2048);
     chunk_ = std::max(kChonkWin + 1, std::min(chunk_req, 2048));
     size_t min_free = (size_t) -1;
@@ -107,6 +113,9 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         CUDA_CHECK(cudaSetDevice(s.dev));
         DeviceScope ds(s.dev);
         CUDA_CHECK(cudaStreamCreateWithFlags(&s.st, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s.sb, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_join, cudaEventDisableTiming));
         for (int b = 0; b < 2; ++b) {
             CUDA_CHECK(cudaEventCreateWithFlags(&s.done[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&s.copied[b], cudaEventDisableTiming));
@@ -153,6 +162,11 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
+        if (want_mtp && i == n - 1) {
+            const size_t mtp_est = (size_t) 2200 << 20;
+            const size_t mtp_kv = (size_t) opt.max_ctx * (2 * c.head_dim + c.idx_dim) * sizeof(half);
+            fr = fr > (mtp_est + mtp_kv) ? (fr - mtp_est - mtp_kv) : 0;
+        }
         min_free = std::min(min_free, fr);
         stages_.push_back(std::move(sp));
     }
@@ -222,6 +236,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                     (size_t) W * maxk);
         if (i == n - 1) {
             s.logits.alloc((size_t) kChonkWin * c.n_vocab);
+            s.res_out.alloc((size_t) kChonkWin * c.E);
             s.argmax_dev.alloc(kChonkWin);
         }
     }
@@ -246,6 +261,16 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     CUDA_CHECK(cudaSetDevice(stages_[0]->dev));
     for (int b = 0; b < 2; ++b)
         CUDA_CHECK(cudaHostAlloc((void **) &h_tok_[b], (size_t) (W + 1) * 4, cudaHostAllocPortable));
+    if (want_mtp) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        int p2p_ok = (stages_.size() == 1) ? 1 : 0;
+        if (stages_.size() > 1) CUDA_CHECK(cudaDeviceCanAccessPeer(&p2p_ok, last.dev, stages_[0]->dev));
+        mtp_.load(gguf_, cfg_, stages_[0]->W.tok_embd, last.W.output, opt.max_ctx, last.st, opt.verbose,
+                  opt.draft_vocab, p2p_ok != 0);
+        kv_bytes_ += mtp_.kv_bytes();
+        mtp_pending_R_.alloc(cfg_.E);
+    }
     if (!opt.mmproj.empty()) {
         Stage & s0 = *stages_[0];
         DeviceScope ds(s0.dev);
@@ -285,15 +310,25 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
 
 // ------------------------------------------------------------------------------------------------ state
 void ChonkEngine::reset() {
+    if (mtp_.loaded()) mtp_.reset();
+    mtp_pending_cell_ = -1;
     history_.clear();
     pending_T_ = 0;
-    for (auto & k : ckpts_) k.pos = -1;
+    for (auto & k : ckpts_) { k.pos = -1; k.mtp_cell = -1; }
     for (auto & sp : stages_) {
         DeviceScope ds(sp->dev);
         for (auto & b : sp->conv) if (b.p) CUDA_CHECK(cudaMemsetAsync(b.p, 0, b.n * 4, sp->st));
         for (auto & b : sp->ssm) if (b.p) CUDA_CHECK(cudaMemsetAsync(b.p, 0, b.n * 4, sp->st));
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+}
+
+void ChonkEngine::set_mtp_pending(const float * R_row_dev, int cell) {
+    if (!mtp_.loaded() || !R_row_dev) return;
+    Stage & last = *stages_.back();
+    DeviceScope ds(last.dev);
+    CUDA_CHECK(cudaMemcpyAsync(mtp_pending_R_.p, R_row_dev, (size_t) cfg_.E * 4, cudaMemcpyDeviceToDevice, last.st));
+    mtp_pending_cell_ = cell;
 }
 
 void ChonkEngine::checkpoint() {
@@ -323,6 +358,15 @@ void ChonkEngine::checkpoint() {
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
     k.pos = p;
+    k.mtp_cell = mtp_pending_cell_;
+    k.mtp_R.clear();
+    if (mtp_.loaded() && mtp_pending_cell_ >= 0) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        k.mtp_R.resize(cfg_.E);
+        CUDA_CHECK(cudaMemcpyAsync(k.mtp_R.data(), mtp_pending_R_.p, (size_t) cfg_.E * 4, cudaMemcpyDeviceToHost, last.st));
+        CUDA_CHECK(cudaStreamSynchronize(last.st));
+    }
     k.age = ++ckpt_age_;
 }
 
@@ -333,6 +377,7 @@ int ChonkEngine::rollback(int max_pos) {
         if (k.pos >= 0 && k.pos <= max_pos && k.pos <= pos() && (best < 0 || k.pos > ckpts_[best].pos)) best = i;
     }
     if (best < 0) return -1;
+    if (mtp_.loaded()) mtp_.sync_async();
     const Ckpt & k = ckpts_[best];
     size_t off = 0;
     for (auto & sp : stages_) {
@@ -348,9 +393,16 @@ int ChonkEngine::rollback(int max_pos) {
     const int p = k.pos;
     history_.resize(p);
     pending_T_ = 0;
+    mtp_pending_cell_ = k.mtp_cell;
+    if (mtp_.loaded() && k.mtp_cell >= 0 && (int) k.mtp_R.size() == cfg_.E) {
+        Stage & last = *stages_.back();
+        DeviceScope ds(last.dev);
+        CUDA_CHECK(cudaMemcpyAsync(mtp_pending_R_.p, k.mtp_R.data(), (size_t) cfg_.E * 4, cudaMemcpyHostToDevice, last.st));
+        CUDA_CHECK(cudaStreamSynchronize(last.st));
+    }
     ckpts_[best].age = ++ckpt_age_;
     for (auto & c : ckpts_)
-        if (c.pos > p) c.pos = -1;
+        if (c.pos > p) { c.pos = -1; c.mtp_cell = -1; }
     return p;
 }
 
@@ -525,64 +577,109 @@ void ChonkEngine::block(Stage & s, int bi, int T, int pos0, bool commit_all, boo
         return;
     }
 
-    // 4. MoE FFN: run shared expert FIRST while FFN read is already quantized in s.act / fp16 in gemm.xbuf() -> s.u2
+    // 4. MoE FFN: in decode overlap shared expert (s.sb, uses s.act -> s.u2) with routed MoE (s.st, uses s.sc /
+    //    s.act_sc -> s.u) to hide k_route_plan_quant, k_moe_sum_rmsnorm_quant, router, and tail-wave bubbles!
+    static const bool moe_side = env_int("BNK_CHONK_MOE_SIDE", 1) != 0;
     if (dec) {
-        mm_q(s, B.sh_up, s.act, T, s.hbuf, c.F_shared);
-        chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, &s.act, nullptr, st);
-        mm_q(s, B.sh_down, s.act, T, s.u2, E);
+        cudaStream_t sh_st = moe_side ? s.sb : st;
+        if (moe_side) {
+            CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
+            CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
+        }
+        // Shared expert on sh_st (reads/overwrites s.act -> s.hbuf -> s.u2)
+        gemv(B.sh_up, &s.act, nullptr, 0, T, s.hbuf, c.F_shared, false, sh_st);
+        chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, &s.act, nullptr, sh_st);
+        gemv(B.sh_down, &s.act, nullptr, 0, T, s.u2, E, false, sh_st);
+
+        // Routed experts on st (reads s.sc / s.act_sc, writes s.act_sc -> s.u; zero conflict with sh_st!)
+        mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
+        mm_q(s, B.lat_down, s.act_sc, T, s.lat, c.L);
+        ChonkMoe a;
+        a.logits = s.rlog;
+        a.bias = B.exp_bias;
+        a.w_scale = c.w_scale;
+        a.T = T;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = s.lat;
+        a.up = (const uint8_t *) B.exp_up.data;
+        a.up_rb = B.exp_up.row_bytes;
+        a.up_layout = B.exp_up.layout;
+        a.down = (const uint8_t *) B.exp_down.data;
+        a.down_rb = B.exp_down.row_bytes;
+        a.down_layout = B.exp_down.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+        a.lat_norm = B.lat_norm;
+        a.eps = c.eps;
+        a.out_aq = &s.act_sc;
+        a.out_h = nullptr;
+        a.ids = s.mids;
+        a.w = s.mw;
+        a.plan = s.mplan;
+        a.q = s.mq;
+        a.qd = s.mqd;
+        a.y = s.my;
+        a.out = nullptr;
+        chonk_moe(a, st);
+        mm_q(s, B.lat_up, s.act_sc, T, s.u, E);
+
+        if (moe_side) {
+            CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
+            CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
+        }
     } else {
         s.gemm.run_h(B.sh_up, s.gemm.xbuf(), E, T, s.hbuf, c.F_shared);
         chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, nullptr, s.gemm.xbuf(), st);
         s.gemm.run_h(B.sh_down, s.gemm.xbuf(), c.F_shared, T, s.u2, E);
+
+        mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
+        s.gemm.run_h(B.lat_down, s.xh_sc, E, T, s.lat, c.L);
+
+        ChonkMoe a;
+        a.logits = s.rlog;
+        a.bias = B.exp_bias;
+        a.w_scale = c.w_scale;
+        a.T = T;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = s.lat;
+        a.up = (const uint8_t *) B.exp_up.data;
+        a.up_rb = B.exp_up.row_bytes;
+        a.up_layout = B.exp_up.layout;
+        a.down = (const uint8_t *) B.exp_down.data;
+        a.down_rb = B.exp_down.row_bytes;
+        a.down_layout = B.exp_down.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+        a.lat_norm = B.lat_norm;
+        a.eps = c.eps;
+        a.out_aq = nullptr;
+        a.out_h = s.gemm.xbuf();
+        a.ids = s.mids;
+        a.w = s.mw;
+        a.plan = s.mplan;
+        a.q = s.mq;
+        a.qd = s.mqd;
+        a.y = s.my;
+        a.out = nullptr;
+        a.xh = s.tc_xh;
+        a.hh = s.tc_hh;
+        a.dh = s.tc_dh;
+        a.perm = s.mperm;
+        a.inv = s.minv;
+        a.items_up = s.tc_items_up;
+        a.items_dn = s.tc_items_dn;
+        a.blocks = s.tc_blocks;
+        a.max_blocks = s.tc_max_blocks;
+        chonk_moe(a, st);
+
+        s.gemm.run_h(B.lat_up, s.gemm.xbuf(), c.L, T, s.u, E);
     }
-
-    // Routed experts on shortcut read s.sc (already quantized in s.act_sc for decode / fp16 in s.xh_sc for prefill!) -> s.u
-    mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
-    if (dec) mm_q(s, B.lat_down, s.act_sc, T, s.lat, c.L);
-    else s.gemm.run_h(B.lat_down, s.xh_sc, E, T, s.lat, c.L);
-
-    ChonkMoe a;
-    a.logits = s.rlog;
-    a.bias = B.exp_bias;
-    a.w_scale = c.w_scale;
-    a.T = T;
-    a.k = c.n_used;
-    a.n_exp = c.n_exp;
-    a.L = c.L;
-    a.F = c.F_exp;
-    a.clamp = c.clamp;
-    a.x = s.lat;
-    a.up = (const uint8_t *) B.exp_up.data;
-    a.up_rb = B.exp_up.row_bytes;
-    a.up_layout = B.exp_up.layout;
-    a.down = (const uint8_t *) B.exp_down.data;
-    a.down_rb = B.exp_down.row_bytes;
-    a.down_layout = B.exp_down.layout;
-    for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-    a.lat_norm = B.lat_norm;
-    a.eps = c.eps;
-    a.out_aq = dec ? &s.act : nullptr;
-    a.out_h = dec ? nullptr : s.gemm.xbuf();
-    a.ids = s.mids;
-    a.w = s.mw;
-    a.plan = s.mplan;
-    a.q = s.mq;
-    a.qd = s.mqd;
-    a.y = s.my;
-    a.out = nullptr;
-    a.xh = s.tc_xh;
-    a.hh = s.tc_hh;
-    a.dh = s.tc_dh;
-    a.perm = s.mperm;
-    a.inv = s.minv;
-    a.items_up = s.tc_items_up;
-    a.items_dn = s.tc_items_dn;
-    a.blocks = s.tc_blocks;
-    a.max_blocks = s.tc_max_blocks;
-    chonk_moe(a, st);
-
-    if (dec) mm_q(s, B.lat_up, s.act, T, s.u, E);
-    else s.gemm.run_h(B.lat_up, s.gemm.xbuf(), c.L, T, s.u, E);
 
     s.pend_wr = &B.ffn_wr;
     s.pend_u = s.u;
@@ -590,13 +687,15 @@ void ChonkEngine::block(Stage & s, int bi, int T, int pos0, bool commit_all, boo
 }
 
 // the last stage: the final read (with the last block's write) and the head's rows
-void ChonkEngine::head(Stage & s, int T, int pos0) {
+void ChonkEngine::head(Stage & s, int T, int pos0, bool save_prefill_res) {
     const ChonkConfig & c = cfg_;
     const int E = c.E, V = c.n_vocab;
     const bool dec = T <= kChonkWin;
     if (dec) {
-        chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, s.W.output_norm, nullptr,
-                   nullptr, nullptr, nullptr, c.eps, s.st, &s.act);
+        float * out_norm = (mtp_.loaded() && !mtp_.raw_mix_input()) ? s.res_out.p : nullptr;
+        float * out_raw = (mtp_.loaded() && mtp_.raw_mix_input()) ? s.res_out.p : nullptr;
+        chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, s.W.output_norm, out_norm,
+                   nullptr, nullptr, out_raw, c.eps, s.st, &s.act);
         s.pend_wr = nullptr;
         mm_q(s, s.W.output, s.act, T, s.logits, V);
         logits_rows_ = T;
@@ -605,8 +704,9 @@ void ChonkEngine::head(Stage & s, int T, int pos0) {
             logits_hook(pos0, T, s.logits);
         }
     } else if (logits_hook) {
+        float * out_raw = (save_prefill_res && mtp_.loaded() && mtp_.raw_mix_input()) ? s.sc.p : nullptr;
         chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, s.W.output_norm, s.x,
-                   nullptr, nullptr, nullptr, c.eps, s.st);
+                   nullptr, nullptr, out_raw, c.eps, s.st);
         s.pend_wr = nullptr;
         for (int r0 = 0; r0 < T; r0 += kChonkWin) {
             const int n = std::min(kChonkWin, T - r0);
@@ -619,8 +719,9 @@ void ChonkEngine::head(Stage & s, int T, int pos0) {
         logits_rows_ = std::min(kChonkWin, T - (T - 1) / kChonkWin * kChonkWin);
     } else {
         // Prompt chunk: only the last row (T - 1) needs the head!
+        float * out_raw = (save_prefill_res && mtp_.loaded() && mtp_.raw_mix_input()) ? s.sc.p : nullptr;
         chonk_wide(s.S_cur, T, E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, s.W.output_norm, s.x,
-                   nullptr, nullptr, nullptr, c.eps, s.st);
+                   nullptr, nullptr, out_raw, c.eps, s.st);
         s.pend_wr = nullptr;
         s.act.h = nullptr;
         quantize_act(s.x.p + (size_t) (T - 1) * E, E, 1, E, s.act, s.st);
@@ -630,7 +731,7 @@ void ChonkEngine::head(Stage & s, int T, int pos0) {
 }
 
 void ChonkEngine::enqueue_stage(size_t si, int T, int pos0, int buf, bool with_head, bool commit_all, bool imgs,
-                                bool graph_mode, bool dsa_active) {
+                                bool graph_mode, bool dsa_active, bool feed_mtp) {
     const ChonkConfig & c = cfg_;
     Stage & s = *stages_[si];
     DeviceScope ds(s.dev);
@@ -677,13 +778,33 @@ void ChonkEngine::enqueue_stage(size_t si, int T, int pos0, int buf, bool with_h
         }
         CUDA_CHECK(cudaEventRecord(s.done[buf], s.st));
     } else if (with_head && has_head_) {
-        head(s, T, pos0);
+        head(s, T, pos0, feed_mtp);
+    } else if (feed_mtp && mtp_.loaded()) {
+        if (mtp_.raw_mix_input())
+            chonk_wide(s.S_cur, T, c.E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, nullptr, nullptr,
+                       nullptr, nullptr, s.sc, c.eps, s.st);
+        else
+            chonk_wide(s.S_cur, T, c.E, s.pend_wr, s.pend_u, s.pend_u2, s.W.out_rd, s.W.output_norm, s.sc,
+                       nullptr, nullptr, nullptr, c.eps, s.st);
+        s.pend_wr = nullptr;
     } else {
         flush_write(s, T);
     }
+    if (si + 1 == stages_.size() && feed_mtp && mtp_.loaded()) {
+        const float * R_rows = (with_head && T <= kChonkWin)
+                                   ? s.res_out.p
+                                   : ((with_head && !mtp_.raw_mix_input()) ? s.x.p : s.sc.p);
+        const float * prev_R = (mtp_pending_cell_ >= 0 && mtp_pending_cell_ == pos0 - 1) ? mtp_pending_R_.p : nullptr;
+        ChonkMtp::PrefillScratch psc{s.tok.p, s.h.p, s.u.p, s.proj.p};
+        mtp_.feed_prefill(prev_R, R_rows, h_tok_[buf], T, pos0, s.gemm, psc, s.st);
+        CUDA_CHECK(cudaMemcpyAsync(mtp_pending_R_.p, R_rows + (size_t) (T - 1) * c.E, (size_t) c.E * 4,
+                                   cudaMemcpyDeviceToDevice, s.st));
+        mtp_pending_cell_ = pos0 + T - 1;
+    }
 }
 
-void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit_all) {
+void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit_all, bool feed_mtp) {
+    if (mtp_.loaded()) mtp_.sync_async();
     const ChonkConfig & c = cfg_;
     const int pos0 = pos();
     if (T < 1 || T > chunk_) throw std::runtime_error("nemochonk: window out of range");
@@ -700,7 +821,7 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
     }
     h_tok_[0][chunk_] = pos0;
     const bool dsa_active = pos0 + T > c.idx_topk;
-    const bool use_graph = graphs_on_ && T <= kChonkWin && with_head && !imgs && !dump_streams && !logits_hook;
+    const bool use_graph = graphs_on_ && T <= kChonkWin && with_head && !imgs && !dump_streams && !logits_hook && !feed_mtp;
     const double t0 = now_ms();
     if (use_graph) {
         cudaGraphExec_t & g = graphs_[T][dsa_active ? 1 : 0][commit_all ? 1 : 0];
@@ -710,7 +831,7 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
             cudaGraph_t gr;
             CUDA_CHECK(cudaStreamBeginCapture(s0.st, cudaStreamCaptureModeThreadLocal));
             for (size_t si = 0; si < stages_.size(); ++si)
-                enqueue_stage(si, T, pos0, 0, true, commit_all, false, true, dsa_active);
+                enqueue_stage(si, T, pos0, 0, true, commit_all, false, true, dsa_active, false);
             if (stages_.size() > 1) {
                 Stage & last = *stages_.back();
                 {
@@ -729,7 +850,7 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
         logits_rows_ = has_head_ ? T : 0;
     } else {
         for (size_t si = 0; si < stages_.size(); ++si)
-            enqueue_stage(si, T, pos0, 0, with_head, commit_all, imgs, false, dsa_active);
+            enqueue_stage(si, T, pos0, 0, with_head, commit_all, imgs, false, dsa_active, feed_mtp);
         Stage & last = *stages_.back();
         DeviceScope ds(last.dev);
         CUDA_CHECK(cudaStreamSynchronize(last.st));
@@ -817,8 +938,8 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
                 CUDA_CHECK(cudaStreamWaitEvent(s0.st, s1.copied[buf], 0));
             }
             // Enqueue stage 0, then stage 1 asynchronously (GPU 0 immediately moves to next chunk on next iteration!)
-            enqueue_stage(0, n, pos0, buf, false, true, chunk_imgs, false, dsa_active);
-            enqueue_stage(1, n, pos0, buf, last_chunk, true, false, false, dsa_active);
+            enqueue_stage(0, n, pos0, buf, false, true, chunk_imgs, false, dsa_active, false);
+            enqueue_stage(1, n, pos0, buf, last_chunk, true, false, false, dsa_active, mtp_.loaded());
             {
                 DeviceScope ds1(s1.dev);
                 CUDA_CHECK(cudaEventRecord(s1.chunk_done[buf], s1.st));
@@ -844,7 +965,7 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     for (size_t i = 0; i < total; i += chunk_) {
         const int n = (int) std::min<size_t>(chunk_, total - i);
         const bool need_head = (i + n >= total) || (bool) logits_hook;
-        run(tokens.data() + i, n, need_head, true);
+        run(tokens.data() + i, n, need_head, true, mtp_.loaded());
         if (on_prefill_progress) on_prefill_progress(i + n, total);
     }
     times.total_ms += now_ms() - t0;

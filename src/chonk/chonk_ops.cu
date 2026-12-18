@@ -67,7 +67,7 @@ __device__ __forceinline__ uint2 f4_to_h4(float4 v) {
 // 3x more in-flight HBM requests on the SM and 1 __syncthreads() instead of 2!
 __global__ void __launch_bounds__(768) k_wide_v2_768(float * __restrict__ S, int E, WideWr ww, bool write,
                                                      const float * __restrict__ u, const float * __restrict__ u2,
-                                                     WideRd r1, bool has1, const float * __restrict__ n1, float * __restrict__ o1,
+                                                     WideRd r1, bool do_norm1, bool raw1, const float * __restrict__ n1, float * __restrict__ o1,
                                                      ActQ8 q1, half * __restrict__ h1,
                                                      WideRd r2, bool two, const float * __restrict__ n2, float * __restrict__ o2,
                                                      ActQ8 q2, half * __restrict__ h2, float eps) {
@@ -95,11 +95,13 @@ __global__ void __launch_bounds__(768) k_wide_v2_768(float * __restrict__ S, int
         row1[i] = s1;
         row2[i] = s2;
     }
-    if (!has1) return;
+    if (!do_norm1 && !raw1) return;
     const float4 m1 = make_float4(r1.f[0] * s0.x + r1.f[1] * s1.x + r1.f[2] * s2.x,
                                   r1.f[0] * s0.y + r1.f[1] * s1.y + r1.f[2] * s2.y,
                                   r1.f[0] * s0.z + r1.f[1] * s1.z + r1.f[2] * s2.z,
                                   r1.f[0] * s0.w + r1.f[1] * s1.w + r1.f[2] * s2.w);
+    if (raw1) ((float4 *) (o2 + (size_t) t * E))[i] = m1;
+    if (!do_norm1) return;
     float ss1 = wsum(m1.x * m1.x + m1.y * m1.y + m1.z * m1.z + m1.w * m1.w);
     float4 m2 = make_float4(0.f, 0.f, 0.f, 0.f);
     float ss2 = 0.f;
@@ -138,7 +140,7 @@ __global__ void __launch_bounds__(768) k_wide_v2_768(float * __restrict__ S, int
 template <int P>
 __global__ void __launch_bounds__(256) k_wide_v2(float * __restrict__ S, int E, WideWr ww, bool write,
                                                  const float * __restrict__ u, const float * __restrict__ u2,
-                                                 WideRd r1, bool has1, const float * __restrict__ n1, float * __restrict__ o1,
+                                                 WideRd r1, bool do_norm1, bool raw1, const float * __restrict__ n1, float * __restrict__ o1,
                                                  ActQ8 q1, half * __restrict__ h1,
                                                  WideRd r2, bool two, const float * __restrict__ n2, float * __restrict__ o2,
                                                  ActQ8 q2, half * __restrict__ h2, float eps) {
@@ -149,6 +151,7 @@ __global__ void __launch_bounds__(256) k_wide_v2(float * __restrict__ S, int E, 
     float4 * row2 = row0 + 2 * n4;
     const float4 * u4 = u ? (const float4 *) (u + (size_t) t * E) : nullptr;
     const float4 * u24 = u2 ? (const float4 *) (u2 + (size_t) t * E) : nullptr;
+    float4 * raw4 = raw1 ? (float4 *) (o2 + (size_t) t * E) : nullptr;
     float4 m1[P], m2[P];
     float ss1 = 0.f, ss2 = 0.f;
 #pragma unroll
@@ -171,11 +174,13 @@ __global__ void __launch_bounds__(256) k_wide_v2(float * __restrict__ S, int E, 
             row1[i] = s1;
             row2[i] = s2;
         }
-        if (!has1) continue;
+        if (!do_norm1 && !raw1) continue;
         m1[p] = make_float4(r1.f[0] * s0.x + r1.f[1] * s1.x + r1.f[2] * s2.x,
                             r1.f[0] * s0.y + r1.f[1] * s1.y + r1.f[2] * s2.y,
                             r1.f[0] * s0.z + r1.f[1] * s1.z + r1.f[2] * s2.z,
                             r1.f[0] * s0.w + r1.f[1] * s1.w + r1.f[2] * s2.w);
+        if (raw4) raw4[i] = m1[p];
+        if (!do_norm1) continue;
         ss1 += m1[p].x * m1[p].x + m1[p].y * m1[p].y + m1[p].z * m1[p].z + m1[p].w * m1[p].w;
         if (two) {
             m2[p] = make_float4(r2.f[0] * s0.x + r2.f[1] * s1.x + r2.f[2] * s2.x,
@@ -185,7 +190,7 @@ __global__ void __launch_bounds__(256) k_wide_v2(float * __restrict__ S, int E, 
             ss2 += m2[p].x * m2[p].x + m2[p].y * m2[p].y + m2[p].z * m2[p].z + m2[p].w * m2[p].w;
         }
     }
-    if (!has1) return;
+    if (!do_norm1) return;
     const float2 ss = two ? bsum2(ss1, ss2) : make_float2(bsum1(ss1), 0.f);
     const float sc1 = rsqrtf(ss.x / E + eps), sc2 = two ? rsqrtf(ss.y / E + eps) : 0.f;
     const float4 * n14 = (const float4 *) n1;
@@ -1260,6 +1265,90 @@ __global__ void k_route(const float * logits, const float * bias, int T, int n_e
 }
 
 // Fused route + plan in 1 block of 256 threads for decode windows (T = 2..16, n_exp <= 512, P <= 256).
+// Parallel warp-scan + fused activation quantization for T = 2..16 decode/verify MoE routing.
+// Eliminates both the serial 512-expert CPU-like loop in k_route_plan and the separate quantize_act launch.
+template <int PER>
+__global__ void __launch_bounds__(256) k_route_plan_quant(const float * __restrict__ logits,
+                                                          const float * __restrict__ bias, int T, int n_exp, int k,
+                                                          float w_scale, int32_t * __restrict__ ids,
+                                                          float * __restrict__ w, int32_t * __restrict__ pbuf,
+                                                          const float * __restrict__ x, int L,
+                                                          int8_t * __restrict__ xq, float * __restrict__ xd) {
+    __shared__ int cnt[512];
+    __shared__ int wu[8], wc[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = 8;
+    // 1. Route all T tokens (1 warp per token; for T <= 8 all tokens route in parallel!)
+    for (int t = warp; t < T; t += nw) route_warp<PER>(logits, bias, t, n_exp, k, w_scale, ids, w);
+    // 2. Zero expert counts and quantize x[0..T-1][0..L-1] (8 warps across T*(L/32) sub-blocks)
+    if (tid < 256) {
+        cnt[tid] = 0;
+        cnt[tid + 256] = 0;
+    }
+    const int nsb = L >> 5;
+    const int tot_sb = T * nsb;
+    for (int b = warp; b < tot_sb; b += nw) {
+        const float v = x[(size_t) b * 32 + lane];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float dd = amax / 127.f;
+        const float id = dd > 0.f ? 1.f / dd : 0.f;
+        xq[(size_t) b * 32 + lane] = (int8_t) __float2int_rn(v * id);
+        if (lane == 0) xd[b] = dd;
+    }
+    __syncthreads();
+    // 3. Histogram active experts
+    const int P = T * k;
+    for (int p = tid; p < P; p += 256) atomicAdd(&cnt[ids[p]], 1);
+    __syncthreads();
+    // 4. Parallel 512-expert prefix scan (2 experts/thread, warp shuffle + 8-warp register sum)
+    Plan pl = plan_of(pbuf, P, n_exp);
+    const int e0 = 2 * tid, e1 = 2 * tid + 1;
+    const int c0 = e0 < n_exp ? cnt[e0] : 0;
+    const int c1 = e1 < n_exp ? cnt[e1] : 0;
+    const int u0 = c0 > 0 ? 1 : 0;
+    const int u1 = c1 > 0 ? 1 : 0;
+    int su = u0 + u1, sc = c0 + c1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int pu = __shfl_up_sync(0xffffffffu, su, o);
+        const int pc = __shfl_up_sync(0xffffffffu, sc, o);
+        if (lane >= o) { su += pu; sc += pc; }
+    }
+    if (lane == 31) { wu[warp] = su; wc[warp] = sc; }
+    __syncthreads();
+    int base_u = 0, base_c = 0;
+#pragma unroll
+    for (int w0 = 0; w0 < 8; ++w0) {
+        if (w0 < warp) { base_u += wu[w0]; base_c += wc[w0]; }
+    }
+    const int ex_u0 = base_u + su - (u0 + u1);
+    const int ex_c0 = base_c + sc - (c0 + c1);
+    if (e0 < n_exp) {
+        cnt[e0] = ex_c0;
+        if (c0) { pl.expert[ex_u0] = e0; pl.start[ex_u0] = ex_c0; }
+    }
+    if (e1 < n_exp) {
+        const int ex_u1 = ex_u0 + u0;
+        const int ex_c1 = ex_c0 + c0;
+        cnt[e1] = ex_c1;
+        if (c1) { pl.expert[ex_u1] = e1; pl.start[ex_u1] = ex_c1; }
+    }
+    if (tid == 255) {
+        const int tot_u = base_u + su;
+        pl.start[tot_u] = P;
+        *pl.n_u = tot_u;
+    }
+    __syncthreads();
+    // 5. Scatter token-expert pairs into grouped slots
+    for (int p = tid; p < P; p += 256) {
+        const int slot = atomicAdd(&cnt[ids[p]], 1);
+        pl.tok[slot] = p / k;
+        pl.wt[slot] = w[p];
+        pl.pair_slot[p] = slot;
+    }
+}
+
 template <int PER>
 __global__ void __launch_bounds__(256) k_route_plan(const float * logits, const float * bias, int T, int n_exp, int k,
                                                     float w_scale, int32_t * ids, float * w, int32_t * pbuf) {
@@ -1649,6 +1738,64 @@ __global__ void __launch_bounds__(128) k_egemv_down_r(const int32_t * __restrict
         __syncthreads();
         if (nsb == 128 && r0 + 3 < rows_e) {
             if constexpr (NT > 1) {
+                if (m == 1) {
+                    uint4 q4[4];
+                    uint8_t s4[4];
+                    {
+                        const uint8_t * row0 = W + ((size_t) e * rows_e + r0) * row_bytes;
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            const int sb = lane + 32 * t;
+                            q4[t] = __ldg((const uint4 *) (row0 + ro.a + 16 * sb));
+                            s4[t] = __ldg(row0 + ro.b + sb);
+                        }
+                    }
+                    for (int rr = 0; rr < 4; ++rr) {
+                        uint4 nq[4];
+                        uint8_t ns[4];
+                        if (rr + 1 < 4) {
+                            const uint8_t * nrow = W + ((size_t) e * rows_e + r0 + rr + 1) * row_bytes;
+#pragma unroll
+                            for (int t = 0; t < 4; ++t) {
+                                const int sb = lane + 32 * t;
+                                nq[t] = __ldg((const uint4 *) (nrow + ro.a + 16 * sb));
+                                ns[t] = __ldg(nrow + ro.b + sb);
+                            }
+                        }
+                        float acc = 0.f;
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            const int sb = lane + 32 * t;
+                            const float d0 = e8m0h(s4[t]);
+                            const uint32_t xw[4] = {q4[t].x, q4[t].y, q4[t].z, q4[t].w};
+                            int uw[8];
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                const int2 v = lut16_fp4(xw[k]);
+                                uw[k] = v.x;
+                                uw[4 + k] = v.y;
+                            }
+                            const int4 * xa = (const int4 *) (sq + sb * 8);
+                            const int4 a = xa[0], b = xa[1];
+                            int s = __dp4a(uw[0], a.x, 0);
+                            s = __dp4a(uw[1], a.y, s);
+                            s = __dp4a(uw[2], a.z, s);
+                            s = __dp4a(uw[3], a.w, s);
+                            s = __dp4a(uw[4], b.x, s);
+                            s = __dp4a(uw[5], b.y, s);
+                            s = __dp4a(uw[6], b.z, s);
+                            s = __dp4a(uw[7], b.w, s);
+                            acc += d0 * (float) s * sd[sb];
+                        }
+                        if (rr + 1 < 4) {
+#pragma unroll
+                            for (int t = 0; t < 4; ++t) { q4[t] = nq[t]; s4[t] = ns[t]; }
+                        }
+                        const float v = wsum(acc);
+                        if (lane == 0) y[(size_t) (s0 + g) * rows_e + r0 + rr] = v;
+                    }
+                    continue;
+                }
                 uint4 q4[4];
                 uint8_t s4[4];
                 {
@@ -2236,6 +2383,11 @@ __global__ void k_sum(const int32_t * pbuf, int P, int n_exp, const float * src,
 
 template <int NT, bool DIRECT>
 void launch_moe_dec_r(const ChonkMoe & a, int P, int groups, const ActQ8 & aq_in, cudaStream_t s) {
+    static bool carved = false;
+    if (!carved) {
+        cudaFuncSetAttribute(k_egemv_down_r<NT, DIRECT>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        carved = true;
+    }
     const ROff ro_up{a.up_off[0], a.up_off[1], a.up_off[2], a.up_off[3], a.up_off[4]};
     const ROff ro_dn{a.down_off[0], a.down_off[1], a.down_off[2], a.down_off[3], a.down_off[4]};
     const size_t sh_up = (size_t) NT * a.L + (size_t) NT * (a.L / 32) * 4 + (size_t) 4 * NT * 32 * 4;
@@ -2256,6 +2408,173 @@ void launch_moe_dec_r(const ChonkMoe & a, int P, int groups, const ActQ8 & aq_in
                                                         a.out, oaq);
 }
 
+// ---- single-stream MTP fused kernels (E = 3072)
+__global__ void __launch_bounds__(768) k_mtp_input_norm_768(const float * __restrict__ emb, const float * __restrict__ ne,
+                                                            const float * __restrict__ h, const float * __restrict__ nh,
+                                                            int E, float eps, bool swap_eh, ActQ8 aq, half * __restrict__ yh) {
+    __shared__ float ra[24], rb[24];
+    const int t = blockIdx.x, i = threadIdx.x;
+    const int lane = i & 31, wp = i >> 5;
+    const float4 ve = ((const float4 *) (emb + (size_t) t * E))[i];
+    const float4 vh = ((const float4 *) (h + (size_t) t * E))[i];
+    const float sse = wsum(ve.x * ve.x + ve.y * ve.y + ve.z * ve.z + ve.w * ve.w);
+    const float ssh = wsum(vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w);
+    if (lane == 0) { ra[wp] = sse; rb[wp] = ssh; }
+    __syncthreads();
+    const float sce = rsqrtf(wsum(lane < 24 ? ra[lane] : 0.f) / (float) E + eps);
+    const float sch = rsqrtf(wsum(lane < 24 ? rb[lane] : 0.f) / (float) E + eps);
+    const float4 ge = __ldg(((const float4 *) ne) + i);
+    const float4 gh = __ldg(((const float4 *) nh) + i);
+    const float4 oe = make_float4(ve.x * sce * ge.x, ve.y * sce * ge.y, ve.z * sce * ge.z, ve.w * sce * ge.w);
+    const float4 oh = make_float4(vh.x * sch * gh.x, vh.y * sch * gh.y, vh.z * sch * gh.z, vh.w * sch * gh.w);
+    const float4 lo = swap_eh ? oh : oe;
+    const float4 hi = swap_eh ? oe : oh;
+    if (aq.q) {
+        const int64_t base = (int64_t) t * (2 * E);
+        quant4_store(lo, base + 4 * i, aq);
+        quant4_store(hi, base + E + 4 * i, aq);
+    }
+    if (yh) {
+        uint2 * dst = (uint2 *) (yh + (size_t) t * (2 * E));
+        dst[i] = f4_to_h4(lo);
+        dst[(E >> 2) + i] = f4_to_h4(hi);
+    }
+}
+
+template <int P>
+__global__ void __launch_bounds__(256) k_mtp_input_norm_256(const float * __restrict__ emb, const float * __restrict__ ne,
+                                                            const float * __restrict__ h, const float * __restrict__ nh,
+                                                            int E, float eps, bool swap_eh, ActQ8 aq, half * __restrict__ yh) {
+    const int t = blockIdx.x;
+    const float4 * e4 = (const float4 *) (emb + (size_t) t * E);
+    const float4 * h4 = (const float4 *) (h + (size_t) t * E);
+    float4 ve[P], vh[P];
+    float sse = 0.f, ssh = 0.f;
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = threadIdx.x + p * 256;
+        ve[p] = e4[i];
+        vh[p] = h4[i];
+        sse += ve[p].x * ve[p].x + ve[p].y * ve[p].y + ve[p].z * ve[p].z + ve[p].w * ve[p].w;
+        ssh += vh[p].x * vh[p].x + vh[p].y * vh[p].y + vh[p].z * vh[p].z + vh[p].w * vh[p].w;
+    }
+    const float2 ss = bsum2(sse, ssh);
+    const float sce = rsqrtf(ss.x / (float) E + eps);
+    const float sch = rsqrtf(ss.y / (float) E + eps);
+    const float4 * ge4 = (const float4 *) ne;
+    const float4 * gh4 = (const float4 *) nh;
+    uint2 * hd = yh ? (uint2 *) (yh + (size_t) t * (2 * E)) : nullptr;
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float4 ge = ge4[i], gh = gh4[i];
+        const float4 oe = make_float4(ve[p].x * sce * ge.x, ve[p].y * sce * ge.y, ve[p].z * sce * ge.z, ve[p].w * sce * ge.w);
+        const float4 oh = make_float4(vh[p].x * sch * gh.x, vh[p].y * sch * gh.y, vh[p].z * sch * gh.z, vh[p].w * sch * gh.w);
+        const float4 lo = swap_eh ? oh : oe;
+        const float4 hi = swap_eh ? oe : oh;
+        if (aq.q) {
+            const int64_t base = (int64_t) t * (2 * E);
+            quant4_store(lo, base + 4 * i, aq);
+            quant4_store(hi, base + E + 4 * i, aq);
+        }
+        if (hd) {
+            hd[i] = f4_to_h4(lo);
+            hd[(E >> 2) + i] = f4_to_h4(hi);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(768) k_mtp_dual_rmsnorm_768(const float * __restrict__ x, const float * __restrict__ w1,
+                                                              float * __restrict__ o1, ActQ8 q1, half * __restrict__ h1,
+                                                              const float * __restrict__ w2, float * __restrict__ o2, ActQ8 q2,
+                                                              int T, int E, float eps, bool last_only) {
+    __shared__ float ra[24];
+    const int t = blockIdx.x, i = threadIdx.x;
+    const int lane = i & 31, wp = i >> 5;
+    const float4 xv = ((const float4 *) (x + (size_t) t * E))[i];
+    const float ss = wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w);
+    if (lane == 0) ra[wp] = ss;
+    __syncthreads();
+    const float sc = rsqrtf(wsum(lane < 24 ? ra[lane] : 0.f) / (float) E + eps);
+    const float4 g1 = __ldg(((const float4 *) w1) + i);
+    const float4 v1 = make_float4(xv.x * sc * g1.x, xv.y * sc * g1.y, xv.z * sc * g1.z, xv.w * sc * g1.w);
+    if (q1.q) quant4_store(v1, (int64_t) t * E + 4 * i, q1);
+    if (h1) ((uint2 *) (h1 + (size_t) t * E))[i] = f4_to_h4(v1);
+    const bool keep = !last_only || (t == T - 1);
+    const int dst_t = last_only ? 0 : t;
+    if (o1 && keep) ((float4 *) (o1 + (size_t) dst_t * E))[i] = v1;
+    if (w2 && keep) {
+        const float4 g2 = __ldg(((const float4 *) w2) + i);
+        const float4 v2 = make_float4(xv.x * sc * g2.x, xv.y * sc * g2.y, xv.z * sc * g2.z, xv.w * sc * g2.w);
+        if (o2) ((float4 *) (o2 + (size_t) dst_t * E))[i] = v2;
+        if (q2.q) quant4_store(v2, (int64_t) dst_t * E + 4 * i, q2);
+    }
+}
+
+template <int P>
+__global__ void __launch_bounds__(256) k_mtp_dual_rmsnorm_256(const float * __restrict__ x, const float * __restrict__ w1,
+                                                              float * __restrict__ o1, ActQ8 q1, half * __restrict__ h1,
+                                                              const float * __restrict__ w2, float * __restrict__ o2, ActQ8 q2,
+                                                              int T, int E, float eps, bool last_only) {
+    const int t = blockIdx.x;
+    const float4 * x4 = (const float4 *) (x + (size_t) t * E);
+    float4 xv[P];
+    float ss = 0.f;
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = threadIdx.x + p * 256;
+        xv[p] = x4[i];
+        ss += xv[p].x * xv[p].x + xv[p].y * xv[p].y + xv[p].z * xv[p].z + xv[p].w * xv[p].w;
+    }
+    const float sc = rsqrtf(bsum1(ss) / (float) E + eps);
+    const float4 * g14 = (const float4 *) w1;
+    const float4 * g24 = w2 ? (const float4 *) w2 : nullptr;
+    const bool keep = !last_only || (t == T - 1);
+    const int dst_t = last_only ? 0 : t;
+    float4 * o14 = (o1 && keep) ? (float4 *) (o1 + (size_t) dst_t * E) : nullptr;
+    float4 * o24 = (w2 && o2 && keep) ? (float4 *) (o2 + (size_t) dst_t * E) : nullptr;
+    uint2 * h14 = h1 ? (uint2 *) (h1 + (size_t) t * E) : nullptr;
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = threadIdx.x + p * 256;
+        const float4 g1 = g14[i];
+        const float4 v1 = make_float4(xv[p].x * sc * g1.x, xv[p].y * sc * g1.y, xv[p].z * sc * g1.z, xv[p].w * sc * g1.w);
+        if (q1.q) quant4_store(v1, (int64_t) t * E + 4 * i, q1);
+        if (h14) h14[i] = f4_to_h4(v1);
+        if (o14) o14[i] = v1;
+        if (g24 && keep) {
+            const float4 g2 = g24[i];
+            const float4 v2 = make_float4(xv[p].x * sc * g2.x, xv[p].y * sc * g2.y, xv[p].z * sc * g2.z, xv[p].w * sc * g2.w);
+            if (o24) o24[i] = v2;
+            if (q2.q) quant4_store(v2, (int64_t) dst_t * E + 4 * i, q2);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(768) k_mtp_add_rmsnorm_768(float * __restrict__ x, const float * __restrict__ u1,
+                                                             const float * __restrict__ u2, const float * __restrict__ w,
+                                                             float * __restrict__ out, ActQ8 aq, int E, float eps) {
+    __shared__ float ra[24];
+    const int i = threadIdx.x;
+    const int lane = i & 31, wp = i >> 5;
+    float4 xv = ((float4 *) x)[i];
+    const float4 v1 = ((const float4 *) u1)[i];
+    xv.x += v1.x; xv.y += v1.y; xv.z += v1.z; xv.w += v1.w;
+    if (u2) {
+        const float4 v2 = ((const float4 *) u2)[i];
+        xv.x += v2.x; xv.y += v2.y; xv.z += v2.z; xv.w += v2.w;
+    }
+    ((float4 *) x)[i] = xv;
+    const float ss = wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w);
+    if (lane == 0) ra[wp] = ss;
+    __syncthreads();
+    const float sc = rsqrtf(wsum(lane < 24 ? ra[lane] : 0.f) / (float) E + eps);
+    const float4 g = __ldg(((const float4 *) w) + i);
+    const float4 ov = make_float4(xv.x * sc * g.x, xv.y * sc * g.y, xv.z * sc * g.z, xv.w * sc * g.w);
+    if (out) ((float4 *) out)[i] = ov;
+    if (aq.q) quant4_store(ov, 4 * i, aq);
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ host
@@ -2265,23 +2584,61 @@ void chonk_wide(float * S, int T, int E, const WideWr * ww, const float * u, con
     if (T <= 0) return;
     const WideWr w0 = ww ? *ww : WideWr{};
     const WideRd r2 = rd2 ? *rd2 : WideRd{};
-    const bool has1 = (out1 != nullptr) || (q1 != nullptr) || (h1 != nullptr);
+    const bool do_norm1 = (out1 != nullptr) || (q1 != nullptr) || (h1 != nullptr);
     const bool two = rd2 != nullptr && ((out2 != nullptr) || (q2 != nullptr) || (h2 != nullptr));
+    const bool raw1 = (rd2 == nullptr) && (out2 != nullptr);
     if (E == 3072) {
         ActQ8 aq1{}, aq2{};
         if (q1) { q1->T = T; q1->cols = q1->cols_pad = E; aq1 = *q1; }
         if (q2) { q2->T = T; q2->cols = q2->cols_pad = E; aq2 = *q2; }
         if (T <= 16)
-            k_wide_v2_768<<<T, 768, 0, s>>>(S, E, w0, ww != nullptr, u, u2, rd1, has1, norm1, out1, aq1, h1,
+            k_wide_v2_768<<<T, 768, 0, s>>>(S, E, w0, ww != nullptr, u, u2, rd1, do_norm1, raw1, norm1, out1, aq1, h1,
                                             r2, two, norm2, out2, aq2, h2, eps);
         else
-            k_wide_v2<3><<<T, 256, 0, s>>>(S, E, w0, ww != nullptr, u, u2, rd1, has1, norm1, out1, aq1, h1,
+            k_wide_v2<3><<<T, 256, 0, s>>>(S, E, w0, ww != nullptr, u, u2, rd1, do_norm1, raw1, norm1, out1, aq1, h1,
                                            r2, two, norm2, out2, aq2, h2, eps);
         check_launch("chonk_wide");
         return;
     }
     k_wide_scalar<<<T, 256, 0, s>>>(S, E, w0, ww != nullptr, u, u2, rd1, norm1, out1, r2, two, norm2, out2, eps);
     check_launch("chonk_wide");
+}
+
+void chonk_mtp_input_norm(const float * emb, const float * norm_e, const float * h, const float * norm_h, int T, int E,
+                          float eps, bool swap_eh, ActQ8 * aq, half * yh, cudaStream_t s) {
+    if (T <= 0) return;
+    if (E != 3072) throw std::runtime_error("chonk_mtp_input_norm: E == 3072 expected");
+    ActQ8 a{};
+    if (aq) { aq->T = T; aq->cols = aq->cols_pad = 2 * E; a = *aq; }
+    if (T <= 16)
+        k_mtp_input_norm_768<<<T, 768, 0, s>>>(emb, norm_e, h, norm_h, E, eps, swap_eh, a, yh);
+    else
+        k_mtp_input_norm_256<3><<<T, 256, 0, s>>>(emb, norm_e, h, norm_h, E, eps, swap_eh, a, yh);
+    check_launch("chonk_mtp_input_norm");
+}
+
+void chonk_mtp_dual_rmsnorm(const float * x, const float * w1, float * out1, ActQ8 * aq1, half * h1,
+                            const float * w2, float * out2, ActQ8 * aq2, int T, int E, float eps, bool last_only,
+                            cudaStream_t s) {
+    if (T <= 0) return;
+    if (E != 3072) throw std::runtime_error("chonk_mtp_dual_rmsnorm: E == 3072 expected");
+    ActQ8 a1{}, a2{};
+    if (aq1) { aq1->T = T; aq1->cols = aq1->cols_pad = E; a1 = *aq1; }
+    if (aq2) { aq2->T = last_only ? 1 : T; aq2->cols = aq2->cols_pad = E; a2 = *aq2; }
+    if (T <= 16)
+        k_mtp_dual_rmsnorm_768<<<T, 768, 0, s>>>(x, w1, out1, a1, h1, w2, out2, a2, T, E, eps, last_only);
+    else
+        k_mtp_dual_rmsnorm_256<3><<<T, 256, 0, s>>>(x, w1, out1, a1, h1, w2, out2, a2, T, E, eps, last_only);
+    check_launch("chonk_mtp_dual_rmsnorm");
+}
+
+void chonk_mtp_add_rmsnorm(float * x, const float * u1, const float * u2, const float * w, float * out, ActQ8 * aq,
+                           int E, float eps, cudaStream_t s) {
+    if (E != 3072) throw std::runtime_error("chonk_mtp_add_rmsnorm: E == 3072 expected");
+    ActQ8 a{};
+    if (aq) { aq->T = 1; aq->cols = aq->cols_pad = E; a = *aq; }
+    k_mtp_add_rmsnorm_768<<<1, 768, 0, s>>>(x, u1, u2, w, out, a, E, eps);
+    check_launch("chonk_mtp_add_rmsnorm");
 }
 
 void chonk_wide_init(const float * x, float * S, int T, int E, cudaStream_t s) {
@@ -2546,8 +2903,8 @@ void chonk_moe(const ChonkMoe & a, cudaStream_t s) {
                 launch_moe_dec_r<1, true>(a, P, a.k, aq_in, s);
             }
         } else {
-            quantize_act(a.x, a.L, a.T, a.L, aq_in, s);
-            k_route_plan<16><<<1, 256, 0, s>>>(a.logits, a.bias, a.T, a.n_exp, a.k, a.w_scale, a.ids, a.w, a.plan);
+            k_route_plan_quant<16><<<1, 256, 0, s>>>(a.logits, a.bias, a.T, a.n_exp, a.k, a.w_scale, a.ids, a.w, a.plan,
+                                                     a.x, a.L, aq_in.q, aq_in.d);
             const int groups = std::min(P, a.n_exp);
             if (a.T == 2) launch_moe_dec_r<2, false>(a, P, groups, aq_in, s);
             else launch_moe_dec_r<4, false>(a, P, groups, aq_in, s);

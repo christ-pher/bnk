@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 
 #include "chonk/chonk_model.h"
+#include "chonk/chonk_mtp.h"
 #include "core/util.h"
 #include "engine/engine.h"
 #include "engine/engine_api.h"
@@ -42,8 +43,8 @@ public:
     StageInfo stage_info(int i) const override;
     std::string model_name() const override { return gguf_.get_str("general.name", "bnk"); }
     const Config & cfg() const override { return stages_.front()->W.base; }
-    int res_dim() const override { return kChonkStreams * cfg_.E; }
-    Drafter * mtp() override { return nullptr; }
+    int res_dim() const override { return cfg_.E; }
+    Drafter * mtp() override { return mtp_.loaded() ? &mtp_ : nullptr; }
     int max_ctx() const override { return opt_.max_ctx; }
     int max_window() const override { return kChonkWin; }
     int cpu_threads() const override { return 0; }
@@ -77,10 +78,12 @@ public:
     }
     int row0_of(int) const override { return 0; }
     void commit(int c) override;
-    const float * residual_dev() const override { return nullptr; }
-    void set_mtp_pending(const float *, int) override {}
-    const float * mtp_pending_R() const override { return nullptr; }
-    int mtp_pending_cell() const override { return -1; }
+    const float * residual_dev() const override { return stages_.empty() ? nullptr : stages_.back()->res_out.p; }
+    void set_mtp_pending(const float * R_row_dev, int cell) override;
+    const float * mtp_pending_R() const override {
+        return (mtp_.loaded() && mtp_pending_cell_ >= 0) ? mtp_pending_R_.p : nullptr;
+    }
+    int mtp_pending_cell() const override { return mtp_pending_cell_; }
 
     int argmax(int t) override;
     void argmax_all(int T, int32_t * out, int row0 = 0) override;
@@ -105,6 +108,8 @@ private:
     struct Stage {
         int dev = 0;
         cudaStream_t st = nullptr;
+        cudaStream_t sb = nullptr;                      // side stream: overlaps shared expert with routed MoE
+        cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
         cudaEvent_t done[2] = {nullptr, nullptr};      // stage finished S_buf[buf]
         cudaEvent_t copied[2] = {nullptr, nullptr};    // next stage finished copying S_buf[buf] from previous stage
         cudaEvent_t chunk_done[2] = {nullptr, nullptr};// last stage finished chunk in slot buf
@@ -142,6 +147,7 @@ private:
         int tc_max_blocks = 0;
         DevBuf<int> d_pos;
         DevBuf<float> logits;   // last stage: [kChonkWin][n_vocab]
+        DevBuf<float> res_out;  // last stage: [kChonkWin][E] readout residual for MTP
         DevBuf<int32_t> argmax_dev, topk_ids;
         DevBuf<float> topk_vals;
         DevBuf<double> topk_z;
@@ -167,19 +173,22 @@ private:
     int32_t * h_tok_[2] = {nullptr, nullptr};   // double-buffered pinned tokens + pos0
     int logits_rows_ = 0;
     int pending_T_ = 0;
-    // checkpoints: every GDP block's conv and state on the host
-    struct Ckpt { int pos = -1; std::vector<float> data; int64_t age = 0; };
+    // checkpoints: every GDP block's conv and state on the host (+ pending MTP residual)
+    struct Ckpt { int pos = -1; std::vector<float> data; int mtp_cell = -1; std::vector<float> mtp_R; int64_t age = 0; };
     std::vector<Ckpt> ckpts_;
     int64_t ckpt_age_ = 0;
+    ChonkMtp mtp_;
+    DevBuf<float> mtp_pending_R_;
+    int mtp_pending_cell_ = -1;
 
     void enqueue_stage(size_t si, int T, int pos0, int buf, bool with_head, bool commit_all, bool imgs, bool graph_mode,
-                       bool dsa_active);
-    void run(const int32_t * tokens, int T, bool with_head, bool commit_all = true);
+                       bool dsa_active, bool feed_mtp = false);
+    void run(const int32_t * tokens, int T, bool with_head, bool commit_all = true, bool feed_mtp = false);
     void block(Stage & s, int bi, int T, int pos0, bool commit_all, bool graph_mode, bool dsa_active);
     void flush_write(Stage & s, int T);
     void mm_q(Stage & s, const QMat & W, const ActQ8 & aq, int T, float * y, int64_t ldy, GemvSplit sp = {});
     void mm_f32(Stage & s, const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy);
-    void head(Stage & s, int T, int pos0);
+    void head(Stage & s, int T, int pos0, bool save_prefill_res = false);
 };
 
 }  // namespace bnk

@@ -29,7 +29,8 @@ mixer (`M` Gated DeltaProduct, `*` sparse MQA) and optionally an FFN (`-` dense,
   `sigmoid + bias`, weights `sigmoid / sum * 3.16`. The routed input is projected to a 768-wide latent; 512 experts
   (MXFP4: 768 -> 4096 -> 768, no gate, `relu(16 tanh(x / 16))^2`); the sum is RMS-normed and projected back up. The
   shared expert and the dense FFNs use the same clamped squared ReLU (3072 -> 4096 / 12288 -> 3072).
-* MTP: one more MoE + MQA layer, depth 3 (not run yet). Vision: a Pixtral-style encoder (below).
+* **MTP drafter (`chonk_mtp.h/.cpp`)**: built-in single-stream MQA + DSA + Latent-Shortcut MoE block (all 27 `mtp.*` tensors, depth 3), resident on the last stage's GPU. Shares stage 0's BF16 `token_embd.weight` directly over P2P (zero duplicate embedding VRAM) and runs a Q4_K R-layout draft head (over `--draft-vocab` or full 262K vocab) while the main model verifies against the exact Q8_0 head. Captured as CUDA graphs with side-stream overlap between the shared expert and routed MoE; supports both greedy and 100% lossless stochastic speculative decoding (`--temp 1.0`, calibrated draft temperature scaling `{0.95, 0.85, 0.75}`). Prompts populate MTP's KV/IK cache via aligned cuBLAS HGEMM (`feed_prefill`).
+* Vision: a Pixtral-style encoder (below).
 * Chat format (mistral_common 2.0.0rc1, `InstructTokenizerV15`): `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]
   [AVAILABLE_TOOLS][..][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]..[/INST]`,
   answers `[THINK]..[/THINK]text[TOOL_CALLS]name[ARGS]{json}</s>`, results `[TOOL_RESULTS]..[/TOOL_RESULTS]`.
@@ -144,12 +145,15 @@ torch unfold order) and Linear (2048 -> 3072), tanh GELU, Linear (3072 -> 3072).
 
 ## Speed (two V100s, 150 W)
 
-* **v0.7.1 (non-MTP):**
-  * Decode `T=1` (no drafting, `--draft 0`, ctx 1.1K): **112.2 tok/s** (`8.91 ms`/tok, up from `67.6 tok/s` / `14.79 ms` in v0.7.0) via cross-GPU CUDA graphs, R-layout MXFP4 experts, fused wide/GDP/MoE kernels, and zero-replay `commit()` (`0.02 ms`).
-  * Prompts (2-stage pipelined, `chunk=2048`, TC MXFP4 MoE, TC chunked WY GDP, TC DSA): **2,258 tok/s** at 1.1K, **4,546 tok/s** at 10.8K (up from `780 tok/s`, 5.83x), **4,965 tok/s** at 20.5K.
+* **v0.7.2 (MTP enabled, `--mtp builtin --draft-vocab`, `--draft 4 --min-p 0.5`):**
+  * Decode (coding/reasoning chat, greedy, 512 tok): **189.3 tok/s** (`2.84 tok/round`, `13.13 ms` verify + `1.87 ms` draft + `0.02 ms` commit — **2.72x** over v0.7.0's `69.5 tok/s`, **1.66x** over v0.7.1's `114.1 tok/s`).
+  * Decode (coding/reasoning chat, model-card stochastic `T=1.0, min_p=0.005`, lossless): **169.4 tok/s** (`2.50 tok/round`, **2.53x** over v0.7.0's `67.0 tok/s`, **1.57x** over v0.7.1's `108.0 tok/s`).
+  * Decode (DSA-active `3.3K` ctx, greedy, non-repeating): **151.0 tok/s** (`2.27 tok/round`, **2.28x** over v0.7.0's `66.3 tok/s`).
+  * Decode (high-entropy raw prose `1.1K` ctx, greedy): **148.4 tok/s** (`1.97 tok/round`, **2.19x** over v0.7.0's `67.6 tok/s`).
+  * Decode (copy-heavy `10.8K` ctx, lookup ON, `T=16` verify): **500.4 tok/s** (`16.0 tok/round`, async `!draft` MTP KV feed `0.03 ms/round`).
+  * Prompts (2-stage pipelined, `chunk=2048`, MTP KV feed included): **2,269 tok/s** at 1.1K, **3,991 tok/s** at 10.8K (`4,507 tok/s` without MTP), **4,571 tok/s** at 20.5K (`4,961 tok/s` without MTP; steady-state MTP prefill overhead ~2.4%).
   * Accuracy (`long1100.npz`, prefill / decode / verify): top-1 `98.09 / 97.55 / 98.36%`, mean KL `0.0025 / 0.0032 / 0.0024`, NLL `2.6441 / 2.6374 / 2.6387` (ref `2.6403`).
 
 ## Not yet
 
-1. The MTP drafter (in the GGUF: `mtp.*`, depth 3).
-2. More conversation slots and parking.
+1. More conversation slots and parking.
