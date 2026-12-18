@@ -6,7 +6,9 @@
     "nano"
   ],
   "source": {
-    "path": "~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf",
+    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "path": "~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf",
     "convert": "tools/convert_nemochonk.py (docs/NEMOCHONK.md)",
     "mmproj_path": "~/.cache/bnk/nemochonk/mmproj-NemoChonk-Nano-F16.gguf"
   },

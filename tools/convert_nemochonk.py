@@ -2,7 +2,7 @@
 (architecture "nemochonk", docs/NEMOCHONK.md), plus the vision encoder as a separate mmproj GGUF.
 
     ~/.cache/bnk/convert-venv/bin/python -I tools/convert_nemochonk.py --src ~/.cache/bnk/nemochonk/src \
-        --out ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf \
+        --out ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf \
         [--mmproj ~/.cache/bnk/nemochonk/mmproj-NemoChonk-Nano-F16.gguf] [--trunk q8_0|f16] [--template FILE]
         [--delete-src]
 

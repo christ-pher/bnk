@@ -66,7 +66,7 @@ weights (6.7B active).
 pip install --target ~/.cache/bnk/mc2 "mistral_common[image]==2.0.0rc1"   # the template / tokenizer checks only
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/.cache/bnk/nemochonk/src
 ~/.cache/bnk/convert-venv/bin/python -I tools/convert_nemochonk.py --src ~/.cache/bnk/nemochonk/src \
-    --out ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-MXFP4-Q8_0.gguf \
+    --out ~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf \
     --mmproj ~/.cache/bnk/nemochonk/mmproj-NemoChonk-Nano-F16.gguf --template templates/nemochonk.jinja [--delete-src]
 ```
 
