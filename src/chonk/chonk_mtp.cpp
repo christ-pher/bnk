@@ -406,7 +406,7 @@ void ChonkMtp::after_main() {
 
 // Batched prefill KV/IK feed on GPU 1's stream `st` using cuBLAS HGEMM + zero extra VRAM!
 void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const int32_t * h_tok, int n, int pos0,
-                            Gemm & gemm, const PrefillScratch & sc, cudaStream_t st) {
+                            Gemm & gemm, const PrefillScratch & sc, cudaStream_t st, const float * emb_dev) {
     if (!loaded_ || n <= 0) return;
     sync_async();
     ensure_ctx(cur_slot_, pos0 + n);
@@ -420,10 +420,14 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
     // 1. Boundary cell pos0 - 1 (1 row: use fast T=1 GEMV so we never invoke cuBLAS/dequant for m=1)
     if (prev_R && pos0 > 0) {
         if (pos0 > max_ctx_) throw std::runtime_error("nemochonk mtp: context full");
-        CUDA_CHECK(cudaMemcpyAsync(sc.tok, h_tok, 4, cudaMemcpyHostToDevice, st));
-        dequant_gather(tok_embd_, sc.tok, 1, sc.emb, st);
+        const float * emb0 = emb_dev;
+        if (!emb0) {
+            CUDA_CHECK(cudaMemcpyAsync(sc.tok, h_tok, 4, cudaMemcpyHostToDevice, st));
+            dequant_gather(tok_embd_, sc.tok, 1, sc.emb, st);
+            emb0 = sc.emb;
+        }
         act_.h = nullptr;
-        chonk_mtp_input_norm(sc.emb, norm_e_, prev_R, norm_h_, 1, E, c.eps, swap_eh_, &act_, nullptr, st);
+        chonk_mtp_input_norm(emb0, norm_e_, prev_R, norm_h_, 1, E, c.eps, swap_eh_, &act_, nullptr, st);
         gemv(linear_, &act_, nullptr, 0, 1, sc.x, E, false, st);
         chonk_mtp_dual_rmsnorm(sc.x, attn_norm_, nullptr, &act_, nullptr, nullptr, nullptr, nullptr, 1, E, c.eps,
                                false, st);
@@ -436,18 +440,21 @@ void ChonkMtp::feed_prefill(const float * prev_R, const float * R_rows, const in
     const int m = n - 1;
     if (m <= 0) return;
     if (pos0 + m > max_ctx_) throw std::runtime_error("nemochonk mtp: context full");
-    CUDA_CHECK(cudaMemcpyAsync(sc.tok, h_tok + 1, (size_t) m * 4, cudaMemcpyHostToDevice, st));
-    dequant_gather(tok_embd_, sc.tok, m, sc.emb, st);
+    const float * emb_m = emb_dev ? (emb_dev + E) : sc.emb;
+    if (!emb_dev) {
+        CUDA_CHECK(cudaMemcpyAsync(sc.tok, h_tok + 1, (size_t) m * 4, cudaMemcpyHostToDevice, st));
+        dequant_gather(tok_embd_, sc.tok, m, sc.emb, st);
+    }
     if (m <= kMaxWin) {
         act_.h = m >= 4 ? acth_.p : nullptr;
-        chonk_mtp_input_norm(sc.emb, norm_e_, R_rows, norm_h_, m, E, c.eps, swap_eh_, &act_, nullptr, st);
+        chonk_mtp_input_norm(emb_m, norm_e_, R_rows, norm_h_, m, E, c.eps, swap_eh_, &act_, nullptr, st);
         gemv(linear_, &act_, nullptr, 0, m, sc.x, E, false, st);
         chonk_mtp_dual_rmsnorm(sc.x, attn_norm_, nullptr, &act_, nullptr, nullptr, nullptr, nullptr, m, E, c.eps,
                                false, st);
         gemv(kv_ik_, &act_, nullptr, 0, m, sc.proj, tail_w, false, st);
     } else {
         const int m_pad = (m + 7) & ~7;
-        chonk_mtp_input_norm(sc.emb, norm_e_, R_rows, norm_h_, m, E, c.eps, swap_eh_, nullptr, gemm.xbuf(), st);
+        chonk_mtp_input_norm(emb_m, norm_e_, R_rows, norm_h_, m, E, c.eps, swap_eh_, nullptr, gemm.xbuf(), st);
         if (m_pad > m)
             CUDA_CHECK(cudaMemsetAsync(gemm.xbuf() + (size_t) m * (2 * E), 0, (size_t) (m_pad - m) * (2 * E) * sizeof(half), st));
         gemm.run_h(linear_, gemm.xbuf(), 2 * E, m_pad, sc.x, E);

@@ -64,7 +64,7 @@ public:
         float * proj = nullptr;    // [max_n][2*D + ID]
     };
     void feed_prefill(const float * prev_R, const float * R_rows, const int32_t * h_tok, int n, int pos0,
-                      Gemm & gemm, const PrefillScratch & sc, cudaStream_t st);
+                      Gemm & gemm, const PrefillScratch & sc, cudaStream_t st, const float * emb_dev = nullptr);
 
     // ---- Drafter interface
     int run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob) override;

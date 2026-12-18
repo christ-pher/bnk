@@ -76,6 +76,14 @@ public:
     void forward_batch(const std::vector<BatchWin> & wins) override;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
+    bool lookahead_ok() const override;
+    bool spec_pending() const override { return convs_[cur_slot_]->spec_T > 0; }
+    int spec_lane() const override { return convs_[cur_slot_]->spec_lane; }
+    void forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
+                           bool stage0_done) override;
+    void spec_confirm() override;
+    void spec_discard() override;
+    void spec_abort() override;
     int row0_of(int slot) const override { return convs_.at(slot)->row0; }
     void commit(int c) override;
     const float * residual_dev() const override { return stages_.empty() ? nullptr : stages_.back()->res_out.p; }
@@ -127,7 +135,8 @@ private:
     struct Stage {
         int dev = 0;
         cudaStream_t st = nullptr;
-        cudaStream_t sb = nullptr;                      // side stream: overlaps shared expert with routed MoE
+        cudaStream_t sb = nullptr;                      // side stream: overlaps routed MoE with mixer + shared expert
+        cudaStream_t copy_st = nullptr;                 // dedicated P2P DMA copy stream for pipelined prefill
         cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
         cudaEvent_t done[2] = {nullptr, nullptr};      // stage finished S_buf[buf]
         cudaEvent_t copied[2] = {nullptr, nullptr};    // next stage finished copying S_buf[buf] from previous stage
@@ -140,9 +149,12 @@ private:
         DevBuf<float> actd, act_scd;
         DevBuf<half> acth, act_sch;
         std::vector<std::unique_ptr<SlotState>> slots;
+        std::unique_ptr<SlotState> spec_state;          // Stage 0 shared GDP shadow for single-slot lookahead
+        std::vector<DevBuf<float>> pre_ssm;             // Stage 0 pre-confirm ssm snapshot for spec_abort
         int n_gdp = 0;
         // double-buffered streams for pipelined prefill & two-lane decode (S_cur points to S_buf[buf])
         DevBuf<float> S_buf[2];
+        DevBuf<float> emb_buf[2];                       // double-buffered [W][E] embeddings for zero-P2P-gather MTP prefill
         float * S_cur = nullptr;
         // activations (chunk rows)
         DevBuf<float> h, sc, u, u2, u_moe, x;
@@ -187,12 +199,15 @@ private:
         DevBuf<float> mtp_pending_R;
         int mtp_pending_cell = -1;
         int pending_T = 0;
+        int spec_T = 0;
+        int spec_lane = -1;
         int row0 = 0;
         int pipe_pos0 = 0;
         int ctx_mapped = 0;
         cudaGraphExec_t graphs[kChonkWin + 1][2][2] = {};        // single-slot full pipeline [T][dsa][commit_all]
         cudaGraphExec_t s0_graphs[2][kChonkWin + 1][2][2] = {};  // forward_pipe stage 0 [lane][T][dsa][commit_all]
         cudaGraphExec_t s1_graphs[2][kChonkWin + 1][2][2] = {};  // forward_pipe stage 1 [lane][T][dsa][commit_all]
+        cudaGraphExec_t spec_graphs[2][kChonkWin + 1][2] = {};   // lookahead stage 0 shadow [lane][T][dsa]
     };
 
     struct Pinned {
@@ -256,12 +271,13 @@ private:
     void fork_slot(int src, int pos);
     void enqueue_stage(size_t si, int slot, int T, int pos0, int buf, bool with_head, bool commit_all, bool imgs,
                        bool graph_mode, bool dsa_active, bool feed_mtp = false, bool wait_prev = true,
-                       bool push_next = true);
+                       bool push_next = true, bool copy_done = false, bool save_emb = false,
+                       SlotState * gdp_override = nullptr);
     void enqueue_stage_batch(size_t si, const std::vector<WinSpan> & spans, int T_tot, int buf, bool with_head,
                              bool wait_prev, bool push_next);
     void run(const int32_t * tokens, int T, bool with_head, bool commit_all = true, bool feed_mtp = false);
     void block(Stage & s, SlotState & sl, int bi, int T, int pos0, int buf, bool commit_all, bool graph_mode,
-               bool dsa_active);
+               bool dsa_active, SlotState * gdp_override = nullptr);
     void block_batch(Stage & s, int bi, const std::vector<WinSpan> & spans, int T_tot);
     void flush_write(Stage & s, int T);
     void mm_q(Stage & s, const QMat & W, const ActQ8 & aq, int T, float * y, int64_t ldy, GemvSplit sp = {});
