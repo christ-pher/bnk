@@ -21,6 +21,15 @@ A running list of where bnk's speed comes from next, in the order we plan to wor
 
 ## Done (two V100s)
 
+* **2026-12-17, v0.7.1: Mistral 5 Nano optimized — prompts 5.8-6.4x, decode +66%** (`docs/NEMOCHONK.md`):
+  R-layout `QT_MXFP4` repacking for all 512 experts, Volta `mma.m8n8k4` tensor-core MXFP4 prefill MoE (direct FP4→FP16
+  PTX `PRMT` unpack, pipelined weight loads, 256-thread coalesced epilogue, 26.7 TFLOPS), tensor-core chunked WY GDP
+  prefill (FP32 recurrent state), tensor-core DSA indexer + zero-transpose `mma884_rr` sparse MQA (96 KB carveout),
+  double-buffered 2-stage pipelined prefill (`chunk=2048`, remainder-first ramp-up), cross-GPU CUDA graphs (`T=1..16`),
+  zero-replay GDP verify `commit()` (`0.02 ms`), and fused decode kernels (`k_wide_v2_768`, zero-SMEM register-preloaded
+  `T=1` MXFP4 MoE, F32 `gemv_fx_k`). On two V100s (150 W), zero MTP: decode `67.6 -> 112.2 tok/s` (`14.79 -> 8.91 ms`),
+  10.8K prompts `780 -> 4,546 tok/s`, 20.5K prompts `4,965 tok/s`; `long1100` vs fp32 ref: top-1 `98.1 / 97.6 / 98.4%`,
+  KL `0.0024-0.0032`, NLL `2.637-2.644` (ref `2.640`).
 * **2026-12-17, v0.7.0: Mistral 5 Nano, a fifth engine** (`docs/NEMOCHONK.md`): `mistralai/NemoChonk-Nano-95B-A7B-Preview`
   (95B, 6.7B active: Gated DeltaProduct + sparse MQA with DSA, three wide residual streams, a latent shortcut MoE of 512
   MXFP4 experts). No GGUF existed: `tools/convert_nemochonk.py` (experts bit-exact, trunk Q8_0, 55.95 GB); `src/chonk`

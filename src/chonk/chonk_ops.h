@@ -7,9 +7,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "kernels/gemv.h"
+#include "kernels/moe.h"
+
 namespace bnk {
 
+class Gemm;
+
 constexpr int kChonkStreams = 3;   // wide residual streams
+constexpr int kChonkTcTile = 32;   // minimum token tile for tensor-core MXFP4 MoE (used to size max_blocks)
 
 // ---- wide residual: the streams of a row are [3][E] fp32 (row stride 3 E)
 struct WideRd {
@@ -20,10 +26,12 @@ struct WideWr {
     float r[kChonkStreams] = {1, 1, 1};   // 1 - max_forget sigmoid(-retention_logit)
 };
 // One pass over T rows: optionally the write S_s = S_s r_s + w_s (u + u2) (u, u2 [T][E]; u2 may be null; ww null:
-// no write), then up to two reads out_i = rms_norm(sum_s f_s S_s) * norm_i (out1 null: none; rd2 null: one read).
+// no write), then up to two reads out_i = rms_norm(sum_s f_s S_s) * norm_i.
+// Optional fused outputs: q1 / q2 write quantized ActQ8 (decode) and h1 / h2 write fp16 (prefill) straight from
+// registers; out1 / out2 may be null when only the fused output is needed (e.g. FFN read).
 void chonk_wide(float * S, int T, int E, const WideWr * ww, const float * u, const float * u2, const WideRd & rd1,
                 const float * norm1, float * out1, const WideRd * rd2, const float * norm2, float * out2, float eps,
-                cudaStream_t s);
+                cudaStream_t s, ActQ8 * q1 = nullptr, ActQ8 * q2 = nullptr, half * h1 = nullptr, half * h2 = nullptr);
 // S[t][s][:] = x[t][:] for the three streams
 void chonk_wide_init(const float * x, float * S, int T, int E, cudaStream_t s);
 
@@ -32,45 +40,70 @@ void chonk_wide_init(const float * x, float * S, int T, int E, cudaStream_t s);
 // before row 0 in state [3][C] (oldest first); the state then holds the last 3 inputs (all T rows).
 void chonk_conv_silu(const float * x, int64_t ldx, float * state, const float * w, float * y, int T, int C,
                      cudaStream_t s);
+// Fused conv + silu + optional win_in save + optional state advance + L2-norm of the first n_norm_vecs vectors of D.
+void chonk_conv_silu_l2norm(const float * x, int64_t ldx, float * state, float * win_in, bool advance, const float * w,
+                            float * y, int T, int C, int n_norm_vecs, int D, float eps, cudaStream_t s);
+// Advance n_layers GDP conv states by cnt rows from their saved win_in buffers in one launch (commit).
+void chonk_conv_advance_multi(const float * const * win_in, float * const * state, int n_layers, int cnt, int C,
+                              cudaStream_t s);
+// Restore n_layers GDP ssm states from snapshot index snap_idx in state_hist[snap_idx] in one launch (commit).
+void chonk_ssm_restore_multi(const float * const * state_hist, float * const * state, int n_layers, int snap_idx,
+                             size_t elems_per_layer, cudaStream_t s);
 // L2-normalizes the first n_vec vectors of D values of every row (stride ld): x / sqrt(sum x^2 + eps)
 void chonk_l2norm(float * x, int64_t ld, int T, int n_vec, int D, float eps, cudaStream_t s);
 // g[t][h] = -exp(a_log[h]) softplus(db[t][h] + dt_bias[h]) (H heads), beta[t][j] = sigmoid(db[t][H + j]) (NB)
 void chonk_gdp_gates(const float * db, int64_t ld, const float * a_log, const float * dt_bias, float * g, float * beta,
                      int T, int H, int NB, cudaStream_t s);
-// The recurrence over T tokens: qkv rows (stride ld) hold q [H][K], k [H][NH][K], v [H][NH][V] (q and k normed);
-// per token and head the state [K][V] (fp32, state [H][K][V]) decays by exp(g), takes NH delta-rule updates
-// S += beta_j k_j (v_j - S^T k_j)^T, and the output is S^T q / sqrt(K): out [T][H][V].
+// The recurrence over T tokens: qkv rows (stride ld) hold q [H][K], k [H][NH][K], v [H][NH][V] (q and k normed).
 void chonk_gdp_rec(const float * qkv, int64_t ld, const float * g, const float * beta, float * state, float * out,
                    int T, int H, int K, int V, int NH, cudaStream_t s);
-// y[t][h] = rms_norm(o[t][h] * silu(z[t][h])) * w[h] per head of V values (z rows of stride ldz)
+// Fused gates + recurrence; when state_hist != nullptr (verify window), snapshots state[t] for zero-replay commit.
+// When wy_scratch != nullptr (at least chonk_gdp_wy_scratch_floats floats) and T >= 64 without snapshots, uses exact
+// FP32 chunked WY prefill.
+size_t chonk_gdp_wy_scratch_floats(int T, int H, int K, int V);
+void chonk_gdp_rec_fused(const float * qkv, int64_t ld, const float * db, int64_t ld_db, const float * a_log,
+                         const float * dt_bias, float * state, float * state_hist, float * out, int T, int H, int K,
+                         int V, int NH, cudaStream_t s, float * wy_scratch = nullptr);
+// y[t][h] = rms_norm(o[t][h] * silu(z[t][h])) * w[h] per head of V values (z rows of stride ldz).
+// Optional fused ActQ8 (decode) or fp16 (prefill) output; y may be null when only the fused output is needed.
 void chonk_gated_norm(const float * o, const float * z, int64_t ldz, const float * w, float * y, int T, int H, int V,
-                      float eps, cudaStream_t s);
+                      float eps, cudaStream_t s, ActQ8 * aq = nullptr, half * yh = nullptr);
 
 // ---- FFNs
 // x = relu(c tanh(x / c))^2 in place over rows of n (stride ld)
 void chonk_relu2c(float * x, int64_t ld, int T, int n, float c, cudaStream_t s);
+// Fused relu2c -> ActQ8 (decode) or half (prefill) without writing back fp32
+void chonk_relu2c_out(const float * x, int64_t ld, int T, int n, float c, ActQ8 * aq, half * yh, cudaStream_t s);
 
 // ---- attention
 // K/V cache rows (fp16, [cell][D]) for rows t < T at cells pos0 + t: k and v rows of stride ld
 void chonk_kv_store(const float * k, const float * v, int64_t ld, half * K, half * V, const int * pos0_dev, int pos0,
                     int T, int D, cudaStream_t s);
+// Fused K/V fp16 cache store + optional indexer key LayerNorm & fp16 store (from stacked [k | v | ik] rows of stride ld)
+void chonk_mqa_kv_ik_store(const float * kv_ik, int64_t ld, half * K, half * V, half * IK, const float * ik_w,
+                           const float * ik_b, float idx_eps, const int * pos0_dev, int pos0, int T, int D, int ID,
+                           cudaStream_t s);
 
 // ---- sparse attention (DSA, chonk_dsa.cu)
-// y = layer_norm(x) * w + b over rows of n
+// y = layer_norm(x) * w + b over rows of n; optional fused ActQ8 / half output (y may be null)
 void chonk_layernorm(const float * x, int64_t ldx, const float * w, const float * b, float * y, int64_t ldy, int rows, int n,
-                     float eps, cudaStream_t s);
+                     float eps, cudaStream_t s, ActQ8 * aq = nullptr, half * yh = nullptr);
 // fp16 cache rows: dst[pos0 + t][:] = x[t][:] (D values)
 void chonk_store_h(const float * x, int64_t ldx, half * dst, const int * pos0_dev, int pos0, int T, int D, cudaStream_t s);
-// The indexer's selection for T queries at positions pos0..: score[t][s] = sum_h wscale w[t][h] relu(q[t][h] . IK[s]) over
-// keys s <= pos0 + t (score rows of stride ld >= pos0 + T), then each row's top `topk` (every key when there are
-// fewer): idx [T][topk] (-1 past cnt[t])
+// The indexer's selection for T queries at positions pos0.. (or *pos0_dev when pos0_dev != nullptr, graph-safe).
 void chonk_dsa_select(const float * q, const float * w, float wscale, const half * IK, int T, int H, int D, int pos0, int topk,
-                      float * score, int64_t ld, int32_t * idx, int * cnt, cudaStream_t s);
-// MQA over each query's selected keys: q [T][H][256], K / V caches [cell][256] fp16, out [T][H][256];
-// nsplit > 1 splits each query's keys over blocks (decode) through scratch
+                      float * score, int64_t ld, int32_t * idx, int * cnt, cudaStream_t s,
+                      const int * pos0_dev = nullptr, int max_keys = 0);
+// Prefill tensor-core indexer selection via cuBLAS Gemm::raw + fused ReLU/weight reduce + 3-pass radix top-k.
+void chonk_dsa_select_tc(Gemm & gemm, const float * q, const float * w, float wscale, const half * IK, int T, int H, int D,
+                         int pos0, int topk, float * score, int64_t ld, half * qh_scratch, float * dots_scratch,
+                         int dots_cap_floats, int32_t * idx, int * cnt, cudaStream_t s);
+// MQA over each query's selected keys: q [T][ldq] (default H*256), K / V caches [cell][256] fp16, out [T][H][256];
+// optional fused ActQ8 output (aq) for decode; nsplit > 1 splits each query's keys over blocks through scratch.
 size_t chonk_sparse_attn_scratch_floats(int T, int H, int nsplit);
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
-                       int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s);
+                       int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
+                       int64_t ldq = 0, ActQ8 * aq = nullptr);
 
 // ---- the MoE: routed pairs grouped by expert on the device (any number of rows)
 struct ChonkMoe {
@@ -84,17 +117,36 @@ struct ChonkMoe {
     // MXFP4 expert matrices: up [n_exp][F][L], down [n_exp][L][F] (rows of row_bytes)
     const uint8_t * up = nullptr, * down = nullptr;
     size_t up_rb = 0, down_rb = 0;
+    int up_layout = 0, down_layout = 0;   // 0: ggml, 1: R layout
+    uint32_t up_off[5] = {0, 0, 0, 0, 0};
+    uint32_t down_off[5] = {0, 0, 0, 0, 0};
+    // optional fused RMSNorm on the MoE output (replaces separate rmsnorm_rows + quantize_act / f32_to_f16)
+    const float * lat_norm = nullptr;
+    float eps = 1e-5f;
+    ActQ8 * out_aq = nullptr;        // decode: quantized [T][L] straight into s.act for lat_up
+    half * out_h = nullptr;          // prefill: fp16 [T][L] straight into gemm.xbuf() for lat_up
     // scratch for P = T k pairs
     int32_t * ids = nullptr;         // [P]
     float * w = nullptr;             // [P]
     int32_t * plan = nullptr;        // chonk_moe_plan_ints(P, n_exp)
-    int8_t * q = nullptr;            // [P][max(L, F)] int8 activations
+    int8_t * q = nullptr;            // [P][max(L, F)] int8 activations (decode)
     float * qd = nullptr;            // [P][max(L, F) / 32]
-    float * h = nullptr;             // [P][F]
-    float * y = nullptr;             // [P][L]
-    float * out = nullptr;           // [T][L]: sum_j w_j expert_j(x)
+    float * h = nullptr;             // [P][F] (fallback ggml path only)
+    float * y = nullptr;             // [P][L] (decode)
+    float * out = nullptr;           // [T][L]: sum_j w_j expert_j(x) (may be null when fused out_aq/out_h used)
+    // prefill tensor-core scratch (used when T > kMaxGemvRows and R-layout MXFP4)
+    half * xh = nullptr;             // [T][L]
+    half * hh = nullptr;             // [P][F]
+    half * dh = nullptr;             // [P][L]
+    int32_t * perm = nullptr;        // [P]
+    int32_t * inv = nullptr;         // [P]
+    TcItem * items_up = nullptr;     // [n_exp]
+    TcItem * items_dn = nullptr;     // [n_exp]
+    TcBlock * blocks = nullptr;      // [max_blocks]
+    int max_blocks = 0;
 };
 size_t chonk_moe_plan_ints(int P, int n_exp);
+int chonk_moe_tc_max_blocks(int P, int n_exp);
 void chonk_moe(const ChonkMoe & a, cudaStream_t s);
 // tests: the routing of the last chonk_moe (ids [T][k], weights)
 void chonk_moe_routing(const ChonkMoe & a, int32_t * ids_host, float * w_host, cudaStream_t s);

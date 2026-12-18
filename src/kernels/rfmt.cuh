@@ -272,6 +272,23 @@ template <> struct RT<QT_Q2_0> {
     }
 };
 
+// MXFP4 R rows: 16 code bytes per sub-block (byte j: element j low, j + 16 high) and one E8M0 scale byte per 32.
+template <> struct RT<QT_MXFP4> {
+    static constexpr bool HAS_MIN = false;
+    __device__ static void unpack(const uint8_t * row, const ROff & o, int sb, Unpacked & u) {
+        const uint4 q = *(const uint4 *) (row + o.a + 16 * sb);
+        u.d0 = u.d1 = e8m0h(row[o.b + sb]);
+        u.m0 = u.m1 = 0.f;
+        const uint32_t x[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int2 v = lut16(x[i], kvalues_fp4);
+            u.w[i] = v.x;
+            u.w[4 + i] = v.y;
+        }
+    }
+};
+
 // NVFP4 R rows: 16 code bytes per sub-block (byte j: element j low, j + 16 high, as IQ4_NL) and two UE4M3 scales,
 // one per 16 elements.
 template <> struct RT<QT_NVFP4> {
@@ -338,6 +355,7 @@ __device__ __forceinline__ void rt_tables_load() {
         case QT_IQ4_XS: F.template operator()<QT_IQ4_XS>(); break;   \
         case QT_Q8_0: F.template operator()<QT_Q8_0>(); break;       \
         case QT_Q2_0: F.template operator()<QT_Q2_0>(); break;       \
+        case QT_MXFP4: F.template operator()<QT_MXFP4>(); break;     \
         case QT_NVFP4: F.template operator()<QT_NVFP4>(); break;     \
         case QT_NVFP4_16: F.template operator()<QT_NVFP4_16>(); break; \
         default: bnk_unsupported_format(fmt);                        \

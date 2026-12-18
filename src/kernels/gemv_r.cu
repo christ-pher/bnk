@@ -699,7 +699,7 @@ static void launch_f2(const QMat & W, const float * x, int64_t ldx, int T, float
 template <int FMT, int NT>
 static void launch_f1(const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy, bool acc,
                       cudaStream_t s, GemvSplit sp) {
-    if constexpr (FMT == QT_F16) {
+    if constexpr (FMT == QT_F16 || FMT == QT_F32) {
         if (launch_fx_any<FMT, NT>(W, x, ldx, T, y, ldy, acc, s, sp)) return;
     }
     const int nch = (int) (W.cols / 8);

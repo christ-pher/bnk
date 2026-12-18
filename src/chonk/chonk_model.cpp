@@ -187,17 +187,18 @@ void ChonkWeights::load(const GgufModel & g, int b0_, int b1_, bool embed, bool 
             B.o_norm = upload_f32(blk(b, "attn_o_norm"), c.gdp_od());
             B.gdp_out = upload(blk(b, "attn_out"));
         } else {
-            B.qkv = upload_stack({blk(b, "attn_q"), blk(b, "attn_k"), blk(b, "attn_v")});
-            B.attn_out = upload(blk(b, "attn_out"));
             if (g.find(blk(b, "idx_wq"))) {
+                B.qkv = upload_stack({blk(b, "attn_q"), blk(b, "attn_k"), blk(b, "attn_v"), blk(b, "idx_wk")});
                 B.idx_wq = upload(blk(b, "idx_wq"));
-                B.idx_wk = upload(blk(b, "idx_wk"));
                 B.idx_wts = upload(blk(b, "idx_wts"), false);
                 B.idx_q_norm = upload_f32(blk(b, "idx_q_norm"), c.E);
                 B.idx_q_norm_b = upload_f32(blk(b, "idx_q_norm_b"), c.E);
                 B.idx_k_norm = upload_f32(blk(b, "idx_k_norm"), c.idx_dim);
                 B.idx_k_norm_b = upload_f32(blk(b, "idx_k_norm_b"), c.idx_dim);
+            } else {
+                B.qkv = upload_stack({blk(b, "attn_q"), blk(b, "attn_k"), blk(b, "attn_v")});
             }
+            B.attn_out = upload(blk(b, "attn_out"));
         }
         if (B.ffn) {
             B.ffn_rd = read_of(blk(b, "ffn_read"));
@@ -217,8 +218,8 @@ void ChonkWeights::load(const GgufModel & g, int b0_, int b1_, bool embed, bool 
             B.lat_up = upload(blk(b, "lat_up"));
             B.sh_up = upload(blk(b, "shexp_up"));
             B.sh_down = upload(blk(b, "shexp_down"));
-            B.exp_up = upload(blk(b, "ffn_up_exps"), false);
-            B.exp_down = upload(blk(b, "ffn_down_exps"), false);
+            B.exp_up = upload(blk(b, "ffn_up_exps"), true);
+            B.exp_down = upload(blk(b, "ffn_down_exps"), true);
             if (B.exp_up.type != GGML_TYPE_MXFP4 || B.exp_down.type != GGML_TYPE_MXFP4)
                 throw std::runtime_error("nemochonk: the routed experts must be MXFP4");
             if (B.exp_up.rows != (int64_t) c.n_exp * c.F_exp || B.exp_up.cols != c.L ||
