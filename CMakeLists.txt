@@ -144,6 +144,8 @@ target_compile_options(bnk PRIVATE -O2 -march=native)
 
 option(BNK_BUILD_TESTS "build kernel tests" ON)
 if(BNK_BUILD_TESTS)
+  add_executable(test_busy_slots tests/test_busy_slots.cpp)
+  target_include_directories(test_busy_slots PRIVATE src)
   add_executable(test_dequant tests/test_dequant.cu)
   target_link_libraries(test_dequant PRIVATE bnk_core)
   target_compile_options(test_dequant PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>)

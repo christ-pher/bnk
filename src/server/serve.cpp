@@ -34,6 +34,7 @@
 
 #include "core/util.h"
 #include "engine/generate.h"
+#include "server/busy_slots.h"
 #include "server/json.h"
 #include "vision/images.h"
 
@@ -436,11 +437,10 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         return best;
     };
     // the slots the engine may not move off the GPU when VRAM is short: those decoding, and the one being read
-    auto mark_busy = [&](int reading) {
-        std::vector<int> b;
-        for (auto & x : active) b.push_back(x->slot);
-        if (reading >= 0) b.push_back(reading);
-        eng.set_busy(b);
+    auto mark_busy = [&]() {
+        // A decoder can retire between prompt chunks. Keep protecting the
+        // reader through the next checkpoint segment, even after retirement.
+        eng.set_busy(busy_slots(active, shown));
     };
     // reads one request's prompt into a free slot (the others wait meanwhile); false = it failed or ended at once
     auto admit = [&](Json & req) -> bool {
@@ -472,7 +472,8 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             if (ablit != 0.f && !eng.ablit_info().loaded)
                 throw std::runtime_error("abliteration is not loaded (hot-load it first with load_ablit)");
             a->slot = pick_slot(a->prompt, ablit);
-            mark_busy(a->slot);
+            shown = a.get();
+            mark_busy();
             a->gen = std::make_unique<Generator>(eng, eng.mtp(), gopt, a->slot);
             a->gen->set_draft(req.has("draft") ? (int) req["draft"].num() : gopt.max_draft);
             a->gen->set_draft_min_p(req.has("draft_min_p") ? (float) req["draft_min_p"].num() : gopt.min_p);
@@ -480,7 +481,6 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             a->cur.phase = "prefill";
             a->cur.prompt_tokens = a->cur.prefill_total = (int64_t) a->prompt.size();
             a->t0 = a->cur.t_start = now_ms();
-            shown = a.get();
             telemetry(true);
             std::vector<int> cps;
             if (req.has("checkpoints"))
@@ -506,6 +506,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             deliver(*a);
             if (a->stop) {
                 finish_request(*a);
+                mark_busy();
                 return false;
             }
             active.push_back(std::move(a));
@@ -517,6 +518,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             if (a->gen) {   // the slot may be half-processed: start it clean next time
                 try { eng.select(a->slot); eng.reset(); } catch (...) {}
             }
+            mark_busy();
             return false;
         }
     };
@@ -582,12 +584,13 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                 try { eng.select(a->slot); eng.reset(); } catch (...) {}
             }
             active.clear();
+            mark_busy();
         }
         for (size_t i = 0; i < active.size();) {
             if (active[i]->stop) {
                 finish_request(*active[i]);
                 active.erase(active.begin() + (long) i);
-                mark_busy(-1);
+                mark_busy();
             } else {
                 ++i;
             }
@@ -620,7 +623,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         lanes[1] = Lane{};
         mid = -1;
         piped = false;
-        mark_busy(-1);
+        mark_busy();
     };
     auto lane_run_deferred_draft = [&](int l) {
         if (!lanes[l].draft_pending) return;
@@ -662,7 +665,7 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             finish_request(*a);
             for (size_t j = 0; j < active.size(); ++j)
                 if (active[j].get() == a) { active.erase(active.begin() + (long) j); break; }
-            mark_busy(-1);
+            mark_busy();
         }
     };
     auto pipe_drain = [&]() {

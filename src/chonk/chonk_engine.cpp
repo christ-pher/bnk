@@ -1979,7 +1979,8 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     static const int pipe_min = env_int("BNK_CHONK_PIPE_MIN", 1024);
     // When another slot is concurrently active, serve.cpp interleaves decode rounds inside on_prefill_progress:
     // use synchronous per-chunk prefill so S_buf and GPU streams never collide with interleaved rounds.
-    const bool interleave = on_prefill_progress && busy_slots_.size() > 1;
+    const bool interleave = on_prefill_progress && std::any_of(busy_slots_.begin(), busy_slots_.end(),
+                                                               [slot](int other) { return other != slot; });
 
     if (pipe_on && stages_.size() == 2 && !interleave && !dump_streams && !logits_hook &&
         total >= (size_t) std::max(pipe_min, 2 * kChonkWin + 2)) {
