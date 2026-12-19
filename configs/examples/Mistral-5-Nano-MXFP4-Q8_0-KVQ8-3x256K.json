@@ -1,0 +1,36 @@
+{
+  "notes": "NemoChonk with a Q8 attention cache on both the main model and built-in drafter. Uses the same GGUF and optional vision encoder as nano. Three active contexts share the elastic VRAM budget. Vision reserves additional memory on GPU 0.",
+  "variant": "3 slots x 262,144, Q8 attention cache",
+  "aliases": ["nano-q8"],
+  "source": {
+    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "path": "~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf",
+    "convert": "tools/convert_nemochonk.py (docs/NEMOCHONK.md)",
+    "mmproj_from": "Mistral-5-Nano-MXFP4-Q8_0"
+  },
+  "chat_template_file": "templates/nemochonk.jinja",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.005
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id", "Mistral-5-Nano",
+    "--max-tokens", "32768",
+    "--slots", "3",
+    "--ctx", "262144",
+    "--draft", "4"
+  ],
+  "engine_env": {
+    "BNK_CHONK_Q8": "1",
+    "BNK_CHONK_CHUNK": "1024"
+  },
+  "mtp": "builtin",
+  "speculation": {
+    "draft": 4,
+    "draft_min_p": 0.5
+  }
+}

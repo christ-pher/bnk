@@ -1,5 +1,25 @@
 # Mistral 5 Nano (NemoChonk) port (branch `nemochonk`)
 
+## Optional Q8 attention cache
+
+`./run.sh nano-q8` selects the three-slot example in `configs/examples/`.
+It reuses the optional `nano` vision encoder and uses 1024-token prefill chunks to leave
+room for image processing. For text only, `BNK_VISION=0 BNK_CHONK_CHUNK=2048 ./run.sh nano-q8`
+uses larger chunks. Both settings were tested on two 32 GiB V100s.
+`./run.sh nano` uses the normal two-slot profile. Both use the same binary and GGUF.
+Set the mode before engine startup; changing it requires restarting the engine.
+The process environment overrides `engine_env` in the profile.
+To change only the cache format, use `BNK_CHONK_Q8=1 ./run.sh nano`.
+
+`BNK_CHONK_Q8=1` enables packed main and MTP caches. The default is FP16. Dense attention still uses
+the first 2048 K/V rows as contiguous FP16. Subsequent K/V rows and every indexer key store one signed
+byte per component and one FP16 scale per 32 components at the end of the row. The fused DSA kernels
+unpack eight values per lane. Q8 requires the 4x128 fused indexer, even if `BNK_CHONK_DSA_FUSED_IDX=0`.
+The checkpoint itself is unchanged. At 262144 tokens with 2 MiB mapping granularity, each attention layer
+maps 70 + 70 + 34 MiB, or 1566 MiB per slot including MTP (2880 MiB in FP16).
+These figures exclude recurrent state and scratch buffers. Run `build/test_chonk_dsa` with and without
+the flag to check the indexer and both single- and multi-split sparse attention.
+
 Mistral 5 Nano Preview, `mistralai/NemoChonk-Nano-95B-A7B-Preview` (released 2026-12-17, Mistral 5 Ecosystem
 Open-Weight License): 95.2B parameters, 6.7B active, pretrained with NVIDIA (Nemotron Coalition). No GGUF exists
 and no llama.cpp support, so bnk converts the consolidated safetensors itself (`tools/convert_nemochonk.py`) and runs
