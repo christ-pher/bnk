@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include "ggml.h"
+#include "kernels/rfmt.h"
 
 namespace bnk {
 
@@ -75,6 +76,15 @@ size_t ChonkWeights::block_bytes(const GgufModel & g, int b) {
     return n;
 }
 
+size_t ChonkWeights::block_expert_bytes(const GgufModel & g, int b) {
+    size_t n = 0;
+    const std::string up = blk(b, "ffn_up_exps");
+    const std::string dn = blk(b, "ffn_down_exps");
+    if (const TensorRef * t = g.find(up)) n += t->nbytes;
+    if (const TensorRef * t = g.find(dn)) n += t->nbytes;
+    return n;
+}
+
 QMat ChonkWeights::upload(const std::string & name, bool repack) {
     const TensorRef & t = g_->get(name);
     void * d = nullptr;
@@ -137,7 +147,8 @@ WideWr ChonkWeights::write_of(const std::string & write, const std::string & ret
     return o;
 }
 
-void ChonkWeights::load(const GgufModel & g, int b0_, int b1_, bool embed, bool head, bool verbose) {
+void ChonkWeights::load(const GgufModel & g, int b0_, int b1_, bool embed, bool head, bool verbose,
+                        bool skip_routed_experts) {
     g_ = &g;
     cfg = read_config(g);
     b0 = b0_;
@@ -218,13 +229,39 @@ void ChonkWeights::load(const GgufModel & g, int b0_, int b1_, bool embed, bool 
             B.lat_up = upload(blk(b, "lat_up"));
             B.sh_up = upload(blk(b, "shexp_up"));
             B.sh_down = upload(blk(b, "shexp_down"));
-            B.exp_up = upload(blk(b, "ffn_up_exps"), true);
-            B.exp_down = upload(blk(b, "ffn_down_exps"), true);
-            if (B.exp_up.type != GGML_TYPE_MXFP4 || B.exp_down.type != GGML_TYPE_MXFP4)
-                throw std::runtime_error("nemochonk: the routed experts must be MXFP4");
-            if (B.exp_up.rows != (int64_t) c.n_exp * c.F_exp || B.exp_up.cols != c.L ||
-                B.exp_down.rows != (int64_t) c.n_exp * c.L || B.exp_down.cols != c.F_exp)
-                throw std::runtime_error("nemochonk: expert shapes");
+            if (skip_routed_experts) {
+                const TensorRef & tu = g.get(blk(b, "ffn_up_exps"));
+                const TensorRef & td = g.get(blk(b, "ffn_down_exps"));
+                if (tu.type != GGML_TYPE_MXFP4 || td.type != GGML_TYPE_MXFP4)
+                    throw std::runtime_error("nemochonk: the routed experts must be MXFP4");
+                if (tu.nrows() != (int64_t) c.n_exp * c.F_exp || tu.ne[0] != c.L ||
+                    td.nrows() != (int64_t) c.n_exp * c.L || td.ne[0] != c.F_exp)
+                    throw std::runtime_error("nemochonk: expert shapes");
+                const RLayout up_L = r_layout(GGML_TYPE_MXFP4, c.L);
+                const RLayout dn_L = r_layout(GGML_TYPE_MXFP4, c.F_exp);
+                B.exp_up.type = GGML_TYPE_MXFP4;
+                B.exp_up.rows = tu.nrows();
+                B.exp_up.cols = tu.ne[0];
+                B.exp_up.row_bytes = up_L.row_bytes;
+                B.exp_up.layout = 1;
+                B.exp_up.r_off[0] = up_L.off_a; B.exp_up.r_off[1] = up_L.off_b; B.exp_up.r_off[2] = up_L.off_c;
+                B.exp_up.r_off[3] = up_L.off_d; B.exp_up.r_off[4] = up_L.off_e;
+                B.exp_down.type = GGML_TYPE_MXFP4;
+                B.exp_down.rows = td.nrows();
+                B.exp_down.cols = td.ne[0];
+                B.exp_down.row_bytes = dn_L.row_bytes;
+                B.exp_down.layout = 1;
+                B.exp_down.r_off[0] = dn_L.off_a; B.exp_down.r_off[1] = dn_L.off_b; B.exp_down.r_off[2] = dn_L.off_c;
+                B.exp_down.r_off[3] = dn_L.off_d; B.exp_down.r_off[4] = dn_L.off_e;
+            } else {
+                B.exp_up = upload(blk(b, "ffn_up_exps"), true);
+                B.exp_down = upload(blk(b, "ffn_down_exps"), true);
+                if (B.exp_up.type != GGML_TYPE_MXFP4 || B.exp_down.type != GGML_TYPE_MXFP4)
+                    throw std::runtime_error("nemochonk: the routed experts must be MXFP4");
+                if (B.exp_up.rows != (int64_t) c.n_exp * c.F_exp || B.exp_up.cols != c.L ||
+                    B.exp_down.rows != (int64_t) c.n_exp * c.L || B.exp_down.cols != c.F_exp)
+                    throw std::runtime_error("nemochonk: expert shapes");
+            }
         }
     }
     if (embed) tok_embd = upload("token_embd.weight", false);

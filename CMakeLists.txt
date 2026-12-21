@@ -85,6 +85,7 @@ add_library(bnk_core STATIC
   src/inkling/ink_spark.cu
   src/inkling/ink_engine.cpp
   src/chonk/chonk_model.cpp
+  src/chonk/chonk_offload.cpp
   src/chonk/chonk_ops.cu
   src/chonk/chonk_dsa.cu
   src/chonk/chonk_mtp.cpp
@@ -128,6 +129,9 @@ add_executable(test_inkling tests/test_inkling.cpp)
 target_link_libraries(test_inkling PRIVATE bnk_core)
 add_executable(test_chonk_dsa tests/test_chonk_dsa.cu)
 target_link_libraries(test_chonk_dsa PRIVATE bnk_core)
+add_executable(test_chonk_offload tests/test_chonk_offload.cu)
+target_link_libraries(test_chonk_offload PRIVATE bnk_core)
+target_compile_options(test_chonk_offload PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>)
 add_executable(test_chonk_vision tests/test_chonk_vision.cpp)
 target_link_libraries(test_chonk_vision PRIVATE bnk_core)
 add_executable(test_chonk tests/test_chonk.cpp)

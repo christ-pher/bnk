@@ -77,10 +77,13 @@ public:
     size_t vram_bytes = 0;
 
     static ChonkConfig read_config(const GgufModel & g);
-    // the blocks [b0, b1) of the model in `g` onto the current GPU (plus the embedding / the head)
-    void load(const GgufModel & g, int b0, int b1, bool embed, bool head, bool verbose);
+    // the blocks [b0, b1) of the model in `g` onto the current GPU (plus the embedding / the head);
+    // when skip_routed_experts is true (hybrid offload mode), ffn_up_exps / ffn_down_exps stay in host RAM
+    void load(const GgufModel & g, int b0, int b1, bool embed, bool head, bool verbose,
+              bool skip_routed_experts = false);
     // the bytes a block's weights take on the GPU (the stage split)
     static size_t block_bytes(const GgufModel & g, int b);
+    static size_t block_expert_bytes(const GgufModel & g, int b);
     ~ChonkWeights();
 
 private:
