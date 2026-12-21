@@ -12,11 +12,16 @@ import json
 
 from .gguf_meta import read_metadata
 
-# llama.cpp's pre-tokenizer names -> the tokenizer.json pipeline (normalizer, Split regex)
+# llama.cpp's pre-tokenizer names -> the tokenizer.json pipeline (normalizer, Split regex, ignore_merges)
 QWEN35_RE = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
              r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+GPT4O_RE = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+            r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 PIPELINES = {
-    "qwen35": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE},
+    "qwen35": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE, "ignore_merges": False},
+    "inkling2": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": True},
+    "gpt-4o": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": False},
 }
 
 # llama.cpp token types
@@ -52,7 +57,8 @@ def build_tokenizer_json(md: dict) -> dict | None:
         "post_processor": byte_level,
         "decoder": byte_level,
         "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
-                  "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                  "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False,
+                  "ignore_merges": bool(pipe.get("ignore_merges", False)),
                   "vocab": vocab, "merges": list(md["tokenizer.ggml.merges"])},
     }
 

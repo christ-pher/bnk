@@ -1,6 +1,7 @@
 """Chat template rendering and streaming output parsing (reasoning / content / tool calls)."""
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import uuid
@@ -38,21 +39,24 @@ class ChatTemplate:
                               separators=tuple(separators) if separators else None)
 
         env.globals["raise_exception"] = raise_exception
+        env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
         env.filters["tojson"] = tojson
         self.inkling = is_inkling(source)
         # Mistral 5 (tekken v15: [INST] turns, [MODEL_SETTINGS] with reasoning_effort low / high / max): the model
         # opens its own [THINK] block; tool calls [TOOL_CALLS]name[ARGS]{json}
         self.mistral = "[MODEL_SETTINGS]" in source and "[INST]" in source
+        # Meta Muse-Glimmer (ATEM channels: <|start|>assistant to=self|commentary|user|<tool><|message|>...<|eom|>/<|eot|>)
+        self.muse = "<atem:function_calls>" in source and "<|message|>" in source
         # Qwen4's template: reasoning_effort xhigh / high / low / off, nothing else
         self.qwen4 = "Supported efforts are xhigh, high, low and off" in source
-        # Hugging Face's {% generation %} marks (assistant-token masks for training: Inkling's, Qwen4's) are not
-        # jinja2 tags
+        # Hugging Face's {% generation %} marks (assistant-token masks for training: Inkling's, Qwen4's, Muse-Glimmer's)
+        # are not jinja2 tags
         source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", source)
         self.template = env.from_string(source)
         # DeepSeek-V4.1's template renders system messages anywhere in the conversation (<｜System｜>)
         self.native_system = "<｜System｜>" in source
-        # templates that render a system message anywhere in the conversation (DeepSeek's, Inkling's)
-        self.system_anywhere = self.native_system or self.inkling
+        # templates that render a system message anywhere in the conversation (DeepSeek's, Inkling's, Muse-Glimmer's)
+        self.system_anywhere = self.native_system or self.inkling or self.muse
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
         # Qwen templates take one system message, first ("System message must be at the beginning"), and some know
@@ -488,11 +492,161 @@ class MistralParser:
         return out, self.content_all.strip() if calls else self.content_all, calls
 
 
+_ATEM_BLOCK_RE = re.compile(r"<atem:function_calls>\s*(.*?)\s*</atem:function_calls>", re.S)
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name\s*=\s*"([^"\n]*)"\s*>(.*?)</atem:invoke>', re.S)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name\s*=\s*"([^"\n]*)"\s*>(.*?)</atem:parameter>', re.S)
+
+
+class MuseGlimmerParser:
+    """OutputParser for Meta Muse-Glimmer (1.0 & 1.5 ATEM protocol):
+    The generation prompt ends with '<|start|>assistant'. The model emits one or more recipient-scoped messages:
+      - ' to=self<|message|>...<|eom|>'            -> reasoning ('reasoning_content')
+      - ' to=commentary<|message|>...<|eom|>'      -> user-visible intermediate content
+      - ' to=user<|message|>...<|eot|>'            -> final user-visible content (recipient may also be omitted)
+      - ' to=<tool><|message|><atem:function_calls>...</atem:function_calls><|eom|>/<|eot|>' -> tool call(s)
+    Subsequent messages within the same turn begin with '<|start|>assistant to=...<|message|>'."""
+
+    START, MSG, EOM, EOT, EOS = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"
+    MARKS = (START, MSG, EOM, EOT, EOS)
+    WRAP_CLOSE = EOM + START + "assistant to=user" + MSG
+
+    def __init__(self, thinking: bool, tools=None):
+        self.tools = tools
+        self.types = _param_types(tools)
+        # Prompt ends with '<|start|>assistant', so the very first text generated is the header (' to=self' etc.)
+        self.state = "header"   # header | reasoning | content | tool | between
+        self.mode = "reasoning" if thinking else "content"
+        self.buf = ""
+        self.header = ""
+        self.tool_recipient = ""
+        self.tool_raw = ""
+        self.content_all = ""
+        self.reasoning_all = ""
+        self.calls = []
+        self.in_tool = False
+        self.partial_call = ""
+        self.clean_content = ""
+
+    def _emit(self, out, kind, text):
+        if not text:
+            return
+        if kind == "reasoning":
+            self.reasoning_all += text
+        else:
+            self.content_all += text
+        out.append((kind, text))
+
+    def _parse_atem(self, raw: str, fallback_name: str) -> bool:
+        found = False
+        for blk in _ATEM_BLOCK_RE.finditer(raw):
+            for inv in _ATEM_INVOKE_RE.finditer(blk.group(1)):
+                name = inv.group(1).strip() or fallback_name
+                args = {}
+                for p in _ATEM_PARAM_RE.finditer(inv.group(2)):
+                    pname, val = p.group(1).strip(), p.group(2)
+                    if self.types.get(name, {}).get(pname) == "string":
+                        args[pname] = val
+                        continue
+                    try:
+                        args[pname] = json.loads(val)
+                    except (json.JSONDecodeError, ValueError):
+                        args[pname] = val
+                self.calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                                   "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+                found = True
+        return found
+
+    def _recipient_from_header(self, h: str) -> str:
+        s = h.strip()
+        if s.startswith("assistant"):
+            s = s[len("assistant"):].strip()
+        if s.startswith("to="):
+            return s[3:].strip()
+        return s or "user"
+
+    def _text(self, out, chunk):
+        if not chunk:
+            return
+        if self.state == "header":
+            self.header += chunk
+        elif self.state == "reasoning":
+            self._emit(out, "reasoning", chunk)
+        elif self.state == "content":
+            self._emit(out, "content", chunk)
+        elif self.state == "tool":
+            self.tool_raw += chunk
+        elif self.state == "between":
+            # Fallback if the model emits plain text without a header
+            if chunk.strip() or self.content_all:
+                self._emit(out, "content", chunk)
+
+    def _close_tool(self):
+        if self.tool_raw:
+            if self._parse_atem(self.tool_raw, self.tool_recipient):
+                self.in_tool = False
+                self.tool_raw = ""
+            else:
+                self.partial_call = self.tool_raw
+        else:
+            self.in_tool = False
+
+    def _mark(self, mark):
+        if mark == self.START:
+            if self.state == "tool":
+                self._close_tool()
+            self.state, self.header = "header", ""
+        elif mark == self.MSG:
+            rec = self._recipient_from_header(self.header)
+            self.header = ""
+            if rec == "self":
+                self.state, self.mode = "reasoning", "reasoning"
+            elif rec in ("user", "commentary", ""):
+                self.state, self.mode = "content", "content"
+            else:
+                self.state, self.mode = "tool", "content"
+                self.tool_recipient, self.tool_raw, self.in_tool = rec, "", True
+        elif mark in (self.EOM, self.EOT, self.EOS):
+            if self.state == "tool":
+                self._close_tool()
+            elif self.state == "reasoning":
+                self.mode = "content"
+            self.state = "between"
+
+    def feed(self, text: str):
+        self.buf += text
+        out = []
+        while self.buf:
+            i = min((j for j in (self.buf.find(m) for m in self.MARKS) if j >= 0), default=-1)
+            if i < 0:
+                keep = max(_partial_suffix(self.buf, m) for m in self.MARKS)
+                chunk, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+                self._text(out, chunk)
+                break
+            self._text(out, self.buf[:i])
+            mark = next(m for m in self.MARKS if self.buf.startswith(m, i))
+            self.buf = self.buf[i + len(mark):]
+            self._mark(mark)
+        return out
+
+    def finish(self):
+        out = []
+        if self.buf:
+            self._text(out, self.buf)
+            self.buf = ""
+        if self.state == "tool" and self.tool_raw:
+            self._close_tool()
+        self.clean_content = self.content_all
+        content = self.content_all.strip() if self.calls else self.content_all
+        return out, content, self.calls
+
+
 def make_parser(template: "ChatTemplate", thinking: bool, tools=None):
     if getattr(template, "inkling", False):
         return InklingParser(thinking, tools)
     if getattr(template, "mistral", False):
         return MistralParser(thinking, tools)
+    if getattr(template, "muse", False):
+        return MuseGlimmerParser(thinking, tools)
     return OutputParser(thinking, tools)
 
 

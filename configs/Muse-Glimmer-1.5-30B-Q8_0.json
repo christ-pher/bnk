@@ -1,0 +1,50 @@
+{
+  "notes": "Meta Muse-Glimmer-1.5-30B (29.6B dense multimodal model, 52 layers: 39 SWA w=2048 + 13 global NoPE, E=6656, FF=19968, H=32/2, D=128, V=202048, 1M native context) as Unsloth's Q8_0 GGUF (27.58 GiB on disk; 13.12 GiB VRAM/GPU under TP=2 with token_embd in portable pinned host RAM and TP-split lm_head, leaving ~17.5 GiB/GPU on 2x32 GiB V100s). Because 39/52 layers use a fixed 2048-token SWA ring (58 MiB/slot/GPU) and only 13 global layers scale with context (6.50 KiB/tok/GPU in FP16), 4 slots x 256K uses at most 6.73 GiB/GPU of lossless FP16 KV (mapped elastically on demand), leaving ~10.8 GiB/GPU headroom for future DFlash drafting and vision. Sampling is Meta's recommendation (temperature 1.0, top_p 0.95, top_k 64); default reasoning_effort xhigh.",
+  "aliases": [
+    "muse",
+    "glimmer",
+    "muse-glimmer",
+    "muse30b"
+  ],
+  "source": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "files": [
+      "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    ]
+  },
+  "mtp": "",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0
+  },
+  "chat_template_kwargs": {
+    "reasoning_effort": "xhigh"
+  },
+  "speculation": {
+    "draft": 15,
+    "draft_min_p": 0.35,
+    "dflash_min_p": 0.35
+  },
+  "dflash": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Muse-Glimmer-1.5-30B",
+    "--ctx",
+    "262144",
+    "--max-tokens",
+    "32768",
+    "--slots",
+    "4",
+    "--park-gib",
+    "0"
+  ],
+  "engine_args": [
+    "--tp",
+    "1"
+  ]
+}

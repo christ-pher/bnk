@@ -90,6 +90,10 @@ add_library(bnk_core STATIC
   src/chonk/chonk_dsa.cu
   src/chonk/chonk_mtp.cpp
   src/chonk/chonk_engine.cpp
+  src/muse/muse_model.cpp
+  src/muse/muse_ops.cu
+  src/muse/muse_dflash.cpp
+  src/muse/muse_engine.cpp
 )
 target_include_directories(bnk_core PUBLIC src third_party/ggml/include third_party/ggml/src)
 target_link_libraries(bnk_core PUBLIC ggml ggml-base ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
@@ -136,6 +140,8 @@ add_executable(test_chonk_vision tests/test_chonk_vision.cpp)
 target_link_libraries(test_chonk_vision PRIVATE bnk_core)
 add_executable(test_chonk tests/test_chonk.cpp)
 target_link_libraries(test_chonk PRIVATE bnk_core)
+add_executable(test_muse tests/test_muse.cpp)
+target_link_libraries(test_muse PRIVATE bnk_core)
 add_executable(bench_chonk tests/bench_chonk.cu)
 target_link_libraries(bench_chonk PRIVATE bnk_core)
 target_compile_options(bench_chonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>)

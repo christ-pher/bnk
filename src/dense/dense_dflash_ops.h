@@ -9,7 +9,7 @@
 namespace bnk {
 
 // block start, first key position, keys, anchor token; temperature (0: greedy drafts) and a uniform per draft
-struct DFlashParams { int s, lo, nkeys, anchor; float temp, u[8]; };
+struct DFlashParams { int s, lo, nkeys, anchor; float temp, u[16]; };
 
 void dflash_conv(const float * in, const float * dyn, const float * base, float * out, int T, int E, int gsize, int side,
                  cudaStream_t s);

@@ -1,0 +1,51 @@
+{
+  "notes": "Muse-Glimmer-1.5-30B Q8_0 with 4 concurrent slots x 1,048,576 (1M native) using 8-bit Q8 KV (--kv8 1: 3.45 GiB/GPU per 1M slot, 13.94 GiB/GPU max if all four fill simultaneously; elastic on demand).",
+  "variant": "4 slots x 1,048,576 (Q8 KV)",
+  "aliases": [
+    "muse-1m4",
+    "muse-kv8"
+  ],
+  "source": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "files": [
+      "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    ]
+  },
+  "mtp": "",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0
+  },
+  "chat_template_kwargs": {
+    "reasoning_effort": "xhigh"
+  },
+  "speculation": {
+    "draft": 15,
+    "draft_min_p": 0.35,
+    "dflash_min_p": 0.35
+  },
+  "dflash": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Muse-Glimmer-1.5-30B",
+    "--ctx",
+    "1048576",
+    "--max-tokens",
+    "65536",
+    "--slots",
+    "4",
+    "--park-gib",
+    "0"
+  ],
+  "engine_args": [
+    "--tp",
+    "1",
+    "--kv8",
+    "1"
+  ]
+}

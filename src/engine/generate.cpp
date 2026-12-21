@@ -154,7 +154,10 @@ bool Generator::want_more_draft(int drafted, float pr, double surv) const {
     if (drafted >= opt_.max_draft) return false;
     if (opt_.min_p <= 0.f) return true;
     static const bool adapt = !getenv("BNK_MTP_ADAPT") || atoi(getenv("BNK_MTP_ADAPT")) != 0;
-    if (sp_.greedy() || !adapt) return pr >= opt_.min_p;
+    // Block drafters (DFlash2 / DSpark) supply an exact sampled distribution (draft_dist != nullptr) and sustain
+    // high acceptance well beyond 3 tokens; bypass the Qwen4 1-layer MTP survival cap for them.
+    const bool block_drafter = mtp_ && mtp_->draft_dist(eng_.current_slot(), 0) != nullptr;
+    if (sp_.greedy() || !adapt || block_drafter) return pr >= opt_.min_p;
     // Cost-aware continuation for stochastic MTP on Volta (T=3->4 verify delta is only +0.46 ms):
     // - drafted == 1 (T=2->3): requires solid confidence (min(min_p, 0.70))
     // - drafted == 2 (T=3->4): Volta sweet spot, continue whenever pr >= min(min_p, 0.50) and surv >= 0.38

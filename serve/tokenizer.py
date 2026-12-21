@@ -310,7 +310,8 @@ class StreamDecoder:
     it — serve/vision.py expand then rejects the prompt, and every later request in the conversation with it."""
 
     VISION = ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>", "<｜deepseek_image｜>",
-              "<|unused_200054|>", "<|content_image|>")   # (the last two: Inkling 2's image token and its marker)
+              "<|unused_200054|>", "<|content_image|>",   # Inkling 2
+              "<|patch|>", "<|image_start|>", "<|image_end|>", "<|video|>")   # Muse-Glimmer
 
     def __init__(self, tok: Tokenizer):
         self.tok = tok

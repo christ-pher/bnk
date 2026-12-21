@@ -20,7 +20,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .chat import ChatTemplate, InklingParser, MistralParser, OutputParser, dsml_v41_template, make_parser
+from .chat import ChatTemplate, InklingParser, MistralParser, MuseGlimmerParser, OutputParser, dsml_v41_template, make_parser
 from .console import LEVELS, Console
 from .conversations import Conversations
 from .engine import Engine, EngineError, EnginePair
@@ -79,6 +79,7 @@ class State:
         self.ds_assistant = self.tok.id_of("<｜Assistant｜>") if self.im_start is None else None
         self.ink_user = self.tok.id_of("<|message_user|>")   # Inkling 2's user turns
         self.mistral_inst = self.tok.id_of("[INST]")          # Mistral 5's user turns
+        self.muse_start = self.tok.id_of("<|start|>")         # Muse-Glimmer's message turns
         # images (--mmproj): prepared here, encoded by the engine; their raw pixels go to a folder it reads
         self.images = None
         self.image_pad = self.tok.id_of("<|image_pad|>")
@@ -108,9 +109,11 @@ class State:
                                  inkling={"patch": int(md.get("clip.vision.patch_size", 20)),
                                           "merge": int(md.get("clip.vision.spatial_merge_size", 2))} if ink else None,
                                  mistral=mis)
-        # stop tokens: EOS plus the chat turn end
-        self.stop_ids = sorted({t for t in [self.tok.ids.get("eos_token_id"), self.tok.id_of("<|im_end|>"),
-                                            self.tok.id_of("<|endoftext|>")] if t is not None})
+        # stop tokens: EOS plus the chat turn end (<|im_end|> for Qwen, <|eot|>/<|end_of_text|> for Muse-Glimmer)
+        self.stop_ids = sorted({t for t in [self.tok.ids.get("eos_token_id"), self.tok.ids.get("eot_token_id"),
+                                            self.tok.id_of("<|im_end|>"), self.tok.id_of("<|endoftext|>"),
+                                            self.tok.id_of("<|eot|>"), self.tok.id_of("<|end_of_text|>")]
+                                if t is not None})
         # sampling defaults: the model file's recommendation, then the model config (configs/<model>.json);
         # a request's own fields always win
         samp = self.tok.sampling
@@ -125,13 +128,17 @@ class State:
         self.dflash = None
         dfl = self.config.get("dflash")
         if dfl and os.environ.get("BNK_DFLASH", "1") != "0":
-            dfl = dfl if os.path.isabs(dfl) else os.path.join(os.path.expanduser(args.cache_dir), dfl)
-            if os.path.exists(dfl):
-                self.dflash = dfl
+            cands = ([dfl] if os.path.isabs(dfl) else [
+                os.path.join(os.path.expanduser(args.cache_dir), dfl),
+                os.path.join(os.path.dirname(os.path.abspath(args.model)), dfl),
+            ])
+            found = next((p for p in cands if os.path.exists(p)), None)
+            if found:
+                self.dflash = found
                 if "dflash_min_p" in spec:
                     self.draft_defaults["draft_min_p"] = spec["dflash_min_p"]
             else:
-                print(f"bnk: note: no DFlash2 drafter at {dfl}; drafting with the MTP (tools/dflash_gguf.py writes it)", flush=True)
+                print(f"bnk: note: no DFlash2 drafter at {cands[0]}; running without DFlash2", flush=True)
         # a LoRA adapter applied at run time by the dense engine (configs/*.json "lora": a file name in the cache
         # directory, or a path; "lora_scale" multiplies it): docs/LORA.md
         self.lora = None
@@ -498,7 +505,9 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
     dec = StreamDecoder(S.tok)
     parser = make_parser(S.template, thinking, tools)
     wrap_up = (WRAP_UP.replace("\n</think>\n\n", InklingParser.WRAP_CLOSE) if S.template.inkling else
-               WRAP_UP.replace("\n</think>\n\n", MistralParser.WRAP_CLOSE) if S.template.mistral else WRAP_UP)
+               WRAP_UP.replace("\n</think>\n\n", MistralParser.WRAP_CLOSE) if S.template.mistral else
+               WRAP_UP.replace("\n</think>\n\n", MuseGlimmerParser.WRAP_CLOSE) if getattr(S.template, "muse", False) else
+               WRAP_UP)
     guard = ThinkingLoopGuard() if (thinking and S.args.think_guard) else None
     cguard = content_guard() if S.args.content_guard else None
     content_loop = False
@@ -555,6 +564,17 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                 if 0 < first < len(ids) - 1:
                     cps.append(first)
             cps.append(len(ids))
+        elif getattr(S.template, "muse", False) and allow_guard and S.muse_start is not None and S.muse_start in ids:
+            # Muse-Glimmer: turns begin at <|start|>; snapshot after the system block (second <|start|>) and at the
+            # final <|start|>assistant prompt boundary for instant multi-turn and shared-system-prompt reuse
+            last = len(ids) - 1 - ids[::-1].index(S.muse_start)
+            first = ids.index(S.muse_start)
+            if first + 1 < len(ids) and S.muse_start in ids[first + 1:]:
+                second = ids.index(S.muse_start, first + 1)
+                if 0 < second < last:
+                    cps.append(second)
+            if last > 0:
+                cps.append(last)
         elif S.ds_assistant is not None and allow_guard and S.ds_assistant in ids:
             # DeepSeek: before the last <｜Assistant｜> (the next turn re-renders this answer without its reasoning,
             # so it shares everything up to there) and before the first <｜User｜> (after the system prompt).
@@ -783,6 +803,12 @@ def template_effort(eff):
         if num is not None:
             return "low" if num <= 50 else "high" if num < 90 else "max"
         return {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}.get(eff, eff if eff in ("low", "high", "max") else "high")
+    if getattr(S.template, "muse", False):
+        # Muse-Glimmer 1.5: low / medium / high / xhigh (default xhigh)
+        if num is not None:
+            return "low" if num <= 25 else "medium" if num <= 55 else "high" if num < 85 else "xhigh"
+        return {"none": "low", "minimal": "low", "max": "xhigh"}.get(
+            eff, eff if eff in ("low", "medium", "high", "xhigh") else "xhigh")
     if "DSML" in S.tok.chat_template:
         # DeepSeek-V4.1: an integer budget 1-100 or low / high / max (50 / 75 / 100)
         if num is not None:
@@ -837,6 +863,16 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
         kwargs["reasoning_effort"] = "none"   # Inkling's effort 0 (its card: the minimum still reasons a little)
     if S.template.mistral and not thinking:
         kwargs["reasoning_effort"] = "low"    # Mistral 5 always reasons; low is the least
+    if getattr(S.template, "muse", False):
+        if not thinking:
+            kwargs["reasoning_effort"] = "low"
+        elif "reasoning_effort" not in kwargs:
+            kwargs["reasoning_effort"] = "xhigh"
+        bos_id = getattr(S.tok, "ids", {}).get("bos_token_id")
+        if bos_id is not None and hasattr(S.tok, "tokens") and 0 <= bos_id < len(S.tok.tokens):
+            kwargs.setdefault("bos_token", S.tok.tokens[bos_id])
+        else:
+            kwargs.setdefault("bos_token", "<|begin_of_text|>")
     kwargs["enable_thinking"] = bool(thinking)
     messages = body.get("messages", [])
     if S.template.native_system:   # DeepSeek's order of parallel tool results (and of the images in them)
@@ -849,7 +885,9 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
         thinking = kwargs.get("reasoning_effort") not in ("none", 0, 0.0)
     if S.template.mistral:   # the model opens its own [THINK] at every level
         thinking = True
-    if title and thinking and not S.template.inkling and not S.template.mistral:   # such a template's title request: an empty think block, as Qwen's own no-think renders
+    if getattr(S.template, "muse", False):   # Muse-Glimmer opens its own to=self<|message|> reasoning channel
+        thinking = True
+    if title and thinking and not S.template.inkling and not S.template.mistral and not getattr(S.template, "muse", False):   # such a template's title request: an empty think block, as Qwen's own no-think renders
         text, thinking = text + "\n</think>\n\n", False
     t0 = time.perf_counter()
     ids = S.tok.encode_chat(text)
