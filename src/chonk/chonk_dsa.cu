@@ -2,6 +2,7 @@
 // indexer, 3-pass radix top-k (11+11+10 bits, parallel warp scan, exact tie-breaking), and 8-warp mma.m8n8k4
 // tensor-core sparse MQA (16 query heads over 1 KV head of 256, fp16 cache). docs/NEMOCHONK.md.
 #include "chonk/chonk_ops.h"
+#include "chonk/chonk_cache.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -127,7 +128,7 @@ __global__ void __launch_bounds__(256) k_dsa_init_hist(int32_t * __restrict__ sc
 // Lanes 0..15 read K[s0][0..127] (256 contiguous bytes = 2 cache lines), lanes 16..31 read K[s1][0..127];
 // all query weights sit in registers (zero SMEM reads in inner loop); block-local SMEM histogram flushed once at exit.
 template <int QB>
-__global__ void __launch_bounds__(256) k_idx_scores_coop_hist(const float * __restrict__ q, const float * __restrict__ w,
+__global__ void __launch_bounds__(256) k_idx_scores_coop_hist(bool q8, const float * __restrict__ q, const float * __restrict__ w,
                                                               float wscale, const half * __restrict__ K, int T,
                                                               const int * pos0_dev, int pos0_val,
                                                               float * __restrict__ score, int64_t ld,
@@ -159,7 +160,7 @@ __global__ void __launch_bounds__(256) k_idx_scores_coop_hist(const float * __re
     const int key_in_blk = threadIdx.x >> 4;   // 0..15 (16 keys per block per iteration)
     for (int s0 = blockIdx.x * 16; s0 < last; s0 += gridDim.x * 16) {
         const int s = s0 + key_in_blk;
-        const uint4 raw = s < last ? __ldg((const uint4 *) (K + (int64_t) s * 128 + d8 * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 raw = s < last ? cache_get8<128>(K, s, d8 * 8, q8) : make_uint4(0u, 0u, 0u, 0u);
         const half2 * h2 = (const half2 *) &raw;
         const float2 f0 = __half22float2(h2[0]);
         const float2 f1 = __half22float2(h2[1]);
@@ -199,7 +200,7 @@ __global__ void __launch_bounds__(256) k_idx_scores_coop_hist(const float * __re
 
 // Generic fallback decode indexer when H != 4 or D != 128 or no topk_scratch
 template <int QB>
-__global__ void __launch_bounds__(256) k_idx_scores_vec(const float * __restrict__ q, const float * __restrict__ w,
+__global__ void __launch_bounds__(256) k_idx_scores_vec(bool q8, const float * __restrict__ q, const float * __restrict__ w,
                                                         float wscale, const half * __restrict__ K, int T, int H, int D,
                                                         const int * pos0_dev, int pos0_val, float * __restrict__ score,
                                                         int64_t ld) {
@@ -218,9 +219,9 @@ __global__ void __launch_bounds__(256) k_idx_scores_vec(const float * __restrict
         for (int i = 0; i < QB; ++i)
 #pragma unroll
             for (int h = 0; h < 4; ++h) acc[i][h] = 0.f;
-        const uint4 * kr = (const uint4 *) (K + (int64_t) s * D);
         for (int d8 = 0; d8 < d8_end; ++d8) {
-            const uint4 raw = __ldg(kr + d8);
+            const uint4 raw = q8 ? cache_get8<128>(K, s, d8 * 8, true)
+                                 : __ldg((const uint4 *)(K + (int64_t)s * D) + d8);
             const half2 * h2 = (const half2 *) &raw;
             const float2 f0 = __half22float2(h2[0]);
             const float2 f1 = __half22float2(h2[1]);
@@ -256,7 +257,7 @@ __global__ void __launch_bounds__(256) k_idx_scores_vec(const float * __restrict
 // Fused Prefill Tensor-Core Indexer (H = 4, D = 128): computes Q[16*4, 128] * IK[32, 128]^T in FP32 via mma884,
 // applies ReLU + weighted 4-head reduction in 1 warp shuffle (lane ^ 1 holds the paired head!), skips future causal
 // blocks, and writes FP32 score directly — ZERO dots_scratch HBM traffic (saves 68.7 GB/chunk at 128K)!
-__global__ void __launch_bounds__(256, 3) k_idx_scores_tc_fused(const half * __restrict__ qh, const float * __restrict__ w,
+__global__ void __launch_bounds__(256, 3) k_idx_scores_tc_fused(bool q8, const half * __restrict__ qh, const float * __restrict__ w,
                                                                 float wscale, const half * __restrict__ IK, int T, int pos0,
                                                                 float * __restrict__ score, int64_t ld) {
     constexpr int kQT = 16, kKT = 32, kD_idx = 128, kLd = kD_idx + 8;   // 136 halves = 272 B (bank-conflict-free)
@@ -280,7 +281,7 @@ __global__ void __launch_bounds__(256, 3) k_idx_scores_tc_fused(const half * __r
     const int k_u4 = nk * 16;
     for (int idx = tid; idx < k_u4; idx += 256) {
         const int r = idx >> 4, c8 = (idx & 15) * 8;
-        *(uint4 *) (sk[r] + c8) = __ldg((const uint4 *) (IK + (int64_t) (k0 + r) * kD_idx + c8));
+        *(uint4 *) (sk[r] + c8) = cache_get8<128>(IK, k0 + r, c8, q8);
     }
     if (tid < nt * 4) sw[0][tid] = __ldg(w + (int64_t) t0 * 4 + tid) * wscale;
     __syncthreads();
@@ -957,7 +958,7 @@ __global__ void __launch_bounds__(1024) k_topk_3pass(const float * __restrict__ 
 constexpr int kD = 256, kTile = 32;
 constexpr int kKS = kD + 8, kVS = kTile + 4;
 
-__global__ void __launch_bounds__(256, 2) k_sparse_attn_tc(const float * __restrict__ q, int64_t ldq,
+__global__ void __launch_bounds__(256, 2) k_sparse_attn_tc(bool q8, const float * __restrict__ q, int64_t ldq,
                                                            const half * __restrict__ Kc, const half * __restrict__ Vc,
                                                            const int32_t * __restrict__ idx, const int * __restrict__ cnt,
                                                            int Ksel, float scale, float * __restrict__ out,
@@ -1026,8 +1027,8 @@ __global__ void __launch_bounds__(256, 2) k_sparse_attn_tc(const float * __restr
             const int s = ks_idx[cur][key];
             uint4 kv = make_uint4(0u, 0u, 0u, 0u), vv = make_uint4(0u, 0u, 0u, 0u);
             if (s >= 0) {
-                kv = __ldg((const uint4 *) (Kc + (int64_t) s * kD + c8));
-                vv = __ldg((const uint4 *) (Vc + (int64_t) s * kD + c8));
+                kv = cache_get8<256>(Kc, s, c8, q8);
+                vv = cache_get8<256>(Vc, s, c8, q8);
             }
             *(uint4 *) (ks + key * kKS + c8) = kv;
             *(uint4 *) (vs + key * kKS + c8) = vv;
@@ -1251,7 +1252,7 @@ __global__ void __launch_bounds__(256) k_sparse_combine(const float * __restrict
 }
 
 // Generic CUDA-core fallback if H != 16
-__global__ void __launch_bounds__(512) k_sparse_attn_generic(const float * q, int64_t ldq, const half * Kc, const half * Vc,
+__global__ void __launch_bounds__(512) k_sparse_attn_generic(bool q8, const float * q, int64_t ldq, const half * Kc, const half * Vc,
                                                              const int32_t * idx, const int * cnt, int Ksel, int H,
                                                              float scale, float * out, float * part, int nsplit) {
     __shared__ __align__(16) half kt[kD][kTile + 2];
@@ -1283,8 +1284,8 @@ __global__ void __launch_bounds__(512) k_sparse_attn_generic(const float * q, in
             const int s = ks[key];
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (s >= 0) {
-                kv = *(const uint4 *) (Kc + (int64_t) s * kD + c8);
-                vv = *(const uint4 *) (Vc + (int64_t) s * kD + c8);
+                kv = cache_get8<256>(Kc, s, c8, q8);
+                vv = cache_get8<256>(Vc, s, c8, q8);
             }
             const half * kh = (const half *) &kv;
 #pragma unroll
@@ -1363,18 +1364,19 @@ void chonk_dsa_select(const float * q, const float * w, float wscale, const half
                       const int * pos0_dev, int max_keys, int32_t * topk_scratch) {
     if (T <= 0) return;
     if (H > 4 || D % 8) throw std::runtime_error("chonk_dsa_select: at most 4 indexer heads, D multiple of 8");
+    if (chonk_q8() && D != 128) throw std::runtime_error("Q8 indexer needs D=128");
     static const bool mb_off = getenv("BNK_CHONK_DSA_MB") && atoi(getenv("BNK_CHONK_DSA_MB")) == 0;
     if (!mb_off && topk_scratch && H == 4 && D == 128) {
         k_dsa_init_hist<<<T, 256, 0, s>>>(topk_scratch, T);
         if (T == 1) {
             constexpr int QB = 1;
             const int gx = pos0_dev ? 160 : std::min(std::max(1, (pos0 + T + 15) / 16), 320);
-            k_idx_scores_coop_hist<QB><<<dim3(gx, 1), 256, 0, s>>>(q, w, wscale, IK, T, pos0_dev, pos0, score, ld, topk_scratch);
+            k_idx_scores_coop_hist<QB><<<dim3(gx, 1), 256, 0, s>>>(chonk_q8(), q, w, wscale, IK, T, pos0_dev, pos0, score, ld, topk_scratch);
         } else {
             constexpr int QB = 2;
             const int gy = (T + QB - 1) / QB;
             const int gx = pos0_dev ? std::max(16, 160 / gy) : std::min(std::max(1, (pos0 + T + 15) / 16), std::max(16, 320 / gy));
-            k_idx_scores_coop_hist<QB><<<dim3(gx, gy), 256, 0, s>>>(q, w, wscale, IK, T, pos0_dev, pos0, score, ld, topk_scratch);
+            k_idx_scores_coop_hist<QB><<<dim3(gx, gy), 256, 0, s>>>(chonk_q8(), q, w, wscale, IK, T, pos0_dev, pos0, score, ld, topk_scratch);
         }
         k_topk_pass0_scan<<<T, 1024, 0, s>>>(pos0_dev, pos0, topk, topk_scratch);
         const int gx_f = T == 1 ? 160 : (T <= 4 ? 80 : 32);
@@ -1389,11 +1391,11 @@ void chonk_dsa_select(const float * q, const float * w, float wscale, const half
     if (T == 1) {
         constexpr int QB = 1;
         const size_t sh = (size_t) QB * H * D * 4 + (size_t) QB * H * 4;
-        k_idx_scores_vec<QB><<<dim3(gx, 1), 256, sh, s>>>(q, w, wscale, IK, T, H, D, pos0_dev, pos0, score, ld);
+        k_idx_scores_vec<QB><<<dim3(gx, 1), 256, sh, s>>>(chonk_q8(), q, w, wscale, IK, T, H, D, pos0_dev, pos0, score, ld);
     } else {
         constexpr int QB = 4;
         const size_t sh = (size_t) QB * H * D * 4 + (size_t) QB * H * 4;
-        k_idx_scores_vec<QB><<<dim3(gx, (T + QB - 1) / QB), 256, sh, s>>>(q, w, wscale, IK, T, H, D, pos0_dev, pos0, score, ld);
+        k_idx_scores_vec<QB><<<dim3(gx, (T + QB - 1) / QB), 256, sh, s>>>(chonk_q8(), q, w, wscale, IK, T, H, D, pos0_dev, pos0, score, ld);
     }
     k_topk_3pass<<<T, 1024, 0, s>>>(score, ld, pos0_dev, pos0, topk, idx, cnt);
     check_launch("chonk_dsa_select");
@@ -1404,11 +1406,12 @@ void chonk_dsa_select_tc(Gemm & gemm, const float * q, const float * w, float ws
                          int dots_cap_floats, int32_t * idx, int * cnt, cudaStream_t s) {
     if (T <= 0) return;
     const int n_keys = pos0 + T;
+    if (chonk_q8() && (D != 128 || H != 4)) throw std::runtime_error("Q8 fused indexer needs 4x128");
     f32_to_f16(q, qh_scratch, (int64_t) T * H * D, s);
     static const bool fused_off = getenv("BNK_CHONK_DSA_FUSED_IDX") && atoi(getenv("BNK_CHONK_DSA_FUSED_IDX")) == 0;
-    if (!fused_off && H == 4 && D == 128) {
+    if ((!fused_off || chonk_q8()) && H == 4 && D == 128) {
         const dim3 grid((n_keys + 31) / 32, (T + 15) / 16);
-        k_idx_scores_tc_fused<<<grid, 256, 0, s>>>(qh_scratch, w, wscale, IK, T, pos0, score, ld);
+        k_idx_scores_tc_fused<<<grid, 256, 0, s>>>(chonk_q8(), qh_scratch, w, wscale, IK, T, pos0, score, ld);
     } else {
         const int tile = std::max(256, (dots_cap_floats / (T * H)) / 128 * 128);
         for (int first = 0; first < n_keys; first += tile) {
@@ -1438,9 +1441,9 @@ void chonk_sparse_attn(const float * q, const half * K, const half * V, const in
             cudaFuncSetAttribute(k_sparse_attn_tc, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             carved[dev] = true;
         }
-        k_sparse_attn_tc<<<dim3(T, nsplit), 256, 0, s>>>(q, ldq, K, V, idx, cnt, Ksel, scale, out, out_h, scratch, nsplit);
+        k_sparse_attn_tc<<<dim3(T, nsplit), 256, 0, s>>>(chonk_q8(), q, ldq, K, V, idx, cnt, Ksel, scale, out, out_h, scratch, nsplit);
     } else {
-        k_sparse_attn_generic<<<dim3(T, nsplit), 32 * H, 0, s>>>(q, ldq, K, V, idx, cnt, Ksel, H, scale, out, scratch, nsplit);
+        k_sparse_attn_generic<<<dim3(T, nsplit), 32 * H, 0, s>>>(chonk_q8(), q, ldq, K, V, idx, cnt, Ksel, H, scale, out, scratch, nsplit);
     }
     if (nsplit > 1) {
         ActQ8 qout{};

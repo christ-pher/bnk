@@ -1,4 +1,5 @@
 #include "chonk/chonk_engine.h"
+#include "chonk/chonk_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -210,8 +211,15 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
         s.W.load(gguf_, bounds[i], bounds[i + 1], i == 0, i == n - 1 && has_head_, opt.verbose);
         const int nb = bounds[i + 1] - bounds[i];
-        const size_t kv_max_bytes = (size_t) opt.max_ctx * c.head_dim * sizeof(half);
-        const size_t ik_max_bytes = (size_t) opt.max_ctx * c.idx_dim * sizeof(half);
+        if (chonk_q8()) {
+            if (c.head_dim != 256 || c.idx_dim != 128 || c.idx_heads != 4 || c.idx_topk != kChonkDensePrefix)
+                throw std::runtime_error("nemochonk Q8 requires 256-wide MQA and 4x128 top-2048 DSA");
+            for (const auto & block : s.W.blocks)
+                if (block.mixer == '*' && !block.idx_wq.valid())
+                    throw std::runtime_error("nemochonk Q8 requires an indexer in every attention layer");
+        }
+        const size_t kv_max_bytes = chonk_cache_bytes(opt.max_ctx, c.head_dim);
+        const size_t ik_max_bytes = chonk_cache_bytes(opt.max_ctx, c.idx_dim);
         for (int sl_idx = 0; sl_idx < n_slots; ++sl_idx) {
             auto ss = std::make_unique<SlotState>();
             ss->conv.resize(nb); ss->ssm.resize(nb); ss->conv_win.resize(nb); ss->ssm_hist.resize(nb);
@@ -483,8 +491,9 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             fprintf(stderr, "bnk: nemochonk: GPU %d: blocks %d-%d, %.1f GiB free (elastic K/V budget %.1f GiB)\n",
                     sp->dev, sp->W.b0, sp->W.b1 - 1, fr / double(1 << 30), sp->budget.free() / double(1 << 30));
         }
-        fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic FP16 K/V), prompt chunks of %d, graphs %s\n",
-                n_slots, n_slots == 1 ? "" : "s", opt.max_ctx, chunk_, graphs_on_ ? "on" : "off");
+        fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic %s), prompt chunks of %d, graphs %s\n",
+                n_slots, n_slots == 1 ? "" : "s", opt.max_ctx, chonk_q8() ? "Q8 K/V/IK, dense K/V prefix FP16" : "FP16 K/V",
+                chunk_, graphs_on_ ? "on" : "off");
     }
 }
 
@@ -524,8 +533,8 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
     if (need <= cs.ctx_mapped) return;
     // Grow in chunks of at least 4096 tokens (~20-25 MiB/GPU) to avoid frequent cuMemMap calls during decode
     const int target = std::min(opt_.max_ctx, std::max(need, (need + 4095) / 4096 * 4096));
-    const size_t kv_bytes = (size_t) target * cfg_.head_dim * sizeof(half);
-    const size_t ik_bytes = (size_t) target * cfg_.idx_dim * sizeof(half);
+    const size_t kv_bytes = chonk_cache_bytes(target, cfg_.head_dim);
+    const size_t ik_bytes = chonk_cache_bytes(target, cfg_.idx_dim);
     const size_t kv_rnd = vmem_round(kv_bytes);
     const size_t ik_rnd = vmem_round(ik_bytes);
     for (size_t si = 0; si < stages_.size(); ++si) {
@@ -558,8 +567,8 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
 void ChonkEngine::release_ctx(int slot, int cells) {
     ConvSlot & cs = *convs_.at(slot);
     const int target = std::min(opt_.max_ctx, std::max(0, cells));
-    const size_t kv_bytes = (size_t) target * cfg_.head_dim * sizeof(half);
-    const size_t ik_bytes = (size_t) target * cfg_.idx_dim * sizeof(half);
+    const size_t kv_bytes = chonk_cache_bytes(target, cfg_.head_dim);
+    const size_t ik_bytes = chonk_cache_bytes(target, cfg_.idx_dim);
     for (auto & sp : stages_) {
         DeviceScope ds(sp->dev);
         SlotState & sl = *sp->slots[slot];
@@ -711,8 +720,8 @@ void ChonkEngine::each_stage_ctx(size_t si, int slot, int cells, const std::func
     if (cells <= 0) return;
     const Stage & s = *stages_[si];
     const SlotState & sl = *s.slots[slot];
-    const size_t kv = (size_t) cells * cfg_.head_dim * sizeof(half);
-    const size_t ik = (size_t) cells * cfg_.idx_dim * sizeof(half);
+    const size_t kv = chonk_cache_bytes(cells, cfg_.head_dim);
+    const size_t ik = chonk_cache_bytes(cells, cfg_.idx_dim);
     for (size_t b = 0; b < s.W.blocks.size(); ++b) {
         if (s.W.blocks[b].mixer != '*') continue;
         fn(sl.kc[b].ptr(), kv);

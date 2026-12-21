@@ -2,6 +2,7 @@
 // zero-barrier warp recurrence with fused gates & snapshot support, fused gated norm), fused FFN / MQA store,
 // R-layout MXFP4 decode MoE (fused up+relu2c+quant, fused sum+rmsnorm+quant) and tensor-core MXFP4 prefill MoE.
 #include "chonk/chonk_ops.h"
+#include "chonk/chonk_cache.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -1105,14 +1106,14 @@ __global__ void __launch_bounds__(256) k_mqa_kv_ik_store(const float * __restric
                                                          half * __restrict__ K, half * __restrict__ V,
                                                          half * __restrict__ IK, const float * __restrict__ ik_w,
                                                          const float * __restrict__ ik_b, float idx_eps,
-                                                         const int * pos0_dev, int pos0, int D, int ID) {
+                                                         const int * pos0_dev, int pos0, int D, int ID, bool q8) {
     __shared__ float sh[2][4];
     const int t = blockIdx.x, d = threadIdx.x;
     const int p = (pos0_dev ? *pos0_dev : pos0) + t;
     const float * row = kv_ik + (int64_t) t * ld;
     if (d < D) {
-        K[(int64_t) p * D + d] = __float2half_rn(sat_h(row[d]));
-        V[(int64_t) p * D + d] = __float2half_rn(sat_h(row[D + d]));
+        cache_put<256>(K, p, d, sat_h(row[d]), q8);
+        cache_put<256>(V, p, d, sat_h(row[D + d]), q8);
     }
     if (!IK) return;
     const int lane = d & 31, wp = d >> 5;
@@ -1130,7 +1131,7 @@ __global__ void __launch_bounds__(256) k_mqa_kv_ik_store(const float * __restric
         const float mean = s / (float) ID;
         const float var = fmaxf(ss / (float) ID - mean * mean, 0.f);
         const float inv = rsqrtf(var + idx_eps);
-        IK[(int64_t) p * ID + d] = __float2half_rn(sat_h((v - mean) * inv * ik_w[d] + ik_b[d]));
+        cache_put<128>(IK, p, d, sat_h((v - mean) * inv * ik_w[d] + ik_b[d]), q8);
     }
 }
 
@@ -2988,10 +2989,11 @@ void chonk_mqa_kv_ik_store(const float * kv_ik, int64_t ld, half * K, half * V, 
                            cudaStream_t s) {
     if (T <= 0) return;
     if (D == 256 && (!IK || ID == 128)) {
-        k_mqa_kv_ik_store<<<T, 256, 0, s>>>(kv_ik, ld, K, V, IK, ik_w, ik_b, idx_eps, pos0_dev, pos0, D, ID);
+        k_mqa_kv_ik_store<<<T, 256, 0, s>>>(kv_ik, ld, K, V, IK, ik_w, ik_b, idx_eps, pos0_dev, pos0, D, ID, chonk_q8());
         check_launch("chonk_mqa_kv_ik_store");
         return;
     }
+    if (chonk_q8()) throw std::runtime_error("Q8 store needs D=256 and ID=128 when indexed");
     chonk_kv_store(kv_ik, kv_ik + D, ld, K, V, pos0_dev, pos0, T, D, s);
 }
 

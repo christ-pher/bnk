@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "chonk/chonk_ops.h"
+#include "chonk/chonk_cache.h"
 #include "dense/dense_attn.h"
 #include "ggml.h"
 #include "kernels/ops.h"
@@ -155,6 +156,7 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
     attn_norm_ = upload_f32("mtp.attn_norm", E);
     sc_norm_ = upload_f32("mtp.sc_norm", E);
     has_idx_ = gguf.find("mtp.idx_wq") != nullptr;
+    if (chonk_q8() && !has_idx_) throw std::runtime_error("nemochonk Q8 requires an MTP indexer");
     if (has_idx_) {
         qkv_ik_ = upload_stack({"mtp.attn_q", "mtp.attn_k", "mtp.attn_v", "mtp.idx_wk"});
         wq_ = qmat_rows(qkv_ik_, 0, QD);
@@ -244,8 +246,8 @@ void ChonkMtp::load(const GgufModel & gguf, const ChonkConfig & cfg, const QMat 
 
     // Per-slot elastic KV + indexer key caches (virtual address reserved for max_ctx, mapped lazily as slots grow)
     const int nslots = std::max(1, slots);
-    const size_t kv_max_bytes = (size_t) max_ctx * D * sizeof(half);
-    const size_t ik_max_bytes = (size_t) max_ctx * ID * sizeof(half);
+    const size_t kv_max_bytes = chonk_cache_bytes(max_ctx, D);
+    const size_t ik_max_bytes = chonk_cache_bytes(max_ctx, ID);
     slots_.clear();
     for (int s = 0; s < nslots; ++s) {
         auto sp = std::make_unique<Slot>();
@@ -347,9 +349,9 @@ void ChonkMtp::ensure_ctx(int slot, int cells) {
     DeviceScope ds(dev_);
     Slot & sl = *slots_.at(slot);
     const int n = std::min(max_ctx_, std::max(0, cells));
-    sl.kv_k.ensure((size_t) n * cfg_.head_dim * sizeof(half));
-    sl.kv_v.ensure((size_t) n * cfg_.head_dim * sizeof(half));
-    if (has_idx_) sl.kv_ik.ensure((size_t) n * cfg_.idx_dim * sizeof(half));
+    sl.kv_k.ensure(chonk_cache_bytes(n, cfg_.head_dim));
+    sl.kv_v.ensure(chonk_cache_bytes(n, cfg_.head_dim));
+    if (has_idx_) sl.kv_ik.ensure(chonk_cache_bytes(n, cfg_.idx_dim));
 }
 
 void ChonkMtp::release_ctx(int slot, int cells) {
@@ -358,17 +360,17 @@ void ChonkMtp::release_ctx(int slot, int cells) {
     sync_async();
     Slot & sl = *slots_.at(slot);
     const int n = std::min(max_ctx_, std::max(0, cells));
-    sl.kv_k.shrink_to((size_t) n * cfg_.head_dim * sizeof(half));
-    sl.kv_v.shrink_to((size_t) n * cfg_.head_dim * sizeof(half));
-    if (has_idx_) sl.kv_ik.shrink_to((size_t) n * cfg_.idx_dim * sizeof(half));
+    sl.kv_k.shrink_to(chonk_cache_bytes(n, cfg_.head_dim));
+    sl.kv_v.shrink_to(chonk_cache_bytes(n, cfg_.head_dim));
+    if (has_idx_) sl.kv_ik.shrink_to(chonk_cache_bytes(n, cfg_.idx_dim));
 }
 
 size_t ChonkMtp::kv_bytes_needed(int slot, int cells) const {
     if (!loaded_ || cells <= 0) return 0;
     const Slot & sl = *slots_.at(slot);
     const int n = std::min(max_ctx_, cells);
-    const size_t kv = vmem_round((size_t) n * cfg_.head_dim * sizeof(half));
-    const size_t ik = has_idx_ ? vmem_round((size_t) n * cfg_.idx_dim * sizeof(half)) : 0;
+    const size_t kv = vmem_round(chonk_cache_bytes(n, cfg_.head_dim));
+    const size_t ik = has_idx_ ? vmem_round(chonk_cache_bytes(n, cfg_.idx_dim)) : 0;
     size_t need = 0;
     if (kv > sl.kv_k.mapped()) need += kv - sl.kv_k.mapped();
     if (kv > sl.kv_v.mapped()) need += kv - sl.kv_v.mapped();
@@ -379,10 +381,10 @@ size_t ChonkMtp::kv_bytes_needed(int slot, int cells) const {
 void ChonkMtp::each_ctx_of(int slot, int cells, const std::function<void(void *, size_t)> & fn) const {
     if (!loaded_ || cells <= 0) return;
     const Slot & sl = *slots_.at(slot);
-    const size_t kv = (size_t) cells * cfg_.head_dim * sizeof(half);
+    const size_t kv = chonk_cache_bytes(cells, cfg_.head_dim);
     fn(sl.kv_k.ptr(), kv);
     fn(sl.kv_v.ptr(), kv);
-    if (has_idx_) fn(sl.kv_ik.ptr(), (size_t) cells * cfg_.idx_dim * sizeof(half));
+    if (has_idx_) fn(sl.kv_ik.ptr(), chonk_cache_bytes(cells, cfg_.idx_dim));
 }
 
 void ChonkMtp::sync_async() {
