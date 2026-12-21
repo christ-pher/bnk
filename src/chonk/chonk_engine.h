@@ -14,6 +14,7 @@
 
 #include "chonk/chonk_model.h"
 #include "chonk/chonk_mtp.h"
+#include "chonk/chonk_offload.h"
 #include "core/util.h"
 #include "core/vmem.h"
 #include "engine/engine.h"
@@ -44,7 +45,7 @@ public:
     Drafter * mtp() override { return mtp_.loaded() ? &mtp_ : nullptr; }
     int max_ctx() const override { return opt_.max_ctx; }
     int max_window() const override { return kChonkWin; }
-    int cpu_threads() const override { return 0; }
+    int cpu_threads() const override { return offload_ ? cpu_pool_.threads() : 0; }
     int64_t graph_captures() const override { return graph_captures_; }
     size_t graph_bytes() const override { return 0; }
 
@@ -69,7 +70,7 @@ public:
     int parked() const override { return (int) parked_.size(); }
     size_t parked_bytes() const override;
     void drop_parked_all() override;
-    void save_counts() override {}
+    void save_counts() override;
 
     void prefill(const std::vector<int32_t> & tokens) override;
     void forward(const int32_t * tokens, int T, bool commit_all = true) override;
@@ -109,10 +110,10 @@ public:
     void logits_rows_host(int T, float * out, int row0 = 0) override;
     void topk_rows_host(int row0, int T, int K, int32_t * ids, float * vals, double * z = nullptr, float temp = 1.f) override;
 
-    int64_t cache_swaps() const override { return 0; }
-    int cache_slots(int) const override { return 0; }
-    int cache_resident() const override { return 0; }
-    size_t cache_bytes() const override { return 0; }
+    int64_t cache_swaps() const override;
+    int cache_slots(int il) const override;
+    int cache_resident() const override;
+    size_t cache_bytes() const override;
     size_t kv_bytes_mapped() const override;
     ImageStore * images() override { return images_ && images_->enabled() ? images_.get() : nullptr; }
 
@@ -153,6 +154,10 @@ private:
         cudaEvent_t r_copied[2] = {nullptr, nullptr};  // last stage copy_st finished DMA'ing R_rows to stage 0 R_buf[buf]
         VramBudget budget;
         ChonkWeights W;
+        ChonkStageCache cache;
+        std::vector<int32_t> h_pf_ids;
+        DevBuf<TcItem> pf_items_up[2], pf_items_dn[2];
+        DevBuf<TcBlock> pf_blocks[2];
         Gemm gemm;
         ActQ8 act, act_sc;
         DevBuf<int8_t> actq, act_scq;
@@ -246,6 +251,10 @@ private:
     std::vector<int32_t> seq_;             // history + the window when it holds image cells
     bool has_head_ = true;   // false: a test load of the first blocks only (BNK_CHONK_BLOCKS)
     bool graphs_on_ = true;
+    bool offload_ = false;   // true only when routed MXFP4 experts do not all fit in VRAM (or --cache-gib set)
+    ChonkHostStore host_store_;
+    ChonkCpuPool cpu_pool_;
+    int64_t adapt_step_ = 0;
     int64_t graph_captures_ = 0;
     std::vector<std::unique_ptr<ConvSlot>> convs_;
     int cur_slot_ = 0;
@@ -299,6 +308,11 @@ private:
     void mm_q(Stage & s, const QMat & W, const ActQ8 & aq, int T, float * y, int64_t ldy, GemvSplit sp = {});
     void mm_f32(Stage & s, const QMat & W, const float * x, int64_t ldx, int T, float * y, int64_t ldy);
     void head(Stage & s, int T, int pos0, bool save_prefill_res = false);
+    void moe_offload_decode_start(Stage & s, int lb, int T, bool fp16_only, cudaStream_t ms);
+    void moe_offload_decode_finish(Stage & s, int lb, int T, bool fp16_only, float * out_u, cudaStream_t ms);
+    void moe_offload_prefill(Stage & s, int lb, int T);
+    void offload_finish_swaps();
+    void offload_maybe_adapt();
 };
 
 }  // namespace bnk

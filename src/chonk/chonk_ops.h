@@ -168,4 +168,13 @@ void chonk_moe(const ChonkMoe & a, cudaStream_t s);
 // tests: the routing of the last chonk_moe (ids [T][k], weights)
 void chonk_moe_routing(const ChonkMoe & a, int32_t * ids_host, float * w_host, cudaStream_t s);
 
+// ---- hybrid VRAM/RAM MXFP4 offload MoE helpers (only invoked when offload is enabled)
+void chonk_moe_offload_start(const ChonkMoe & a, const uint8_t * vram_buf, size_t blob_bytes, size_t up_bytes,
+                             const int32_t * d_slot_of, int32_t * h_ids, float * h_w, float * h_lat,
+                             cudaEvent_t ev_route, cudaStream_t s);
+void chonk_moe_offload_combine(const ChonkMoe & a, const int32_t * d_slot_of, const float * d_cpu_out, cudaStream_t s);
+void chonk_moe_tc_route(const ChonkMoe & a, int32_t * h_ids, cudaStream_t s);
+void chonk_moe_tc_wave(const ChonkMoe & a, int n_blocks, bool wide_tile, cudaStream_t s);
+void chonk_moe_tc_finish(const ChonkMoe & a, cudaStream_t s);
+
 }  // namespace bnk

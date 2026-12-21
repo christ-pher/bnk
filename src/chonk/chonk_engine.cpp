@@ -116,11 +116,52 @@ StageInfo ChonkEngine::stage_info(int i) const {
     r.device = s.dev;
     r.layer_begin = s.W.b0;
     r.layer_end = s.W.b1;
+    r.experts_resident = offload_ ? s.cache.resident() : 0;
+    r.cache_bytes = offload_ ? s.cache.bytes() : 0;
     r.gpu_ms = s.gpu_ms;
     r.gpu_forwards = s.forwards;
     r.prompt_ms = s.prompt_ms;
     r.prompt_tokens = s.prompt_tokens;
     return r;
+}
+
+int64_t ChonkEngine::cache_swaps() const {
+    if (!offload_) return 0;
+    int64_t n = 0;
+    for (const auto & sp : stages_) n += sp->cache.swaps();
+    return n;
+}
+
+int ChonkEngine::cache_slots(int il) const {
+    if (!offload_) return 0;
+    for (const auto & sp : stages_)
+        if (il >= sp->W.b0 && il < sp->W.b1) return sp->cache.slots(il);
+    return 0;
+}
+
+int ChonkEngine::cache_resident() const {
+    if (!offload_) return 0;
+    int n = 0;
+    for (const auto & sp : stages_) n += sp->cache.resident();
+    return n;
+}
+
+size_t ChonkEngine::cache_bytes() const {
+    if (!offload_) return 0;
+    size_t b = 0;
+    for (const auto & sp : stages_) b += sp->cache.bytes();
+    return b;
+}
+
+void ChonkEngine::save_counts() {
+    if (!offload_ || opt_.counts_out.empty()) return;
+    std::vector<uint32_t> counts((size_t) cfg_.n_block * cfg_.n_exp, 0);
+    Ranking res;
+    for (const auto & sp : stages_) sp->cache.export_counts(counts, res);
+    const std::vector<uint32_t> prev = load_counts(opt_.counts_out, cfg_.n_block, cfg_.n_exp);
+    if (prev.size() == counts.size()) merge_counts(counts, prev);
+    bnk::save_counts(opt_.counts_out, counts, cfg_.n_block, cfg_.n_exp);
+    bnk::save_resident(resident_path(opt_.counts_out), res, cfg_.n_block, cfg_.n_exp);
 }
 
 size_t ChonkEngine::kv_bytes_mapped() const {
@@ -190,6 +231,35 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                           gguf_.find("mtp.linear") != nullptr;
     mtp_stage_ = (want_mtp && mtp_on_gpu0) ? 0 : (n - 1);
 
+    // Detect whether all routed MXFP4 experts fit in VRAM; if not (or if --cache-gib / BNK_CHONK_OFFLOAD is set),
+    // activate hybrid VRAM/RAM expert offloading. When all experts fit, offload_ stays false with zero overhead!
+    offload_ = (opt.expert_cache_gib >= 0.0) || !opt.stage_cache_gib.empty() || (env_int("BNK_CHONK_OFFLOAD", 0) != 0);
+    if (!offload_) {
+        const size_t emb_b = gguf_.get("token_embd.weight").nbytes;
+        const size_t hd_b = has_head_ ? gguf_.get("output.weight").nbytes : 0;
+        for (int i = 0; i < n; ++i) {
+            size_t need = (i == 0 ? emb_b : 0) + (i == n - 1 ? hd_b : 0) + (want_mtp && i == mtp_stage_ ? mtp_est : 0);
+            for (int b = bounds[i]; b < bounds[i + 1]; ++b) need += ChonkWeights::block_bytes(gguf_, b);
+            // Account for ~3% R-layout padding + ~2 GiB scratch/KV headroom
+            const size_t need_all = need + need / 32 + (2000ULL << 20);
+            DeviceScope ds(gpus[i]);
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            if (fr < need_all) {
+                offload_ = true;
+                if (opt.verbose)
+                    fprintf(stderr, "bnk: nemochonk: GPU %d has %.1f GiB free (< %.1f GiB for all-resident); enabling hybrid VRAM/RAM MXFP4 expert offload\n",
+                            gpus[i], fr / double(1 << 30), need_all / double(1 << 30));
+                break;
+            }
+        }
+    }
+    if (offload_) {
+        graphs_on_ = false;
+        host_store_.build(gguf_, cfg_, opt.cpu_threads, opt.verbose);
+        cpu_pool_.init(opt.cpu_threads, kChonkWin, c.n_used, c.L, c.F_exp);
+    }
+
     // 1. Load stage weights & per-slot GDP states + reserve elastic KV/IK virtual address space (0 physical VRAM yet!)
     size_t min_free = (size_t) -1;
     for (int i = 0; i < n; ++i) {
@@ -209,7 +279,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             CUDA_CHECK(cudaEventCreateWithFlags(&s.chunk_done[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&s.r_copied[b], cudaEventDisableTiming));
         }
-        s.W.load(gguf_, bounds[i], bounds[i + 1], i == 0, i == n - 1 && has_head_, opt.verbose);
+        s.W.load(gguf_, bounds[i], bounds[i + 1], i == 0, i == n - 1 && has_head_, opt.verbose, offload_);
         const int nb = bounds[i + 1] - bounds[i];
         if (chonk_q8()) {
             if (c.head_dim != 256 || c.idx_dim != 128 || c.idx_heads != 4 || c.idx_topk != kChonkDensePrefix)
@@ -267,7 +337,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     }
 
     // Auto-size chunk_: keep generous elastic KV headroom when running multi-slot or >=256K context
-    const int chunk_req = env_int("BNK_CHONK_CHUNK", 2048);
+    const int chunk_req = env_int("BNK_CHONK_CHUNK", offload_ ? 1024 : 2048);
     chunk_ = std::max(kChonkWin + 1, std::min(chunk_req, 2048));
     if (!getenv("BNK_CHONK_CHUNK")) {
         const size_t total_ctx_req = (size_t) n_slots * (size_t) opt.max_ctx;
@@ -382,7 +452,19 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     CUDA_CHECK(cudaHostAlloc((void **) &h_topk_z_, (size_t) kChonkWin * sizeof(double), cudaHostAllocPortable));
 
     // 4. Built-in depth-3 MTP (GPU 0 by default on 2+ GPUs for local tok_embd, balanced VRAM, and Stage 1 overlap!)
-    if (want_mtp) {
+    bool load_mtp = want_mtp;
+    if (load_mtp && offload_) {
+        DeviceScope ds(stages_[mtp_stage_]->dev);
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        if (fr < mtp_est + (2000ULL << 20)) {
+            if (opt.verbose)
+                fprintf(stderr, "bnk: nemochonk offload: GPU %d has %.1f GiB free after trunk/scratch; disabling built-in MTP to preserve expert cache/KV headroom\n",
+                        stages_[mtp_stage_]->dev, fr / double(1 << 30));
+            load_mtp = false;
+        }
+    }
+    if (load_mtp) {
         Stage & ms = *stages_[mtp_stage_];
         Stage & last = *stages_.back();
         DeviceScope ds(ms.dev);
@@ -417,7 +499,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     }
 
     // 5b. Optional Stage 0 shared GDP shadow for single-slot two-GPU lookahead pipelining (~224 MiB on GPU 0)
-    if (n == 2 && stages_[0]->dev != stages_[1]->dev && want_mtp && env_int("BNK_CHONK_LOOKAHEAD", 1) != 0) {
+    if (!offload_ && n == 2 && stages_[0]->dev != stages_[1]->dev && load_mtp && env_int("BNK_CHONK_LOOKAHEAD", 1) != 0) {
         Stage & s0 = *stages_[0];
         DeviceScope ds0(s0.dev);
         size_t fr = 0, tot = 0;
@@ -452,6 +534,47 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             CUDA_CHECK(cudaMemcpy(ss->d_ssm_ptrs.p, ssm_h.data(), (size_t) s0.n_gdp * sizeof(float *), cudaMemcpyHostToDevice));
             s0.spec_state = std::move(ss);
         }
+    }
+
+    // 5c. Hybrid VRAM/RAM MXFP4 expert caches (allocated ONLY when offload_ is active!)
+    if (offload_) {
+        bool warm = false;
+        const Ranking rank = !opt.counts_out.empty()
+                                 ? warm_ranking(opt.counts_out, c.n_block, c.n_exp, &warm)
+                                 : (!opt.profile.empty() ? load_ranking(opt.profile, c.n_block, c.n_exp) : Ranking{});
+        const int pf_stage_exps = env_int("BNK_CHONK_PF_STAGE", ChonkStageCache::kDefaultPfStageExps);
+        const size_t pf_stage_bytes = (size_t) 2 * std::max(1, pf_stage_exps) * host_store_.blob_bytes();
+        const size_t kv_res_default = (size_t) std::max(256, env_int("BNK_CHONK_KV_RESERVE_MIB", 1536)) << 20;
+        const int env_res_mib = env_int("BNK_CHONK_RESERVE_MIB", 0);
+        for (int i = 0; i < n; ++i) {
+            Stage & s = *stages_[i];
+            DeviceScope ds(s.dev);
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            const size_t vis_res = env_res_mib > 0 ? ((size_t) env_res_mib << 20)
+                                                   : (size_t) ((i == 0 && images_) ? (900ULL << 20) : (350ULL << 20));
+            const size_t min_floor = pf_stage_bytes + vis_res + (256ULL << 20);
+            const size_t max_safe = fr > min_floor ? (fr - min_floor) : 0;
+            size_t budget_i = 0;
+            if (!opt.stage_cache_gib.empty()) {
+                const double g = opt.stage_cache_gib[std::min((size_t) i, opt.stage_cache_gib.size() - 1)];
+                budget_i = std::min((size_t) std::max(0.0, g * double(1ULL << 30)), max_safe);
+            } else if (opt.expert_cache_gib >= 0.0) {
+                budget_i = std::min((size_t) (opt.expert_cache_gib * double(1ULL << 30)), max_safe);
+            } else {
+                const size_t keep = pf_stage_bytes + kv_res_default + vis_res;
+                budget_i = fr > keep ? (fr - keep) : 0;
+            }
+            s.cache.init(s.dev, host_store_, c, s.W.b0, s.W.b1, budget_i, rank, pf_stage_exps, s.st, opt.verbose);
+            s.h_pf_ids.resize((size_t) W * c.n_used);
+            for (int b = 0; b < 2; ++b) {
+                s.pf_items_up[b].alloc(c.n_exp);
+                s.pf_items_dn[b].alloc(c.n_exp);
+                s.pf_blocks[b].alloc(s.tc_max_blocks);
+            }
+        }
+        if (opt.verbose && warm)
+            fprintf(stderr, "bnk: nemochonk offload: warm-started expert cache from %s\n", opt.counts_out.c_str());
     }
 
     // 6. Initialize per-slot conversation records & sync elastic VRAM budgets on every stage
@@ -491,9 +614,10 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             fprintf(stderr, "bnk: nemochonk: GPU %d: blocks %d-%d, %.1f GiB free (elastic K/V budget %.1f GiB)\n",
                     sp->dev, sp->W.b0, sp->W.b1 - 1, fr / double(1 << 30), sp->budget.free() / double(1 << 30));
         }
-        fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic %s), prompt chunks of %d, graphs %s\n",
+        fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic %s), prompt chunks of %d, graphs %s%s\n",
                 n_slots, n_slots == 1 ? "" : "s", opt.max_ctx, chonk_q8() ? "Q8 K/V/IK, dense K/V prefix FP16" : "FP16 K/V",
-                chunk_, graphs_on_ ? "on" : "off");
+                chunk_, graphs_on_ ? "on" : "off",
+                offload_ ? ", hybrid MXFP4 offload" : "");
     }
 }
 
@@ -1166,6 +1290,261 @@ void ChonkEngine::flush_write(Stage & s, int T) {
     s.pend_wr = nullptr;
 }
 
+void ChonkEngine::moe_offload_decode_start(Stage & s, int lb, int T, bool fp16_only, cudaStream_t ms) {
+    const ChonkConfig & c = cfg_;
+    const ChonkBlock & B = s.W.blocks[lb];
+    gemv(B.router, nullptr, s.sc, c.E, T, s.rlog, c.n_exp, false, ms);
+    gemv(B.lat_down, &s.act_sc, nullptr, 0, T, s.lat, c.L, false, ms);
+    ChonkMoe a;
+    a.logits = s.rlog;
+    a.bias = B.exp_bias;
+    a.w_scale = c.w_scale;
+    a.T = T;
+    a.k = c.n_used;
+    a.n_exp = c.n_exp;
+    a.L = c.L;
+    a.F = c.F_exp;
+    a.clamp = c.clamp;
+    a.x = s.lat;
+    a.up_rb = B.exp_up.row_bytes;
+    a.up_layout = B.exp_up.layout;
+    a.down_rb = B.exp_down.row_bytes;
+    a.down_layout = B.exp_down.layout;
+    for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+    a.lat_norm = B.lat_norm;
+    a.eps = c.eps;
+    a.out_aq = &s.act_sc;
+    a.out_h = fp16_only ? s.act_sch.p : nullptr;
+    a.ids = s.mids;
+    a.w = s.mw;
+    a.plan = s.mplan;
+    a.q = s.mq;
+    a.qd = s.mqd;
+    a.y = s.my;
+    a.out = nullptr;
+    chonk_moe_offload_start(a, s.cache.vram_buf(lb), host_store_.blob_bytes(), host_store_.up_bytes(),
+                            s.cache.d_slot_of(lb), s.cache.h_ids(), s.cache.h_w(), s.cache.h_lat(),
+                            s.cache.ev_route(), ms);
+}
+
+void ChonkEngine::moe_offload_decode_finish(Stage & s, int lb, int T, bool fp16_only, float * out_u, cudaStream_t ms) {
+    const ChonkConfig & c = cfg_;
+    const ChonkBlock & B = s.W.blocks[lb];
+    const int P = T * c.n_used;
+    CUDA_CHECK(cudaEventSynchronize(s.cache.ev_route()));
+    const int32_t * h_ids = s.cache.h_ids();
+    const float * h_w = s.cache.h_w();
+    s.cache.record_routing(lb, h_ids, P);
+
+    std::vector<ChonkMissTask> misses;
+    misses.reserve(P);
+    for (int i = 0; i < P; ++i) {
+        const int e = h_ids[i];
+        if ((unsigned) e < (unsigned) c.n_exp && s.cache.slot_of(lb, e) < 0) {
+            misses.push_back(ChonkMissTask{i / c.n_used, e, h_w[i]});
+        }
+    }
+    times.routed += P;
+    times.misses += (int64_t) misses.size();
+
+    const float * d_cpu_ptr = nullptr;
+    if (!misses.empty()) {
+        const double ct0 = now_ms();
+        cpu_pool_.compute(host_store_, s.W.b0 + lb, misses, s.cache.h_lat(), s.cache.h_cpu_out(), T, c.L, c.F_exp, c.clamp);
+        times.cpu_experts_ms += now_ms() - ct0;
+        CUDA_CHECK(cudaMemcpyAsync(s.cache.d_cpu_out(), s.cache.h_cpu_out(), (size_t) T * c.L * sizeof(float),
+                                   cudaMemcpyHostToDevice, ms));
+        d_cpu_ptr = s.cache.d_cpu_out();
+    }
+
+    ChonkMoe a;
+    a.T = T;
+    a.k = c.n_used;
+    a.n_exp = c.n_exp;
+    a.L = c.L;
+    a.F = c.F_exp;
+    a.lat_norm = B.lat_norm;
+    a.eps = c.eps;
+    a.out_aq = &s.act_sc;
+    a.out_h = fp16_only ? s.act_sch.p : nullptr;
+    a.ids = s.mids;
+    a.w = s.mw;
+    a.plan = s.mplan;
+    a.y = s.my;
+    a.out = nullptr;
+    chonk_moe_offload_combine(a, s.cache.d_slot_of(lb), d_cpu_ptr, ms);
+    gemv(B.lat_up, &s.act_sc, nullptr, 0, T, out_u, c.E, false, ms);
+}
+
+void ChonkEngine::moe_offload_prefill(Stage & s, int lb, int T) {
+    const ChonkConfig & c = cfg_;
+    const ChonkBlock & B = s.W.blocks[lb];
+    const int P = T * c.n_used;
+    s.cache.wait_swaps(s.st);
+
+    ChonkMoe a;
+    a.logits = s.rlog;
+    a.bias = B.exp_bias;
+    a.w_scale = c.w_scale;
+    a.T = T;
+    a.k = c.n_used;
+    a.n_exp = c.n_exp;
+    a.L = c.L;
+    a.F = c.F_exp;
+    a.clamp = c.clamp;
+    a.x = s.lat;
+    a.up_rb = B.exp_up.row_bytes;
+    a.up_layout = B.exp_up.layout;
+    a.down_rb = B.exp_down.row_bytes;
+    a.down_layout = B.exp_down.layout;
+    for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+    a.lat_norm = B.lat_norm;
+    a.eps = c.eps;
+    a.out_aq = nullptr;
+    a.out_h = s.gemm.xbuf();
+    a.ids = s.mids;
+    a.w = s.mw;
+    a.xh = s.tc_xh;
+    a.hh = s.tc_hh;
+    a.dh = s.tc_dh;
+    a.perm = s.mperm;
+    a.inv = s.minv;
+    a.max_blocks = s.tc_max_blocks;
+
+    chonk_moe_tc_route(a, s.h_pf_ids.data(), s.st);
+    CUDA_CHECK(cudaStreamSynchronize(s.st));
+    const int32_t * ids = s.h_pf_ids.data();
+    s.cache.record_routing(lb, ids, P);
+
+    // Group pairs by expert on CPU
+    std::vector<int> cnt(c.n_exp, 0), start(c.n_exp, 0), fill(c.n_exp, 0);
+    for (int i = 0; i < P; ++i) {
+        const int e = (unsigned) ids[i] < (unsigned) c.n_exp ? ids[i] : 0;
+        cnt[e]++;
+    }
+    int off = 0;
+    std::vector<int> hit_exps, miss_exps;
+    hit_exps.reserve(c.n_exp);
+    miss_exps.reserve(c.n_exp);
+    for (int e = 0; e < c.n_exp; ++e) {
+        start[e] = off;
+        off += cnt[e];
+        if (cnt[e] > 0) {
+            if (s.cache.slot_of(lb, e) >= 0) hit_exps.push_back(e);
+            else miss_exps.push_back(e);
+        }
+    }
+    std::vector<int32_t> h_perm(P), h_inv(P);
+    for (int i = 0; i < P; ++i) {
+        const int e = (unsigned) ids[i] < (unsigned) c.n_exp ? ids[i] : 0;
+        const int p = start[e] + fill[e]++;
+        h_perm[p] = i / c.n_used;
+        h_inv[i] = p;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(s.mperm.p, h_perm.data(), (size_t) P * sizeof(int32_t), cudaMemcpyHostToDevice, s.st));
+    CUDA_CHECK(cudaMemcpyAsync(s.minv.p, h_inv.data(), (size_t) P * sizeof(int32_t), cudaMemcpyHostToDevice, s.st));
+
+    const bool wide_tile = P >= 28 * c.n_exp;
+    const int Tile = wide_tile ? 64 : 32;
+    const size_t blob_bytes = host_store_.blob_bytes();
+    const size_t up_bytes = host_store_.up_bytes();
+    const int stage_cap = s.cache.pf_stage_exps();
+    const int n_miss_waves = ((int) miss_exps.size() + stage_cap - 1) / stage_cap;
+
+    auto dma_wave = [&](int wi, int buf) {
+        const int i0 = wi * stage_cap;
+        const int i1 = std::min((int) miss_exps.size(), i0 + stage_cap);
+        uint8_t * dst_base = s.cache.pf_stage(buf);
+        for (int j = i0; j < i1; ++j) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + (size_t) (j - i0) * blob_bytes,
+                                       host_store_.blob(s.W.b0 + lb, miss_exps[j]), blob_bytes,
+                                       cudaMemcpyHostToDevice, s.cache.pf_copy_st()));
+        }
+        CUDA_CHECK(cudaEventRecord(s.cache.pf_ready(buf), s.cache.pf_copy_st()));
+    };
+
+    auto run_wave = [&](const std::vector<TcItem> & iu, const std::vector<TcItem> & id,
+                        const std::vector<TcBlock> & bk, TcItem * d_iu, TcItem * d_id, TcBlock * d_bk) {
+        if (bk.empty()) return;
+        CUDA_CHECK(cudaMemcpyAsync(d_iu, iu.data(), iu.size() * sizeof(TcItem), cudaMemcpyHostToDevice, s.st));
+        CUDA_CHECK(cudaMemcpyAsync(d_id, id.data(), id.size() * sizeof(TcItem), cudaMemcpyHostToDevice, s.st));
+        CUDA_CHECK(cudaMemcpyAsync(d_bk, bk.data(), bk.size() * sizeof(TcBlock), cudaMemcpyHostToDevice, s.st));
+        ChonkMoe aw = a;
+        aw.items_up = d_iu;
+        aw.items_dn = d_id;
+        aw.blocks = d_bk;
+        chonk_moe_tc_wave(aw, (int) bk.size(), wide_tile, s.st);
+    };
+
+    // Kick off first miss wave DMA concurrently while GPU computes resident VRAM hits!
+    if (n_miss_waves > 0) dma_wave(0, 0);
+
+    // Wave 0: all VRAM-resident hit experts
+    if (!hit_exps.empty()) {
+        std::vector<TcItem> iu, id;
+        std::vector<TcBlock> bk;
+        iu.reserve(hit_exps.size());
+        id.reserve(hit_exps.size());
+        const uint8_t * vbuf = s.cache.vram_buf(lb);
+        for (int it = 0; it < (int) hit_exps.size(); ++it) {
+            const int e = hit_exps[it];
+            const int vslot = s.cache.slot_of(lb, e);
+            const uint8_t * blob = vbuf + (size_t) vslot * blob_bytes;
+            const int m = cnt[e], p0 = start[e];
+            iu.push_back(TcItem{blob, p0, m, e});
+            id.push_back(TcItem{blob + up_bytes, p0, m, e});
+            for (int t0 = 0; t0 < m; t0 += Tile) bk.push_back(TcBlock{it, t0});
+        }
+        run_wave(iu, id, bk, s.tc_items_up.p, s.tc_items_dn.p, s.tc_blocks.p);
+    }
+
+    // Waves 1..N: double-buffered PCIe-streamed miss experts through V100 tensor cores!
+    for (int wi = 0; wi < n_miss_waves; ++wi) {
+        const int buf = wi & 1;
+        CUDA_CHECK(cudaStreamWaitEvent(s.st, s.cache.pf_ready(buf), 0));
+        if (wi + 1 < n_miss_waves) {
+            const int nxt = buf ^ 1;
+            if (wi >= 1) CUDA_CHECK(cudaStreamWaitEvent(s.cache.pf_copy_st(), s.cache.pf_done(nxt), 0));
+            dma_wave(wi + 1, nxt);
+        }
+        const int i0 = wi * stage_cap;
+        const int i1 = std::min((int) miss_exps.size(), i0 + stage_cap);
+        const uint8_t * sbuf = s.cache.pf_stage(buf);
+        std::vector<TcItem> iu, id;
+        std::vector<TcBlock> bk;
+        iu.reserve(i1 - i0);
+        id.reserve(i1 - i0);
+        for (int j = i0; j < i1; ++j) {
+            const int it = j - i0;
+            const int e = miss_exps[j];
+            const uint8_t * blob = sbuf + (size_t) it * blob_bytes;
+            const int m = cnt[e], p0 = start[e];
+            iu.push_back(TcItem{blob, p0, m, e});
+            id.push_back(TcItem{blob + up_bytes, p0, m, e});
+            for (int t0 = 0; t0 < m; t0 += Tile) bk.push_back(TcBlock{it, t0});
+        }
+        run_wave(iu, id, bk, s.pf_items_up[buf].p, s.pf_items_dn[buf].p, s.pf_blocks[buf].p);
+        CUDA_CHECK(cudaEventRecord(s.cache.pf_done(buf), s.st));
+    }
+
+    chonk_moe_tc_finish(a, s.st);
+}
+
+void ChonkEngine::offload_finish_swaps() {
+    if (!offload_) return;
+    for (auto & sp : stages_) sp->cache.finish_swaps(sp->st);
+}
+
+void ChonkEngine::offload_maybe_adapt() {
+    if (!offload_ || opt_.adapt_every <= 0 || opt_.adapt_swaps <= 0) return;
+    if (++adapt_step_ % opt_.adapt_every != 0) return;
+    for (auto & sp : stages_) {
+        DeviceScope ds(sp->dev);
+        CUDA_CHECK(cudaStreamSynchronize(sp->st));
+        sp->cache.start_swaps(host_store_, opt_.adapt_swaps, sp->st);
+    }
+}
+
 // One block over T rows for a single slot `sl` at positions pos0..
 void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int buf, bool commit_all, bool graph_mode,
                         bool dsa_active, SlotState * gdp_override) {
@@ -1209,39 +1588,43 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
     if (overlap_moe) {
         CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
         CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
-        gemv(B.router, nullptr, s.sc, E, T, s.rlog, c.n_exp, false, s.sb);
-        gemv(B.lat_down, &s.act_sc, nullptr, 0, T, s.lat, c.L, false, s.sb);
-        ChonkMoe a;
-        a.logits = s.rlog;
-        a.bias = B.exp_bias;
-        a.w_scale = c.w_scale;
-        a.T = T;
-        a.k = c.n_used;
-        a.n_exp = c.n_exp;
-        a.L = c.L;
-        a.F = c.F_exp;
-        a.clamp = c.clamp;
-        a.x = s.lat;
-        a.up = (const uint8_t *) B.exp_up.data;
-        a.up_rb = B.exp_up.row_bytes;
-        a.up_layout = B.exp_up.layout;
-        a.down = (const uint8_t *) B.exp_down.data;
-        a.down_rb = B.exp_down.row_bytes;
-        a.down_layout = B.exp_down.layout;
-        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-        a.lat_norm = B.lat_norm;
-        a.eps = c.eps;
-        a.out_aq = &s.act_sc;
-        a.out_h = fp16_only ? s.act_sch.p : nullptr;
-        a.ids = s.mids;
-        a.w = s.mw;
-        a.plan = s.mplan;
-        a.q = s.mq;
-        a.qd = s.mqd;
-        a.y = s.my;
-        a.out = nullptr;
-        chonk_moe(a, s.sb);
-        gemv(B.lat_up, &s.act_sc, nullptr, 0, T, s.u_moe, E, false, s.sb);
+        if (offload_) {
+            moe_offload_decode_start(s, lb, T, fp16_only, s.sb);
+        } else {
+            gemv(B.router, nullptr, s.sc, E, T, s.rlog, c.n_exp, false, s.sb);
+            gemv(B.lat_down, &s.act_sc, nullptr, 0, T, s.lat, c.L, false, s.sb);
+            ChonkMoe a;
+            a.logits = s.rlog;
+            a.bias = B.exp_bias;
+            a.w_scale = c.w_scale;
+            a.T = T;
+            a.k = c.n_used;
+            a.n_exp = c.n_exp;
+            a.L = c.L;
+            a.F = c.F_exp;
+            a.clamp = c.clamp;
+            a.x = s.lat;
+            a.up = (const uint8_t *) B.exp_up.data;
+            a.up_rb = B.exp_up.row_bytes;
+            a.up_layout = B.exp_up.layout;
+            a.down = (const uint8_t *) B.exp_down.data;
+            a.down_rb = B.exp_down.row_bytes;
+            a.down_layout = B.exp_down.layout;
+            for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+            a.lat_norm = B.lat_norm;
+            a.eps = c.eps;
+            a.out_aq = &s.act_sc;
+            a.out_h = fp16_only ? s.act_sch.p : nullptr;
+            a.ids = s.mids;
+            a.w = s.mw;
+            a.plan = s.mplan;
+            a.q = s.mq;
+            a.qd = s.mqd;
+            a.y = s.my;
+            a.out = nullptr;
+            chonk_moe(a, s.sb);
+            gemv(B.lat_up, &s.act_sc, nullptr, 0, T, s.u_moe, E, false, s.sb);
+        }
     }
 
     if (B.mixer == 'M') {
@@ -1377,6 +1760,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
         gemv(B.sh_down, &s.act, nullptr, 0, T, s.u2, E, false, st);
 
         if (overlap_moe) {
+            if (offload_) moe_offload_decode_finish(s, lb, T, fp16_only, s.u_moe, s.sb);
             CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
             CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
             s.pend_wr = &B.ffn_wr;
@@ -1385,39 +1769,44 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
             return;
         }
 
-        mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
-        mm_q(s, B.lat_down, s.act_sc, T, s.lat, c.L);
-        ChonkMoe a;
-        a.logits = s.rlog;
-        a.bias = B.exp_bias;
-        a.w_scale = c.w_scale;
-        a.T = T;
-        a.k = c.n_used;
-        a.n_exp = c.n_exp;
-        a.L = c.L;
-        a.F = c.F_exp;
-        a.clamp = c.clamp;
-        a.x = s.lat;
-        a.up = (const uint8_t *) B.exp_up.data;
-        a.up_rb = B.exp_up.row_bytes;
-        a.up_layout = B.exp_up.layout;
-        a.down = (const uint8_t *) B.exp_down.data;
-        a.down_rb = B.exp_down.row_bytes;
-        a.down_layout = B.exp_down.layout;
-        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-        a.lat_norm = B.lat_norm;
-        a.eps = c.eps;
-        a.out_aq = &s.act_sc;
-        a.out_h = fp16_only ? s.act_sch.p : nullptr;
-        a.ids = s.mids;
-        a.w = s.mw;
-        a.plan = s.mplan;
-        a.q = s.mq;
-        a.qd = s.mqd;
-        a.y = s.my;
-        a.out = nullptr;
-        chonk_moe(a, st);
-        mm_q(s, B.lat_up, s.act_sc, T, s.u, E);
+        if (offload_) {
+            moe_offload_decode_start(s, lb, T, fp16_only, st);
+            moe_offload_decode_finish(s, lb, T, fp16_only, s.u, st);
+        } else {
+            mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
+            mm_q(s, B.lat_down, s.act_sc, T, s.lat, c.L);
+            ChonkMoe a;
+            a.logits = s.rlog;
+            a.bias = B.exp_bias;
+            a.w_scale = c.w_scale;
+            a.T = T;
+            a.k = c.n_used;
+            a.n_exp = c.n_exp;
+            a.L = c.L;
+            a.F = c.F_exp;
+            a.clamp = c.clamp;
+            a.x = s.lat;
+            a.up = (const uint8_t *) B.exp_up.data;
+            a.up_rb = B.exp_up.row_bytes;
+            a.up_layout = B.exp_up.layout;
+            a.down = (const uint8_t *) B.exp_down.data;
+            a.down_rb = B.exp_down.row_bytes;
+            a.down_layout = B.exp_down.layout;
+            for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+            a.lat_norm = B.lat_norm;
+            a.eps = c.eps;
+            a.out_aq = &s.act_sc;
+            a.out_h = fp16_only ? s.act_sch.p : nullptr;
+            a.ids = s.mids;
+            a.w = s.mw;
+            a.plan = s.mplan;
+            a.q = s.mq;
+            a.qd = s.mqd;
+            a.y = s.my;
+            a.out = nullptr;
+            chonk_moe(a, st);
+            mm_q(s, B.lat_up, s.act_sc, T, s.u, E);
+        }
     } else {
         s.gemm.run_h(B.sh_up, s.gemm.xbuf(), E, T, s.hbuf, c.F_shared);
         chonk_relu2c_out(s.hbuf, c.F_shared, T, c.F_shared, c.clamp, nullptr, s.gemm.xbuf(), st);
@@ -1426,45 +1815,49 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
         mm_f32(s, B.router, s.sc, E, T, s.rlog, c.n_exp);
         s.gemm.run_h(B.lat_down, s.xh_sc, E, T, s.lat, c.L);
 
-        ChonkMoe a;
-        a.logits = s.rlog;
-        a.bias = B.exp_bias;
-        a.w_scale = c.w_scale;
-        a.T = T;
-        a.k = c.n_used;
-        a.n_exp = c.n_exp;
-        a.L = c.L;
-        a.F = c.F_exp;
-        a.clamp = c.clamp;
-        a.x = s.lat;
-        a.up = (const uint8_t *) B.exp_up.data;
-        a.up_rb = B.exp_up.row_bytes;
-        a.up_layout = B.exp_up.layout;
-        a.down = (const uint8_t *) B.exp_down.data;
-        a.down_rb = B.exp_down.row_bytes;
-        a.down_layout = B.exp_down.layout;
-        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-        a.lat_norm = B.lat_norm;
-        a.eps = c.eps;
-        a.out_aq = nullptr;
-        a.out_h = s.gemm.xbuf();
-        a.ids = s.mids;
-        a.w = s.mw;
-        a.plan = s.mplan;
-        a.q = s.mq;
-        a.qd = s.mqd;
-        a.y = s.my;
-        a.out = nullptr;
-        a.xh = s.tc_xh;
-        a.hh = s.tc_hh;
-        a.dh = s.tc_dh;
-        a.perm = s.mperm;
-        a.inv = s.minv;
-        a.items_up = s.tc_items_up;
-        a.items_dn = s.tc_items_dn;
-        a.blocks = s.tc_blocks;
-        a.max_blocks = s.tc_max_blocks;
-        chonk_moe(a, st);
+        if (offload_) {
+            moe_offload_prefill(s, lb, T);
+        } else {
+            ChonkMoe a;
+            a.logits = s.rlog;
+            a.bias = B.exp_bias;
+            a.w_scale = c.w_scale;
+            a.T = T;
+            a.k = c.n_used;
+            a.n_exp = c.n_exp;
+            a.L = c.L;
+            a.F = c.F_exp;
+            a.clamp = c.clamp;
+            a.x = s.lat;
+            a.up = (const uint8_t *) B.exp_up.data;
+            a.up_rb = B.exp_up.row_bytes;
+            a.up_layout = B.exp_up.layout;
+            a.down = (const uint8_t *) B.exp_down.data;
+            a.down_rb = B.exp_down.row_bytes;
+            a.down_layout = B.exp_down.layout;
+            for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+            a.lat_norm = B.lat_norm;
+            a.eps = c.eps;
+            a.out_aq = nullptr;
+            a.out_h = s.gemm.xbuf();
+            a.ids = s.mids;
+            a.w = s.mw;
+            a.plan = s.mplan;
+            a.q = s.mq;
+            a.qd = s.mqd;
+            a.y = s.my;
+            a.out = nullptr;
+            a.xh = s.tc_xh;
+            a.hh = s.tc_hh;
+            a.dh = s.tc_dh;
+            a.perm = s.mperm;
+            a.inv = s.minv;
+            a.items_up = s.tc_items_up;
+            a.items_dn = s.tc_items_dn;
+            a.blocks = s.tc_blocks;
+            a.max_blocks = s.tc_max_blocks;
+            chonk_moe(a, st);
+        }
 
         s.gemm.run_h(B.lat_up, s.gemm.xbuf(), c.L, T, s.u, E);
     }
@@ -1511,39 +1904,43 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
     if (overlap_moe) {
         CUDA_CHECK(cudaEventRecord(s.ev_fork, st));
         CUDA_CHECK(cudaStreamWaitEvent(s.sb, s.ev_fork, 0));
-        gemv(B.router, nullptr, s.sc, E, T_tot, s.rlog, c.n_exp, false, s.sb);
-        gemv(B.lat_down, &s.act_sc, nullptr, 0, T_tot, s.lat, c.L, false, s.sb);
-        ChonkMoe a;
-        a.logits = s.rlog;
-        a.bias = B.exp_bias;
-        a.w_scale = c.w_scale;
-        a.T = T_tot;
-        a.k = c.n_used;
-        a.n_exp = c.n_exp;
-        a.L = c.L;
-        a.F = c.F_exp;
-        a.clamp = c.clamp;
-        a.x = s.lat;
-        a.up = (const uint8_t *) B.exp_up.data;
-        a.up_rb = B.exp_up.row_bytes;
-        a.up_layout = B.exp_up.layout;
-        a.down = (const uint8_t *) B.exp_down.data;
-        a.down_rb = B.exp_down.row_bytes;
-        a.down_layout = B.exp_down.layout;
-        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-        a.lat_norm = B.lat_norm;
-        a.eps = c.eps;
-        a.out_aq = &s.act_sc;
-        a.out_h = fp16_only ? s.act_sch.p : nullptr;
-        a.ids = s.mids;
-        a.w = s.mw;
-        a.plan = s.mplan;
-        a.q = s.mq;
-        a.qd = s.mqd;
-        a.y = s.my;
-        a.out = nullptr;
-        chonk_moe(a, s.sb);
-        gemv(B.lat_up, &s.act_sc, nullptr, 0, T_tot, s.u_moe, E, false, s.sb);
+        if (offload_) {
+            moe_offload_decode_start(s, lb, T_tot, fp16_only, s.sb);
+        } else {
+            gemv(B.router, nullptr, s.sc, E, T_tot, s.rlog, c.n_exp, false, s.sb);
+            gemv(B.lat_down, &s.act_sc, nullptr, 0, T_tot, s.lat, c.L, false, s.sb);
+            ChonkMoe a;
+            a.logits = s.rlog;
+            a.bias = B.exp_bias;
+            a.w_scale = c.w_scale;
+            a.T = T_tot;
+            a.k = c.n_used;
+            a.n_exp = c.n_exp;
+            a.L = c.L;
+            a.F = c.F_exp;
+            a.clamp = c.clamp;
+            a.x = s.lat;
+            a.up = (const uint8_t *) B.exp_up.data;
+            a.up_rb = B.exp_up.row_bytes;
+            a.up_layout = B.exp_up.layout;
+            a.down = (const uint8_t *) B.exp_down.data;
+            a.down_rb = B.exp_down.row_bytes;
+            a.down_layout = B.exp_down.layout;
+            for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+            a.lat_norm = B.lat_norm;
+            a.eps = c.eps;
+            a.out_aq = &s.act_sc;
+            a.out_h = fp16_only ? s.act_sch.p : nullptr;
+            a.ids = s.mids;
+            a.w = s.mw;
+            a.plan = s.mplan;
+            a.q = s.mq;
+            a.qd = s.mqd;
+            a.y = s.my;
+            a.out = nullptr;
+            chonk_moe(a, s.sb);
+            gemv(B.lat_up, &s.act_sc, nullptr, 0, T_tot, s.u_moe, E, false, s.sb);
+        }
     }
 
     if (B.mixer == 'M') {
@@ -1643,6 +2040,7 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
     gemv(B.sh_down, &s.act, nullptr, 0, T_tot, s.u2, E, false, st);
 
     if (overlap_moe) {
+        if (offload_) moe_offload_decode_finish(s, lb, T_tot, fp16_only, s.u_moe, s.sb);
         CUDA_CHECK(cudaEventRecord(s.ev_join, s.sb));
         CUDA_CHECK(cudaStreamWaitEvent(st, s.ev_join, 0));
         s.pend_wr = &B.ffn_wr;
@@ -1651,39 +2049,44 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
         return;
     }
 
-    mm_f32(s, B.router, s.sc, E, T_tot, s.rlog, c.n_exp);
-    mm_q(s, B.lat_down, s.act_sc, T_tot, s.lat, c.L);
-    ChonkMoe a;
-    a.logits = s.rlog;
-    a.bias = B.exp_bias;
-    a.w_scale = c.w_scale;
-    a.T = T_tot;
-    a.k = c.n_used;
-    a.n_exp = c.n_exp;
-    a.L = c.L;
-    a.F = c.F_exp;
-    a.clamp = c.clamp;
-    a.x = s.lat;
-    a.up = (const uint8_t *) B.exp_up.data;
-    a.up_rb = B.exp_up.row_bytes;
-    a.up_layout = B.exp_up.layout;
-    a.down = (const uint8_t *) B.exp_down.data;
-    a.down_rb = B.exp_down.row_bytes;
-    a.down_layout = B.exp_down.layout;
-    for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
-    a.lat_norm = B.lat_norm;
-    a.eps = c.eps;
-    a.out_aq = &s.act_sc;
-    a.out_h = nullptr;
-    a.ids = s.mids;
-    a.w = s.mw;
-    a.plan = s.mplan;
-    a.q = s.mq;
-    a.qd = s.mqd;
-    a.y = s.my;
-    a.out = nullptr;
-    chonk_moe(a, st);
-    mm_q(s, B.lat_up, s.act_sc, T_tot, s.u, E);
+    if (offload_) {
+        moe_offload_decode_start(s, lb, T_tot, fp16_only, st);
+        moe_offload_decode_finish(s, lb, T_tot, fp16_only, s.u, st);
+    } else {
+        mm_f32(s, B.router, s.sc, E, T_tot, s.rlog, c.n_exp);
+        mm_q(s, B.lat_down, s.act_sc, T_tot, s.lat, c.L);
+        ChonkMoe a;
+        a.logits = s.rlog;
+        a.bias = B.exp_bias;
+        a.w_scale = c.w_scale;
+        a.T = T_tot;
+        a.k = c.n_used;
+        a.n_exp = c.n_exp;
+        a.L = c.L;
+        a.F = c.F_exp;
+        a.clamp = c.clamp;
+        a.x = s.lat;
+        a.up = (const uint8_t *) B.exp_up.data;
+        a.up_rb = B.exp_up.row_bytes;
+        a.up_layout = B.exp_up.layout;
+        a.down = (const uint8_t *) B.exp_down.data;
+        a.down_rb = B.exp_down.row_bytes;
+        a.down_layout = B.exp_down.layout;
+        for (int i = 0; i < 5; ++i) { a.up_off[i] = B.exp_up.r_off[i]; a.down_off[i] = B.exp_down.r_off[i]; }
+        a.lat_norm = B.lat_norm;
+        a.eps = c.eps;
+        a.out_aq = &s.act_sc;
+        a.out_h = nullptr;
+        a.ids = s.mids;
+        a.w = s.mw;
+        a.plan = s.mplan;
+        a.q = s.mq;
+        a.qd = s.mqd;
+        a.y = s.my;
+        a.out = nullptr;
+        chonk_moe(a, st);
+        mm_q(s, B.lat_up, s.act_sc, T_tot, s.u, E);
+    }
     s.pend_wr = &B.ffn_wr;
     s.pend_u = s.u;
     s.pend_u2 = s.u2;
@@ -1991,7 +2394,7 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     const bool interleave = on_prefill_progress && std::any_of(busy_slots_.begin(), busy_slots_.end(),
                                                                [slot](int other) { return other != slot; });
 
-    if (pipe_on && stages_.size() == 2 && !interleave && !dump_streams && !logits_hook &&
+    if (pipe_on && !offload_ && stages_.size() == 2 && !interleave && !dump_streams && !logits_hook &&
         total >= (size_t) std::max(pipe_min, 2 * kChonkWin + 2)) {
         int cs = chunk_;
         if ((int) total < 2 * chunk_) {
@@ -2113,16 +2516,19 @@ void ChonkEngine::forward(const int32_t * tokens, int T, bool commit_all) {
     ConvSlot & cs = *convs_[cur_slot_];
     if (cs.pending_T) throw std::runtime_error("nemochonk: forward with a verify window pending");
     if (T > kChonkWin) throw std::runtime_error("nemochonk: windows of at most 16 rows");
+    offload_finish_swaps();
     const double t0 = now_ms();
     if (dump_streams) streams_dump.clear();
     run(tokens, T, true, commit_all);
     if (!commit_all) cs.pending_T = T;
+    offload_maybe_adapt();
     times.total_ms += now_ms() - t0;
     times.calls++;
 }
 
 void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
     if (wins.empty()) return;
+    offload_finish_swaps();
     if (wins.size() == 1) {
         select(wins[0].slot);
         forward(wins[0].tokens, wins[0].T, wins[0].commit_all);
@@ -2163,6 +2569,7 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
         cs.history.insert(cs.history.end(), w.tokens, w.tokens + w.T);
         if (!w.commit_all) cs.pending_T = w.T;
     }
+    offload_maybe_adapt();
 }
 
 // Two-lane pipelined decode on 2 GPUs: GPU 0 runs `first` (stage 0 -> S_buf[first_lane]) concurrently with
@@ -2177,6 +2584,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         for (const auto & b : second)
             if (a.slot == b.slot) throw std::runtime_error("nemochonk: slot in both pipeline lanes");
     if (mtp_.loaded()) mtp_.sync_async();
+    offload_finish_swaps();
     const double t0 = now_ms();
 
     Stage & s0 = *stages_[0], & s1 = *stages_[1];
@@ -2283,6 +2691,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         }
         stage_res_to_mtp(logits_rows_);
     }
+    offload_maybe_adapt();
     const double dt = now_ms() - t0;
     s0.gpu_ms += dt;
     times.total_ms += dt;
@@ -2294,7 +2703,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
 // GPU 1 Stage 1, then launches Stage 0 on `first` (GPU 0) and syncs both GPUs before staging new residuals!
 void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
                                        const std::vector<BatchWin> & second, int second_lane) {
-    if (!mtp_overlaps_stage1() || second.empty()) {
+    if (offload_ || !mtp_overlaps_stage1() || second.empty()) {
         auto first = build_first ? build_first() : std::vector<BatchWin>{};
         forward_pipe(first, first_lane, second, second_lane);
         return;
@@ -2422,7 +2831,7 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
 // (s0.spec_state) concurrently while GPU 1 finishes verifying `W`! On HIT (`spec_confirm`), shadow promotes into real
 // Stage 0 state (~75 us D2D, zero host sync); on MISS (`spec_discard`), real Stage 0 state is untouched.
 bool ChonkEngine::lookahead_ok() const {
-    return stages_.size() == 2 && stages_[0]->dev != stages_[1]->dev && stages_[0]->spec_state != nullptr &&
+    return !offload_ && stages_.size() == 2 && stages_[0]->dev != stages_[1]->dev && stages_[0]->spec_state != nullptr &&
            mtp_.loaded() && !dump_streams && !logits_hook;
 }
 

@@ -20,6 +20,30 @@ maps 70 + 70 + 34 MiB, or 1566 MiB per slot including MTP (2880 MiB in FP16).
 These figures exclude recurrent state and scratch buffers. Run `build/test_chonk_dsa` with and without
 the flag to check the indexer and both single- and multi-split sparse attention.
 
+## Hybrid VRAM/RAM MXFP4 expert offloading (e.g. dual 16 GiB V100s)
+
+When all routed MXFP4 experts fit in VRAM (such as two 32 GiB V100s), the engine stays on its untouched
+all-resident CUDA-graph path with zero overhead. When free VRAM cannot hold all 48 GB of routed experts
+(or when `--cache-gib` / `BNK_CHONK_OFFLOAD=1` is passed), `src/chonk/chonk_offload.cpp` activates
+hybrid offloading automatically:
+
+* **Full MXFP4 precision preserved:** All 14,336 routed experts live in one page-locked host-RAM arena
+  (~45 GiB, R-layout MXFP4, zero runtime conversion). Both VRAM hits and CPU/PCIe misses read the exact
+  same MXFP4 blocks.
+* **Adaptive hot/cold VRAM cache:** Non-expert trunk weights (~5.8 GiB total across GPUs), optional
+  built-in MTP (`2.13 GiB`, auto-disabled if GPU 0 lacks headroom), and elastic KV reserve stay in VRAM;
+  the remaining VRAM on each GPU holds the hottest routed experts (~40% resident on 2 × 16 GiB V100s).
+  Routing counts persist via `--counts` (saved on exit) so restarts warm-start with the hot expert set.
+* **Overlapped decode & tensor-core prefill:** During decode, VRAM-resident hits run on the GPU side
+  stream while missed experts run on a multi-threaded AVX2 CPU pool (`--threads`), overlapped with the
+  mixer and shared expert via NemoChonk's latent shortcut. During prefill, missed experts stream in
+  double-buffered PCIe waves (`BNK_CHONK_PF_STAGE`, default 16 experts = 103 MiB/GPU) straight into the
+  V100 tensor-core MXFP4 kernel (`k_chonk_moe_tc`).
+* **Usage & per-GPU control:** `./run.sh nano-16gb` (uses Q8 attention cache and 1,024-token chunks),
+  or override VRAM expert cache size per GPU with `./run.sh nano-16gb -- --cache-gib 7.5,10.5 --threads 22`
+  (or `--no-mtp` for ~2.1 GiB more expert cache on GPU 0). Run `build/test_chonk_offload` to verify
+  hybrid decode and prefill wave accuracy against the all-resident reference.
+
 Mistral 5 Nano Preview, `mistralai/NemoChonk-Nano-95B-A7B-Preview` (released 2026-12-17, Mistral 5 Ecosystem
 Open-Weight License): 95.2B parameters, 6.7B active, pretrained with NVIDIA (Nemotron Coalition). No GGUF exists
 and no llama.cpp support, so bnk converts the consolidated safetensors itself (`tools/convert_nemochonk.py`) and runs
