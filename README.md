@@ -112,9 +112,15 @@ config.
 ## Using it
 
 ```bash
-./run.sh inkling                     # serve a model (Ctrl-C stops it)
-./run.sh inkling --port 8081         # options: --port, --ctx, --slots, --no-mtp; anything else goes to the server
+./run.sh inkling                                     # serve a model (Ctrl-C stops it)
+./run.sh nano --port 8081 --slots 3 --kv8            # first-class CLI flags work on any config or .gguf
+./run.sh nano --kv8 --cache-gib 7.5,10.5 --threads 22  # per-GPU VRAM expert cache + CPU offload (e.g. 2x16 GB V100)
 ```
+
+Common flags (pass directly to `./run.sh MODEL ...` without editing configs): `--port`, `--ctx`, `--slots`,
+`--gpus`, `--split`, `--kv8`, `--kv-type`, `--cache-gib`, `--threads`, `--offload`, `--no-mtp`, `--effort`,
+`--park-gib`, `--vram-reserve-gib`, `--adapt-every`, `--adapt-swaps`, `--no-graphs`. Full reference:
+`docs/REFERENCE.md`.
 
 **Dashboard** at `http://<machine>:8080`: decode and prompt speeds, drafting, GPUs, memory, every conversation
 (generating, waiting, parked), requests, the engine log, and a chat panel.

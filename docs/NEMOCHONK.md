@@ -39,10 +39,15 @@ hybrid offloading automatically:
   mixer and shared expert via NemoChonk's latent shortcut. During prefill, missed experts stream in
   double-buffered PCIe waves (`BNK_CHONK_PF_STAGE`, default 16 experts = 103 MiB/GPU) straight into the
   V100 tensor-core MXFP4 kernel (`k_chonk_moe_tc`).
-* **Usage & per-GPU control:** `./run.sh nano-16gb` (uses Q8 attention cache and 1,024-token chunks),
-  or override VRAM expert cache size per GPU with `./run.sh nano-16gb -- --cache-gib 7.5,10.5 --threads 22`
-  (or `--no-mtp` for ~2.1 GiB more expert cache on GPU 0). Run `build/test_chonk_offload` to verify
-  hybrid decode and prefill wave accuracy against the all-resident reference.
+* **Usage & per-GPU control (no special config required):**
+  * Plain `./run.sh nano` (or `./run.sh /path/to/model.gguf`) auto-detects when routed experts don't fit in VRAM and enables hybrid offloading automatically.
+  * Override cache size, CPU threads, K/V format, or MTP directly via CLI flags on any config:
+    ```bash
+    ./run.sh nano --kv8 --cache-gib 7.5,10.5 --threads 22
+    ./run.sh nano --kv8 --no-mtp --threads 22        # frees ~2.1 GiB on GPU 0 for more resident experts
+    ./run.sh nano --offload --cache-gib 0            # 100% RAM/CPU expert offload
+    ```
+  * `./run.sh nano-16gb` is an optional convenience preset in `configs/examples/` with Q8 K/V and 1,024-token chunks pre-selected. Run `build/test_chonk_offload` to verify hybrid decode and prefill wave accuracy against the all-resident reference.
 
 Mistral 5 Nano Preview, `mistralai/NemoChonk-Nano-95B-A7B-Preview` (released 2026-12-17, Mistral 5 Ecosystem
 Open-Weight License): 95.2B parameters, 6.7B active, pretrained with NVIDIA (Nemotron Coalition). No GGUF exists

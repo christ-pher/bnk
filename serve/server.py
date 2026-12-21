@@ -228,6 +228,25 @@ class State:
         if args.counts:
             eargs += ["--counts", args.counts]
         eargs += self.config.get("engine_args", [])
+        # First-class engine flags on server.py / run.sh (appended after config engine_args so CLI always wins)
+        if args.cache_gib:
+            eargs += ["--cache-gib", args.cache_gib]
+        if args.threads is not None:
+            eargs += ["--threads", str(args.threads)]
+        if args.offload:
+            eargs += ["--offload"]
+        if args.kv8:
+            eargs += ["--kv8", "1"]
+        if args.kv_type:
+            eargs += ["--kv-type", args.kv_type]
+        if args.vram_reserve_gib is not None:
+            eargs += ["--vram-reserve-gib", str(args.vram_reserve_gib)]
+        if args.adapt_every is not None:
+            eargs += ["--adapt-every", str(args.adapt_every)]
+        if args.adapt_swaps is not None:
+            eargs += ["--adapt-swaps", str(args.adapt_swaps)]
+        if args.no_graphs:
+            eargs += ["--no-graphs"]
         eargs += args.engine_args
         self.telemetry = Telemetry()
         self.console = Console(self.telemetry.bus, args.log_level)
@@ -238,10 +257,16 @@ class State:
         ):
             raise ValueError("engine_env must map BNK_ variable names to strings")
         engine_env = {key: value for key, value in engine_env.items() if key not in os.environ}
+        if args.kv8 or args.kv_type == "q8":
+            engine_env["BNK_CHONK_Q8"] = "1"
+        elif args.kv_type == "f16":
+            engine_env["BNK_CHONK_Q8"] = "0"
+        if args.offload:
+            engine_env["BNK_CHONK_OFFLOAD"] = "1"
         # what the stats report as this server's identity (benchmarks key their results by it): the config's name and
         # the engine variables in effect (the config's, and BNK_ ones from the environment, which win)
         self.config_name = Path(args.config).stem if args.config else None
-        self.engine_env = {**engine_env, **{k: v for k, v in os.environ.items() if k.startswith("BNK_")}}
+        self.engine_env = {**{k: v for k, v in os.environ.items() if k.startswith("BNK_")}, **engine_env}
         on_log = lambda line: self.telemetry.bus.publish("log", {"t": time.time(), "line": line})   # noqa: E731
         if args.ink_split_gpu and not self.template.inkling:
             print("bnk: note: --ink-split-gpu applies to Inkling only; ignored for this model", flush=True)
@@ -1688,6 +1713,24 @@ def main():
                     help="CUDA devices to run on, e.g. 0,1 (several: the layers are split between them); all = every GPU")
     ap.add_argument("--split", default=os.environ.get("BNK_SPLIT_LAYERS", ""),
                     help="first layer of each GPU after the first, e.g. 25 (default: balanced by memory)")
+    ap.add_argument("--cache-gib", default=os.environ.get("BNK_CACHE_GIB", ""),
+                    help="per-GPU VRAM expert cache budget in GiB (e.g. 8 or 7.5,10.5 or 0 for 100%% RAM/CPU offload; default: auto)")
+    ap.add_argument("--threads", type=int, default=None,
+                    help="CPU worker threads for offloaded/missed experts (default: auto / 24)")
+    ap.add_argument("--offload", action="store_true",
+                    help="force hybrid VRAM/RAM expert offloading (NemoChonk auto-enables this when experts do not fit in VRAM)")
+    ap.add_argument("--kv8", action="store_true",
+                    help="use 8-bit Q8 K/V attention cache instead of FP16 (works across Qwen, dense, and NemoChonk)")
+    ap.add_argument("--kv-type", choices=("f16", "q8", "fp8", "nvfp4"), default="",
+                    help="K/V cache cell format (f16, q8, fp8, nvfp4; NemoChonk supports f16 and q8)")
+    ap.add_argument("--vram-reserve-gib", type=float, default=None,
+                    help="VRAM reserve to leave free per GPU in GiB")
+    ap.add_argument("--adapt-every", type=int, default=None,
+                    help="decode forwards between adaptive expert cache updates (0 = static cache)")
+    ap.add_argument("--adapt-swaps", type=int, default=None,
+                    help="max expert swaps started per adaptive cache update")
+    ap.add_argument("--no-graphs", action="store_true",
+                    help="disable CUDA graph capture for decode")
     ap.add_argument("--config", default="",
                     help="model config JSON (configs/*.json): sampling, speculation, guard, engine_args, server_args")
     ap.add_argument("--effort", default=os.environ.get("BNK_EFFORT", ""),

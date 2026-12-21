@@ -104,6 +104,7 @@ static std::unique_ptr<EngineApi> make_engine(const std::string & model, const E
         return e;
     }
     if (arch == "nemochonk") {   // Mistral 5 Nano: docs/NEMOCHONK.md
+        if ((opt.kv8 || opt.kv_mode == 1) && !getenv("BNK_CHONK_Q8")) setenv("BNK_CHONK_Q8", "1", 0);
         auto e = std::make_unique<ChonkEngine>();
         e->load(model, opt);
         return e;
@@ -184,6 +185,7 @@ int main(int argc, char ** argv) {
             }
         }
         else if (a == "--vram-reserve-gib") opt.vram_reserve_gib = std::stod(next());
+        else if (a == "--offload") setenv("BNK_CHONK_OFFLOAD", "1", 1);
         else if (a == "--no-graphs") opt.use_graphs = false;
         else if (a == "--prefill-chunk") opt.prefill_chunk = std::stoi(next());
         else if (a == "--gemm-min-tokens") opt.gemm_min_tokens = std::stoi(next());

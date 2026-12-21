@@ -4,37 +4,66 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 
 ## Server and engine
 
-**run.sh**
+**run.sh and server CLI flags** (all flags below work directly with `./run.sh MODEL [FLAGS...]` or `.venv/bin/python -m serve.server`; no custom config file required):
 
-| | |
-|---|---|
-| `./run.sh` | on a terminal: pick a model (configs that download the same weights are one), then one of its configs: the default, the variants in `configs/examples/` and your own in `configs/local/`, shown as slots x context or by their `"variant"` text (a model not downloaded yet is offered for download) |
-| `./run.sh iq3_s` | a model by its config name or alias, or a path to a model's first `.gguf` shard |
-| `--port 8080` | HTTP port |
-| `--ctx 262144` | maximum context (256K is the model's native length; memory is only used as needed) |
-| `--slots 3` | conversations decoded at once (batched); `1` serves one at a time |
-| `--no-mtp` | no speculative decoding |
-| anything else | passed to the server (`.venv/bin/python -m serve.server --help`); to keep an option, put it in the model's `server_args` |
+| Flag | Default / Env | Purpose |
+|---|---|---|
+| `./run.sh` | interactive | Pick a model and config (`configs/`, `configs/examples/`, `configs/local/`) |
+| `./run.sh NAME\|PATH` | `iq3_s` | Start a model by config name, alias (e.g. `nano`, `qwen4`, `inkling`), or raw `.gguf` path |
+| `--host`, `--port` | `0.0.0.0`, `8080` | HTTP bind host and port |
+| `--ctx N` | `262144` | Maximum context length per conversation slot (elastic; memory mapped as needed) |
+| `--slots N` | `3` (`BNK_SLOTS`) | Concurrent conversation slots decoded in one batch (`1` = one at a time) |
+| `--max-tokens N` | `8192` | Default completion token budget per request |
+| `--slice SEC` | `10` (`BNK_SLICE_S`) | Time slice before yielding a slot to waiting requests (`0` = never yield) |
+| `--park-gib G` | `24` (`BNK_PARK_GIB`) | Host RAM budget for parked conversations (`0` = off) |
+| `--gpus SPEC` | `all` (`BNK_GPUS`) | CUDA devices to use, e.g. `0` or `0,1` (`all` = every GPU) |
+| `--split SPEC` | auto (`BNK_SPLIT_LAYERS`) | Pipeline split layer(s) for multi-GPU runs, e.g. `19` or `20` |
+| `--cache-gib SPEC` | auto (`BNK_CACHE_GIB`) | Per-GPU VRAM expert cache budget in GiB for tiered MoE engines (e.g. `8`, `7.5,10.5`, or `0` for 100% RAM/CPU offload; overrides auto-sizing) |
+| `--threads N` | auto / `24` (`BNK_CPU_THREADS`) | CPU worker threads for offloaded/missed experts |
+| `--offload` | auto (`BNK_CHONK_OFFLOAD=1`) | Force hybrid VRAM/RAM expert offloading (NemoChonk auto-enables offload whenever routed experts don't fit in VRAM) |
+| `--kv8` | off (`BNK_KV8=1` / `BNK_CHONK_Q8=1`) | Enable 8-bit Q8 K/V attention cache instead of FP16 (works across Qwen, dense, and NemoChonk) |
+| `--kv-type TYPE` | `f16` (`BNK_KV_TYPE`) | K/V cache cell format: `f16`, `q8`, `fp8`, `nvfp4` (NemoChonk supports `f16` and `q8`) |
+| `--vram-reserve-gib G` | `0.75` | Physical VRAM to leave free per GPU beyond the expert cache |
+| `--adapt-every N` | `4` | Decode forwards between adaptive expert cache updates (`0` = static cache) |
+| `--adapt-swaps N` | `16` | Maximum expert swaps started per adaptive cache update |
+| `--no-graphs` | off | Disable CUDA graph capture for decode |
+| `--no-mtp` | off | Disable speculative decoding / built-in MTP drafter |
+| `--mtp PATH`, `--draft N`, `--draft-vocab FILE` | config | Speculative drafter GGUF (or `builtin`), max draft tokens per round, and draft token subset |
+| `--counts FILE`, `--profile FILE` | cache | Routing counts file for adaptive warm-start (`BNKC`) / static initial expert ranking |
+| `--mmproj PATH`, `--image-max-tokens N` | config, `4096` | Vision encoder GGUF and max image token budget (`BNK_VISION=0` disables vision) |
+| `--ple-gguf PATH` | config | External PLE / Engram n-gram table GGUF |
+| `--loop N`, `--loop-layers A-B` | off (`run.sh`) | Layer looping for the main engine (`docs/LOOP.md`) |
+| `--ink-split-gpu`, `--split-ctx N` | off, `131072` | Inkling: run one independent engine per GPU instead of tensor parallel |
+| `--effort LEVEL` | config (`BNK_EFFORT`) | Default thinking effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `--no-think-guard`, `--no-content-guard` | off | Disable thinking-loop / verbatim answer-loop guards |
+| `--ablit-vec PATH`, `--ablit-alpha F`, `--ablit-preload`, `--ablit-model-id ID` | config | Hot-loadable rank-1 abliteration vector options (`docs/ABLIT-HOTLOAD.md`) |
+| `--model-id ID`, `--config FILE`, `--cache-dir DIR`, `--api-key KEY` | auto | Served model ID, explicit config JSON, cache directory, and admin API key |
+| `--log FILE`, `--log-level quiet\|info\|debug`, `--verbose` | `info` | Engine log path, terminal verbosity, and HTTP request logging |
+| `-- [ENGINE_ARGS...]` | none | Forward any extra low-level flags directly to `build/bnk` (see Engine CLI below) |
 
 | Environment | |
 |---|---|
-| `BNK_SLOTS=3` | conversations decoded at once |
-| `BNK_KV8=1` | 8-bit K/V cache instead of fp16 (40% less VRAM and parking RAM per token; output within kernel-reordering noise) |
-| `BNK_PARK_GIB=24`, `BNK_SLICE_S=10` | host RAM for parked conversations, and the time slice when requests wait for a slot; `0` turns either off |
-| `BNK_READ_SHARE=0.5` | while a prompt is read, the other requests decode for this share of each chunk's time (`0`: reads block them) |
-| `BNK_DRAFT_BATCH=0` | draft for each conversation on its own instead of in one batched pass |
-| `BNK_LOG_LEVEL=quiet\|info\|debug` | terminal output: `info` prints a line per request and a live status line |
-| `BNK_VRAM_LOG=1`, `BNK_VMEM_LOG=1` | log to the engine log when the VRAM budget corrects itself against the driver / when the expert cache shrinks or grows |
-| `BNK_THINK_GUARD=0`, `BNK_CONTENT_GUARD=0` | turn the thinking-loop guard off / the answer's loop guard off (it ends an answer that repeats itself verbatim as `length`, dropping a tool call that was being repeated) |
-| `BNK_VISION=0`, `BNK_IMAGE_MAX_TOKENS=4096`, `BNK_IMAGE_URLS=0` | serve text only (no vision encoder) / the largest image in tokens (Qwen: one per 32x32 pixels; DeepSeek: at most 1,024 cells, its own cap) / refuse image URLs (data URLs only) |
-| `BNK_DRAFT_VOCAB=` | draft over the whole vocabulary (e.g. for chats in non-Latin scripts) |
-| `BNK_MODELS`, `BNK_MTP` | a models folder (instead of the Hugging Face cache) and the MTP layer (`setup.sh` and `models.sh` save them to `bnk.env`) |
-| `BNK_SERVER_API_KEY` | require keys, with this one accepted as an admin key besides the ones in `~/.cache/bnk/security.json` (Security page, `python -m serve.security`; `docs/SECURITY.md`) |
-| `BNK_FAST_READ=0`, `BNK_KEEP_CACHE=0/1` | load through the file mappings as before (no read-ahead, no direct reads) / force the expert files out of (0) or into (1) the page cache at load (default: kept when RAM allows; `docs/COLD-START.md`) |
-| `BNK_MAX_BODY_MB=64` | the largest request body (images included); larger ones are refused with 413 |
-| `BNK_CPU_PIN=1`, `BNK_CPU_CHUNKS=3` | pin the CPU expert workers to cores / split their work dynamically (no measurable gain on this machine, so off by default) |
-| `BNK_DS_ADAPT=4`, `BNK_DS_ADAPT_SWAPS=8` | DeepSeek: the adaptive expert exchange, every N decode forwards up to M exchanges in flight a GPU (`0` keeps the placement from the start static); `BNK_COUNTS_CAP=268435456` caps the routing-counts file (halved past it, so the ranking follows the recent workload) |
-| `BNK_DS_SPARK_ROUND_MS=40`, `BNK_DS_SPARK_ROW_MS=10`, `BNK_DS_SPARK_PMIN=0` | DeepSeek's DSpark drafter (`docs/DSPARK.md`): the schedule's plain-round and verify-row costs, and a floor on a draft's survival probability; `BNK_DS_SPARK_TRACE=1` prints every drafted position |
+| `BNK_SLOTS=3`, `BNK_GPUS=all`, `BNK_SPLIT_LAYERS=` | Default slots, CUDA devices, and pipeline split layers |
+| `BNK_KV8=1`, `BNK_KV_TYPE=f16\|q8\|fp8\|nvfp4` | K/V cache cell format (FP16 default; `q8` saves ~40–46% K/V VRAM) |
+| `BNK_CACHE_GIB=`, `BNK_CPU_THREADS=24` | Per-GPU VRAM expert cache budget (`8` or `7.5,10.5`) and CPU worker thread count |
+| `BNK_CHONK_Q8=1`, `BNK_CHONK_CHUNK=1024` | NemoChonk: Q8 K/V/IK attention cache (dense `<2048` prefix stays FP16) and prefill chunk size |
+| `BNK_CHONK_OFFLOAD=1`, `BNK_CHONK_PF_STAGE=16`, `BNK_CHONK_KV_RESERVE_MIB=1536`, `BNK_CHONK_PIN_HOST=1` | NemoChonk hybrid MXFP4 offload: force offload, prefill PCIe staging wave size (experts/buffer), KV headroom reserved when auto-sizing expert cache, page-locked host arena (`0` = unpinned) |
+| `BNK_CHONK_SPLIT=`, `BNK_CHONK_MTP_GPU0=1`, `BNK_CHONK_RESERVE_MIB=` | NemoChonk: manual stage split block, place built-in MTP on GPU 0, override VRAM reserve |
+| `BNK_PARK_GIB=24`, `BNK_PARK_DISK_GIB=32`, `BNK_SLICE_S=10` | Host RAM / disk budgets for parked conversations and turn time slice (`0` turns off) |
+| `BNK_READ_SHARE=0.5` | While a prompt is read, other requests decode for this share of each chunk's time (`0`: reads block them) |
+| `BNK_DRAFT_BATCH=0`, `BNK_LOOKAHEAD=0`, `BNK_PIPE_DECODE=0` | Disable batched drafting, single-slot 2-GPU lookahead, or two-lane pipelined decode |
+| `BNK_LOG_LEVEL=quiet\|info\|debug` | Terminal output: `info` prints a line per request and a live status line |
+| `BNK_VRAM_LOG=1`, `BNK_VMEM_LOG=1` | Log when the VRAM budget corrects itself against the driver / when the expert cache shrinks or grows |
+| `BNK_THINK_GUARD=0`, `BNK_CONTENT_GUARD=0` | Turn the thinking-loop guard / answer-loop guard off |
+| `BNK_VISION=0`, `BNK_IMAGE_MAX_TOKENS=4096`, `BNK_IMAGE_URLS=0` | Serve text only / largest image in tokens / refuse remote image URLs |
+| `BNK_DRAFT_VOCAB=` | Draft over the whole vocabulary (e.g. for non-Latin scripts) |
+| `BNK_MODELS`, `BNK_MTP` | Models folder (instead of Hugging Face cache) and default MTP layer (`bnk.env`) |
+| `BNK_SERVER_API_KEY` | Require API keys, with this key accepted as an admin key (`docs/SECURITY.md`) |
+| `BNK_FAST_READ=0`, `BNK_KEEP_CACHE=0/1` | Disable read-ahead / force expert files out of (`0`) or into (`1`) OS page cache (`docs/COLD-START.md`) |
+| `BNK_MAX_BODY_MB=64` | Maximum HTTP request body size in MiB |
+| `BNK_CPU_PIN=1`, `BNK_CPU_CHUNKS=3` | Pin CPU expert workers to cores / dynamic chunk count |
+| `BNK_DS_ADAPT=4`, `BNK_DS_ADAPT_SWAPS=8`, `BNK_COUNTS_CAP=268435456` | DeepSeek adaptive exchange cadence / swaps and routing-counts sliding-window cap |
+| `BNK_DS_SPARK_ROUND_MS=40`, `BNK_DS_SPARK_ROW_MS=10`, `BNK_DS_SPARK_PMIN=0` | DeepSeek DSpark drafter tuning (`docs/DSPARK.md`); `BNK_DS_SPARK_TRACE=1` traces drafts |
 
 **Per-model configs** - `configs/<name>.json` (your overrides and own models: `configs/local/`, see `configs/local/README.md`).
 `"mtp"` names the model's drafter: a file of its download (`"dspark-Inkling-2-Mini-Q8_0.gguf"`), a path in
@@ -105,12 +134,21 @@ longer freezes every other agent.
 
 ```bash
 build/bnk run   --model M --tokens-file ids.csv --max-new 200 --mtp mtp.gguf   # generate, with timings
-build/bnk multi --model M --slots 3 --tokens-file a.csv,b.csv,c.csv --max-new 200 [--solo]
+build/bnk serve --model M --slots 2 --ctx 262144 --cache-gib 7.5,10.5 --kv8 1  # JSON-line server mode
+build/bnk multi --model M --slots 3 --tokens-file a.csv,b.csv,c.csv --max-new 200 [--solo] [--pipe]
                                                                                # several conversations batched
 build/bnk check --model M --tokens-file ids.csv --ref ref/prefix              # vs llama.cpp, layer by layer
 build/bnk pdump --model M --tokens-file ids.csv --ref out.bin                 # process a prompt, write its logits
 build/bnk score --model M --tokens-file items.txt --ref out                   # teacher-forced scoring, many items
 ```
+
+Key `build/bnk` flags (all also usable via `./run.sh` directly or after `--`): `--model`, `--gpus 0,1|all`,
+`--split L[,L...]`, `--tp 0|1`, `--ctx N`, `--slots N`, `--threads N`, `--cache-gib G[,G...]`, `--offload`,
+`--vram-reserve-gib G`, `--kv8 0|1`, `--kv-type f16|q8|fp8|nvfp4`, `--mtp PATH|builtin`, `--draft N`,
+`--min-p F`, `--draft-vocab FILE`, `--counts FILE`, `--profile FILE`, `--adapt-every N`, `--adapt-swaps N`,
+`--park-gib G`, `--park-min N`, `--park-dir DIR`, `--park-disk-gib G`, `--mmproj PATH`, `--ple-gguf PATH`,
+`--cold-experts FILE`, `--lora PATH`, `--lora-scale F`, `--ablit PATH`, `--ablit-alpha F`, `--no-graphs`,
+`--temp F`, `--top-k N`, `--top-p F`, `--sample-min-p F`, `--seed N`.
 
 `score` reads one item a line, each from a clean state: `n S t0 .. tN-1` (read the first S tokens, then the
 log-probability of every following token) or `c K k1 .. kK t0 ..` (read the tokens, then the log-probabilities of the
