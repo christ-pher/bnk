@@ -274,6 +274,7 @@ void Engine::park_copy(bool move_ckpts) {
     DeviceScope ds(dev_);
     Parked & p = parked_.back();
     const int n = pos();
+    if (kv_bnkv() && cur_->bnkv_direct_active) spill_bnkv_here(*cur_, n);
     const size_t state_bytes = state_floats() * 4;
     size_t off = 0;
     each_ctx(n, [&](void * d, size_t b) {
@@ -331,6 +332,7 @@ void Engine::restore_copy(uint64_t id, bool finish) {
     Parked & p = parked_[i];
     if (!finish) {
         const int n = (int) p.history.size();
+        if (kv_bnkv() && cur_->bnkv_direct_active) spill_bnkv_here(*cur_, 0);
         size_t off = 0;
         each_ctx(n, [&](void * d, size_t b) {
             CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyDefault, st_));
@@ -342,8 +344,10 @@ void Engine::restore_copy(uint64_t id, bool finish) {
         });
         if (kv_bnkv()) {
             const bool frz = n >= kBnkvMeanWarmup;
+            cur_->bnkv_direct_active = false;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
+                cur_->bnkv[il].direct_active = false;
                 bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
                 cur_->bnkv[il].mu_frozen = frz;
             }
@@ -556,6 +560,7 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
     if (!c) throw std::runtime_error("fork: the parked conversation has no snapshot at " + std::to_string(pos));
     if (!finish) {
         join_commit_here();
+        if (kv_bnkv() && cur_->bnkv_direct_active) spill_bnkv_here(*cur_, 0);
         const int n = (int) p.history.size();
         std::vector<size_t> full;   // the entry's layout: every buffer at its full length
         each_ctx(n, [&](void *, size_t b) { full.push_back(b); });
@@ -571,8 +576,10 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
         });
         if (kv_bnkv()) {
             const bool frz = n >= kBnkvMeanWarmup;
+            cur_->bnkv_direct_active = false;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
+                cur_->bnkv[il].direct_active = false;
                 bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
                 cur_->bnkv[il].mu_frozen = frz;
             }
@@ -595,6 +602,8 @@ void Engine::fork_copy_slot(int src, int pos, bool finish) {
     if (!c) throw std::runtime_error("fork: slot " + std::to_string(src) + " has no snapshot at " + std::to_string(pos));
     if (!finish) {
         join_commit_here();
+        if (kv_bnkv() && q.bnkv_direct_active) spill_bnkv_here(q, (int) q.history.size());
+        if (kv_bnkv() && cur_->bnkv_direct_active) spill_bnkv_here(*cur_, 0);
         std::vector<void *> dst;
         each_ctx(pos, [&](void * d, size_t) { dst.push_back(d); });
         size_t k = 0;
@@ -607,8 +616,10 @@ void Engine::fork_copy_slot(int src, int pos, bool finish) {
             so += f;
         });
         if (kv_bnkv()) {
+            cur_->bnkv_direct_active = false;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
+                cur_->bnkv[il].direct_active = false;
                 bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
                 cur_->bnkv[il].mu_frozen = q.bnkv[il].mu_frozen;
             }

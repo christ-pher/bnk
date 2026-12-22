@@ -184,7 +184,7 @@ public:
     void prefill(const std::vector<int32_t> & tokens);
     // VRAM for the context and the prompt path is elastic: KV for cells [0, cells) is mapped on demand
     // (the expert cache gives the bytes up), and rebalance() hands spare bytes back to the cache.
-    void ensure_ctx(int cells);
+    void ensure_ctx(int cells, int exact_cells = -1);
     void rebalance();
     size_t vram_budget() const { return budget_.limit() + (next_ ? next_->vram_budget() : 0); }
     size_t kv_bytes_mapped() const;
@@ -311,7 +311,7 @@ private:
     int rollback_here(int max_pos);
     void commit_here(int c);
     void join_commit_here();
-    void ensure_ctx_here(int cells);
+    void ensure_ctx_here(int cells, int exact_cells = -1);
     void rebalance_here();
     void save_counts_here();
     // forward_batch in four steps per stage: book the windows (and capture the graph); launch it after the previous
@@ -419,6 +419,7 @@ private:
         std::vector<DevBuf<uint32_t>> bnkv_cache_stamp;
         std::vector<half *> bnkv_host_k, bnkv_host_v;
         std::vector<BnkvLayerBuf> bnkv;
+        bool bnkv_direct_active = false;
         ~Seq() {
             for (half * p : bnkv_host_k) if (p) cudaFreeHost(p);
             for (half * p : bnkv_host_v) if (p) cudaFreeHost(p);
@@ -454,6 +455,7 @@ private:
     static constexpr size_t kGraphBytesEst = 24ull << 20;   // ~18 MiB measured per instantiated forward graph
     static constexpr int kMaxSlots = 8;
     void alloc_seq(Seq & q);
+    void spill_bnkv_here(Seq & q, int n_existing);
     void use(Seq * q);   // cur_ = q, and the drafter's slot with it
     template <typename F> void each_state(F && f);   // f(device ptr, floats) over every saved buffer
     size_t state_floats();
@@ -548,6 +550,7 @@ private:
     DevBuf<float> qfull_, k_, v_, q_, attn_o_, attn_scratch_;
     DevBuf<uint8_t> bnkv_sc_buf_;
     BnkvScratch bnkv_sc_;
+    BnkvCachePlan bnkv_plan_;
     DevBuf<float> rlogits_, rw_, sg_, su_, sh_, sgate_, shared_out_, moe_out_, logits_;
     DevBuf<int32_t> rids_, argmax_dev_, topk_ids_;
     DevBuf<float> topk_vals_;

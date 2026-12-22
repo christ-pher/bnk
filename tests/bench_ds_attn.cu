@@ -9,8 +9,19 @@
 #include <string>
 #include <cuda_fp16.h>
 #include "deepseek/ds_ops.h"
+#include "kernels/bnkv.cuh"
 #include "core/util.h"
 using namespace bnk;
+
+__global__ void bench_quant_comp_k(const half * comp, uint8_t * q4, half * sc, int n_comp) {
+    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (row >= n_comp || warp >= 2) return;
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = __half2float(comp[(int64_t) row * 512 + warp * 256 + lane * 8 + i]);
+    bnkv_rht_fwd<8>(x);
+    bnkv_quant_pack_warp<8>(x, q4 + (int64_t) row * 256 + warp * 128, sc + (int64_t) row * 2 + warp);
+}
 int main(int argc, char ** argv) {
     const int T = argc > 1 ? atoi(argv[1]) : 2048, reps = argc > 2 ? atoi(argv[2]) : 5;
     const int H = 64, D = 512, W = 128, R = 64, k_sel = 512, n_comp = 4096;
@@ -48,6 +59,7 @@ int main(int argc, char ** argv) {
     DevBuf<half> d_ckc_sc, d_cache_data;
     DevBuf<int32_t> d_cache_tag, d_miss_tok, d_miss_cnt;
     DevBuf<uint32_t> d_cache_stamp, d_miss_bits, d_step_ctr;
+    DevBuf<float> d_part_o, d_part_ml, d_s_hist;
     half * h_ckc = nullptr, * d_ckc_host = nullptr;
     DsBnkvCache dcache{};
     if (bench_bnkv) {
@@ -60,18 +72,18 @@ int main(int argc, char ** argv) {
         d_miss_cnt.alloc(1);
         d_miss_bits.alloc(kDsBnkvMissBitWords);
         d_step_ctr.alloc(1);
+        d_part_o.alloc((size_t) kDsBnkvMaxSplits * std::max(T, kMaxWindow) * H * D);
+        d_part_ml.alloc((size_t) kDsBnkvMaxSplits * std::max(T, kMaxWindow) * H * 2);
+        d_s_hist.alloc((size_t) std::max(T, kMaxWindow) * H * 512);
         CUDA_CHECK(cudaMemset(d_miss_cnt.p, 0, sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(d_miss_bits.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_step_ctr.p, 0, sizeof(uint32_t)));
         CUDA_CHECK(cudaHostAlloc(&h_ckc, (size_t) n_comp * D * sizeof(half), cudaHostAllocMapped | cudaHostAllocPortable));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_ckc_host, h_ckc, 0));
         memcpy(h_ckc, comp.data(), comp.size() * sizeof(half));
-        // Fill quantized WHT-4b roughly via random bytes + scales for latency benchmarking
-        std::vector<uint8_t> q4((size_t) n_comp * 256, 0x88);
-        std::vector<half> sc((size_t) n_comp * 2, __float2half(0.5f));
-        CUDA_CHECK(cudaMemcpy(d_ckc_q4.p, q4.data(), q4.size(), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_ckc_sc.p, sc.data(), sc.size() * sizeof(half), cudaMemcpyHostToDevice));
-        dcache = DsBnkvCache{d_cache_data.p, d_cache_tag.p, d_cache_stamp.p, d_miss_tok.p, d_miss_cnt.p, d_miss_bits.p, d_step_ctr.p};
+        bench_quant_comp_k<<<n_comp, 64, 0, st>>>(d_comp, d_ckc_q4.p, d_ckc_sc.p, n_comp);
+        dcache = DsBnkvCache{d_cache_data.p, d_cache_tag.p, d_cache_stamp.p, d_miss_tok.p, d_miss_cnt.p, d_miss_bits.p,
+                             d_step_ctr.p, d_part_o.p, d_part_ml.p, d_s_hist.p};
         ds_bnkv_cache_reset(dcache, st);
     }
     std::vector<float> reference;
@@ -127,7 +139,7 @@ int main(int argc, char ** argv) {
                : pass == 2 ? "window + 512 selected int8"
                : sel ? "window + 512 selected" : "window only",
                ms / reps, flops / (ms / reps / 1000) / 1e12);
-        if (compact && sel) {
+        if ((compact || bench_bnkv) && sel) {
             std::vector<float> values(q.size());
             CUDA_CHECK(cudaMemcpy(values.data(), d_out, values.size() * sizeof(float), cudaMemcpyDeviceToHost));
             if (pass == 1) reference = std::move(values);
@@ -139,7 +151,7 @@ int main(int argc, char ** argv) {
                     error += d * d;
                     norm += (double) reference[i] * reference[i];
                 }
-                printf("compact attention output relative L2 %.6g\n", sqrt(error / norm));
+                printf("%s attention output relative L2 %.6g\n", bench_bnkv ? "bnkv" : "compact", sqrt(error / norm));
             }
         }
     }

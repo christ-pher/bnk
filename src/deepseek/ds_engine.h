@@ -399,6 +399,7 @@ private:
     DevBuf<uint32_t> cand_;
     DevBuf<int32_t> bnkv_miss_tok_, bnkv_miss_cnt_;
     DevBuf<uint32_t> bnkv_miss_bits_, bnkv_step_ctr_;
+    DevBuf<float> bnkv_part_o_, bnkv_part_ml_, bnkv_s_hist_;
     int64_t lds_ = 0;        // row stride of scores_ (compressed rows of the longest context)
     int n_blocks_max_ = 0;
     DevBuf<float> eg_emb_, eg_kv_;

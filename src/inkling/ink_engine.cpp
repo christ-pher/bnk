@@ -65,7 +65,7 @@ void InkEngine::load(const std::string & path, const EngineOptions & opt) {
     load_rank(path, opt, gpus[0], n, 0);
     if (n == 2) {
         rank1_ = std::make_unique<InkEngine>();
-        rank1_->load_rank(path, opt, gpus[1], n, 1);
+        rank1_->load_rank(path, opt, gpus[1], n, 1, kv_bnkv() ? &bnkv_plan_ : nullptr);
         peer_ = rank1_.get();
         rank1_->peer_ = this;
         int ab = 0, ba = 0;
@@ -148,10 +148,10 @@ void InkEngine::alloc_visits(std::vector<Visit> & vs) {
             V.bnkv_vsc.alloc(sc_elems);
             V.bnkv_mu_k.alloc((size_t) Hkv * D);
             V.bnkv_mu_v.alloc((size_t) Hkv * D);
-            V.bnkv_cache_k.alloc((size_t) Hkv * kBnkvCacheCap * D);
-            V.bnkv_cache_v.alloc((size_t) Hkv * kBnkvCacheCap * D);
-            V.bnkv_cache_tag.alloc((size_t) Hkv * kBnkvCacheCap);
-            V.bnkv_cache_stamp.alloc((size_t) Hkv * kBnkvCacheCap);
+            V.bnkv_cache_k.alloc((size_t) Hkv * bnkv_plan_.cache_cap * D);
+            V.bnkv_cache_v.alloc((size_t) Hkv * bnkv_plan_.cache_cap * D);
+            V.bnkv_cache_tag.alloc((size_t) Hkv * bnkv_plan_.cache_cap);
+            V.bnkv_cache_stamp.alloc((size_t) Hkv * bnkv_plan_.cache_cap);
             const size_t host_bytes = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
             CUDA_CHECK(cudaHostAlloc((void **) &V.bnkv_host_k, host_bytes,
                                      cudaHostAllocMapped | cudaHostAllocPortable));
@@ -169,10 +169,17 @@ void InkEngine::alloc_visits(std::vector<Visit> & vs) {
             V.bnkv.cache_v = V.bnkv_cache_v.p;
             V.bnkv.cache_tag = V.bnkv_cache_tag.p;
             V.bnkv.cache_stamp = V.bnkv_cache_stamp.p;
-            V.bnkv.mu_frozen = false;
+            V.bnkv.cache_cold_sets = bnkv_plan_.cache_cold_sets;
+            V.bnkv.cache_cap = bnkv_plan_.cache_cap;
+            V.bnkv.direct_cap = bnkv_plan_.direct_cap;
             bnkv_layer_reset(V.bnkv, Hkv, D, st_);
+            // Non-owning view into direct_k/v so Regime A (pos <= direct_cap) runs native ink_attention_tc!
+            if (bnkv_plan_.direct_cap > 0) {
+                V.K.view(V.bnkv.direct_k(Hkv, D), (size_t) bnkv_plan_.direct_cap * c.kv_dim());
+                V.V.view(V.bnkv.direct_v(Hkv, D), (size_t) bnkv_plan_.direct_cap * c.kv_dim());
+            }
             kv_bytes_ += 2 * (q4_bytes + sc_elems * sizeof(half))
-                       + (size_t) Hkv * kBnkvCacheCap * (2 * D * sizeof(half) + 8);
+                       + (size_t) Hkv * bnkv_plan_.cache_cap * (2 * D * sizeof(half) + 8);
         } else {
             V.K.alloc((size_t) V.ring * c.kv_dim());
             V.V.alloc((size_t) V.ring * c.kv_dim());
@@ -204,7 +211,8 @@ void InkEngine::select_here(int slot) {
     cur_ = slot;
 }
 
-void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, int dev, int tp_n, int tp_rank) {
+void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, int dev, int tp_n, int tp_rank,
+                          const BnkvCachePlan * shared_plan) {
     opt_ = opt;
     dev_ = dev;
     tp_n_ = tp_n;
@@ -223,6 +231,33 @@ void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, i
 
     n_slots_ = std::max(1, opt.slots);
     if (n_slots_ > kInkMaxSlots) throw std::runtime_error("inkling: at most " + std::to_string(kInkMaxSlots) + " slots");
+    if (kv_bnkv()) {
+        int n_full = 0, n_swa = 0;
+        for (int v = 0; v < c.n_visits(); ++v) {
+            const int ip = v < c.n_layer ? v : c.loop_start + (v - c.n_layer) % c.n_core();
+            if (c.swa[ip]) ++n_swa;
+            else ++n_full;
+        }
+        if (shared_plan) {
+            bnkv_plan_ = *shared_plan;
+        } else {
+            size_t fr = 0, tot = 0;
+            CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+            const size_t full_q4 = (size_t) n_slots_ * n_full * (size_t) opt.max_ctx * c.n_head_kv * ((size_t) c.head_dim + 4);
+            const size_t swa_b = (size_t) n_slots_ * n_swa * 2ULL * (size_t) ring_ * c.kv_dim() * sizeof(half);
+            const size_t act_est = (size_t) W * (1024ULL * 1024ULL);   // ~2 GiB activations + scratch + GEMM
+            const size_t spark_est = (!opt.mtp.empty() && env_int("BNK_INK_SPARK", 1) != 0) ? (5ULL << 30) : 0ULL;
+            const size_t vis_est = !opt.mmproj.empty() ? (1ULL << 30) : 0ULL;
+            const size_t floor_b = full_q4 + swa_b + act_est + spark_est + vis_est + (1ULL << 30);
+            const size_t spare = fr > floor_b ? (fr - floor_b) : 0;
+            bnkv_plan_ = bnkv_plan_cache(opt.max_ctx, std::max(1, n_full), n_slots_, c.n_head_kv, c.head_dim, spare / 2);
+            if (opt.verbose) {
+                fprintf(stderr, "bnk: inkling: bnkv adaptive cache %dK/slot (direct FP16 <= %dK, %.0f MiB/GPU)\n",
+                        (bnkv_plan_.cache_cold_sets * kBnkvCacheWays) / 1024, bnkv_plan_.direct_cap / 1024,
+                        (double) n_full * n_slots_ * bnkv_plan_.vram_per_layer / (1024.0 * 1024.0));
+            }
+        }
+    }
     alloc_visits(visits_);
     parked_.resize(n_slots_);
     for (int sl = 1; sl < n_slots_; ++sl) {
@@ -301,11 +336,47 @@ void InkEngine::load_rank(const std::string & path, const EngineOptions & opt, i
 }
 
 // ------------------------------------------------------------------------------------------------ state
+void InkEngine::destroy_slot_graphs(int slot) {
+    DeviceScope ds(dev_);
+    for (auto & row : graphs_[slot])
+        for (auto & g : row)
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto & kv : bgraphs_) cudaGraphExecDestroy(kv.second);
+    bgraphs_.clear();
+}
+
+void InkEngine::spill_bnkv_visits(int slot, std::vector<Visit> & vs, int n_existing) {
+    if (!kv_bnkv()) return;
+    bool any = false;
+    for (const auto & V : vs) if (!V.window && V.bnkv.direct_active) { any = true; break; }
+    if (!any) return;
+    const InkConfig & c = model_.cfg;
+    for (InkEngine * r : ranks()) {
+        DeviceScope dr(r->dev_);
+        auto & rvs = (&vs == &visits_) ? r->visits_ : r->parked_[slot].visits;
+        for (auto & V : rvs) {
+            if (!V.window && V.bnkv.direct_active)
+                bnkv_spill_direct_to_compressed(V.bnkv, n_existing, c.n_head_kv, c.head_dim, r->st_);
+        }
+    }
+    for (InkEngine * r : ranks()) {
+        DeviceScope dr(r->dev_);
+        CUDA_CHECK(cudaStreamSynchronize(r->st_));
+    }
+    destroy_slot_graphs(slot);
+}
+
 void InkEngine::reset() {
     history_.clear();
     pending_T_ = 0;
     for (auto & k : ckpts_) k.pos = -1;
+    bool mode_changed = false;
+    if (kv_bnkv() && bnkv_plan_.direct_cap > 0) {
+        for (const auto & V : visits_)
+            if (!V.window && !V.bnkv.direct_active) { mode_changed = true; break; }
+    }
     for (InkEngine * r : ranks()) r->reset_here();
+    if (mode_changed) destroy_slot_graphs(cur_);
     if (spark_) spark_->restart(0);
 }
 
@@ -360,10 +431,10 @@ void InkEngine::load_ckpt(int slot) {
             orr += V.K.n;
             CUDA_CHECK(cudaMemcpyAsync(V.V.p, k.ring.data() + orr, V.V.n * 2, cudaMemcpyHostToDevice, st_));
             orr += V.V.n;
-        } else if (kv_bnkv()) {
+        } else if (kv_bnkv() && !V.bnkv.direct_active) {
             // Preserve mu_k/mu_v and mu_frozen so already-packed [0..k.pos) stays consistent with mu;
-            // reset cache tags/stamps so rolled-back tokens cannot produce stale VRAM cache hits.
-            bnkv_cache_reset(V.bnkv, model_.cfg.n_head_kv, st_);
+            // invalidate cache tags >= k.pos so rolled-back tokens cannot produce stale VRAM cache hits.
+            bnkv_cache_invalidate_from(V.bnkv, model_.cfg.n_head_kv, k.pos, st_);
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -686,19 +757,30 @@ void InkEngine::visit_a(int v, int ip, int T, int pos0, const InkLoop * loop, bo
     ink_post_proj(q, R, S, L.q_clip, L.rel_clip, c.qk_clip, c.rel_clip, swa ? nullptr : tau_.p, kc_, vc_, T, H, KVH, D,
                   c.n_rel, c.rms_eps, st_);
 
+    bool bnkv_comp_all = !swa && kv_bnkv();
+    for (int sg = 0; sg < nseg_; ++sg)
+        if ((*segs_[sg].visits)[v].bnkv.direct_active) bnkv_comp_all = false;
+    const bool bnkv_fused_gate = bnkv_comp_all && T <= kInkWin;
+    const bool bnkv_fused_wo = bnkv_fused_gate && !is_float_format(L.wo.type);
+    if (bnkv_fused_wo) {
+        act_.T = T;
+        act_.cols = QD;
+        act_.cols_pad = (QD + 31) & ~31;
+    }
     for (int sg = 0; sg < nseg_; ++sg) {
         const Seg & G = segs_[sg];
         Visit & V = (*G.visits)[v];
         const size_t r0 = (size_t) G.r0;
         const int Ts = G.T, p0 = G.pos0;
-        if (!V.window && kv_bnkv()) {
+        if (!V.window && kv_bnkv() && !V.bnkv.direct_active) {
             if (T <= kInkWin) {
                 bnkv_store_kv(kc_.p + r0 * KVD, vc_.p + r0 * KVD, V.bnkv, Ts, KVH, D, d_pos_.p + sg, 0, st_);
                 ink_rel_table(R + r0 * S, sink + r0 * S, L.rel_bias, c.extent(ip), c.n_rel, Ts, H,
                               attn_scratch_.p, st_, S, S);
-                bnkv_attn_decode(q + r0 * S, V.bnkv, nullptr, attn_.p + r0 * QD, Ts, H, KVH, D, d_pos_.p + sg, 0,
-                                 1.f / sqrtf((float) D), bnkv_sc_, st_, nullptr, 0,
-                                 BnkvBias{attn_scratch_.p, c.extent(ip), true, S});
+                bnkv_attn_decode(q + r0 * S, V.bnkv, bnkv_fused_gate ? (gate + r0 * S) : nullptr,
+                                 bnkv_fused_wo ? nullptr : (attn_.p + r0 * QD), Ts, H, KVH, D, d_pos_.p + sg, 0,
+                                 1.f / sqrtf((float) D), bnkv_sc_, st_, bnkv_fused_wo ? &act_ : nullptr, G.r0,
+                                 BnkvBias{attn_scratch_.p, c.extent(ip), true, S, false, S});
             } else {
                 bnkv_store_kv(kc_.p + r0 * KVD, vc_.p + r0 * KVD, V.bnkv, Ts, KVH, D, nullptr, p0, st_);
                 if (!V.bnkv.mu_frozen && p0 + Ts >= kBnkvMeanWarmup) {
@@ -731,8 +813,9 @@ void InkEngine::visit_a(int v, int ip, int T, int pos0, const InkLoop * loop, bo
             }
         }
     }
-    ink_mul_sigmoid_rows(attn_, gate, S, T, QD, st_);
-    mm(L.wo, attn_, QD, T, conv_in_, E);   // this rank's heads' share of the output (all-reduced next)
+    if (!bnkv_fused_gate) ink_mul_sigmoid_rows(attn_, gate, S, T, QD, st_);
+    if (bnkv_fused_wo) gemv(L.wo, &act_, nullptr, QD, T, conv_in_, E, false, st_);
+    else mm(L.wo, attn_, QD, T, conv_in_, E);   // this rank's heads' share of the output (all-reduced next)
 }
 
 // visit_b: the out projection's sum (this rank's partial + the peer's, added as the conv reads them) through its
@@ -892,6 +975,7 @@ void InkEngine::run(const int32_t * tokens, int T, bool keep) {
     const int pos0 = pos();
     if (T < 1 || T > chunk_) throw std::runtime_error("inkling: window out of range");
     if (pos0 + T > opt_.max_ctx) throw std::runtime_error("inkling: context full");
+    if (kv_bnkv() && pos0 + T > bnkv_plan_.direct_cap) spill_bnkv_visits(cur_, visits_, pos0);
     window_images_ = false;
     for (int t = 0; t < T; ++t) {
         const bool img = is_image_id(tokens[t]);
@@ -910,7 +994,7 @@ void InkEngine::run(const int32_t * tokens, int T, bool keep) {
         if (kv_bnkv() && T <= kInkWin && pos0 >= kBnkvMeanWarmup) {
             DeviceScope dr(r->dev_);
             for (auto & V : r->visits_) {
-                if (!V.window && !V.bnkv.mu_frozen) {
+                if (!V.window && !V.bnkv.direct_active && !V.bnkv.mu_frozen) {
                     bnkv_freeze_mean_and_repack(V.bnkv, c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pos0, r->st_);
                     V.bnkv.mu_frozen = true;
                 }
@@ -1110,6 +1194,10 @@ bool InkEngine::run_batched(const std::vector<BatchWin> & wins) {
     const InkConfig & c = model_.cfg;
     const int pa = pos(), pbp = (int) pb.history.size(), T = A.T + B.T;
     if (pa + A.T > opt_.max_ctx || pbp + B.T > opt_.max_ctx) throw std::runtime_error("inkling: context full");
+    if (kv_bnkv()) {
+        if (pa + A.T > bnkv_plan_.direct_cap) spill_bnkv_visits(A.slot, visits_, pa);
+        if (pbp + B.T > bnkv_plan_.direct_cap) spill_bnkv_visits(B.slot, pb.visits, pbp);
+    }
     const bool keep = A.commit_all;
     window_images_ = false;
     for (int t = 0; t < A.T; ++t) h_tok_[t] = A.tokens[t];
@@ -1128,7 +1216,7 @@ bool InkEngine::run_batched(const std::vector<BatchWin> & wins) {
             DeviceScope dr(r->dev_);
             if (pa >= kBnkvMeanWarmup) {
                 for (auto & V : r->visits_) {
-                    if (!V.window && !V.bnkv.mu_frozen) {
+                    if (!V.window && !V.bnkv.direct_active && !V.bnkv.mu_frozen) {
                         bnkv_freeze_mean_and_repack(V.bnkv, c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pa, r->st_);
                         V.bnkv.mu_frozen = true;
                     }
@@ -1136,7 +1224,7 @@ bool InkEngine::run_batched(const std::vector<BatchWin> & wins) {
             }
             if (pbp >= kBnkvMeanWarmup) {
                 for (auto & V : r->parked_[B.slot].visits) {
-                    if (!V.window && !V.bnkv.mu_frozen) {
+                    if (!V.window && !V.bnkv.direct_active && !V.bnkv.mu_frozen) {
                         bnkv_freeze_mean_and_repack(V.bnkv, c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pbp, r->st_);
                         V.bnkv.mu_frozen = true;
                     }

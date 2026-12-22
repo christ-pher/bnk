@@ -242,6 +242,7 @@ private:
         int row0 = 0;
         int pipe_pos0 = 0;
         int ctx_mapped = 0;
+        bool bnkv_direct_active = false;
         cudaGraphExec_t graphs[kChonkWin + 1][2][2] = {};        // single-slot full pipeline [T][dsa][commit_all]
         cudaGraphExec_t s0_graphs[2][kChonkWin + 1][2][2] = {};  // forward_pipe stage 0 [lane][T][dsa][commit_all]
         cudaGraphExec_t s1_graphs[2][kChonkWin + 1][2][2] = {};  // forward_pipe stage 1 [lane][T][dsa][commit_all]
@@ -296,12 +297,15 @@ private:
     int64_t ckpt_age_ = 0;
     int mtp_stage_ = 0;
     ChonkMtp mtp_;
+    BnkvCachePlan bnkv_plan_;
 
     void stage_res_to_mtp(int T);
     void feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0);
 
-    void ensure_ctx(int slot, int cells);
+    void destroy_slot_graphs(ConvSlot & cs);
+    void ensure_ctx(int slot, int cells, int exact_cells = -1);
     void release_ctx(int slot, int cells);
+    void spill_bnkv_slot(int slot, int s0_n, int s1_n = -1);
     void freeze_bnkv_means(int slot, int s0_pos, int s1_pos = -1);
     void evict_idle_for_stage(size_t si, int keep_slot, size_t need);
     void each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const;

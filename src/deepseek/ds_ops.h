@@ -63,11 +63,13 @@ void ds_attention(const float * q, const half * ring, const half * comp, const i
 void ds_attention_tc_i8(const float * q, const half * ring, const int8_t * comp, const float * scales, const int32_t * idx,
                         int k_sel, const float * sinks, float * out, int T, int H, int W, int n_rot, const int * pos0,
                         const float * inv_freq, float scale, cudaStream_t s, int origin);
-// bnkv (WHT-4b compressed latents in VRAM + 2-way VRAM exact-token cache + exact FP16 Pass-2 refinement from pinned RAM)
-constexpr int kDsBnkvCacheSets = 4096;
-constexpr int kDsBnkvCacheCap = kDsBnkvCacheSets * 2;
+// bnkv (WHT-4b compressed latents in VRAM + 4-way VRAM exact-token cache + exact FP16 Pass-2 refinement from pinned RAM)
+constexpr int kDsBnkvCacheSets = 2048;
+constexpr int kDsBnkvCacheWays = 4;
+constexpr int kDsBnkvCacheCap = kDsBnkvCacheSets * kDsBnkvCacheWays;
 constexpr int kDsBnkvMissCap = 1024;
 constexpr int kDsBnkvMissBitWords = 128;   // 4096-bit deduplication bloom filter for per-step cache misses
+constexpr int kDsBnkvMaxSplits = 25;       // up to 17 Pass-0/1 splits + 4 Stage-2a + 4 Stage-2b splits (fills all 80 SMs)
 struct DsBnkvCache {
     half * data = nullptr;        // [kDsBnkvCacheCap][512] in VRAM
     int32_t * tag = nullptr;      // [kDsBnkvCacheCap] (-1 = empty)
@@ -76,12 +78,15 @@ struct DsBnkvCache {
     int32_t * miss_cnt = nullptr; // [1] missed count
     uint32_t * miss_bits = nullptr;// [kDsBnkvMissBitWords] per-step miss deduplication bitmask
     uint32_t * step_ctr = nullptr;// [1] monotonic step counter
+    float * part_o = nullptr;     // [kDsBnkvMaxSplits][kMaxWindow][H][512] split-KV partial outputs (shared per stage)
+    float * part_ml = nullptr;    // [kDsBnkvMaxSplits][kMaxWindow][H][2] split-KV partial (m, l)
+    float * s_hist = nullptr;     // [kMaxWindow][H][512] L2-resident exact FP32 coarse logits
 };
 void ds_bnkv_cache_reset(const DsBnkvCache & cache, cudaStream_t s);
 void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
-                       cudaStream_t s, int origin = -1, DsBnkvCache cache = {});
+                       cudaStream_t s, int origin = -1, DsBnkvCache cache = {}, ActQ8 * q_out = nullptr, int q_row0 = 0);
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
                         const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo = 0);
 // after a prompt chunk: positions [p_from, p_to) of the linear window buffer (row p - origin) into the ring

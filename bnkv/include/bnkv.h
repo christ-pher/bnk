@@ -21,10 +21,19 @@ namespace bnkv {
 // Exact Host RAM backing (cudaHostAllocMapped | cudaHostAllocPortable, zero-copy UVA):
 //   - host_k, host_v : exact FP16 [max_ctx][Hkv][D]
 //
-// VRAM Exact-Token Cache (per layer, ~4.2 MB at D=128 Hkv=1):
+// VRAM Exact-Token Cache (per layer, adaptive 8K to 64K+ slots per KV head):
+//   - Token-major layout [cache_cap][Hkv][D] for cache_k, cache_v; head-major [Hkv][cache_cap] for tags/stamps.
 //   - Slots [0 .. kSinks)           : exact attention sinks (pinned forever)
-//   - Slots [kSinks .. kSinks+64)   : exact 64-token local ring (never evicted by Pass-2)
-//   - Slots [kSinks+64 .. kCacheCap): 2-way set-associative exact FP16 cache for Pass-2 refined tokens
+//   - Slots [kSinks .. kCacheBase)  : exact 64-token local ring (never evicted by Pass-2)
+//   - Slots [kCacheBase .. cache_cap): cache_cold_sets x 4-way set-associative exact cache using high-word
+//     Fibonacci XOR-folded hashing.
+//
+// Adaptive Dual-Mode (optional, enabled when direct_cap > 0):
+//   - Regime A (pos <= direct_cap): slots [kCacheBase .. kCacheBase + direct_cap) serve directly as a contiguous
+//     [direct_cap][Hkv][D] native FP16 KV cache (0.0% overhead, 0.00000 KL, native VRAM prefill).
+//   - Regime B (pos > direct_cap): one-shot spill_direct_to_compressed() mirrors [0..pos) to host_k/v, packs
+//     k_q4/v_q4 at HBM speed, and tags all [0..pos) in-place as warm 4-way exact cache hits with zero cold-cache
+//     data movement (enabled by the bijective hi==0 property of high-word XOR-folded hashing).
 
 constexpr int kSinks = 16;
 constexpr int kLocal = 64;
@@ -34,8 +43,23 @@ constexpr int kMaxRef = 4096;
 constexpr int kSplitsMax = 80;
 constexpr int kPass0Splits = 3;
 constexpr int kSparseScoreCap = 2560;
-constexpr int kCacheColdSets = 4096;
-constexpr int kCacheCap = kSinks + kLocal + kCacheColdSets * 2;
+constexpr int kDedupCap = 8192;
+constexpr int kCacheColdSets = 2048;
+constexpr int kCacheWays = 4;
+constexpr int kCacheBase = kSinks + kLocal;
+constexpr int kCacheCap = kCacheBase + kCacheColdSets * kCacheWays;
+
+// Hardware-adaptive VRAM cache and dual-mode spillover plan (computed once at engine init).
+struct CachePlan {
+    int cache_cold_sets = kCacheColdSets;  // power-of-2 4-way sets
+    int cache_cap = kCacheCap;             // kCacheBase + 4 * cache_cold_sets
+    int direct_cap = 0;                    // <= 4 * cache_cold_sets (0 = pure compressed mode)
+    size_t vram_per_layer = 0;             // bytes for cache_k + cache_v + cache_tag + cache_stamp (all Hkv heads)
+};
+
+// Automatically picks the largest power-of-2 4-way exact cache (and matching native FP16 direct_cap)
+// that fits inside avail_cache_bytes across (n_layers * n_slots), honoring BNKV_CACHE_K / BNKV_DIRECT.
+CachePlan plan_cache(int max_ctx, int n_layers, int n_slots, int Hkv, int D, size_t avail_cache_bytes);
 
 // Runtime refinement probability threshold tau (default 1e-3; override with BNKV_TAU).
 // By Markov's inequality, |{i : p_i > tau}| <= 1 / tau independent of context length N.
@@ -50,11 +74,22 @@ struct LayerBuf {
     half * host_v = nullptr;          // [max_ctx][Hkv][D] in mapped pinned host RAM
     float * mu_k = nullptr;           // [Hkv][D] in VRAM
     float * mu_v = nullptr;           // [Hkv][D] in VRAM
-    half * cache_k = nullptr;         // [Hkv][kCacheCap][D] in VRAM
-    half * cache_v = nullptr;         // [Hkv][kCacheCap][D] in VRAM
-    int32_t * cache_tag = nullptr;    // [Hkv][kCacheCap] in VRAM (-1 = empty)
-    uint32_t * cache_stamp = nullptr; // [Hkv][kCacheCap] in VRAM
+    half * cache_k = nullptr;         // [cache_cap][Hkv][D] in VRAM (token-major)
+    half * cache_v = nullptr;         // [cache_cap][Hkv][D] in VRAM (token-major)
+    int32_t * cache_tag = nullptr;    // [Hkv][cache_cap] in VRAM (-1 = empty)
+    uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM
+    int cache_cold_sets = kCacheColdSets;
+    int cache_cap = kCacheCap;
+    int direct_cap = 0;
+    bool direct_active = false;
     bool mu_frozen = false;
+
+    __host__ __device__ __forceinline__ half * direct_k(int Hkv, int D) const {
+        return cache_k ? (cache_k + (int64_t) kCacheBase * Hkv * D) : nullptr;
+    }
+    __host__ __device__ __forceinline__ half * direct_v(int Hkv, int D) const {
+        return cache_v ? (cache_v + (int64_t) kCacheBase * Hkv * D) : nullptr;
+    }
 };
 
 struct Scratch {
@@ -71,19 +106,20 @@ struct Scratch {
     uint32_t * active_mask = nullptr; // [Hkv][max_tiles] per-head active bitmask
     int32_t * active_cnt = nullptr;   // [Hkv] count of active tiles
     int32_t * ref_tok = nullptr;      // [Hkv][kMaxRef]
-    uint16_t * ref_tmask = nullptr;   // [Hkv][kMaxRef] per-row membership mask for sparse decode
+    uint32_t * ref_tmask = nullptr;   // [Hkv][kMaxRef] dense: head mask; sparse: row mask (lo16) | head mask (hi16)
+    int32_t * ref_cidx = nullptr;     // [Hkv][kMaxRef] >=0: zero-copy VRAM cache slot; -1: read from ref_k/ref_v
     int32_t * ref_cnt = nullptr;      // [Hkv]
-    half * ref_k = nullptr;           // [Hkv][kMaxRef][D]
-    half * ref_v = nullptr;           // [Hkv][kMaxRef][D]
-    uint8_t * ref_kq4 = nullptr;      // [Hkv][kMaxRef][D/2]
-    uint8_t * ref_vq4 = nullptr;      // [Hkv][kMaxRef][D/2]
-    half * ref_ksc = nullptr;         // [Hkv][kMaxRef]
-    half * ref_vsc = nullptr;         // [Hkv][kMaxRef]
+    half * ref_k = nullptr;           // [Hkv][kMaxRef][D] fallback exact FP16 K (all-pinned miss only)
+    half * ref_v = nullptr;           // [Hkv][kMaxRef][D] fallback exact FP16 V (all-pinned miss only)
     uint8_t * ref_miss = nullptr;     // [Hkv][kMaxRef]
+    int32_t * miss_idx = nullptr;     // [Hkv][kMaxRef] compact list of cache-miss indices
+    int32_t * miss_cnt = nullptr;     // [Hkv]
+    uint64_t * dedup_key = nullptr;   // [Hkv][kDedupCap] lock-free window-union deduplication keys
+    uint64_t * dedup_slot = nullptr;  // [Hkv][kDedupCap] lock-free window-union deduplication slots
     uint32_t * step_ctr = nullptr;    // [1]
 };
 
-// Optional architecture-specific attention modifiers (relative logit bias, virtual zero sink, strided Q,
+// Optional architecture-specific attention modifiers (relative logit bias, virtual zero sink, strided Q/gate,
 // or interleaved q|gate layout [T][H][2*D]).
 struct Bias {
     const float * table = nullptr; // [T][H][extent + 1] additive logit bias in log2(e) units (d >= extent -> [extent])
@@ -91,13 +127,20 @@ struct Bias {
     bool sink_zero = false;        // include virtual 0.0 logit in softmax denominator
     int64_t ldq = 0;               // optional row stride of q in floats (0 = packed H * D)
     bool interleaved_gate = false; // gate is qfull [T][H][2*D] where gate sits in [D..2*D) of each head
+    int64_t ldg = 0;               // optional row stride of gate in floats (0 = packed H * D, ignored if interleaved_gate)
 };
 
 size_t scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx);
 void scratch_bind(Scratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx);
 
-void layer_reset(const LayerBuf & lb, int Hkv, int D, cudaStream_t s = nullptr);
+void layer_reset(LayerBuf & lb, int Hkv, int D, cudaStream_t s = nullptr);
 void cache_reset(const LayerBuf & lb, int Hkv, cudaStream_t s = nullptr);
+void cache_invalidate_from(const LayerBuf & lb, int Hkv, int from_pos, cudaStream_t s = nullptr);
+
+// One-shot seamless spillover from Regime A (native FP16 in direct_k/v) to Regime B (WHT-4b + 4-way exact cache).
+// Mirrors [0..n_existing) to host_k/v, freezes mean and packs k_q4/v_q4 at HBM speed, and tags all [0..n_existing)
+// in-place as warm 4-way exact cache hits with zero cold-cache data movement.
+void spill_direct_to_compressed(LayerBuf & lb, int n_existing, int Hkv, int D, cudaStream_t s = nullptr);
 
 // Freeze causal online mean mu_k, mu_v from host_k/v[mean_beg..mean_end) (typically [16..512))
 // and repack [0..repack_end) into VRAM 4-bit WHT buffers. Called once per conversation at pos >= 512.

@@ -543,6 +543,9 @@ void DsEngine::alloc_seq(Seq & q) {
         bnkv_miss_cnt_.alloc(1);
         bnkv_miss_bits_.alloc(kDsBnkvMissBitWords);
         bnkv_step_ctr_.alloc(1);
+        bnkv_part_o_.alloc((size_t) kDsBnkvMaxSplits * kMaxWindow * c.n_head * c.head_dim);
+        bnkv_part_ml_.alloc((size_t) kDsBnkvMaxSplits * kMaxWindow * c.n_head * 2);
+        bnkv_s_hist_.alloc((size_t) kMaxWindow * c.n_head * 512);
         CUDA_CHECK(cudaMemsetAsync(bnkv_miss_cnt_.p, 0, sizeof(int32_t), st_));
         CUDA_CHECK(cudaMemsetAsync(bnkv_miss_bits_.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t), st_));
         CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
@@ -1193,12 +1196,18 @@ void DsEngine::attn(int il, int T) {
                 ds_topk_select(scores_.p + r * lds_, lds_, w.T, ratio, c.idx_topk, pos0, cand, c.cand_bs, idx_.p + r * c.idx_topk, st_);
             }
             if (use_bnkv) {
+                if (wi == 0) {
+                    act2_.T = T;
+                    act2_.cols = (int64_t) H * D;
+                    act2_.cols_pad = ((int64_t) H * D + 31) & ~31;
+                }
                 DsBnkvCache dcache{w.q->ckc_cache[ks].p, w.q->ckc_cache_tag[ks].p, w.q->ckc_cache_stamp[ks].p,
-                                   bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p};
+                                   bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p,
+                                   bnkv_part_o_.p, bnkv_part_ml_.p, bnkv_s_hist_.p};
                 ds_attention_bnkv(q_.p + r * H * D, w.q->ring[il], w.q->ckc_q4[ks], w.q->ckc_sc[ks],
                                   w.q->ckc_host_dev[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
                                   attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_, -1,
-                                  dcache);
+                                  dcache, &act2_, w.r0);
             } else
                 ds_attention(q_.p + r * H * D, w.q->ring[il], w.q->ckc[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
                              attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_);
@@ -1211,7 +1220,7 @@ void DsEngine::attn(int il, int T) {
     // the grouped low-rank output projection: group g takes heads [g * H/G, (g+1) * H/G)
     // (one quantization of the whole row, one block-diagonal GEMV: 8 x 2 launches were 16)
     const int G = c.o_groups, GW = H * D / G, OL = c.o_lora;
-    quantize_act(attn_o_, (int64_t) H * D, T, (int64_t) H * D, act2_, st_);
+    if (!(ratio && kv_bnkv())) quantize_act(attn_o_, (int64_t) H * D, T, (int64_t) H * D, act2_, st_);
     if (L.o_a.layout == 1 && OL % 16 == 0) {
         ActQ8 av = act2_;
         av.cols = GW;

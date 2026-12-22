@@ -1005,14 +1005,25 @@ void ds_attention_tc_i8(const float * q, const half * ring, const int8_t * comp,
 }
 
 // ------------------------------------------------------------------------------------------ bnkv MLA attention (D=512)
-// Fast two-pass exact-refinement attention for DeepSeek compressed latents:
-//   - Pass 0 (local sliding window): exact FP16 with KB=4 ILP
-//   - Pass 1 (selected compressed rows): VRAM WHT-4b with shared float2[256] LUT, single-decode per key, KB=2 ILP
-//   - Pass 2 (p_coarse > tau): 2-way set-associative VRAM exact-token cache (4 MB/KV-src-layer) -> pinned host_ckc fallback
-//   - Post-pass 1-block writeback updates the 2-way cache race-free for subsequent layers & steps.
+// Fast two-regime exact-refinement attention for DeepSeek compressed latents:
+//   - Pass 0 (local sliding window): exact FP16
+//   - Pass 1 (selected compressed rows): VRAM WHT-4b (3.94x smaller VRAM!)
+//   - Pass 2 (p_coarse > tau): 4-way set-associative VRAM exact-token cache (4 MB/KV-src-layer) -> pinned host_ckc fallback
+//   - Multi-block race-free 4-way cache writeback updates cache for subsequent layers & steps.
 __device__ __forceinline__ int ds_bnkv_set_base(int c) {
     const uint32_t h = (uint32_t) c * 2654435761u;
-    return (int) ((h >> 20) & (kDsBnkvCacheSets - 1)) << 1;
+    return (int) ((h >> 21) & (kDsBnkvCacheSets - 1)) << 2;
+}
+
+__device__ __forceinline__ const half * ds_bnkv_cache_probe(const DsBnkvCache & cache, int c) {
+    if (!cache.tag || !cache.data) return nullptr;
+    const int s0 = ds_bnkv_set_base(c);
+    const int4 tags = *(const int4 *) &cache.tag[s0];
+    if (tags.x == c) return cache.data + (int64_t) s0 * 512;
+    if (tags.y == c) return cache.data + (int64_t) (s0 + 1) * 512;
+    if (tags.z == c) return cache.data + (int64_t) (s0 + 2) * 512;
+    if (tags.w == c) return cache.data + (int64_t) (s0 + 3) * 512;
+    return nullptr;
 }
 
 __global__ void ds_bnkv_cache_reset_k(int32_t * tag, uint32_t * stamp, int n) {
@@ -1023,25 +1034,40 @@ __global__ void ds_bnkv_cache_reset_k(int32_t * tag, uint32_t * stamp, int n) {
     }
 }
 
-__global__ void __launch_bounds__(256) ds_bnkv_cache_wb_k(const half * __restrict__ host_ckc, DsBnkvCache cache) {
+__global__ void __launch_bounds__(256) ds_bnkv_cache_wb_k(const half * __restrict__ host_ckc, DsBnkvCache cache,
+                                                          bool reset_in_wb) {
     if (!cache.data || !cache.tag || !cache.stamp || !cache.miss_cnt || !cache.miss_tok || !cache.step_ctr) return;
     const int n_miss = min(*cache.miss_cnt, kDsBnkvMissCap);
-    const uint32_t stamp = *cache.step_ctr + 1u;
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (n_miss <= 0 && !reset_in_wb) return;
+    const uint32_t stamp = *cache.step_ctr + (reset_in_wb ? 1u : 0u);
+    const int warp_id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int n_warps = gridDim.x * 8;
+    const int lane = threadIdx.x & 31;
     constexpr int D = 512;
 
-    for (int i = w; i < n_miss; i += 8) {
+    for (int i = warp_id; i < n_miss; i += n_warps) {
         const int c = cache.miss_tok[i];
         if (c < 0) continue;
         const int s0 = ds_bnkv_set_base(c);
         int way = -1;
         if (lane == 0) {
-            if (cache.tag[s0] == c || cache.tag[s0 + 1] == c) way = -1;
-            else if (cache.tag[s0] < 0) way = 0;
-            else if (cache.tag[s0 + 1] < 0) way = 1;
-            else if (cache.stamp[s0] == stamp && cache.stamp[s0 + 1] != stamp) way = 1;
-            else if (cache.stamp[s0 + 1] == stamp && cache.stamp[s0] != stamp) way = 0;
-            else way = (int) ((stamp ^ (uint32_t) c) & 1u);
+            const int4 tags = *(const int4 *) &cache.tag[s0];
+            if (tags.x == c || tags.y == c || tags.z == c || tags.w == c) way = -1;
+            else if (tags.x < 0) way = 0;
+            else if (tags.y < 0) way = 1;
+            else if (tags.z < 0) way = 2;
+            else if (tags.w < 0) way = 3;
+            else {
+                const uint4 st4 = *(const uint4 *) &cache.stamp[s0];
+                const uint32_t st_arr[4] = {st4.x, st4.y, st4.z, st4.w};
+                const int bw = (int) ((stamp ^ (uint32_t) c) & 3u);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int cand = (bw + k) & 3;
+                    if (st_arr[cand] != stamp) { way = cand; break; }
+                }
+                if (way < 0) way = bw;
+            }
             if (way >= 0 && atomicExch(&cache.stamp[s0 + way], stamp) == stamp) way = -1;
         }
         way = __shfl_sync(0xffffffffu, way, 0);
@@ -1054,11 +1080,13 @@ __global__ void __launch_bounds__(256) ds_bnkv_cache_wb_k(const half * __restric
         __syncwarp();
         if (lane == 0) cache.tag[slot] = c;
     }
-    __syncthreads();
-    if (cache.miss_bits && threadIdx.x < kDsBnkvMissBitWords) cache.miss_bits[threadIdx.x] = 0u;
-    if (threadIdx.x == 0) {
-        *cache.miss_cnt = 0;
-        *cache.step_ctr = stamp;
+    if (reset_in_wb) {
+        __syncthreads();
+        if (cache.miss_bits && threadIdx.x < kDsBnkvMissBitWords) cache.miss_bits[threadIdx.x] = 0u;
+        if (threadIdx.x == 0) {
+            *cache.miss_cnt = 0;
+            *cache.step_ctr = stamp;
+        }
     }
 }
 
@@ -1276,12 +1304,7 @@ __global__ void __launch_bounds__(256) attention_bnkv_k(const float * __restrict
             const float s_c = sm_s[k];
             if (s_c <= thr) continue;
             const int c = idx[(int64_t) t * k_sel + k];
-            const half * hrow = nullptr;
-            if (cache.tag && cache.data) {
-                const int s0 = ds_bnkv_set_base(c);
-                if (cache.tag[s0] == c) hrow = cache.data + (int64_t) s0 * D;
-                else if (cache.tag[s0 + 1] == c) hrow = cache.data + (int64_t) (s0 + 1) * D;
-            }
+            const half * hrow = ds_bnkv_cache_probe(cache, c);
             if (!hrow) {
                 hrow = host_ckc + (int64_t) c * D;
                 if (lane == 0 && cache.miss_cnt && cache.miss_tok) {
@@ -1861,12 +1884,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
             uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
             if (u < n_ref) {
                 const int c = s_sel[s_ref[u]];
-                const half * hrow = nullptr;
-                if (cache.tag && cache.data) {
-                    const int s0 = ds_bnkv_set_base(c);
-                    if (cache.tag[s0] == c) hrow = cache.data + (int64_t) s0 * D;
-                    else if (cache.tag[s0 + 1] == c) hrow = cache.data + (int64_t) (s0 + 1) * D;
-                }
+                const half * hrow = ds_bnkv_cache_probe(cache, c);
                 if (!hrow) {
                     hrow = host_ckc + (int64_t) c * D;
                     if ((tid & 7) == 0 && cache.miss_cnt && cache.miss_tok) {
@@ -1993,22 +2011,981 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
     }
 }
 
+// ------------------------------------------------------------------------------------------ 2-Kernel Split-KV Tensor-Core MLA (fills all 80 V100 SMs at T=1..8!)
+// Kernel 1 (ds_bnkv_split_p01_k): grid = dim3(H/16, T, n_splits) -> 80 CTAs at T=5, n_splits=4 (58 KB SMEM!).
+//   - split == 0: exact FP16 sliding window (Pass 0) -> part_o[0], part_ml[0]
+//   - split >= 1: WHT-4b selected latents sliced across (n_splits - 1) splits -> part_o[split], part_ml[split], L2 FP32 s_hist
+// Kernel 2 (ds_bnkv_refine_combine_k): grid = dim3(H/16, T) (58 KB SMEM!).
+//   - Combines partial splits, scans L2 s_hist for 16-head union n_ref; fast-paths n_ref==0 with 1 RHT_inv + de-RoPE;
+//     when n_ref > 0, runs Stage 2a (coarse sub using L2 s_hist, no Q*K^T!) + Stage 2b (exact FP16 4-way cache).
+constexpr size_t kBnkvSpSmem = kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP;   // 59,392 B (58.0 KB)
+static_assert(kBnkvTcQ + kBnkvTcK >= (size_t) kBnkvTcHeads * 512 * 4, "Os fits in Qs + Ks");
+
+__global__ void __launch_bounds__(kBnkvTcThreads, 1)
+ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring,
+                    const uint8_t * __restrict__ ckc_q4, const half * __restrict__ ckc_sc,
+                    const int32_t * __restrict__ idx, int k_sel, int T, int H, int W,
+                    const int * pos0p, float scale, int origin, int n_splits, DsBnkvCache cache) {
+    namespace wm = nvcuda::wmma;
+    constexpr int D = 512;
+    extern __shared__ __align__(32) unsigned char tc_smem[];
+    half * Qs = (half *) tc_smem;
+    half * Ks = (half *) (tc_smem + kBnkvTcQ);
+    float * Ss = (float *) (tc_smem + kBnkvTcQ + kBnkvTcK);
+    half * Ps = (half *) (tc_smem + kBnkvTcQ + kBnkvTcK + kBnkvTcS);
+    float * Os = (float *) tc_smem;
+
+    __shared__ half2 sm_lut[256];
+    __shared__ int32_t s_tile_sel[kBnkvTcRows];
+    __shared__ float s_qf[kBnkvTcHeads], s_corr[kBnkvTcHeads];
+
+    const int hb = blockIdx.x * kBnkvTcHeads;
+    const int t = blockIdx.y;
+    const int split = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos = *pos0p + t;
+
+    // Reset per-step miss tracking before Kernel 2 starts (single CTA (0,0,0) -> enables multi-block writeback!)
+    if (split == 0 && blockIdx.x == 0 && t == 0) {
+        if (cache.miss_bits && tid < kDsBnkvMissBitWords) cache.miss_bits[tid] = 0u;
+        if (tid == 0) {
+            if (cache.miss_cnt) *cache.miss_cnt = 0;
+            if (cache.step_ctr) atomicAdd(cache.step_ctr, 1u);
+        }
+    }
+
+    const int sr = warp & 1, sk = (warp >> 1) * 128;
+    const int oc = warp * 64;
+    const int hh = tid >> 4, lr = tid & 15;
+    const int fr = tid >> 3, fv = (tid & 7) * 64;
+
+    if (split > 0) {
+        const int n_p1 = n_splits - 1;
+        const int n_tiles = (k_sel + kBnkvTcRows - 1) / kBnkvTcRows;
+        const int t_per = (n_tiles + n_p1 - 1) / n_p1;
+        const int tbeg = (split - 1) * t_per;
+        const int tend = min(n_tiles, tbeg + t_per);
+        if (!idx || k_sel <= 0 || tbeg >= tend) {
+            if (lr == 0) {
+                const int64_t slot = ((int64_t) split * T + t) * H + hb + hh;
+                cache.part_ml[slot * 2] = -1e30f;
+                cache.part_ml[slot * 2 + 1] = 0.f;
+            }
+            return;
+        }
+        sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
+        Ss[tid] = (float) (tid >> 4);
+        for (int h_loc = warp; h_loc < kBnkvTcHeads; h_loc += 8) {
+            const float * qr = q + ((int64_t) t * H + hb + h_loc) * D;
+            float x0[8], x1[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                x0[i] = qr[lane * 8 + i];
+                x1[i] = qr[256 + lane * 8 + i];
+            }
+            bnkv_rht_fwd<8>(x0);
+            bnkv_rht_fwd<8>(x1);
+            float a = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a = fmaxf(a, fmaxf(fabsf(x0[i]), fabsf(x1[i])));
+            a = warp_max(a);
+            const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.f, 12 - e);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                Qs[h_loc * kTcLd + lane * 8 + i] = __float2half_rn(x0[i] * up);
+                Qs[h_loc * kTcLd + 256 + lane * 8 + i] = __float2half_rn(x1[i] * up);
+            }
+            if (lane == 0) s_qf[h_loc] = scale / up;
+        }
+        __syncthreads();
+
+        int rowmap[8];
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> f;
+            wm::load_matrix_sync(f, Ss, 16, wm::mem_row_major);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) rowmap[i] = (int) f.x[i];
+        }
+        wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+        for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+        float m = -1e30f, l = 0.f;
+
+        const int lane8 = tid & 7;
+        const int half_id = lane8 >> 2;
+        const int c8_base = lane8 * 8;
+        const int32_t * idx_row = idx + (int64_t) t * k_sel;
+        float * hist_row = cache.s_hist + ((int64_t) t * H + hb + hh) * k_sel;
+
+        for (int tile = tbeg; tile < tend; ++tile) {
+            const int r0 = tile * kBnkvTcRows;
+            if (tid < kBnkvTcRows) {
+                const int jj = r0 + tid;
+                s_tile_sel[tid] = (jj < k_sel) ? idx_row[jj] : -1;
+            }
+            __syncthreads();
+
+            const int c = s_tile_sel[fr];
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+            if (c >= 0) {
+                const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
+                const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pk = qp4[i];
+                    uint4 u;
+                    half2 * h2 = (half2 *) &u;
+                    h2[0] = __hmul2(sm_lut[pk & 0xffu], sc2);
+                    h2[1] = __hmul2(sm_lut[(pk >> 8) & 0xffu], sc2);
+                    h2[2] = __hmul2(sm_lut[(pk >> 16) & 0xffu], sc2);
+                    h2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], sc2);
+                    d4[i] = u;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            {
+                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+                wm::fill_fragment(acc, 0.f);
+#pragma unroll
+                for (int kk = 0; kk < 128; kk += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                    wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                    wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                    wm::mma_sync(acc, a, b, acc);
+                }
+                wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+            }
+            __syncthreads();
+
+            {
+                const float qf = s_qf[hh];
+                float sv[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int rr = lr + 16 * k, jj = r0 + rr;
+                    const bool ok = jj < k_sel && s_tile_sel[rr] >= 0;
+                    const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                    sv[k] = ok ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+                    if (jj < k_sel) hist_row[jj] = sv[k];
+                }
+                float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+                const float mn = fmaxf(m, mt);
+                const float corr = (m > -1e29f && mn > -1e29f) ? __expf(m - mn) : 0.f;
+                float psum = 0.f;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int rr = lr + 16 * k, jj = r0 + rr;
+                    const bool ok = jj < k_sel && s_tile_sel[rr] >= 0;
+                    const float pv = (ok && mn > -1e29f) ? __expf(sv[k] - mn) : 0.f;
+                    psum += pv;
+                    Ps[hh * kTcLdP + rr] = __float2half_rn(pv * kTcPScale);
+                }
+#pragma unroll
+                for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                l = l * corr + psum;
+                m = mn;
+                if (lr == 0) s_corr[hh] = corr;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int f = 0; f < 4; ++f)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+            for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                    wm::mma_sync(o[f], a, b, o[f]);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (lr == 0) {
+            const int64_t slot = ((int64_t) split * T + t) * H + hb + hh;
+            cache.part_ml[slot * 2] = m;
+            cache.part_ml[slot * 2 + 1] = l;
+        }
+#pragma unroll
+        for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+        __syncthreads();
+        float * po_base = cache.part_o + (((int64_t) split * T + t) * H + hb) * D;
+        for (int i = tid; i < kBnkvTcHeads * (D / 4); i += kBnkvTcThreads) {
+            const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+            *(float4 *) (po_base + h_loc * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+        }
+        return;
+    }
+
+    // ---- split == 0: Exact FP16 local sliding window (Pass 0)
+    const int n_win = min(W, pos + 1);
+    const int p_first = pos - n_win + 1;
+    Ss[tid] = (float) (tid >> 4);
+    for (int h_loc = warp; h_loc < kBnkvTcHeads; h_loc += 8) {
+        const float * qr = q + ((int64_t) t * H + hb + h_loc) * D;
+        float a = 0.f;
+        for (int c = lane; c < D; c += 32) a = fmaxf(a, fabsf(qr[c]));
+        a = warp_max(a);
+        const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.f, 12 - e);
+        for (int c = lane; c < D; c += 32) Qs[h_loc * kTcLd + c] = __float2half_rn(qr[c] * up);
+        if (lane == 0) s_qf[h_loc] = scale / up;
+    }
+    __syncthreads();
+
+    int rowmap[8];
+    {
+        wm::fragment<wm::accumulator, 16, 16, 16, float> f;
+        wm::load_matrix_sync(f, Ss, 16, wm::mem_row_major);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rowmap[i] = (int) f.x[i];
+    }
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+    float m = -1e30f, l = 0.f;
+
+    for (int r0 = 0; r0 < n_win; r0 += kBnkvTcRows) {
+        const int j = r0 + fr;
+        uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+        if (j < n_win) {
+            const int p = p_first + j;
+            const half * src = ring + (int64_t) (origin >= 0 ? p - origin : p % kDsRing) * D + fv;
+            const uint4 * s4 = (const uint4 *) src;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = s4[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+        }
+        __syncthreads();
+
+        {
+            const float qf = s_qf[hh];
+            float sv[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int rr = lr + 16 * k, jj = r0 + rr;
+                const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                sv[k] = (jj < n_win) ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+            }
+            float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+            for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float mn = fmaxf(m, mt);
+            const float corr = (m > -1e29f && mn > -1e29f) ? __expf(m - mn) : 0.f;
+            float psum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const float pv = (r0 + lr + 16 * k < n_win) ? __expf(sv[k] - mn) : 0.f;
+                psum += pv;
+                Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pv * kTcPScale);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+            l = l * corr + psum;
+            m = mn;
+            if (lr == 0) s_corr[hh] = corr;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+        for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                wm::mma_sync(o[f], a, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lr == 0) {
+        const int64_t slot = ((int64_t) 0 * T + t) * H + hb + hh;
+        cache.part_ml[slot * 2] = m;
+        cache.part_ml[slot * 2 + 1] = l;
+    }
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+    float * po_base = cache.part_o + ((int64_t) t * H + hb) * D;
+    for (int i = tid; i < kBnkvTcHeads * (D / 4); i += kBnkvTcThreads) {
+        const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+        *(float4 *) (po_base + h_loc * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+    }
+}
+
+// Kernel 2 (ds_bnkv_stage2_split_k): grid = dim3(H/16, T, n_rs) -> 80 CTAs at T=5, n_rs=4 (58 KB SMEM!).
+//   - Each split rs owns a disjoint slice [k_beg, k_end) of k_sel, scans L2 FP32 s_hist, and runs Stage 2a (coarse sub
+//     without Q*K^T!) + Stage 2b (exact FP16 4-way cache) in parallel across ALL 80 SMs!
+// Kernel 3 (ds_bnkv_final_combine_k): grid = dim3(H, T) = 320 CTAs, 64 threads (2 warps), 0 dynamic SMEM!
+//   - Combines Pass 0, Pass 1, Stage 2a, Stage 2b in registers, applies 1 RHT_inv + de-RoPE, writes out[] + optional
+//     ActQ8, and executes fused 4-way VRAM cache writeback epilogue (eliminates ds_bnkv_cache_wb_k & quantize_act!).
+__device__ __forceinline__ void ds_quant8_store(const float (&r)[8], int64_t i, ActQ8 q) {
+    float amax = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(r[k]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float dd = amax / 127.f;
+    const float id = dd > 0.f ? 1.f / dd : 0.f;
+    const int a0 = __float2int_rn(r[0] * id), b0 = __float2int_rn(r[1] * id),
+              c0 = __float2int_rn(r[2] * id), e0 = __float2int_rn(r[3] * id);
+    const int a1 = __float2int_rn(r[4] * id), b1 = __float2int_rn(r[5] * id),
+              c1 = __float2int_rn(r[6] * id), e1 = __float2int_rn(r[7] * id);
+    *(char4 *) (q.q + i) = make_char4((signed char) a0, (signed char) b0, (signed char) c0, (signed char) e0);
+    *(char4 *) (q.q + i + 4) = make_char4((signed char) a1, (signed char) b1, (signed char) c1, (signed char) e1);
+    const int lane = threadIdx.x & 31;
+    if ((lane & 3) == 0) q.d[i / 32] = dd;
+    if (q.s) {
+        int sm = a0 + b0 + c0 + e0 + a1 + b1 + c1 + e1;
+        sm += __shfl_xor_sync(0xffffffffu, sm, 1);
+        if ((lane & 1) == 0) q.s[i / 16] = (int16_t) sm;
+    }
+    if (q.h) {
+        *(half2 *) (q.h + i) = __floats2half2_rn(fminf(fmaxf(r[0], -65504.f), 65504.f), fminf(fmaxf(r[1], -65504.f), 65504.f));
+        *(half2 *) (q.h + i + 2) = __floats2half2_rn(fminf(fmaxf(r[2], -65504.f), 65504.f), fminf(fmaxf(r[3], -65504.f), 65504.f));
+        *(half2 *) (q.h + i + 4) = __floats2half2_rn(fminf(fmaxf(r[4], -65504.f), 65504.f), fminf(fmaxf(r[5], -65504.f), 65504.f));
+        *(half2 *) (q.h + i + 6) = __floats2half2_rn(fminf(fmaxf(r[6], -65504.f), 65504.f), fminf(fmaxf(r[7], -65504.f), 65504.f));
+    }
+}
+
+// Direct-to-Cache Single-Fetch Miss Elimination for DeepSeek Split-KV MLA:
+//   1. ds_bnkv_mark_misses_k (grid = dim3(H/16, T)): scans L2 FP32 s_hist, pins cache hits (cache.stamp[slot] = stamp),
+//      and deduplicates misses across ALL 64 heads x T rows via miss_bits into miss_tok/miss_cnt!
+//   2. ds_bnkv_fetch_misses_k (grid = 80, 256 threads): reads each UNIQUE missed row ONCE over PCIe across all 80 SMs
+//      directly into an unpinned 4-way cache slot! Eliminates 20x PCIe read amplification in Stage 2b AND eliminates
+//      post-pass cache writeback completely!
+__global__ void __launch_bounds__(256)
+ds_bnkv_mark_misses_k(const int32_t * __restrict__ idx, int k_sel, const float * __restrict__ sinks,
+                      int T, int H, float tau, int n_splits, DsBnkvCache cache) {
+    if (!cache.data || !cache.tag || !cache.stamp || !cache.miss_cnt || !cache.miss_tok || !cache.step_ctr) return;
+    __shared__ float s_thr[kBnkvTcHeads];
+    const int hb = blockIdx.x * kBnkvTcHeads;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    if (tid < kBnkvTcHeads) {
+        const int h_loc = tid;
+        float M = -1e30f;
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t sl = ((int64_t) s * T + t) * H + hb + h_loc;
+            if (cache.part_ml[sl * 2 + 1] > 0.f) M = fmaxf(M, cache.part_ml[sl * 2]);
+        }
+        float L = __expf(sinks[hb + h_loc] - M);
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t sl = ((int64_t) s * T + t) * H + hb + h_loc;
+            const float ls = cache.part_ml[sl * 2 + 1];
+            if (ls > 0.f) L += ls * __expf(cache.part_ml[sl * 2] - M);
+        }
+        s_thr[h_loc] = M + logf(fmaxf(tau * L, 1e-30f));
+    }
+    __syncthreads();
+
+    const uint32_t stamp = *cache.step_ctr;
+    const int32_t * idx_row = idx + (int64_t) t * k_sel;
+    const float * hist_base = cache.s_hist + ((int64_t) t * H + hb) * k_sel;
+    for (int k = tid; k < k_sel; k += 256) {
+        const int c = idx_row[k];
+        if (c < 0) continue;
+        bool hit = false;
+#pragma unroll
+        for (int h_loc = 0; h_loc < kBnkvTcHeads; ++h_loc) {
+            if (hist_base[(int64_t) h_loc * k_sel + k] > s_thr[h_loc]) { hit = true; break; }
+        }
+        if (!hit) continue;
+        const int s0 = ds_bnkv_set_base(c);
+        const int4 tags = *(const int4 *) &cache.tag[s0];
+        int slot = -1;
+        if (tags.x == c) slot = s0;
+        else if (tags.y == c) slot = s0 + 1;
+        else if (tags.z == c) slot = s0 + 2;
+        else if (tags.w == c) slot = s0 + 3;
+        if (slot >= 0) {
+            cache.stamp[slot] = stamp;
+        } else {
+            bool push = true;
+            if (cache.miss_bits) {
+                const uint32_t bit = 1u << (c & 31);
+                const uint32_t prev = atomicOr(&cache.miss_bits[(c >> 5) & (kDsBnkvMissBitWords - 1)], bit);
+                push = (prev & bit) == 0u;
+            }
+            if (push) {
+                const int dst = atomicAdd(cache.miss_cnt, 1);
+                if (dst < kDsBnkvMissCap) cache.miss_tok[dst] = c;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+ds_bnkv_fetch_misses_k(const half * __restrict__ host_ckc, DsBnkvCache cache) {
+    if (!host_ckc || !cache.data || !cache.tag || !cache.stamp || !cache.miss_cnt || !cache.miss_tok || !cache.step_ctr) return;
+    const int n_miss = min(*cache.miss_cnt, kDsBnkvMissCap);
+    if (n_miss <= 0) return;
+    const uint32_t stamp = *cache.step_ctr;
+    const int warp_id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int n_warps = gridDim.x * 8;
+    const int lane = threadIdx.x & 31;
+    constexpr int D = 512;
+
+    for (int i = warp_id; i < n_miss; i += n_warps) {
+        const int c = cache.miss_tok[i];
+        if (c < 0) continue;
+        const int s0 = ds_bnkv_set_base(c);
+        int way = -1;
+        if (lane == 0) {
+            const int4 tags = *(const int4 *) &cache.tag[s0];
+            if (tags.x != c && tags.y != c && tags.z != c && tags.w != c) {
+                const int32_t t_arr[4] = {tags.x, tags.y, tags.z, tags.w};
+                const int bw = (int) ((stamp ^ (uint32_t) c) & 3u);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int cand = (bw + k) & 3;
+                    if (t_arr[cand] < 0 && atomicExch(&cache.stamp[s0 + cand], stamp) != stamp) {
+                        way = cand;
+                        break;
+                    }
+                }
+                if (way < 0) {
+                    const uint4 st4 = *(const uint4 *) &cache.stamp[s0];
+                    const uint32_t st_arr[4] = {st4.x, st4.y, st4.z, st4.w};
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int cand = (bw + k) & 3;
+                        if (st_arr[cand] != stamp && atomicExch(&cache.stamp[s0 + cand], stamp) != stamp) {
+                            way = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        way = __shfl_sync(0xffffffffu, way, 0);
+        if (way < 0) continue;
+        const int slot = s0 + way;
+        const uint4 * src = (const uint4 *) (host_ckc + (int64_t) c * D);
+        uint4 * dst = (uint4 *) (cache.data + (int64_t) slot * D);
+        dst[lane * 2] = src[lane * 2];
+        dst[lane * 2 + 1] = src[lane * 2 + 1];
+        __syncwarp();
+        if (lane == 0) cache.tag[slot] = c;
+    }
+}
+
+__global__ void __launch_bounds__(kBnkvTcThreads, 1)
+ds_bnkv_stage2_split_k(const float * __restrict__ q, const uint8_t * __restrict__ ckc_q4,
+                       const half * __restrict__ ckc_sc, const half * __restrict__ host_ckc,
+                       const int32_t * __restrict__ idx, int k_sel, const float * __restrict__ sinks,
+                       int T, int H, float scale, float tau, int n_splits, int n_rs, DsBnkvCache cache) {
+    namespace wm = nvcuda::wmma;
+    constexpr int D = 512;
+    extern __shared__ __align__(32) unsigned char tc_smem[];
+    half * Qs = (half *) tc_smem;
+    half * Ks = (half *) (tc_smem + kBnkvTcQ);
+    float * Ss = (float *) (tc_smem + kBnkvTcQ + kBnkvTcK);
+    half * Ps = (half *) (tc_smem + kBnkvTcQ + kBnkvTcK + kBnkvTcS);
+    float * Os = (float *) tc_smem;
+
+    __shared__ half2 sm_lut[256];
+    __shared__ int32_t s_sel[kBnkvTcMaxSel];
+    __shared__ int16_t s_ref[kBnkvTcMaxSel];
+    __shared__ int s_nref;
+    __shared__ float s_m[kBnkvTcHeads], s_thr[kBnkvTcHeads];
+    __shared__ float s_qf[kBnkvTcHeads], s_corr[kBnkvTcHeads];
+
+    const int hb = blockIdx.x * kBnkvTcHeads;
+    const int t = blockIdx.y;
+    const int rs = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int slot_sub = n_splits + rs;
+    const int slot_add = n_splits + n_rs + rs;
+
+    const int k_per = (k_sel + n_rs - 1) / n_rs;
+    const int k_beg = rs * k_per;
+    const int k_end = min(k_sel, k_beg + k_per);
+    const int k_len = max(0, k_end - k_beg);
+
+    if (tid < kBnkvTcHeads) {
+        const int h_loc = tid;
+        float M = -1e30f;
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t sl = ((int64_t) s * T + t) * H + hb + h_loc;
+            if (cache.part_ml[sl * 2 + 1] > 0.f) M = fmaxf(M, cache.part_ml[sl * 2]);
+        }
+        float L = __expf(sinks[hb + h_loc] - M);
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t sl = ((int64_t) s * T + t) * H + hb + h_loc;
+            const float ls = cache.part_ml[sl * 2 + 1];
+            if (ls > 0.f) L += ls * __expf(cache.part_ml[sl * 2] - M);
+        }
+        s_m[h_loc] = M;
+        s_thr[h_loc] = M + logf(fmaxf(tau * L, 1e-30f));
+    }
+    if (tid == 0) s_nref = 0;
+    if (idx && k_len > 0) {
+        for (int j = tid; j < k_len; j += kBnkvTcThreads) s_sel[j] = idx[(int64_t) t * k_sel + k_beg + j];
+    }
+    __syncthreads();
+
+    const float * hist_base = cache.s_hist + ((int64_t) t * H + hb) * k_sel;
+    if (idx && host_ckc && k_len > 0) {
+        for (int j = tid; j < k_len; j += kBnkvTcThreads) {
+            if (s_sel[j] < 0) continue;
+            const int k = k_beg + j;
+            bool hit = false;
+#pragma unroll
+            for (int h_loc = 0; h_loc < kBnkvTcHeads; ++h_loc) {
+                if (hist_base[(int64_t) h_loc * k_sel + k] > s_thr[h_loc]) { hit = true; break; }
+            }
+            if (hit) {
+                const int dst = atomicAdd(&s_nref, 1);
+                s_ref[dst] = (int16_t) k;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_ref = s_nref;
+    if (n_ref == 0) {
+        if (tid < kBnkvTcHeads) {
+            const int64_t sl_s = ((int64_t) slot_sub * T + t) * H + hb + tid;
+            const int64_t sl_a = ((int64_t) slot_add * T + t) * H + hb + tid;
+            cache.part_ml[sl_s * 2] = -1e30f;
+            cache.part_ml[sl_s * 2 + 1] = 0.f;
+            cache.part_ml[sl_a * 2] = -1e30f;
+            cache.part_ml[sl_a * 2 + 1] = 0.f;
+        }
+        return;
+    }
+
+    sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
+    Ss[tid] = (float) (tid >> 4);
+    __syncthreads();
+    int rowmap[8];
+    {
+        wm::fragment<wm::accumulator, 16, 16, 16, float> f;
+        wm::load_matrix_sync(f, Ss, 16, wm::mem_row_major);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rowmap[i] = (int) f.x[i];
+    }
+
+    const int sr = warp & 1, sk = (warp >> 1) * 128;
+    const int oc = warp * 64;
+    const int hh = tid >> 4, lr = tid & 15;
+    const int fr = tid >> 3, fv = (tid & 7) * 64;
+
+    // ---- Stage 2a: Coarse WHT-4b contribution O_sub_rot for this split's refined tokens (NO Q*K^T WMMA!)
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+    {
+        const int lane8 = tid & 7;
+        const int half_id = lane8 >> 2;
+        const int c8_base = lane8 * 8;
+        float lsub_acc = 0.f;
+        const float M_h = s_m[hh], thr_h = s_thr[hh];
+        const float * hrow_s = hist_base + (int64_t) hh * k_sel;
+        for (int u0 = 0; u0 < n_ref; u0 += kBnkvTcRows) {
+            const int u = u0 + fr;
+            const int c = (u < n_ref) ? s_sel[s_ref[u] - k_beg] : -1;
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+            if (c >= 0) {
+                const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
+                const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pk = qp4[i];
+                    uint4 u4;
+                    half2 * h2 = (half2 *) &u4;
+                    h2[0] = __hmul2(sm_lut[pk & 0xffu], sc2);
+                    h2[1] = __hmul2(sm_lut[(pk >> 8) & 0xffu], sc2);
+                    h2[2] = __hmul2(sm_lut[(pk >> 16) & 0xffu], sc2);
+                    h2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], sc2);
+                    d4[i] = u4;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int uu = u0 + lr + 16 * k;
+                float pc = 0.f;
+                if (uu < n_ref) {
+                    const float sc_v = hrow_s[s_ref[uu]];
+                    if (sc_v > thr_h) pc = __expf(sc_v - M_h);
+                }
+                lsub_acc += pc;
+                Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pc * kTcPScale);
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                    wm::mma_sync(o[f], a, b, o[f]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int off = 8; off; off >>= 1) lsub_acc += __shfl_xor_sync(0xffffffffu, lsub_acc, off);
+        if (lr == 0) {
+            const int64_t sl_s = ((int64_t) slot_sub * T + t) * H + hb + hh;
+            cache.part_ml[sl_s * 2] = M_h;
+            cache.part_ml[sl_s * 2 + 1] = lsub_acc;
+        }
+    }
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+    {
+        float * po_sub = cache.part_o + (((int64_t) slot_sub * T + t) * H + hb) * D;
+        for (int i = tid; i < kBnkvTcHeads * (D / 4); i += kBnkvTcThreads) {
+            const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+            *(float4 *) (po_sub + h_loc * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+        }
+    }
+    __syncthreads();
+
+    // ---- Stage 2b: Exact FP16 O_add for this split's refined tokens (4-way VRAM cache -> host_ckc on miss!)
+    for (int h_loc = warp; h_loc < kBnkvTcHeads; h_loc += 8) {
+        const float * qr = q + ((int64_t) t * H + hb + h_loc) * D;
+        float a = 0.f;
+        for (int c = lane; c < D; c += 32) a = fmaxf(a, fabsf(qr[c]));
+        a = warp_max(a);
+        const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.f, 12 - e);
+        for (int c = lane; c < D; c += 32) Qs[h_loc * kTcLd + c] = __float2half_rn(qr[c] * up);
+        if (lane == 0) s_qf[h_loc] = scale / up;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+    float m_add = -1e30f, l_add = 0.f;
+    const float thr_h = s_thr[hh];
+    const float * hrow_s = hist_base + (int64_t) hh * k_sel;
+
+    for (int u0 = 0; u0 < n_ref; u0 += kBnkvTcRows) {
+        const int u = u0 + fr;
+        uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+        if (u < n_ref) {
+            const int c = s_sel[s_ref[u] - k_beg];
+            const half * hrow = ds_bnkv_cache_probe(cache, c);
+            if (!hrow) hrow = host_ckc + (int64_t) c * D;
+            const uint4 * s4 = (const uint4 *) (hrow + fv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = s4[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+        }
+        __syncthreads();
+
+        {
+            const float qf = s_qf[hh];
+            float sv[2];
+            bool act_k[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int rr = lr + 16 * k, uu = u0 + rr;
+                act_k[k] = (uu < n_ref) && (hrow_s[s_ref[uu]] > thr_h);
+                const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                sv[k] = act_k[k] ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+            }
+            float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+            for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float mn = fmaxf(m_add, mt);
+            const float corr = (m_add > -1e29f && mn > -1e29f) ? __expf(m_add - mn) : 0.f;
+            float psum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const float pv = (act_k[k] && mn > -1e29f) ? __expf(sv[k] - mn) : 0.f;
+                psum += pv;
+                Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pv * kTcPScale);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+            l_add = l_add * corr + psum;
+            m_add = mn;
+            if (lr == 0) s_corr[hh] = corr;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+        for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                wm::mma_sync(o[f], a, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lr == 0) {
+        const int64_t sl_a = ((int64_t) slot_add * T + t) * H + hb + hh;
+        cache.part_ml[sl_a * 2] = m_add;
+        cache.part_ml[sl_a * 2 + 1] = l_add;
+    }
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+    float * po_add = cache.part_o + (((int64_t) slot_add * T + t) * H + hb) * D;
+    for (int i = tid; i < kBnkvTcHeads * (D / 4); i += kBnkvTcThreads) {
+        const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+        *(float4 *) (po_add + h_loc * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+    }
+}
+
+template <bool Q_OUT>
+__global__ void __launch_bounds__(64)
+ds_bnkv_final_combine_k(const half * __restrict__ host_ckc, const float * __restrict__ sinks, float * __restrict__ out,
+                        int T, int H, int n_rot, const int * pos0p, const float * inv_freq, int n_splits, int n_rs,
+                        DsBnkvCache cache, ActQ8 act, int q_row0) {
+    constexpr int D = 512;
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int w = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int pos = *pos0p + t;
+    const int dim0 = w * 256 + lane * 8;
+    const int64_t th = (int64_t) t * H + h;
+    const int64_t stride_s = (int64_t) T * H;
+
+    float M_g = -1e30f;
+    for (int s = 0; s < n_splits; ++s) {
+        const int64_t sl = (int64_t) s * stride_s + th;
+        if (cache.part_ml[sl * 2 + 1] > 0.f) M_g = fmaxf(M_g, cache.part_ml[sl * 2]);
+    }
+    float L_g = __expf(sinks[h] - M_g);
+    float o_rot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float o_p0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    {
+        const float ls0 = cache.part_ml[th * 2 + 1];
+        if (ls0 > 0.f) {
+            const float c0 = __expf(cache.part_ml[th * 2] - M_g);
+            L_g += ls0 * c0;
+            const float4 a0 = *(const float4 *) (cache.part_o + th * D + dim0);
+            const float4 a1 = *(const float4 *) (cache.part_o + th * D + dim0 + 4);
+            o_p0[0] = a0.x * c0; o_p0[1] = a0.y * c0; o_p0[2] = a0.z * c0; o_p0[3] = a0.w * c0;
+            o_p0[4] = a1.x * c0; o_p0[5] = a1.y * c0; o_p0[6] = a1.z * c0; o_p0[7] = a1.w * c0;
+        }
+    }
+    for (int s = 1; s < n_splits; ++s) {
+        const int64_t sl = (int64_t) s * stride_s + th;
+        const float ls = cache.part_ml[sl * 2 + 1];
+        if (ls <= 0.f) continue;
+        const float cs = __expf(cache.part_ml[sl * 2] - M_g);
+        L_g += ls * cs;
+        const float4 a0 = *(const float4 *) (cache.part_o + sl * D + dim0);
+        const float4 a1 = *(const float4 *) (cache.part_o + sl * D + dim0 + 4);
+        o_rot[0] += a0.x * cs; o_rot[1] += a0.y * cs; o_rot[2] += a0.z * cs; o_rot[3] += a0.w * cs;
+        o_rot[4] += a1.x * cs; o_rot[5] += a1.y * cs; o_rot[6] += a1.z * cs; o_rot[7] += a1.w * cs;
+    }
+
+    float L_sub = 0.f;
+    for (int rs = 0; rs < n_rs; ++rs) {
+        const int64_t sl = (int64_t) (n_splits + rs) * stride_s + th;
+        const float ls = cache.part_ml[sl * 2 + 1];
+        if (ls <= 0.f) continue;
+        L_sub += ls;
+        const float4 a0 = *(const float4 *) (cache.part_o + sl * D + dim0);
+        const float4 a1 = *(const float4 *) (cache.part_o + sl * D + dim0 + 4);
+        o_rot[0] -= a0.x; o_rot[1] -= a0.y; o_rot[2] -= a0.z; o_rot[3] -= a0.w;
+        o_rot[4] -= a1.x; o_rot[5] -= a1.y; o_rot[6] -= a1.z; o_rot[7] -= a1.w;
+    }
+
+    bnkv_rht_inv<8>(o_rot);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_p0[i] += o_rot[i];
+
+    float M_fin = M_g;
+    for (int rs = 0; rs < n_rs; ++rs) {
+        const int64_t sl = (int64_t) (n_splits + n_rs + rs) * stride_s + th;
+        if (cache.part_ml[sl * 2 + 1] > 0.f) M_fin = fmaxf(M_fin, cache.part_ml[sl * 2]);
+    }
+    const float cg = (M_g > -1e29f) ? __expf(M_g - M_fin) : 0.f;
+    float L_fin = fmaxf(L_g - L_sub, 0.f) * cg;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_p0[i] *= cg;
+
+    for (int rs = 0; rs < n_rs; ++rs) {
+        const int64_t sl = (int64_t) (n_splits + n_rs + rs) * stride_s + th;
+        const float la = cache.part_ml[sl * 2 + 1];
+        if (la <= 0.f) continue;
+        const float ca = __expf(cache.part_ml[sl * 2] - M_fin);
+        L_fin += la * ca;
+        const float4 a0 = *(const float4 *) (cache.part_o + sl * D + dim0);
+        const float4 a1 = *(const float4 *) (cache.part_o + sl * D + dim0 + 4);
+        o_p0[0] += a0.x * ca; o_p0[1] += a0.y * ca; o_p0[2] += a0.z * ca; o_p0[3] += a0.w * ca;
+        o_p0[4] += a1.x * ca; o_p0[5] += a1.y * ca; o_p0[6] += a1.z * ca; o_p0[7] += a1.w * ca;
+    }
+
+    const float inv = 1.f / (kTcPScale * fmaxf(L_fin, 1e-30f));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_p0[i] *= inv;
+
+    const int r0d = D - n_rot;
+    if (dim0 + 7 >= r0d) {
+#pragma unroll
+        for (int d = 0; d < 8; d += 2) {
+            const int dim = dim0 + d;
+            if (dim >= r0d) {
+                float sn, cs;
+                rot_sc(pos, inv_freq, (dim - r0d) >> 1, sn, cs);
+                const float a = o_p0[d], b = o_p0[d + 1];
+                o_p0[d] = a * cs + b * sn;
+                o_p0[d + 1] = -a * sn + b * cs;
+            }
+        }
+    }
+
+    float * op = out + th * D + dim0;
+    *(float4 *) op = make_float4(o_p0[0], o_p0[1], o_p0[2], o_p0[3]);
+    *(float4 *) (op + 4) = make_float4(o_p0[4], o_p0[5], o_p0[6], o_p0[7]);
+    if constexpr (Q_OUT) {
+        const int64_t base_q = (int64_t) (q_row0 + t) * act.cols_pad + (int64_t) h * D + dim0;
+        ds_quant8_store(o_p0, base_q, act);
+    }
+}
+
 static void attention_bnkv_tc_ready() {
     static bool done[16] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16 || done[dev]) return;
     CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_stage2_split_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
     done[dev] = true;
 }
 
 void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
-                       cudaStream_t s, int origin, DsBnkvCache cache) {
+                       cudaStream_t s, int origin, DsBnkvCache cache, ActQ8 * q_out, int q_row0) {
     if (D != 512 || H % 8 || k_sel > kTcMax)
         throw std::runtime_error("ds_attention_bnkv: unsupported shape");
     static const bool tc_on = env_int("BNK_DS_BNKV_TC", 1) != 0;
+    static const int sp_env = env_int("BNK_DS_BNKV_SPLITS", 0);
+    static const int rs_env = env_int("BNK_DS_BNKV_RSPLITS", 0);
+    const bool use_split = tc_on && H % kBnkvTcHeads == 0 && k_sel > 0 && k_sel <= kBnkvTcMaxSel && idx &&
+                           T <= kMaxWindow && cache.part_o && cache.part_ml && cache.s_hist;
+    if (use_split) {
+        attention_bnkv_tc_ready();
+        const int h_blks = H / kBnkvTcHeads;
+        const int target = std::max(4, 80 / std::max(1, h_blks * T));
+        const int n_rs = rs_env > 0 ? std::max(1, std::min(8, rs_env)) : std::min(8, target);
+        const int max_p01 = kDsBnkvMaxSplits - 2 * n_rs;
+        const int n_splits = sp_env > 0 ? std::max(2, std::min(max_p01, sp_env))
+                                        : std::max(4, std::min(max_p01, target));
+        static const bool ds_prof_env = env_int("BNK_DS_BNKV_PROFILE", 0) != 0;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool ds_prof = ds_prof_env && (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone);
+        cudaEvent_t ev[6];
+        if (ds_prof) { for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]); cudaEventRecord(ev[0], s); }
+        ds_bnkv_split_p01_k<<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
+            q, ring, ckc_q4, ckc_sc, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, cache);
+        if (ds_prof) cudaEventRecord(ev[1], s);
+        if (host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
+            ds_bnkv_mark_misses_k<<<dim3(h_blks, T), 256, 0, s>>>(idx, k_sel, sinks, T, H, bnkv_tau(), n_splits, cache);
+            if (ds_prof) cudaEventRecord(ev[2], s);
+            ds_bnkv_fetch_misses_k<<<80, 256, 0, s>>>(host_ckc, cache);
+            if (ds_prof) cudaEventRecord(ev[3], s);
+        } else if (ds_prof) {
+            cudaEventRecord(ev[2], s);
+            cudaEventRecord(ev[3], s);
+        }
+        ds_bnkv_stage2_split_k<<<dim3(h_blks, T, n_rs), kBnkvTcThreads, kBnkvSpSmem, s>>>(
+            q, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, T, H, scale, bnkv_tau(), n_splits, n_rs, cache);
+        if (ds_prof) cudaEventRecord(ev[4], s);
+        if (q_out)
+            ds_bnkv_final_combine_k<true><<<dim3(H, T), 64, 0, s>>>(
+                host_ckc, sinks, out, T, H, n_rot, pos0, inv_freq, n_splits, n_rs, cache, *q_out, q_row0);
+        else
+            ds_bnkv_final_combine_k<false><<<dim3(H, T), 64, 0, s>>>(
+                host_ckc, sinks, out, T, H, n_rot, pos0, inv_freq, n_splits, n_rs, cache, ActQ8{}, 0);
+        if (ds_prof) {
+            cudaEventRecord(ev[5], s);
+            cudaEventSynchronize(ev[5]);
+            float tm[5];
+            for (int i = 0; i < 5; ++i) cudaEventElapsedTime(&tm[i], ev[i], ev[i + 1]);
+            int32_t hm = 0;
+            if (cache.miss_cnt) cudaMemcpy(&hm, cache.miss_cnt, 4, cudaMemcpyDeviceToHost);
+            printf("  [ds_bnkv T=%d us] p01=%.1f mark=%.1f fetch=%.1f s2=%.1f fin=%.1f | tot=%.1f (miss=%d)\n",
+                   T, tm[0]*1e3f, tm[1]*1e3f, tm[2]*1e3f, tm[3]*1e3f, tm[4]*1e3f,
+                   (tm[0]+tm[1]+tm[2]+tm[3]+tm[4])*1e3f, hm);
+            for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+        }
+        return;
+    }
     if (tc_on && H % kBnkvTcHeads == 0 && k_sel <= kBnkvTcMaxSel) {
         attention_bnkv_tc_ready();
         attention_bnkv_tc_k<<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
@@ -2019,7 +2996,11 @@ void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q
                                                     pos0, inv_freq, scale, origin, bnkv_tau(), cache);
     }
     if (idx && host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
-        ds_bnkv_cache_wb_k<<<1, 256, 0, s>>>(host_ckc, cache);
+        ds_bnkv_cache_wb_k<<<1, 256, 0, s>>>(host_ckc, cache, true);
+    }
+    if (q_out) {
+        ActQ8 aq = act_rows(*q_out, q_row0);
+        quantize_act(out, (int64_t) H * D, T, (int64_t) H * D, aq, s);
     }
 }
 
@@ -2207,8 +3188,9 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
     }
     if (d == 0 && cache_tag) {
         const int s0 = ds_bnkv_set_base(j);
-        if (cache_tag[s0] == j) cache_tag[s0] = -1;
-        if (cache_tag[s0 + 1] == j) cache_tag[s0 + 1] = -1;
+#pragma unroll
+        for (int w = 0; w < kDsBnkvCacheWays; ++w)
+            if (cache_tag[s0 + w] == j) cache_tag[s0 + w] = -1;
     }
 }
 
