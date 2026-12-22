@@ -97,6 +97,7 @@ size_t scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx);
 void scratch_bind(Scratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx);
 
 void layer_reset(const LayerBuf & lb, int Hkv, int D, cudaStream_t s = nullptr);
+void cache_reset(const LayerBuf & lb, int Hkv, cudaStream_t s = nullptr);
 
 // Freeze causal online mean mu_k, mu_v from host_k/v[mean_beg..mean_end) (typically [16..512))
 // and repack [0..repack_end) into VRAM 4-bit WHT buffers. Called once per conversation at pos >= 512.

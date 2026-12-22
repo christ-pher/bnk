@@ -278,7 +278,8 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
         if (kv_bnkv())
             ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
                              (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
-                             cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+                             cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_,
+                             cur_->ckc_cache_tag[il].p);
         else
             ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                         F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
@@ -351,7 +352,8 @@ void DsEngine::pf_kv_only(int il, int c_, int N) {
     if (kv_bnkv())
         ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
                          (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
-                         cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+                         cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_,
+                         cur_->ckc_cache_tag[il].p);
     else
         ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                     F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);

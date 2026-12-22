@@ -2119,7 +2119,8 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
                                                        const float * st_sc, const float * w, const half * idx_k,
                                                        const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc,
                                                        half * host_ckc, half * ikc, int T, int ratio, int D, int ID,
-                                                       int n_rot, const int * pos0p, const float * inv_freq, float eps) {
+                                                       int n_rot, const int * pos0p, const float * inv_freq, float eps,
+                                                       int32_t * cache_tag) {
     __shared__ float sh[32];
     __shared__ float L[512];
     __shared__ float ik[128];
@@ -2204,16 +2205,21 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
         bnkv_rht_fwd<8>(x);
         bnkv_quant_pack_warp<8>(x, ckc_q4 + (int64_t) j * 256 + warp * 128, ckc_sc + (int64_t) j * 2 + warp);
     }
+    if (d == 0 && cache_tag) {
+        const int s0 = ds_bnkv_set_base(j);
+        if (cache_tag[s0] == j) cache_tag[s0] = -1;
+        if (cache_tag[s0 + 1] == j) cache_tag[s0 + 1] = -1;
+    }
 }
 
 void ds_compress_bnkv(const float * kv, const float * score, const float * st_kv, const float * st_sc, const float * w,
                       const half * idx_k, const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc, half * host_ckc,
                       half * ikc, int T, int ratio, int D, int ID, int n_rot, const int * pos0, const float * inv_freq,
-                      float eps, cudaStream_t s) {
+                      float eps, cudaStream_t s, int32_t * cache_tag) {
     if (D != 512 || ID > 128 || ratio < 1 || ratio > 2) throw std::runtime_error("ds_compress_bnkv: unsupported shape");
     const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
     compress_bnkv_k<<<groups, D, 0, s>>>(kv, score, st_kv, st_sc, w, idx_k, idx_k_w, ckc_q4, ckc_sc, host_ckc, ikc, T,
-                                         ratio, D, ID, n_rot, pos0, inv_freq, eps);
+                                         ratio, D, ID, n_rot, pos0, inv_freq, eps, cache_tag);
 }
 
 __global__ void compress_commit_k(const float * kv, const float * score, float * st_kv, float * st_sc, int c, int ratio,

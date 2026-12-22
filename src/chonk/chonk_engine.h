@@ -298,7 +298,7 @@ private:
 
     void ensure_ctx(int slot, int cells);
     void release_ctx(int slot, int cells);
-    void freeze_bnkv_means(int slot, int cur_pos);
+    void freeze_bnkv_means(int slot, int s0_pos, int s1_pos = -1);
     void evict_idle_for_stage(size_t si, int keep_slot, size_t need);
     void each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const;
     void each_stage_state(size_t si, int slot, const std::function<void(float *, size_t)> & fn) const;

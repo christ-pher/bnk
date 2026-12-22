@@ -76,6 +76,7 @@ template <typename F> void DsEngine::each_ctx(int n, F && f) {
         if (use_bnkv) {
             f((void *) cur_->ckc_q4[il].p, rows * (c.head_dim / 2));
             f((void *) cur_->ckc_sc[il].p, rows * 2 * sizeof(half));
+            f((void *) cur_->ckc_host[il], rows * c.head_dim * sizeof(half));
         } else {
             f((void *) cur_->ckc[il].p, rows * c.head_dim * sizeof(half));
         }
@@ -247,7 +248,7 @@ bool DsEngine::park_copy(uint64_t id, bool move_ckpts) {
     if (!p.host) return false;
     size_t off = 0;
     auto out = [&](void * d, size_t b) {
-        CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, b, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, b, cudaMemcpyDefault, st_));
         off += b;
     };
     each_ctx(n, out);
@@ -324,10 +325,18 @@ void DsEngine::restore_copy(uint64_t id, bool finish) {
     if (!finish) {
         size_t off = 0;
         auto in = [&](void * d, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyDefault, st_));
             off += b;
         };
         each_ctx((int) p.history.size(), in);
+        if (kv_bnkv()) {
+            const DsConfig & c = model_.ds;
+            for (int il = l0_; il < l1_; ++il)
+                if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+                    ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
+                                                    cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
+                                                    bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+        }
         // BNK_DS_PARK_BREAK=1 (tools/ds_park_check.py's control): the open groups are not brought back, to show what
         // a restore that misses part of the state looks like
         static const bool brk = env_int("BNK_DS_PARK_BREAK", 0) != 0;
@@ -391,9 +400,17 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
         size_t src = 0, part = 0, full = 0;
         for (size_t k : parts) full += k;
         each_ctx(pos, [&](void * d, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(d, p.host + src, b, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(d, p.host + src, b, cudaMemcpyDefault, st_));
             src += parts[part++];
         });
+        if (kv_bnkv()) {
+            const DsConfig & c = model_.ds;
+            for (int il = l0_; il < l1_; ++il)
+                if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+                    ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
+                                                    cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
+                                                    bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+        }
         const uint8_t * state = whole ? p.host + full : snap->host;
         size_t so = 0;
         each_snap([&](void * d, size_t b) {

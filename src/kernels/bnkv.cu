@@ -284,11 +284,20 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
             const int64_t cidx = (int64_t) hk * kBnkvCacheCap + pos;
             store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + cidx * D, x);
             if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[cidx] = pos;
-        } else if (t >= T - kBnkvLocal) {
-            const int lslot = bnkv_local_slot(pos);
-            const int64_t cidx = (int64_t) hk * kBnkvCacheCap + lslot;
-            store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + cidx * D, x);
-            if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[cidx] = pos;
+        } else {
+            if (!is_v && (threadIdx.x & 31) == 0) {
+                // Invalidate any stale 2-way cold-cache entry for `pos` (critical on speculative rollback / rewind!)
+                const int s0 = bnkv_cache_set_base(pos);
+                const int64_t idx0 = (int64_t) hk * kBnkvCacheCap + s0;
+                if (lb.cache_tag[idx0] == pos) lb.cache_tag[idx0] = -1;
+                if (lb.cache_tag[idx0 + 1] == pos) lb.cache_tag[idx0 + 1] = -1;
+            }
+            if (t >= T - kBnkvLocal) {
+                const int lslot = bnkv_local_slot(pos);
+                const int64_t cidx = (int64_t) hk * kBnkvCacheCap + lslot;
+                store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + cidx * D, x);
+                if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[cidx] = pos;
+            }
         }
     }
     load_f32_lane<E>((is_v ? lb.mu_v : lb.mu_k) + (int64_t) hk * D, mu);
@@ -2302,6 +2311,10 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
 void bnkv_layer_reset(const BnkvLayerBuf & lb, int Hkv, int D, cudaStream_t s) {
     CUDA_CHECK(cudaMemsetAsync(lb.mu_k, 0, (size_t) Hkv * D * sizeof(float), s));
     CUDA_CHECK(cudaMemsetAsync(lb.mu_v, 0, (size_t) Hkv * D * sizeof(float), s));
+    bnkv_cache_reset(lb, Hkv, s);
+}
+
+void bnkv_cache_reset(const BnkvLayerBuf & lb, int Hkv, cudaStream_t s) {
     if (lb.cache_tag && lb.cache_stamp) {
         const int n = Hkv * kBnkvCacheCap;
         bnkv_reset_tags_k<<<(n + 255) / 256, 256, 0, s>>>(lb.cache_tag, lb.cache_stamp, n);

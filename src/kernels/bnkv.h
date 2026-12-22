@@ -89,6 +89,7 @@ size_t bnkv_scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx);
 void bnkv_scratch_bind(BnkvScratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx);
 
 void bnkv_layer_reset(const BnkvLayerBuf & lb, int Hkv, int D, cudaStream_t s);
+void bnkv_cache_reset(const BnkvLayerBuf & lb, int Hkv, cudaStream_t s);
 
 void bnkv_freeze_mean_and_repack(const BnkvLayerBuf & lb, int Hkv, int D, int mean_beg, int mean_end,
                                  int repack_end, cudaStream_t s);

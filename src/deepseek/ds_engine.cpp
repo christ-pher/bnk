@@ -1163,7 +1163,7 @@ void DsEngine::attn(int il, int T) {
             if (use_bnkv)
                 ds_compress_bnkv(ckv, sc, w.q->st_kv[il], w.q->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                                  F(L.idx_k_norm), w.q->ckc_q4[il], w.q->ckc_sc[il], w.q->ckc_host_dev[il], w.q->ikc[il],
-                                 w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_);
+                                 w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_, w.q->ckc_cache_tag[il].p);
             else
                 ds_compress(ckv, sc, w.q->st_kv[il], w.q->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data, F(L.idx_k_norm),
                             w.q->ckc[il], w.q->ikc[il], w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_);

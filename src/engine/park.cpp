@@ -43,11 +43,28 @@ template <typename F> void Engine::each_ctx(int cells, F && f) { each_ctx_of(*cu
 
 template <typename F> void Engine::each_ctx_of(Seq & q, int cells, F && f) {
     const Config & c = model_.cfg;
+    const bool use_bnkv = kv_bnkv();
     for (int il = 0; il < (int) q.kc.size(); ++il) {   // (il: a state slot; the layer loop adds slots)
-        if (!q.kc[il].p) continue;
-        const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
-        f((void *) q.kc[il].p, kv);
-        f((void *) q.vc[il].p, kv);
+        if (use_bnkv) {
+            if (!q.bnkv[il].k_q4) continue;
+            const size_t q4_b = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
+            const size_t sc_b = (size_t) cells * c.n_head_kv * sizeof(half);
+            const size_t hb = (size_t) cells * c.n_head_kv * c.head_dim * sizeof(half);
+            const size_t mub = (size_t) c.n_head_kv * c.head_dim * sizeof(float);
+            f((void *) q.bnkv[il].k_q4, q4_b);
+            f((void *) q.bnkv[il].v_q4, q4_b);
+            f((void *) q.bnkv[il].k_sc, sc_b);
+            f((void *) q.bnkv[il].v_sc, sc_b);
+            f((void *) q.bnkv_host_k[il], hb);
+            f((void *) q.bnkv_host_v[il], hb);
+            f((void *) q.bnkv_mu_k[il].p, mub);
+            f((void *) q.bnkv_mu_v[il].p, mub);
+        } else {
+            if (!q.kc[il].p) continue;
+            const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            f((void *) q.kc[il].p, kv);
+            f((void *) q.vc[il].p, kv);
+        }
         if (q.kraw[il].p) {
             f((void *) q.kraw[il].p, (size_t) cells * c.idx_dim * sizeof(half));
             f((void *) q.pooled[il].p, (size_t) (cells / c.compress_ratio[phys_[il]] + 1) * c.idx_dim * sizeof(float));
@@ -260,7 +277,7 @@ void Engine::park_copy(bool move_ckpts) {
     const size_t state_bytes = state_floats() * 4;
     size_t off = 0;
     each_ctx(n, [&](void * d, size_t b) {
-        CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, b, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(p.host + off, d, b, cudaMemcpyDefault, st_));
         off += b;
     });
     each_state([&](float * d, size_t f) {
@@ -316,13 +333,21 @@ void Engine::restore_copy(uint64_t id, bool finish) {
         const int n = (int) p.history.size();
         size_t off = 0;
         each_ctx(n, [&](void * d, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyDefault, st_));
             off += b;
         });
         each_state([&](float * d, size_t f) {
             CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, f * 4, cudaMemcpyHostToDevice, st_));
             off += f * 4;
         });
+        if (kv_bnkv()) {
+            const bool frz = n >= kBnkvMeanWarmup;
+            for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
+                if (!cur_->bnkv[il].k_q4) continue;
+                bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
+                cur_->bnkv[il].mu_frozen = frz;
+            }
+        }
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -536,7 +561,7 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
         each_ctx(n, [&](void *, size_t b) { full.push_back(b); });
         size_t off = 0, k = 0;
         each_ctx(pos, [&](void * d, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(d, p.host + off, b, cudaMemcpyDefault, st_));
             off += full[k++];
         });
         size_t so = 0;
@@ -544,6 +569,14 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
             CUDA_CHECK(cudaMemcpyAsync(d, c->host + so, f * 4, cudaMemcpyHostToDevice, st_));
             so += f;
         });
+        if (kv_bnkv()) {
+            const bool frz = n >= kBnkvMeanWarmup;
+            for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
+                if (!cur_->bnkv[il].k_q4) continue;
+                bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
+                cur_->bnkv[il].mu_frozen = frz;
+            }
+        }
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -566,13 +599,20 @@ void Engine::fork_copy_slot(int src, int pos, bool finish) {
         each_ctx(pos, [&](void * d, size_t) { dst.push_back(d); });
         size_t k = 0;
         each_ctx_of(q, pos, [&](void * s, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(dst.at(k++), s, b, cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(dst.at(k++), s, b, cudaMemcpyDefault, st_));
         });
         size_t so = 0;
         each_state([&](float * d, size_t f) {
             CUDA_CHECK(cudaMemcpyAsync(d, c->host + so, f * 4, cudaMemcpyHostToDevice, st_));
             so += f;
         });
+        if (kv_bnkv()) {
+            for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
+                if (!cur_->bnkv[il].k_q4) continue;
+                bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
+                cur_->bnkv[il].mu_frozen = q.bnkv[il].mu_frozen;
+            }
+        }
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));

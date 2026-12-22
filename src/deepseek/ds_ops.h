@@ -100,7 +100,7 @@ void ds_compress(const float * kv, const float * score, const float * st_kv, con
 void ds_compress_bnkv(const float * kv, const float * score, const float * st_kv, const float * st_sc, const float * w,
                       const half * idx_k, const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc, half * host_ckc,
                       half * ikc, int T, int ratio, int D, int ID, int n_rot, const int * pos0, const float * inv_freq,
-                      float eps, cudaStream_t s);
+                      float eps, cudaStream_t s, int32_t * cache_tag = nullptr);
 // after a commit of c rows: the state takes row c - 1 when (pos0 + c) % ratio != 0
 void ds_compress_commit(const float * kv, const float * score, float * st_kv, float * st_sc, int c, int ratio, int D,
                         const int * pos0, cudaStream_t s);
