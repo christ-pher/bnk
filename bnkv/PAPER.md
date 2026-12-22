@@ -10,7 +10,7 @@ Long-context LLM inference (128K to 1M+ tokens) is memory-capacity bound by the 
 
 We describe `bnkv`, a training-free, calibration-free Dual-Regime Exact Attention (DREA) algorithm and CUDA kernel implementation. `bnkv` reduces KV VRAM by 3.88x to 3.94x (4.125 bits/value) using causally mean-centered, Walsh-Hadamard rotated, unbiased 4-bit Gaussian Lloyd-Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a ~4.2 MB/layer 2-way set-associative GPU exact-token cache. By Markov's inequality, the set of high-weight tokens $S = \{i : p_i > \tau\}$ has size $|S| \le 1/\tau$ independent of sequence length $N$. `bnkv` scans the context directly in RHT space (zero per-token transforms), identifies $S$ with zero false negatives using a per-tile max bound, and applies an exact algebraic FP16 delta update on $S$ inside a single CUDA Graph.
 
-Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash), `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.8x to >40x lower Mean KL than Q8 (`q8_0`), 98.9% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (matching the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 97% of raw FP16 Tensor Core decode speed at 1M context (3.77 ms vs 3.64 ms, with Pass 1 itself beating FP16 TC at every context from 32K to 1M), and 99.2% of native FP16 prefill throughput.
+Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash), `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.7x to >40x lower Mean KL than Q8 (`q8_0`), 99.0% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (exceeding the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 97% of raw FP16 Tensor Core decode speed at 1M context (3.77 ms vs 3.64 ms, with Pass 1 itself beating FP16 TC at every context from 32K to 1M), +5.9% to +12.0% end-to-end decode overhead across all five architectures, and 99.2% of native FP16 prefill throughput.
 
 ---
 
@@ -83,11 +83,13 @@ Each refined token's coarse contribution is cancelled and replaced with its exac
 Pass 0  : Parallel Q-prep (q_rot = RHT(q), q . mu_k) + 3-way split sm_70 TC / smem exact sinks [0..16) & local [16..80) (~30 us)
 Pass 1  : Split-KV WHT-4b scan (72 splits = 144 CTAs = 1 full wave on V100, dead-row exp2f skip) + tile_max[tile][row][h]
 Pass 1b : 4-warp parallel combine of Pass 0 + Pass 1 splits (single inverse RHT + L_cold * mu_V) -> global (M_g, L_g, O_g)
-Pass 1c : Warp-coalesced tile filter (active_tiles/active_mask) + 144-CTA zero-spill TC window-union collector
+Pass 1c : Warp-coalesced tile filter (active_tiles/active_mask) + 144-CTA zero-spill TC window-union collector (records per-head hit bitmask)
 Pass 2a : 640-warp exact FP16 fetch: 2-way set-associative VRAM cache (4096 x 2 cold slots) -> UVA host_k/v on miss
-Pass 2b : Parallel exact+coarse Volta TC delta refinement (2 x 32 splits) + 4-warp final combine + optional sigmoid(gate)
+Pass 2b : Parallel exact+coarse Volta TC delta refinement (2 x 32 dense splits or 2 x 8 sparse splits, per-head tile skipping) + 4-warp final combine + optional sigmoid(gate)
 Pass 2c : 640-warp race-free 2-way VRAM cache writeback via atomic step-stamp deduplication
 ```
+
+For sparse-selection models (`D=256`, `G=8` or `G=16`, up to 2,560 selected keys), Pass 1 stores its coarse logits in L2 (`tile_max`), enabling a zero-rescan ~3 to 4 us collector (`bnkv_sparse_collect_fast_k`) that avoids re-reading `k_q4`, followed by a parallel exact+coarse Tensor Core refinement kernel (`bnkv_sparse_refine_tc256_k`) whose coarse branch matches Pass 1 bit-for-bit to prevent delta cancellation error. For MLA models (`D=512`), a multi-head Tensor Core kernel groups 16 query heads per block to amortize WHT-4b latent unpacking 16x in shared memory and executes a 16-head union Pass 2 over the 2-way VRAM cache.
 
 **Bit-exact FP16 prefill:** During prefill, `host_k`/`host_v` is streamed through a single 16K-token (8 to 32 MB) VRAM staging tile into standard FlashAttention. Because 2048-row Tensor Core prefill (~3.4 ms per 8K keys) dominates a coalesced PCIe 3.0 transfer (~0.33 ms), prefill stays bit-exact FP16 at 99.2% of native FP16 throughput with no persistent FP16 KV cache in VRAM.
 
@@ -115,14 +117,14 @@ Pass 2c : 640-warp race-free 2-way VRAM cache writeback via atomic step-stamp de
 | Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | FP16 | 1.00x | 1.33065 | 0.00000 | 0.0000 | 100.00% |
 | Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.33064** | **0.00014** | **0.0070** | **99.22%** |
 | Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | FP16 (`nsplit=32` / `16`) | 1.00x | 1.46710 (65.91%) | 0.00141 (ctrl) | 0.0492 | 97.72% (ctrl) |
-| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.46922 (66.52%)** | **0.00332** | **0.0980** | **97.72%** |
+| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.46825 (66.35%)** | **0.00315** | **0.0980** | **98.07%** |
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | FP16 | 1.00x | 1.52107 (62.89%) | 0.00000 | 0.0000 | 100.00% |
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | Q8 (`--kv8`) | 1.88x | 1.52932 | 0.01084 | 1.8044 | 96.10% |
-| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.52011 (62.89%)** | **0.00616** | **0.2363** | **96.81%** |
+| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.52580 (62.98%)** | **0.00629** | **0.3901** | **97.17%** |
 | NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | FP16 | 1.00x | 0.73630 (85.06%) | 0.00000 | 0.0000 | 100.00% |
-| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73602 (85.68%)** | **0.00136** | **0.2649** | **98.94%** |
+| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73535 (85.50%)** | **0.00158** | **0.5363** | **99.03%** |
 | DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | FP16 | 1.00x | 0.87118 (85.20%) | 0.00000 | 0.0000 | 100.00% |
-| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87703 (85.20%)** | **0.00287** | **0.9383** | **99.02%** |
+| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87584 (85.20%)** | **0.00315** | **0.7572** | **99.02%** |
 
 ### 4.3 Decode Kernel Latency Scaling up to 1M Context (V100 `sm_70`, `H=16, Hkv=1, D=128, T=5`)
 
@@ -134,11 +136,21 @@ Pass 2c : 640-warp race-free 2-way VRAM cache writeback via atomic step-stamp de
 | 524K | 1,818.9 us | 1,786.9 us | 1,941.4 us | 94% | 256.0 MB | 70.1 MB |
 | 1,048K (1M) | 3,643.4 us | 3,584.0 us | 3,768.0 us | 97% | 512.0 MB | 136.1 MB |
 
-### 4.4 Needle Retrieval and Prefill Throughput
+### 4.4 End-to-End Decode Latency Across Five Architectures (2x V100 32GB, 5-Row Window, `tau=1e-3`)
+
+| Model (Eval Context) | FP16 (ms) | bnkv (ms) | Delta |
+|---|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (32K, TP=2) | 27.43 | 30.20 | +2.77 ms (+10.1%) |
+| Inkling-2-Mini (32K, TP=2) | 27.13 | 28.74 | +1.61 ms (+5.9%) |
+| Qwen4-35B-A3B (32K, QSA D=256) | 16.66 | 18.40 | +1.74 ms (+10.4%) |
+| NemoChonk-Nano-95B (32K, DSA D=256) | 13.80 | 15.34 | +1.54 ms (+11.2%) |
+| DeepSeek-V4.1-Flash (16K, MLA D=512) | 117.21 | 131.22 | +14.01 ms (+12.0%) |
+
+### 4.5 Needle Retrieval and Prefill Throughput
 - **128K needle retrieval** (Muse-Glimmer-1.5-30B, passphrase at pos 65,536): `CRIMSON-ZEPHYR-4729-APEX` (exact match).
 - **Prefill throughput:** 935 tok/s vs 943 tok/s native FP16 (99.2%) at 128K on Muse-Glimmer-1.5-30B; 2,135.7 tok/s at 32K on Inkling-2-Mini.
 
-### 4.5 VRAM Scaling (512K Context, Single Slot)
+### 4.6 VRAM Scaling (512K Context, Single Slot)
 
 | Model | FP16 VRAM | Q8 VRAM | bnkv VRAM | Host RAM Backing |
 |---|---:|---:|---:|---:|

@@ -33,6 +33,7 @@ constexpr int kMeanWarmup = 512;
 constexpr int kMaxRef = 4096;
 constexpr int kSplitsMax = 80;
 constexpr int kPass0Splits = 3;
+constexpr int kSparseScoreCap = 2560;
 constexpr int kCacheColdSets = 4096;
 constexpr int kCacheCap = kSinks + kLocal + kCacheColdSets * 2;
 

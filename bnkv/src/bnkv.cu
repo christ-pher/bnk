@@ -39,6 +39,7 @@ static size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
 
 size_t scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx) {
     const int max_tiles = (max_ctx + kTile - 1) / kTile + 2;
+    const int score_cap = std::max(max_tiles, kSparseScoreCap);
     size_t sz = 0;
     const size_t WH = (size_t) max_W * H;
     const size_t Hkv_s = (size_t) Hkv;
@@ -48,7 +49,7 @@ size_t scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx) {
     sz += align256((size_t) (kSplitsMax + kPass0Splits) * WH * 2 * sizeof(float));
     sz += align256(WH * 2 * sizeof(float));
     sz += align256(WH * D * sizeof(float));
-    sz += align256((size_t) H * max_W * max_tiles * sizeof(half));
+    sz += align256((size_t) H * max_W * score_cap * sizeof(half));
     sz += align256(Hkv_s * max_tiles * sizeof(int32_t));
     sz += align256(Hkv_s * max_tiles * sizeof(uint32_t));
     sz += align256(Hkv_s * sizeof(int32_t));
@@ -68,6 +69,7 @@ size_t scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx) {
 
 void scratch_bind(Scratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx) {
     const int max_tiles = (max_ctx + kTile - 1) / kTile + 2;
+    const int score_cap = std::max(max_tiles, kSparseScoreCap);
     sc.max_tiles = max_tiles;
     sc.max_W = max_W;
     uint8_t * p = (uint8_t *) base;
@@ -84,7 +86,7 @@ void scratch_bind(Scratch & sc, void * base, int max_W, int H, int Hkv, int D, i
     sc.part_ml = (float *) take((size_t) (kSplitsMax + kPass0Splits) * WH * 2 * sizeof(float));
     sc.global_ml = (float *) take(WH * 2 * sizeof(float));
     sc.out_coarse = (float *) take(WH * D * sizeof(float));
-    sc.tile_max = (half *) take((size_t) H * max_W * max_tiles * sizeof(half));
+    sc.tile_max = (half *) take((size_t) H * max_W * score_cap * sizeof(half));
     sc.active_tiles = (int32_t *) take(Hkv_s * max_tiles * sizeof(int32_t));
     sc.active_mask = (uint32_t *) take(Hkv_s * max_tiles * sizeof(uint32_t));
     sc.active_cnt = (int32_t *) take(Hkv_s * sizeof(int32_t));
@@ -1191,7 +1193,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_tc128_k(LayerBuf lb, 
     constexpr int kThreads = 32 * G_BLK;
 
     __shared__ __align__(16) half ks[kKeys * kKS];
-    __shared__ int sm_hit[kKeys];
+    __shared__ uint32_t sm_hit[kKeys];
     __shared__ float sm_thr[kRows * 16];   // [t][g] in natural-log space
     __shared__ half2 sm_lut[256];
 
@@ -1268,11 +1270,12 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_tc128_k(LayerBuf lb, 
             hk2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], ksc2);
             *(uint4 *) (ks + key * kKS + c8 * 8) = uk;
         }
-        if (threadIdx.x < kKeys) sm_hit[threadIdx.x] = 0;
+        if (threadIdx.x < kKeys) sm_hit[threadIdx.x] = 0u;
         __syncthreads();
 
         auto score_head = [&](int h_local, const uint32_t (&qa)[16], float qmu0, float qmu1, float thr0, float thr1) {
             const int h_abs = hk * G + h_local;
+            const uint32_t hbit = 1u << h_local;
 #pragma unroll
             for (int st = 0; st < 4; ++st) {
                 float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1300,7 +1303,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_tc128_k(LayerBuf lb, 
                                 const int d = min((pos0 + rr) - key, bias.extent);
                                 sc_val += bias.table[((int64_t) rr * H + h_abs) * (bias.extent + 1) + d] * kLn2;
                             }
-                            if (sc_val > (r1 ? thr1 : thr0)) sm_hit[key_local] = 1;
+                            if (sc_val > (r1 ? thr1 : thr0)) atomicOr(&sm_hit[key_local], hbit);
                         }
                     }
                 }
@@ -1312,7 +1315,10 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_tc128_k(LayerBuf lb, 
         __syncthreads();
         if (threadIdx.x < n_cur && sm_hit[threadIdx.x]) {
             const int dst = atomicAdd(&sc.ref_cnt[hk], 1);
-            if (dst < kMaxRef) out_ref[dst] = k0 + threadIdx.x;
+            if (dst < kMaxRef) {
+                out_ref[dst] = k0 + threadIdx.x;
+                sc.ref_tmask[(int64_t) hk * kMaxRef + dst] = (uint16_t) sm_hit[threadIdx.x];
+            }
         }
     }
 }
@@ -1415,7 +1421,10 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_union_k(LayerBuf lb, 
         __syncthreads();
         if (threadIdx.x < n_cur && sm_hit[threadIdx.x]) {
             const int dst = atomicAdd(&sc.ref_cnt[hk], 1);
-            if (dst < kMaxRef) out_ref[dst] = k0 + threadIdx.x;
+            if (dst < kMaxRef) {
+                out_ref[dst] = k0 + threadIdx.x;
+                sc.ref_tmask[(int64_t) hk * kMaxRef + dst] = 0xffffu;
+            }
         }
     }
 }
@@ -1490,6 +1499,8 @@ bnkv_refine_tc128_k(const float * __restrict__ q, Scratch sc, int T, int H, int 
     __shared__ __align__(16) half ps[G_BLK][kRows * kKeys];
     __shared__ half2 sm_lut[256];
     __shared__ int32_t sm_tok[kKeys];
+    __shared__ uint16_t sm_hmask[kKeys];
+    __shared__ uint32_t sm_tile_hmask;
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
@@ -1559,6 +1570,9 @@ bnkv_refine_tc128_k(const float * __restrict__ q, Scratch sc, int T, int H, int 
     const float qmu1 = (coarse && r1_ok) ? sc.q_dot_mu[(int64_t) row1 * H + h] * kLog2e : 0.f;
 
     const int32_t * toks = sc.ref_tok + (int64_t) hk * kMaxRef;
+    const uint16_t * hmasks = sc.ref_tmask + (int64_t) hk * kMaxRef;
+    const uint32_t h_local_bit = 1u << (hsub * G_BLK + warp);
+    const uint32_t blk_hmask = ((1u << G_BLK) - 1u) << (hsub * G_BLK);
     const half * rk = sc.ref_k + (int64_t) hk * kMaxRef * kD;
     const half * rv = sc.ref_v + (int64_t) hk * kMaxRef * kD;
     const uint8_t * rkq4 = sc.ref_kq4 + (int64_t) hk * kMaxRef * 64;
@@ -1577,7 +1591,18 @@ bnkv_refine_tc128_k(const float * __restrict__ q, Scratch sc, int T, int H, int 
         const int u0 = rt * kKeys;
         const int n_cur = min(kKeys, n_ref - u0);
         __syncthreads();
-        if (threadIdx.x < kKeys) sm_tok[threadIdx.x] = (threadIdx.x < n_cur) ? toks[u0 + threadIdx.x] : INT_MAX;
+        if (threadIdx.x < kKeys) {
+            const bool ok = threadIdx.x < n_cur;
+            sm_tok[threadIdx.x] = ok ? toks[u0 + threadIdx.x] : INT_MAX;
+            const uint32_t hm = ok ? (uint32_t) hmasks[u0 + threadIdx.x] : 0u;
+            sm_hmask[threadIdx.x] = (uint16_t) hm;
+            uint32_t uor = hm;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) uor |= __shfl_xor_sync(0xffffffff, uor, off);
+            if (threadIdx.x == 0) sm_tile_hmask = uor;
+        }
+        __syncthreads();
+        if ((sm_tile_hmask & blk_hmask) == 0u) continue;
         if (!coarse) {
             for (int idx = threadIdx.x; idx < kKeys * 16; idx += kThreads) {
                 const int key = idx >> 4, c8 = idx & 15;
@@ -1632,7 +1657,7 @@ bnkv_refine_tc128_k(const float * __restrict__ q, Scratch sc, int T, int H, int 
                 const int kl = st * 8 + (i & 4) + (lane & 2) + (i & 1);
                 const int tok = sm_tok[kl];
                 const int cend = r1 ? cend1 : cend0;
-                if (kl >= n_cur || tok >= cend) {
+                if (kl >= n_cur || tok >= cend || !(sm_hmask[kl] & h_local_bit)) {
                     s[st][i] = -FLT_MAX;
                 } else {
                     if (coarse) s[st][i] += r1 ? qmu1 : qmu0;
@@ -1950,7 +1975,8 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_refine_split_k(const float * 
 template <int E>
 __global__ void __launch_bounds__(128) bnkv_refine_final_k(LayerBuf lb, Scratch sc,
                                                            const float * __restrict__ gate, float * __restrict__ out,
-                                                           int T, int H, int Hkv, bool interleaved_gate) {
+                                                           int T, int H, int Hkv, bool interleaved_gate,
+                                                           int n_ref_splits = kBnkvRefSplits) {
     constexpr int D = 32 * E;
     constexpr int kW = 4;
     __shared__ float sm_m[kW];
@@ -1967,9 +1993,9 @@ __global__ void __launch_bounds__(128) bnkv_refine_final_k(LayerBuf lb, Scratch 
     const int n_ref = min(sc.ref_cnt[hk], kMaxRef);
     if (n_ref > 0) {
         float m_loc = (w == 0) ? sc.global_ml[th * 2] : -FLT_MAX;
-        for (int rs = w; rs < kBnkvRefSplits; rs += kW) {
+        for (int rs = w; rs < n_ref_splits; rs += kW) {
             const int64_t sa = (int64_t) rs * T * H + th;
-            const int64_t ss = (int64_t) (kBnkvRefSplits + rs) * T * H + th;
+            const int64_t ss = (int64_t) (n_ref_splits + rs) * T * H + th;
             if (sc.part_ml[sa * 2 + 1] > 0.f) m_loc = fmaxf(m_loc, sc.part_ml[sa * 2]);
             if (sc.part_ml[ss * 2 + 1] > 0.f) m_loc = fmaxf(m_loc, sc.part_ml[ss * 2]);
         }
@@ -1982,9 +2008,9 @@ __global__ void __launch_bounds__(128) bnkv_refine_final_k(LayerBuf lb, Scratch 
 #pragma unroll
         for (int i = 0; i < E; ++i) { oa_w[i] = 0.f; os_w[i] = 0.f; }
 
-        for (int rs = w; rs < kBnkvRefSplits; rs += kW) {
+        for (int rs = w; rs < n_ref_splits; rs += kW) {
             const int64_t sa = (int64_t) rs * T * H + th;
-            const int64_t ss = (int64_t) (kBnkvRefSplits + rs) * T * H + th;
+            const int64_t ss = (int64_t) (n_ref_splits + rs) * T * H + th;
             const float la = sc.part_ml[sa * 2 + 1];
             if (la > 0.f) {
                 const float ca = __expf(sc.part_ml[sa * 2] - M_final);
@@ -2335,7 +2361,7 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(LayerBuf lb,
                                                                     const int32_t * __restrict__ n_sel, int T, int H,
                                                                     int Hkv, int ratio, int top_blocks, bool has_tail,
                                                                     const int * __restrict__ pos0_dev, int pos0_val,
-                                                                    float scale, int nsplit) {
+                                                                    float scale, int nsplit, bool save_scores) {
     constexpr int kD = 256, kTile = 32, kKS = kD + 8;
     __shared__ __align__(16) half ks[kTile * kKS];       // 16,896 B
     __shared__ __align__(16) half vs[kTile * kKS];       // 16,896 B
@@ -2493,13 +2519,21 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(LayerBuf lb,
         }
         __syncthreads();
 
-        // ---- Online softmax + tile_max write
+        // ---- Online softmax + saved coarse logit write (zero-rescan collection when save_scores is true)
         if constexpr (G == 16) {
             const int sh_h = tid >> 4, sl_k = tid & 15;
             const int ka = sl_k, kb_i = sl_k + 16;
             const float qm = qmu_smem[sh_h];
             const float va = ka < nk ? (ss[sh_h][ka] + qm) : -FLT_MAX;
             const float vb = kb_i < nk ? (ss[sh_h][kb_i] + qm) : -FLT_MAX;
+            if (save_scores) {
+                if (ka < nk)
+                    sc.tile_max[((int64_t) t * kSparseScoreCap + (k0 + ka)) * H + hk * 16 + sh_h] =
+                        bnkv_f2h(va * kLn2 + 0.05f);
+                if (kb_i < nk)
+                    sc.tile_max[((int64_t) t * kSparseScoreCap + (k0 + kb_i)) * H + hk * 16 + sh_h] =
+                        bnkv_f2h(vb * kLn2 + 0.05f);
+            }
             float mt = fmaxf(va, vb);
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
@@ -2517,11 +2551,15 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(LayerBuf lb,
                 m_smem[sh_h] = mn;
                 l_smem[sh_h] = l_smem[sh_h] * corr + ls;
                 corr_smem[sh_h] = corr;
-                sc.tile_max[((int64_t) tile * T + t) * H + hk * 16 + sh_h] = bnkv_f2h(mt * kLn2 + 0.05f);
+                if (!save_scores)
+                    sc.tile_max[((int64_t) tile * T + t) * H + hk * 16 + sh_h] = bnkv_f2h(mt * kLn2 + 0.05f);
             }
         } else {
             const int sh_h = warp;
             const float va = lane < nk ? (ss[sh_h][lane] + ss[8 + sh_h][lane] + qmu_smem[sh_h]) : -FLT_MAX;
+            if (save_scores && lane < nk)
+                sc.tile_max[((int64_t) t * kSparseScoreCap + (k0 + lane)) * H + hk * 8 + sh_h] =
+                    bnkv_f2h(va * kLn2 + 0.05f);
             float mt = va;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
@@ -2535,7 +2573,8 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(LayerBuf lb,
                 m_smem[sh_h] = mn;
                 l_smem[sh_h] = l_smem[sh_h] * corr + ls;
                 corr_smem[sh_h] = corr;
-                sc.tile_max[((int64_t) tile * T + t) * H + hk * 8 + sh_h] = bnkv_f2h(mt * kLn2 + 0.05f);
+                if (!save_scores)
+                    sc.tile_max[((int64_t) tile * T + t) * H + hk * 8 + sh_h] = bnkv_f2h(mt * kLn2 + 0.05f);
             }
         }
         __syncthreads();
@@ -2865,6 +2904,396 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_sparse_collect_k(LayerBuf lb,
     }
 }
 
+// Zero-rescan sparse collector: scans saved L2 FP16 logits from Pass 1 (~3-4 us, zero k_q4 loads)
+template <int G>
+__global__ void __launch_bounds__(256) bnkv_sparse_collect_fast_k(Scratch sc, const int32_t * __restrict__ sel,
+                                                                  const int32_t * __restrict__ n_sel, int T, int H,
+                                                                  int Hkv, int ratio, int top_blocks, bool has_tail,
+                                                                  const int * __restrict__ pos0_dev, int pos0_val,
+                                                                  float tau) {
+    __shared__ float sm_thr[16];
+    const int hk = blockIdx.y;
+    const int t = blockIdx.z;
+    const int pos0 = pos0_dev ? *pos0_dev : pos0_val;
+    const int qpos = pos0 + t;
+    const int ns = n_sel[t];
+    const int tail_start = has_tail ? ((qpos + 1) / ratio * ratio) : (qpos + 1);
+    const int n_keys = (ns == 0) ? (qpos + 1) : (ns * ratio + (has_tail ? (qpos + 1 - tail_start) : 0));
+    if (n_keys > kSparseScoreCap) return;
+
+    if (threadIdx.x < G) {
+        const int64_t th = (int64_t) t * H + hk * G + threadIdx.x;
+        sm_thr[threadIdx.x] = sc.global_ml[th * 2] + logf(fmaxf(tau * sc.global_ml[th * 2 + 1], 1e-30f));
+    }
+    __syncthreads();
+
+    const int k = blockIdx.x * 256 + threadIdx.x;
+    bool hit = false;
+    if (k < n_keys) {
+        const half * row = sc.tile_max + ((int64_t) t * kSparseScoreCap + k) * H + hk * G;
+        const uint4 v0 = ((const uint4 *) row)[0];
+        const half2 * h0 = (const half2 *) &v0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(h0[i]);
+            if (f.x > sm_thr[2 * i] || f.y > sm_thr[2 * i + 1]) hit = true;
+        }
+        if constexpr (G == 16) {
+            if (!hit) {
+                const uint4 v1 = ((const uint4 *) row)[1];
+                const half2 * h1 = (const half2 *) &v1;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(h1[i]);
+                    if (f.x > sm_thr[8 + 2 * i] || f.y > sm_thr[8 + 2 * i + 1]) hit = true;
+                }
+            }
+        }
+    }
+    const unsigned bal = __ballot_sync(0xffffffffu, hit);
+    if (bal) {
+        const int lane = threadIdx.x & 31;
+        int base = 0;
+        if (lane == 0) base = atomicAdd(&sc.ref_cnt[hk], __popc(bal));
+        base = __shfl_sync(0xffffffffu, base, 0);
+        if (hit) {
+            const int dst = base + __popc(bal & ((1u << lane) - 1u));
+            if (dst < kMaxRef) {
+                const int32_t * sl = sel + (int64_t) t * top_blocks;
+                sc.ref_tok[(int64_t) hk * kMaxRef + dst] = bnkv_sparse_cell(k, sl, ns, ratio, tail_start, has_tail);
+                sc.ref_tmask[(int64_t) hk * kMaxRef + dst] = (uint16_t) (1u << t);
+            }
+        }
+    }
+}
+
+// Volta mma.m8n8k4 Tensor-Core Parallel Exact + Coarse Delta Refinement for D = 256 Sparse Decode (G = 8 or 16).
+// gridDim.z = 2 * kBnkvSparseRefSplits: z < n_rs computes exact FP16 (O_add), z >= n_rs computes coarse WHT-4b (O_sub_wht).
+constexpr int kBnkvSparseRefSplits = 8;
+
+template <int G>
+__global__ void __launch_bounds__(256, 2)
+bnkv_sparse_refine_tc256_k(const float * __restrict__ q, Scratch sc, int T, int H, int Hkv, float scale,
+                           Bias bias) {
+    constexpr int kD = 256, kTile = 32, kKS = kD + 8;
+    __shared__ __align__(16) half ks[kTile * kKS];       // 16,896 B
+    __shared__ __align__(16) half vs[kTile * kKS];       // 16,896 B
+    __shared__ float ss[16][kTile + 1];                  //  2,112 B
+    __shared__ __align__(16) half ps[16][kTile + 4];     //  1,152 B
+    __shared__ half2 sm_lut[256];                        //  1,024 B
+    __shared__ uint16_t sm_tmask[kTile];
+    __shared__ float m_smem[16], l_smem[16], corr_smem[16], qmu_smem[16], q_up_smem[16], q_scale_smem[16];
+
+    const int t = blockIdx.x, hk = blockIdx.y;
+    const bool coarse = (blockIdx.z >= kBnkvSparseRefSplits);
+    const int rs = coarse ? (blockIdx.z - kBnkvSparseRefSplits) : blockIdx.z;
+    const int slot_z = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
+
+    const int n_ref = min(sc.ref_cnt[hk], kMaxRef);
+    const int n_rtiles = (n_ref + kTile - 1) / kTile;
+    const int per_t = (n_rtiles + kBnkvSparseRefSplits - 1) / kBnkvSparseRefSplits;
+    const int tbeg = rs * per_t;
+    const int tend = min(n_rtiles, tbeg + per_t);
+
+    if (tbeg >= tend) {
+        if (tid < G) {
+            const int64_t slot_th = ((int64_t) slot_z * T + t) * H + hk * G + tid;
+            sc.part_ml[slot_th * 2] = -FLT_MAX;
+            sc.part_ml[slot_th * 2 + 1] = 0.f;
+        }
+        return;
+    }
+
+    const int64_t ldq = bias.ldq ? bias.ldq : (int64_t) H * kD;
+    const float sc2 = scale * kLog2e;
+    if (tid < G) {
+        m_smem[tid] = -FLT_MAX;
+        l_smem[tid] = 0.f;
+        corr_smem[tid] = 1.f;
+        qmu_smem[tid] = coarse ? (sc.q_dot_mu[(int64_t) t * H + hk * G + tid] * kLog2e) : 0.f;
+    }
+    if (coarse) {
+        sm_lut[tid] = __floats2half2_rn(kLm4Levels[tid & 0xfu], kLm4Levels[(tid >> 4) & 0xfu]);
+        if (tid < G) {
+            q_up_smem[tid] = sc2;
+            q_scale_smem[tid] = 1.f;
+        }
+    } else {
+        for (int hh = warp; hh < G; hh += 8) {
+            const int h_abs = hk * G + hh;
+            const float * qr = q + (int64_t) t * ldq + (int64_t) h_abs * kD;
+            float amax = 0.f;
+            for (int d = lane; d < kD; d += 32) amax = fmaxf(amax, fabsf(qr[d]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const int e = amax > 0.f ? (int) ((__float_as_uint(amax) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.f, 8 - e);
+            if (lane == 0) {
+                q_up_smem[hh] = up;
+                q_scale_smem[hh] = sc2 / up;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int hg = (G == 16) ? (warp & 1) : 0;
+    const int w4 = warp >> 1;
+    const int b_part = (G == 8) ? (warp & 1) : 0;
+
+    uint32_t qa0[16], qa1[16];
+    if constexpr (G == 16) {
+        const int h_loc = hg * 8 + j;
+        const int h_abs = hk * 16 + h_loc;
+        const float up = q_up_smem[h_loc];
+        const float * qr = coarse ? (sc.q_rot + ((int64_t) t * H + h_abs) * kD)
+                                  : (q + (int64_t) t * ldq + (int64_t) h_abs * kD);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 f0 = *(const float4 *) (qr + qp * 32 + 4 * i);
+            qa0[2 * i] = h2u(__floats2half2_rn(sat_h(f0.x * up), sat_h(f0.y * up)));
+            qa0[2 * i + 1] = h2u(__floats2half2_rn(sat_h(f0.z * up), sat_h(f0.w * up)));
+            const float4 f1 = *(const float4 *) (qr + (qp + 4) * 32 + 4 * i);
+            qa1[2 * i] = h2u(__floats2half2_rn(sat_h(f1.x * up), sat_h(f1.y * up)));
+            qa1[2 * i + 1] = h2u(__floats2half2_rn(sat_h(f1.z * up), sat_h(f1.w * up)));
+        }
+    } else {
+        const int h_abs = hk * 8 + j;
+        const float up = q_up_smem[j];
+        const float * qr = (coarse ? (sc.q_rot + ((int64_t) t * H + h_abs) * kD)
+                                   : (q + (int64_t) t * ldq + (int64_t) h_abs * kD)) + (qp + 4 * b_part) * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 f = *(const float4 *) (qr + 4 * i);
+            qa0[2 * i] = h2u(__floats2half2_rn(sat_h(f.x * up), sat_h(f.y * up)));
+            qa0[2 * i + 1] = h2u(__floats2half2_rn(sat_h(f.z * up), sat_h(f.w * up)));
+        }
+    }
+
+    const uint16_t * tmasks = sc.ref_tmask + (int64_t) hk * kMaxRef;
+    const half * rk = sc.ref_k + (int64_t) hk * kMaxRef * kD;
+    const half * rv = sc.ref_v + (int64_t) hk * kMaxRef * kD;
+    const uint8_t * rkq4 = sc.ref_kq4 + (int64_t) hk * kMaxRef * 128;
+    const uint8_t * rvq4 = sc.ref_vq4 + (int64_t) hk * kMaxRef * 128;
+    const half * rksc = sc.ref_ksc + (int64_t) hk * kMaxRef;
+    const half * rvsc = sc.ref_vsc + (int64_t) hk * kMaxRef;
+    const uint16_t tbit = (uint16_t) (1u << t);
+
+    float o[2][8];
+#pragma unroll
+    for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[nn][i] = 0.f;
+
+    for (int rt = tbeg; rt < tend; ++rt) {
+        const int u0 = rt * kTile;
+        const int nk = min(kTile, n_ref - u0);
+        if (tid < kTile) sm_tmask[tid] = (tid < nk) ? tmasks[u0 + tid] : 0u;
+        __syncthreads();
+        if (!__syncthreads_or(tid < nk && (sm_tmask[tid] & tbit) != 0u)) continue;
+
+        if (!coarse) {
+            for (int i = tid; i < kTile * 32; i += 256) {
+                const int key = i >> 5, c8 = i & 31;
+                const bool ok = (key < nk) && ((sm_tmask[key] & tbit) != 0u);
+                uint4 uk = make_uint4(0u, 0u, 0u, 0u), uv = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    const int uu = u0 + key;
+                    uk = ((const uint4 *) (rk + (int64_t) uu * kD))[c8];
+                    uv = ((const uint4 *) (rv + (int64_t) uu * kD))[c8];
+                }
+                *(uint4 *) (ks + key * kKS + c8 * 8) = uk;
+                *(uint4 *) (vs + key * kKS + c8 * 8) = uv;
+            }
+        } else {
+            for (int i = tid; i < kTile * 32; i += 256) {
+                const int key = i >> 5, c8 = i & 31;
+                const bool ok = (key < nk) && ((sm_tmask[key] & tbit) != 0u);
+                uint4 uk = make_uint4(0u, 0u, 0u, 0u), uv = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    const int uu = u0 + key;
+                    const uint32_t pk = ((const uint32_t *) (rkq4 + (int64_t) uu * 128))[c8];
+                    const uint32_t pv = ((const uint32_t *) (rvq4 + (int64_t) uu * 128))[c8];
+                    const half2 ksc2 = __half2half2(rksc[uu]);
+                    const half2 vsc2 = __half2half2(rvsc[uu]);
+                    half2 * hk2 = (half2 *) &uk;
+                    half2 * hv2 = (half2 *) &uv;
+                    hk2[0] = __hmul2(sm_lut[pk & 0xffu], ksc2);
+                    hk2[1] = __hmul2(sm_lut[(pk >> 8) & 0xffu], ksc2);
+                    hk2[2] = __hmul2(sm_lut[(pk >> 16) & 0xffu], ksc2);
+                    hk2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], ksc2);
+                    hv2[0] = __hmul2(sm_lut[pv & 0xffu], vsc2);
+                    hv2[1] = __hmul2(sm_lut[(pv >> 8) & 0xffu], vsc2);
+                    hv2[2] = __hmul2(sm_lut[(pv >> 16) & 0xffu], vsc2);
+                    hv2[3] = __hmul2(sm_lut[(pv >> 24) & 0xffu], vsc2);
+                }
+                *(uint4 *) (ks + key * kKS + c8 * 8) = uk;
+                *(uint4 *) (vs + key * kKS + c8 * 8) = uv;
+            }
+        }
+        __syncthreads();
+
+        float sv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sv[i] = 0.f;
+        const half * kr = ks + (w4 * 8 + j) * kKS;
+        if constexpr (G == 16) {
+            uint32_t kb[16];
+            const uint4 * kp0 = (const uint4 *) (kr + qp * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) kb)[i] = kp0[i];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) mma884(sv, qa0[2 * kk], qa0[2 * kk + 1], kb[2 * kk], kb[2 * kk + 1]);
+            const uint4 * kp1 = (const uint4 *) (kr + (qp + 4) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) kb)[i] = kp1[i];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) mma884(sv, qa1[2 * kk], qa1[2 * kk + 1], kb[2 * kk], kb[2 * kk + 1]);
+        } else {
+            uint32_t kb[16];
+            const uint4 * kp = (const uint4 *) (kr + (qp + 4 * b_part) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) kb)[i] = kp[i];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) mma884(sv, qa0[2 * kk], qa0[2 * kk + 1], kb[2 * kk], kb[2 * kk + 1]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sv[i] += __shfl_xor_sync(0xffffffffu, sv[i], 4);
+            sv[i] += __shfl_xor_sync(0xffffffffu, sv[i], 8);
+        }
+        if (qp == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h_loc = (i & 2) ? crow1 : crow0;
+                const int hh = (G == 16) ? (hg * 8 + h_loc) : (b_part * 8 + h_loc);
+                const int kk = w4 * 8 + (i & 4) + (lane & 2) + (i & 1);
+                ss[hh][kk] = sv[i];
+            }
+        }
+        __syncthreads();
+
+        if constexpr (G == 16) {
+            const int sh_h = tid >> 4, sl_k = tid & 15;
+            const int ka = sl_k, kb_i = sl_k + 16;
+            const bool oka = (ka < nk) && ((sm_tmask[ka] & tbit) != 0u);
+            const bool okb = (kb_i < nk) && ((sm_tmask[kb_i] & tbit) != 0u);
+            const float qm = qmu_smem[sh_h];
+            const float qf = q_scale_smem[sh_h];
+            const float va = oka ? (ss[sh_h][ka] * qf + qm) : -FLT_MAX;
+            const float vb = okb ? (ss[sh_h][kb_i] * qf + qm) : -FLT_MAX;
+            float mt = fmaxf(va, vb);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float m_old = m_smem[sh_h];
+            const float mn = fmaxf(m_old, mt);
+            const float corr = (m_old == -FLT_MAX || mn == -FLT_MAX) ? 0.f : exp2f(m_old - mn);
+            const float pa = (oka && mn != -FLT_MAX) ? exp2f(va - mn) : 0.f;
+            const float pb = (okb && mn != -FLT_MAX) ? exp2f(vb - mn) : 0.f;
+            ps[sh_h][ka] = __float2half_rn(pa);
+            ps[sh_h][kb_i] = __float2half_rn(pb);
+            float ls = pa + pb;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            if (sl_k == 0) {
+                m_smem[sh_h] = mn;
+                l_smem[sh_h] = l_smem[sh_h] * corr + ls;
+                corr_smem[sh_h] = corr;
+            }
+        } else {
+            const int sh_h = warp;
+            const bool oka = (lane < nk) && ((sm_tmask[lane] & tbit) != 0u);
+            const float qf = q_scale_smem[sh_h];
+            const float va = oka ? ((ss[sh_h][lane] + ss[8 + sh_h][lane]) * qf + qmu_smem[sh_h]) : -FLT_MAX;
+            float mt = va;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float m_old = m_smem[sh_h];
+            const float mn = fmaxf(m_old, mt);
+            const float corr = (m_old == -FLT_MAX || mn == -FLT_MAX) ? 0.f : exp2f(m_old - mn);
+            const float pa = (oka && mn != -FLT_MAX) ? exp2f(va - mn) : 0.f;
+            ps[sh_h][lane] = __float2half_rn(pa);
+            float ls = wsum(pa);
+            if (lane == 0) {
+                m_smem[sh_h] = mn;
+                l_smem[sh_h] = l_smem[sh_h] * corr + ls;
+                corr_smem[sh_h] = corr;
+            }
+        }
+        __syncthreads();
+
+        {
+            const float c0 = corr_smem[hg * 8 + crow0], c1 = corr_smem[hg * 8 + crow1];
+            if (!__all_sync(0xffffffffu, c0 == 1.f && c1 == 1.f)) {
+                constexpr int kNN = (G == 16) ? 2 : 1;
+#pragma unroll
+                for (int nn = 0; nn < kNN; ++nn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[nn][i] *= (i & 2) ? c1 : c0;
+            }
+            uint32_t pa[8][2];
+            const uint2 * pp = (const uint2 *) &ps[hg * 8 + j][0];
+#pragma unroll
+            for (int sstep = 0; sstep < 8; ++sstep) {
+                const uint2 v = pp[sstep];
+                pa[sstep][0] = v.x;
+                pa[sstep][1] = v.y;
+            }
+            const int b_row = lane & 3, b_col4 = (lane >> 4) * 4;
+            if constexpr (G == 16) {
+#pragma unroll
+                for (int nn = 0; nn < 2; ++nn) {
+                    const int col_tile = w4 * 8 + qp + 4 * nn;
+                    const int vc0 = col_tile * 8 + b_col4;
+#pragma unroll
+                    for (int sstep = 0; sstep < 8; ++sstep) {
+                        const uint2 b = *(const uint2 *) (vs + (sstep * 4 + b_row) * kKS + vc0);
+                        mma884_rr(o[nn], pa[sstep][0], pa[sstep][1], b.x, b.y);
+                    }
+                }
+            } else {
+                const int col_tile = warp * 4 + qp;
+                const int vc0 = col_tile * 8 + b_col4;
+#pragma unroll
+                for (int sstep = 0; sstep < 8; ++sstep) {
+                    const uint2 b = *(const uint2 *) (vs + (sstep * 4 + b_row) * kKS + vc0);
+                    mma884_rr(o[0], pa[sstep][0], pa[sstep][1], b.x, b.y);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int hh = hg * 8 + ((i & 2) ? crow1 : crow0);
+        const int64_t slot_th = ((int64_t) slot_z * T + t) * H + hk * G + hh;
+        float * po = sc.part_o + slot_th * kD;
+        if constexpr (G == 16) {
+#pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                const int d = (w4 * 8 + qp + 4 * nn) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                po[d] = o[nn][i];
+            }
+            if (w4 == 0 && qp == 0 && (lane & 2) == 0 && (i & 5) == 0) {
+                const float mv = m_smem[hh];
+                sc.part_ml[slot_th * 2] = (mv == -FLT_MAX) ? -FLT_MAX : (mv * kLn2);
+                sc.part_ml[slot_th * 2 + 1] = l_smem[hh];
+            }
+        } else {
+            const int d = (warp * 4 + qp) * 8 + (i & 4) + (lane & 2) + (i & 1);
+            po[d] = o[0][i];
+            if (warp == 0 && qp == 0 && (lane & 2) == 0 && (i & 5) == 0) {
+                const float mv = m_smem[hh];
+                sc.part_ml[slot_th * 2] = (mv == -FLT_MAX) ? -FLT_MAX : (mv * kLn2);
+                sc.part_ml[slot_th * 2 + 1] = l_smem[hh];
+            }
+        }
+    }
+}
+
 template <int E>
 void launch_bnkv_sparse(const float * q, const LayerBuf & lb, const float * gate, const int32_t * sel,
                         const int32_t * n_sel, float * out, int T, int H, int Hkv, int ratio, int top_blocks,
@@ -2873,6 +3302,8 @@ void launch_bnkv_sparse(const float * q, const LayerBuf & lb, const float * gate
     const float tau = (tau_arg > 0.f) ? tau_arg : default_tau();
     const bool use_tc = is_sm70();
     const int G = H / Hkv;
+    const int max_sel_keys = top_blocks * ratio + (has_tail ? ratio : 0);
+    const bool fast_collect = (max_sel_keys <= kSparseScoreCap);
     auto run_g = [&](auto g_blk_c, auto h_split_c) {
         constexpr int GB = decltype(g_blk_c)::value;
         constexpr int HS = decltype(h_split_c)::value;
@@ -2881,31 +3312,48 @@ void launch_bnkv_sparse(const float * q, const LayerBuf & lb, const float * gate
         bool ran_tc = false;
         if constexpr (E == 8 && (GB * HS == 16 || GB * HS == 8)) {
             if (use_tc) {
-            constexpr int kG = GB * HS;
-            static bool carved[8] = {};
-            int dev = 0;
-            cudaGetDevice(&dev);
-            if (dev >= 0 && dev < 8 && !carved[dev]) {
-                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                carved[dev] = true;
-            }
-            bnkv_sparse_pass1_tc256_k<kG><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
-                lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit);
-            ran_tc = true;
+                constexpr int kG = GB * HS;
+                static bool carved[8] = {};
+                int dev = 0;
+                cudaGetDevice(&dev);
+                if (dev >= 0 && dev < 8 && !carved[dev]) {
+                    cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(bnkv_sparse_refine_tc256_k<kG>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    carved[dev] = true;
+                }
+                bnkv_sparse_pass1_tc256_k<kG><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
+                    lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, fast_collect);
+                bnkv_combine_coarse_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, T, H, Hkv, 0, nsplit, bias.sink_zero);
+                if (fast_collect) {
+                    const int gx_c = std::max(1, (max_sel_keys + 255) / 256);
+                    bnkv_sparse_collect_fast_k<kG><<<dim3(gx_c, Hkv, T), 256, 0, s>>>(
+                        sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, tau);
+                } else {
+                    bnkv_sparse_collect_k<E, GB><<<dim3(64, Hkv, T), 32 * GB, 0, s>>>(
+                        lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, tau);
+                }
+                bnkv_fetch_exact_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
+                bnkv_sparse_refine_tc256_k<kG><<<dim3(T, Hkv, 2 * kBnkvSparseRefSplits), 256, 0, s>>>(
+                    q, sc, T, H, Hkv, scale, bias);
+                bnkv_refine_final_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, gate, out, T, H, Hkv, bias.interleaved_gate,
+                                                                  kBnkvSparseRefSplits);
+                bnkv_cache_wb_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
+                ran_tc = true;
             }
         }
         if (!ran_tc) {
             bnkv_sparse_pass1_k<E, GB, HS><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                 lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale);
+            bnkv_combine_coarse_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, T, H, Hkv, 0, nsplit, bias.sink_zero);
+            bnkv_sparse_collect_k<E, GB><<<dim3(64, Hkv, T), 32 * GB, 0, s>>>(
+                lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, tau);
+            bnkv_fetch_exact_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
+            bnkv_refine_split_k<E, GB, HS, true><<<dim3(T, Hkv * HS, kBnkvRefSplits), 32 * GB, 0, s>>>(
+                q, sc, T, H, Hkv, pos0_dev, pos0_val, scale, bias);
+            bnkv_refine_final_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, gate, out, T, H, Hkv, bias.interleaved_gate,
+                                                              kBnkvRefSplits);
+            bnkv_cache_wb_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
         }
-        bnkv_combine_coarse_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, T, H, Hkv, 0, nsplit, bias.sink_zero);
-        bnkv_sparse_collect_k<E, GB><<<dim3(64, Hkv, T), 32 * GB, 0, s>>>(
-            lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, tau);
-        bnkv_fetch_exact_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
-        bnkv_refine_split_k<E, GB, HS, true><<<dim3(T, Hkv * HS, kBnkvRefSplits), 32 * GB, 0, s>>>(
-            q, sc, T, H, Hkv, pos0_dev, pos0_val, scale, bias);
-        bnkv_refine_final_k<E><<<dim3(H, T), 128, 0, s>>>(lb, sc, gate, out, T, H, Hkv, bias.interleaved_gate);
-        bnkv_cache_wb_k<E><<<dim3(80, Hkv), 256, 0, s>>>(lb, sc, Hkv);
     };
     if (G == 16) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
     else if (G == 8) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});

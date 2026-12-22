@@ -1424,14 +1424,600 @@ __global__ void __launch_bounds__(256) attention_bnkv_k(const float * __restrict
     }
 }
 
+// ------------------------------------------------------------------------------------------ bnkv MLA Tensor-Core attention (D=512, 16 heads/block)
+// Multi-head Volta/wmma Tensor-Core two-regime exact-refinement attention for DeepSeek compressed latents:
+//   - 16 query heads share ONE SMEM unpack of every WHT-4b latent (16x fewer HBM/L2 loads & unpacks vs 1-head/block!)
+//   - Pass 0 (local window): exact FP16 via wmma, O_ex staged into out[]
+//   - Pass 1 (selected compressed latents): VRAM WHT-4b unpacked via sm_lut[256] into Ks, wmma S & O_rot,
+//     full FP32 coarse logits saved in S_hist[16][512]
+//   - Pass 2 (16-head union of keys with p_coarse > tau):
+//     Stage 2a subtracts coarse WHT-4b from O_rot via wmma, applies 1 inverse RHT;
+//     Stage 2b adds exact FP16 from 2-way VRAM cache (host_ckc on miss, 16x fewer cold PCIe reads!) via wmma.
+constexpr int kBnkvTcHeads = 16, kBnkvTcRows = 32, kBnkvTcThreads = 256, kBnkvTcMaxSel = 512;
+constexpr size_t kBnkvTcQ = (size_t) kBnkvTcHeads * kTcLd * 2;                    // 16,640 B
+constexpr size_t kBnkvTcK = (size_t) kBnkvTcRows * kTcLd * 2;                     // 33,280 B
+constexpr size_t kBnkvTcS = (size_t) 8 * 16 * 16 * 4;                             //  8,192 B
+constexpr size_t kBnkvTcP = (size_t) kBnkvTcHeads * kTcLdP * 2;                   //  1,280 B
+constexpr size_t kBnkvTcHist = (size_t) kBnkvTcHeads * kBnkvTcMaxSel * 4;         // 32,768 B (exact FP32 coarse logits)
+constexpr size_t kBnkvTcSmem = kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP + kBnkvTcHist; // 92,160 B (90.0 KB)
+static_assert(kBnkvTcQ + kBnkvTcK >= (size_t) kBnkvTcHeads * 512 * 4, "Os fits in Qs + Ks");
+static_assert(kBnkvTcSmem <= 94 * 1024, "fits V100 96 KB shared memory with static arrays");
+
+__global__ void __launch_bounds__(kBnkvTcThreads, 1)
+attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring,
+                    const uint8_t * __restrict__ ckc_q4, const half * __restrict__ ckc_sc,
+                    const half * __restrict__ host_ckc, const int32_t * __restrict__ idx, int k_sel,
+                    const float * __restrict__ sinks, float * out, int H, int W, int n_rot,
+                    const int * pos0p, const float * inv_freq, float scale, int origin, float tau,
+                    DsBnkvCache cache) {
+    namespace wm = nvcuda::wmma;
+    constexpr int D = 512;
+    extern __shared__ __align__(32) unsigned char tc_smem[];
+    half * Qs = (half *) tc_smem;
+    half * Ks = (half *) (tc_smem + kBnkvTcQ);
+    float * Ss = (float *) (tc_smem + kBnkvTcQ + kBnkvTcK);
+    half * Ps = (half *) (tc_smem + kBnkvTcQ + kBnkvTcK + kBnkvTcS);
+    float * S_hist = (float *) (tc_smem + kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP);
+    float * Os = (float *) tc_smem;   // [16][512] FP32 = 32,768 B (reuses Qs + Ks)
+
+    __shared__ half2 sm_lut[256];
+    __shared__ int32_t s_sel[kBnkvTcMaxSel];
+    __shared__ int16_t s_ref[kBnkvTcMaxSel];
+    __shared__ int s_nref;
+    __shared__ float s_qf[kBnkvTcHeads], s_corr[kBnkvTcHeads], s_m[kBnkvTcHeads], s_l[kBnkvTcHeads];
+    __shared__ float s_mp0[kBnkvTcHeads], s_thr[kBnkvTcHeads], s_madd[kBnkvTcHeads], s_ladd[kBnkvTcHeads];
+    __shared__ float s_lsub[kBnkvTcHeads];
+
+    const int t = blockIdx.y, hb = blockIdx.x * kBnkvTcHeads;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos = *pos0p + t;
+    const int n_win = min(W, pos + 1);
+    const int p_first = pos - n_win + 1;
+
+    sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
+    if (idx) {
+        for (int j = tid; j < k_sel; j += kBnkvTcThreads) s_sel[j] = idx[(int64_t) t * k_sel + j];
+    }
+
+    // Fragment row map (16x16 accumulator)
+    Ss[tid] = (float) (tid >> 4);
+    __syncthreads();
+    int rowmap[8];
+    {
+        wm::fragment<wm::accumulator, 16, 16, 16, float> f;
+        wm::load_matrix_sync(f, Ss, 16, wm::mem_row_major);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rowmap[i] = (int) f.x[i];
+    }
+
+    // Load exact FP16 Q into Qs[16][kTcLd]
+    auto load_q_exact = [&]() {
+        for (int hh = warp; hh < kBnkvTcHeads; hh += 8) {
+            const float * qr = q + ((int64_t) t * H + hb + hh) * D;
+            float a = 0.f;
+            for (int c = lane; c < D; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            a = warp_max(a);
+            const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.f, 12 - e);
+            for (int c = lane; c < D; c += 32) Qs[hh * kTcLd + c] = __float2half_rn(qr[c] * up);
+            if (lane == 0) s_qf[hh] = scale / up;
+        }
+    };
+    load_q_exact();
+    __syncthreads();
+
+    const int sr = warp & 1, sk = (warp >> 1) * 128;
+    const int oc = warp * 64;
+    const int hh = tid >> 4, lr = tid & 15;
+    const int fr = tid >> 3, fv = (tid & 7) * 64;   // 32 rows x 8 threads/row (64 dims/thread)
+
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+
+    float m = -1e30f, l = 0.f;
+
+    // ---- Pass 0: local sliding window in exact FP16 (wmma)
+    for (int r0 = 0; r0 < n_win; r0 += kBnkvTcRows) {
+        const int j = r0 + fr;
+        if (j < n_win) {
+            const int p = p_first + j;
+            const half * src = ring + (int64_t) (origin >= 0 ? p - origin : p % kDsRing) * D + fv;
+            const uint4 * s4 = (const uint4 *) src;
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = s4[i];
+        } else {
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+        }
+        __syncthreads();
+
+        {
+            const float qf = s_qf[hh];
+            float sv[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int rr = lr + 16 * k, jj = r0 + rr;
+                const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                sv[k] = (jj < n_win) ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+            }
+            float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+            for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float mn = fmaxf(m, mt);
+            const float corr = __expf(m - mn);
+            float psum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const float pv = (r0 + lr + 16 * k < n_win) ? __expf(sv[k] - mn) : 0.f;
+                psum += pv;
+                Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pv * kTcPScale);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+            l = l * corr + psum;
+            m = mn;
+            if (lr == 0) s_corr[hh] = corr;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+        for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                wm::mma_sync(o[f], a, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Save Pass 0 exact O_ex into out[] temporarily (zero extra workspace, 32 KB write to L2!)
+    if (lr == 0) s_mp0[hh] = m;
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < kBnkvTcHeads * (D / 4); i += kBnkvTcThreads) {
+        const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+        *(float4 *) (out + ((int64_t) t * H + hb + h_loc) * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+    }
+    __syncthreads();
+
+    // ---- Pass 1: selected compressed latents in VRAM WHT-4b (16 heads share 1 SMEM unpack!)
+    // Load RHT(Q) into Qs[16][kTcLd]
+    for (int h_loc = warp; h_loc < kBnkvTcHeads; h_loc += 8) {
+        const float * qr = q + ((int64_t) t * H + hb + h_loc) * D;
+        float x0[8], x1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x0[i] = qr[lane * 8 + i];
+            x1[i] = qr[256 + lane * 8 + i];
+        }
+        bnkv_rht_fwd<8>(x0);
+        bnkv_rht_fwd<8>(x1);
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a = fmaxf(a, fmaxf(fabsf(x0[i]), fabsf(x1[i])));
+        a = warp_max(a);
+        const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.f, 12 - e);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            Qs[h_loc * kTcLd + lane * 8 + i] = __float2half_rn(x0[i] * up);
+            Qs[h_loc * kTcLd + 256 + lane * 8 + i] = __float2half_rn(x1[i] * up);
+        }
+        if (lane == 0) s_qf[h_loc] = scale / up;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+
+    if (idx && k_sel > 0) {
+        const int lane8 = tid & 7;
+        const int half_id = lane8 >> 2;   // 0 for dims 0..255 (sc0), 1 for dims 256..511 (sc1)
+        const int c8_base = lane8 * 8;    // 8 uint32_t = 64 dims per thread
+        for (int r0 = 0; r0 < k_sel; r0 += kBnkvTcRows) {
+            const int j = r0 + fr;
+            const int c = (j < k_sel) ? s_sel[j] : -1;
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+            if (c >= 0) {
+                const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
+                const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pk = qp4[i];
+                    uint4 u;
+                    half2 * h2 = (half2 *) &u;
+                    h2[0] = __hmul2(sm_lut[pk & 0xffu], sc2);
+                    h2[1] = __hmul2(sm_lut[(pk >> 8) & 0xffu], sc2);
+                    h2[2] = __hmul2(sm_lut[(pk >> 16) & 0xffu], sc2);
+                    h2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], sc2);
+                    d4[i] = u;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            {
+                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+                wm::fill_fragment(acc, 0.f);
+#pragma unroll
+                for (int kk = 0; kk < 128; kk += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                    wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                    wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                    wm::mma_sync(acc, a, b, acc);
+                }
+                wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+            }
+            __syncthreads();
+
+            {
+                const float qf = s_qf[hh];
+                float sv[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int rr = lr + 16 * k, jj = r0 + rr;
+                    const bool ok = jj < k_sel && s_sel[jj] >= 0;
+                    const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                    sv[k] = ok ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+                    if (jj < k_sel) S_hist[hh * kBnkvTcMaxSel + jj] = sv[k];
+                }
+                float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+                const float mn = fmaxf(m, mt);
+                const float corr = __expf(m - mn);
+                float psum = 0.f;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int jj = r0 + lr + 16 * k;
+                    const bool ok = jj < k_sel && s_sel[jj] >= 0;
+                    const float pv = ok ? __expf(sv[k] - mn) : 0.f;
+                    psum += pv;
+                    Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pv * kTcPScale);
+                }
+#pragma unroll
+                for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                l = l * corr + psum;
+                m = mn;
+                if (lr == 0) s_corr[hh] = corr;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int f = 0; f < 4; ++f)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+            for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                    wm::mma_sync(o[f], a, b, o[f]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (lr == 0) {
+        const float L_tot = l + __expf(sinks[hb + hh] - m);
+        s_m[hh] = m;
+        s_l[hh] = L_tot;
+        s_thr[hh] = m + logf(fmaxf(tau * L_tot, 1e-30f));
+        s_lsub[hh] = 0.f;
+        s_madd[hh] = -1e30f;
+        s_ladd[hh] = 0.f;
+    }
+    if (tid == 0) s_nref = 0;
+    __syncthreads();
+
+    // Build 16-head union list of compressed keys k in [0..k_sel) with S_hist[h][k] > thr[h]
+    if (idx && host_ckc && k_sel > 0) {
+        for (int k = tid; k < k_sel; k += kBnkvTcThreads) {
+            if (s_sel[k] < 0) continue;
+            bool hit = false;
+#pragma unroll
+            for (int h_loc = 0; h_loc < kBnkvTcHeads; ++h_loc) {
+                if (S_hist[h_loc * kBnkvTcMaxSel + k] > s_thr[h_loc]) { hit = true; break; }
+            }
+            if (hit) {
+                const int dst = atomicAdd(&s_nref, 1);
+                s_ref[dst] = (int16_t) k;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_ref = s_nref;
+
+    // ---- Stage 2a: Subtract coarse WHT-4b contribution for refined tokens from O_rot via wmma
+    if (n_ref > 0) {
+        const int lane8 = tid & 7;
+        const int half_id = lane8 >> 2;
+        const int c8_base = lane8 * 8;
+        float lsub_acc = 0.f;
+        const float M_h = s_m[hh], thr_h = s_thr[hh];
+        for (int u0 = 0; u0 < n_ref; u0 += kBnkvTcRows) {
+            const int u = u0 + fr;
+            const int c = (u < n_ref) ? s_sel[s_ref[u]] : -1;
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+            if (c >= 0) {
+                const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
+                const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t pk = qp4[i];
+                    uint4 u4;
+                    half2 * h2 = (half2 *) &u4;
+                    h2[0] = __hmul2(sm_lut[pk & 0xffu], sc2);
+                    h2[1] = __hmul2(sm_lut[(pk >> 8) & 0xffu], sc2);
+                    h2[2] = __hmul2(sm_lut[(pk >> 16) & 0xffu], sc2);
+                    h2[3] = __hmul2(sm_lut[(pk >> 24) & 0xffu], sc2);
+                    d4[i] = u4;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int uu = u0 + lr + 16 * k;
+                float pc = 0.f;
+                if (uu < n_ref) {
+                    const float sc_v = S_hist[hh * kBnkvTcMaxSel + s_ref[uu]];
+                    if (sc_v > thr_h) pc = __expf(sc_v - M_h);
+                }
+                lsub_acc += pc;
+                Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(-pc * kTcPScale);
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                    wm::mma_sync(o[f], a, b, o[f]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int off = 8; off; off >>= 1) lsub_acc += __shfl_xor_sync(0xffffffffu, lsub_acc, off);
+        if (lr == 0) s_lsub[hh] = lsub_acc;
+    }
+
+    // Store O_rot to Os, apply 1 inverse RHT per 256-dim half, and merge with O_ex (rescaled from m_p0 to s_m) in out[]!
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+
+    for (int h_loc = warp; h_loc < kBnkvTcHeads; h_loc += 8) {
+        float x0[8], x1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x0[i] = Os[h_loc * D + lane * 8 + i];
+            x1[i] = Os[h_loc * D + 256 + lane * 8 + i];
+        }
+        bnkv_rht_inv<8>(x0);
+        bnkv_rht_inv<8>(x1);
+        const float cp0 = __expf(s_mp0[h_loc] - s_m[h_loc]);
+        float * op = out + ((int64_t) t * H + hb + h_loc) * D;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            op[lane * 8 + i] = op[lane * 8 + i] * cp0 + x0[i];
+            op[256 + lane * 8 + i] = op[256 + lane * 8 + i] * cp0 + x1[i];
+        }
+    }
+    __syncthreads();
+
+    // ---- Stage 2b: Add exact FP16 for refined tokens (2-way VRAM cache -> host_ckc on miss, shared across 16 heads!)
+    if (n_ref > 0) {
+        load_q_exact();
+        __syncthreads();
+#pragma unroll
+        for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+        float m_add = -1e30f, l_add = 0.f;
+        const float thr_h = s_thr[hh];
+
+        for (int u0 = 0; u0 < n_ref; u0 += kBnkvTcRows) {
+            const int u = u0 + fr;
+            uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
+            if (u < n_ref) {
+                const int c = s_sel[s_ref[u]];
+                const half * hrow = nullptr;
+                if (cache.tag && cache.data) {
+                    const int s0 = ds_bnkv_set_base(c);
+                    if (cache.tag[s0] == c) hrow = cache.data + (int64_t) s0 * D;
+                    else if (cache.tag[s0 + 1] == c) hrow = cache.data + (int64_t) (s0 + 1) * D;
+                }
+                if (!hrow) {
+                    hrow = host_ckc + (int64_t) c * D;
+                    if ((tid & 7) == 0 && cache.miss_cnt && cache.miss_tok) {
+                        bool push = true;
+                        if (cache.miss_bits) {
+                            const uint32_t bit = 1u << (c & 31);
+                            const uint32_t prev = atomicOr(&cache.miss_bits[(c >> 5) & (kDsBnkvMissBitWords - 1)], bit);
+                            push = (prev & bit) == 0u;
+                        }
+                        if (push) {
+                            const int dst = atomicAdd(cache.miss_cnt, 1);
+                            if (dst < kDsBnkvMissCap) cache.miss_tok[dst] = c;
+                        }
+                    }
+                }
+                const uint4 * s4 = (const uint4 *) (hrow + fv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = s4[i];
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            {
+                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+                wm::fill_fragment(acc, 0.f);
+#pragma unroll
+                for (int kk = 0; kk < 128; kk += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                    wm::load_matrix_sync(a, Qs + sk + kk, kTcLd);
+                    wm::load_matrix_sync(b, Ks + sr * 16 * kTcLd + sk + kk, kTcLd);
+                    wm::mma_sync(acc, a, b, acc);
+                }
+                wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+            }
+            __syncthreads();
+
+            {
+                const float qf = s_qf[hh];
+                float sv[2];
+                bool act_k[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int rr = lr + 16 * k, uu = u0 + rr;
+                    act_k[k] = (uu < n_ref) && (S_hist[hh * kBnkvTcMaxSel + s_ref[uu]] > thr_h);
+                    const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                    sv[k] = act_k[k] ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+                }
+                float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+                const float mn = fmaxf(m_add, mt);
+                const float corr = (m_add > -1e29f && mn > -1e29f) ? __expf(m_add - mn) : 0.f;
+                float psum = 0.f;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const float pv = (act_k[k] && mn > -1e29f) ? __expf(sv[k] - mn) : 0.f;
+                    psum += pv;
+                    Ps[hh * kTcLdP + lr + 16 * k] = __float2half_rn(pv * kTcPScale);
+                }
+#pragma unroll
+                for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                l_add = l_add * corr + psum;
+                m_add = mn;
+                if (lr == 0) s_corr[hh] = corr;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int f = 0; f < 4; ++f)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+            for (int rt = 0; rt < kBnkvTcRows; rt += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ps + rt, kTcLdP);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Ks + rt * kTcLd + oc + f * 16, kTcLd);
+                    wm::mma_sync(o[f], a, b, o[f]);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (lr == 0) { s_madd[hh] = m_add; s_ladd[hh] = l_add; }
+#pragma unroll
+        for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+        __syncthreads();
+    }
+
+    // ---- Final combine, normalize, and de-RoPE
+    const int r0d = D - n_rot;
+    for (int i = tid; i < kBnkvTcHeads * (D / 2); i += kBnkvTcThreads) {
+        const int h_loc = i / (D / 2), c = (i % (D / 2)) * 2;
+        const float M_g = s_m[h_loc];
+        const float M_a = s_madd[h_loc];
+        const float L_g = fmaxf(s_l[h_loc] - s_lsub[h_loc], 0.f);
+        const float L_a = s_ladd[h_loc];
+        const float M_fin = fmaxf(M_g, M_a);
+        const float cg = (M_g > -1e29f) ? __expf(M_g - M_fin) : 0.f;
+        const float ca = (L_a > 0.f && M_a > -1e29f) ? __expf(M_a - M_fin) : 0.f;
+        const float inv = 1.f / (kTcPScale * fmaxf(L_g * cg + L_a * ca, 1e-30f));
+        float * op = out + ((int64_t) t * H + hb + h_loc) * D + c;
+        const float2 base = *(const float2 *) op;
+        float a = base.x * cg, b = base.y * cg;
+        if (n_ref > 0 && ca > 0.f) {
+            const float2 addv = *(const float2 *) (Os + h_loc * D + c);
+            a += addv.x * ca;
+            b += addv.y * ca;
+        }
+        a *= inv; b *= inv;
+        if (c >= r0d) {
+            float sn, cs;
+            rot_sc(pos, inv_freq, (c - r0d) >> 1, sn, cs);
+            const float a0 = a;
+            a = a0 * cs + b * sn;
+            b = -a0 * sn + b * cs;
+        }
+        *(float2 *) op = make_float2(a, b);
+    }
+}
+
+static void attention_bnkv_tc_ready() {
+    static bool done[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || done[dev]) return;
+    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
+    done[dev] = true;
+}
+
 void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
                        cudaStream_t s, int origin, DsBnkvCache cache) {
     if (D != 512 || H % 8 || k_sel > kTcMax)
         throw std::runtime_error("ds_attention_bnkv: unsupported shape");
-    attention_bnkv_k<<<dim3(T, H), 256, 0, s>>>(q, ring, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot,
-                                                pos0, inv_freq, scale, origin, bnkv_tau(), cache);
+    static const bool tc_on = env_int("BNK_DS_BNKV_TC", 1) != 0;
+    if (tc_on && H % kBnkvTcHeads == 0 && k_sel <= kBnkvTcMaxSel) {
+        attention_bnkv_tc_ready();
+        attention_bnkv_tc_k<<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
+            q, ring, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin,
+            bnkv_tau(), cache);
+    } else {
+        attention_bnkv_k<<<dim3(T, H), 256, 0, s>>>(q, ring, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot,
+                                                    pos0, inv_freq, scale, origin, bnkv_tau(), cache);
+    }
     if (idx && host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
         ds_bnkv_cache_wb_k<<<1, 256, 0, s>>>(host_ckc, cache);
     }

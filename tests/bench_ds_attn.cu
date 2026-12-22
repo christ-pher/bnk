@@ -41,8 +41,39 @@ int main(int argc, char ** argv) {
     CUDA_CHECK(cudaMemcpy(d_pos0, &pos0, 4, cudaMemcpyHostToDevice));
     cudaStream_t st; CUDA_CHECK(cudaStreamCreate(&st));
     const bool compact = env_int("BNK_BENCH_ATTN_I8", 0) != 0;
+    const bool bench_bnkv = env_int("BNK_BENCH_ATTN_BNKV", 0) != 0;
     DevBuf<int8_t> d_comp_i8;
     DevBuf<float> d_comp_scale;
+    DevBuf<uint8_t> d_ckc_q4;
+    DevBuf<half> d_ckc_sc, d_cache_data;
+    DevBuf<int32_t> d_cache_tag, d_miss_tok, d_miss_cnt;
+    DevBuf<uint32_t> d_cache_stamp, d_miss_bits, d_step_ctr;
+    half * h_ckc = nullptr, * d_ckc_host = nullptr;
+    DsBnkvCache dcache{};
+    if (bench_bnkv) {
+        d_ckc_q4.alloc((size_t) n_comp * 256);
+        d_ckc_sc.alloc((size_t) n_comp * 2);
+        d_cache_data.alloc((size_t) kDsBnkvCacheCap * D);
+        d_cache_tag.alloc(kDsBnkvCacheCap);
+        d_cache_stamp.alloc(kDsBnkvCacheCap);
+        d_miss_tok.alloc(kDsBnkvMissCap);
+        d_miss_cnt.alloc(1);
+        d_miss_bits.alloc(kDsBnkvMissBitWords);
+        d_step_ctr.alloc(1);
+        CUDA_CHECK(cudaMemset(d_miss_cnt.p, 0, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(d_miss_bits.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_step_ctr.p, 0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaHostAlloc(&h_ckc, (size_t) n_comp * D * sizeof(half), cudaHostAllocMapped | cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_ckc_host, h_ckc, 0));
+        memcpy(h_ckc, comp.data(), comp.size() * sizeof(half));
+        // Fill quantized WHT-4b roughly via random bytes + scales for latency benchmarking
+        std::vector<uint8_t> q4((size_t) n_comp * 256, 0x88);
+        std::vector<half> sc((size_t) n_comp * 2, __float2half(0.5f));
+        CUDA_CHECK(cudaMemcpy(d_ckc_q4.p, q4.data(), q4.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ckc_sc.p, sc.data(), sc.size() * sizeof(half), cudaMemcpyHostToDevice));
+        dcache = DsBnkvCache{d_cache_data.p, d_cache_tag.p, d_cache_stamp.p, d_miss_tok.p, d_miss_cnt.p, d_miss_bits.p, d_step_ctr.p};
+        ds_bnkv_cache_reset(dcache, st);
+    }
     std::vector<float> reference;
     if (compact) {
         std::vector<int8_t> quant(comp.size());
@@ -61,16 +92,20 @@ int main(int argc, char ** argv) {
         CUDA_CHECK(cudaMemcpy(d_comp_i8.p, quant.data(), quant.size(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_comp_scale.p, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice));
     }
-    for (int pass = 0; pass < (compact ? 3 : 2); ++pass) {
+    for (int pass = 0; pass < (bench_bnkv ? 3 : (compact ? 3 : 2)); ++pass) {
         const bool sel = pass != 0;
         auto launch = [&]() {
-            if (pass == 2)
+            if (pass == 2 && bench_bnkv)
+                ds_attention_bnkv(d_q, d_win, d_ckc_q4.p, d_ckc_sc.p, d_ckc_host, d_idx, k_sel, d_sinks, d_out,
+                                  T, H, D, W, R, d_pos0, d_freq, 1.f / sqrtf((float) D), st, origin, dcache);
+            else if (pass == 2)
                 ds_attention_tc_i8(d_q, d_win, d_comp_i8, d_comp_scale, d_idx, k_sel, d_sinks, d_out, T, H, W, R,
                                    d_pos0, d_freq, 1.f / sqrtf((float) D), st, origin);
             else
                 ds_attention(d_q, d_win, sel ? d_comp : nullptr, sel ? d_idx : nullptr, sel ? k_sel : 0, d_sinks,
                              d_out, T, H, D, W, R, d_pos0, d_freq, 1.f / sqrtf((float) D), st, origin);
         };
+        launch();
         launch();
         CUDA_CHECK(cudaStreamSynchronize(st));
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
@@ -87,8 +122,11 @@ int main(int argc, char ** argv) {
             FILE * f = fopen((std::string(dump) + "." + std::to_string(pass)).c_str(), "wb");
             if (f) { fwrite(values.data(), 4, values.size(), f); fclose(f); }
         }
-        printf("T=%d, %s: %.3f ms per call (%.1f TFLOPS)\n", T, pass == 2 ? "window + 512 selected int8" : sel ? "window + 512 selected" : "window only", ms / reps,
-               flops / (ms / reps / 1000) / 1e12);
+        printf("T=%d, %s: %.3f ms per call (%.1f TFLOPS)\n", T,
+               (pass == 2 && bench_bnkv) ? "window + 512 selected bnkv"
+               : pass == 2 ? "window + 512 selected int8"
+               : sel ? "window + 512 selected" : "window only",
+               ms / reps, flops / (ms / reps / 1000) / 1e12);
         if (compact && sel) {
             std::vector<float> values(q.size());
             CUDA_CHECK(cudaMemcpy(values.data(), d_out, values.size() * sizeof(float), cudaMemcpyDeviceToHost));
