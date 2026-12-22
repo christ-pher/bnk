@@ -91,6 +91,8 @@ add_library(bnk_core STATIC
   src/chonk/chonk_mtp.cpp
   src/chonk/chonk_engine.cpp
   src/chonk/nemosand_config.cpp
+  src/chonk/nemosand_bridge.cpp
+  src/chonk/nemosand_hash.cpp
   src/muse/muse_model.cpp
   src/muse/muse_ops.cu
   src/muse/muse_dflash.cpp
@@ -143,6 +145,7 @@ add_executable(test_chonk tests/test_chonk.cpp)
 target_link_libraries(test_chonk PRIVATE bnk_core)
 add_executable(test_nemosand tests/test_nemosand.cpp)
 target_link_libraries(test_nemosand PRIVATE bnk_core)
+target_compile_definitions(test_nemosand PRIVATE NEMOSAND_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   set(NEMOSAND_FIXTURES
