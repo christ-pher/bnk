@@ -807,7 +807,15 @@ size_t ExpertCache::grow_impl(size_t avail, cudaStream_t s, bool async) {
         if (!take[l]) continue;
         const int n0 = (int) slot_expert_[l].size();
         const size_t before = layer_buf_[l].mapped();
-        layer_buf_[l].ensure((size_t) (n0 + take[l]) * sb_[l]);
+        // Growing is opportunistic (the give-back after a prompt): failing to map the planned slots
+        // only leaves the cache smaller, it must not fail the request that just finished reading.
+        try {
+            layer_buf_[l].ensure((size_t) (n0 + take[l]) * sb_[l]);
+        } catch (const std::runtime_error & e) {
+            if (getenv("BNK_VMEM_LOG"))
+                fprintf(stderr, "bnk: expert cache grow stopped at layer %d: %s\n", l, e.what());
+            break;
+        }
         done += layer_buf_[l].mapped() - before;
         std::vector<int> sl, ex;
         if (async) {   // empty slots: fill_empty() picks their experts when it copies
