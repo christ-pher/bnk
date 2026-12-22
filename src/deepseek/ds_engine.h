@@ -263,6 +263,9 @@ private:
         std::vector<DevBuf<half>> ckc_sc;        // bnkv view: [rows][2]
         std::vector<half *> ckc_host;            // bnkv pinned host exact FP16 backup
         std::vector<half *> ckc_host_dev;        // bnkv device alias of ckc_host
+        std::vector<DevBuf<half>> ckc_cache;     // bnkv 2-way VRAM exact-token cache [kDsBnkvCacheCap][D]
+        std::vector<DevBuf<int32_t>> ckc_cache_tag;
+        std::vector<DevBuf<uint32_t>> ckc_cache_stamp;
         std::vector<DevBuf<float>> st_kv, st_sc; // kv-source layers with ratio > 1: the open group's raw rows
         int ctx_mapped = 0;
         // by lane, the window's index in its batch (the graph reads that window's d_par_ entry), first row, count
@@ -394,6 +397,8 @@ private:
     DevBuf<float> iq_, iw_, scores_, cand_scratch_;
     DevBuf<int32_t> idx_;
     DevBuf<uint32_t> cand_;
+    DevBuf<int32_t> bnkv_miss_tok_, bnkv_miss_cnt_;
+    DevBuf<uint32_t> bnkv_miss_bits_, bnkv_step_ctr_;
     int64_t lds_ = 0;        // row stride of scores_ (compressed rows of the longest context)
     int n_blocks_max_ = 0;
     DevBuf<float> eg_emb_, eg_kv_;

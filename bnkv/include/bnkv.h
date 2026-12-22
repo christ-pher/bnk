@@ -21,18 +21,20 @@ namespace bnkv {
 // Exact Host RAM backing (cudaHostAllocMapped | cudaHostAllocPortable, zero-copy UVA):
 //   - host_k, host_v : exact FP16 [max_ctx][Hkv][D]
 //
-// VRAM Exact-Token Cache (per layer, ~2 MB at D=128 Hkv=1):
+// VRAM Exact-Token Cache (per layer, ~4.2 MB at D=128 Hkv=1):
 //   - Slots [0 .. kSinks)           : exact attention sinks (pinned forever)
 //   - Slots [kSinks .. kSinks+64)   : exact 64-token local ring (never evicted by Pass-2)
-//   - Slots [kSinks+64 .. kCacheCap): direct-mapped exact FP16 cache for Pass-2 refined tokens
+//   - Slots [kSinks+64 .. kCacheCap): 2-way set-associative exact FP16 cache for Pass-2 refined tokens
 
 constexpr int kSinks = 16;
 constexpr int kLocal = 64;
 constexpr int kTile = 32;
 constexpr int kMeanWarmup = 512;
 constexpr int kMaxRef = 4096;
-constexpr int kSplitsMax = 64;
-constexpr int kCacheCap = 4096;
+constexpr int kSplitsMax = 80;
+constexpr int kPass0Splits = 3;
+constexpr int kCacheColdSets = 4096;
+constexpr int kCacheCap = kSinks + kLocal + kCacheColdSets * 2;
 
 // Runtime refinement probability threshold tau (default 1e-3; override with BNKV_TAU).
 // By Markov's inequality, |{i : p_i > tau}| <= 1 / tau independent of context length N.
@@ -59,8 +61,8 @@ struct Scratch {
     int max_W = 0;
     float * q_rot = nullptr;          // [W][H][D]
     float * q_dot_mu = nullptr;       // [W][H]
-    float * part_o = nullptr;         // [(kSplitsMax + 1)][W][H][D]
-    float * part_ml = nullptr;        // [(kSplitsMax + 1)][W][H][2]
+    float * part_o = nullptr;         // [(kSplitsMax + kPass0Splits)][W][H][D]
+    float * part_ml = nullptr;        // [(kSplitsMax + kPass0Splits)][W][H][2]
     float * global_ml = nullptr;      // [W][H][2]
     float * out_coarse = nullptr;     // [W][H][D]
     half * tile_max = nullptr;        // [max_tiles][W][H] block-coalesced per-tile max logit

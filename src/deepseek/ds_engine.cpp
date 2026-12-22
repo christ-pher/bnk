@@ -533,8 +533,20 @@ void DsEngine::alloc_seq(Seq & q) {
     q.ckc_sc.resize(c.n_layer);
     q.ckc_host.assign(c.n_layer, nullptr);
     q.ckc_host_dev.assign(c.n_layer, nullptr);
+    q.ckc_cache.resize(c.n_layer);
+    q.ckc_cache_tag.resize(c.n_layer);
+    q.ckc_cache_stamp.resize(c.n_layer);
     q.st_kv.resize(c.n_layer);
     q.st_sc.resize(c.n_layer);
+    if (use_bnkv && !bnkv_miss_tok_.p) {
+        bnkv_miss_tok_.alloc(kDsBnkvMissCap);
+        bnkv_miss_cnt_.alloc(1);
+        bnkv_miss_bits_.alloc(kDsBnkvMissBitWords);
+        bnkv_step_ctr_.alloc(1);
+        CUDA_CHECK(cudaMemsetAsync(bnkv_miss_cnt_.p, 0, sizeof(int32_t), st_));
+        CUDA_CHECK(cudaMemsetAsync(bnkv_miss_bits_.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t), st_));
+        CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
+    }
     for (int il = pf_l0(); il < l1_; ++il) {
         q.ring[il].alloc((size_t) kDsRing * c.head_dim);
         if (c.is_kv_src(il)) {
@@ -544,6 +556,11 @@ void DsEngine::alloc_seq(Seq & q) {
                 q.ckv_sc_buf[il].reserve(rows * 2 * sizeof(half), &budget_, "compressed KV bnkv sc");
                 q.ckc_q4[il].view(q.ckv_buf[il].as<uint8_t>(), rows * (c.head_dim / 2));
                 q.ckc_sc[il].view(q.ckv_sc_buf[il].as<half>(), rows * 2);
+                q.ckc_cache[il].alloc((size_t) kDsBnkvCacheCap * c.head_dim);
+                q.ckc_cache_tag[il].alloc(kDsBnkvCacheCap);
+                q.ckc_cache_stamp[il].alloc(kDsBnkvCacheCap);
+                ds_bnkv_cache_reset(DsBnkvCache{q.ckc_cache[il].p, q.ckc_cache_tag[il].p, q.ckc_cache_stamp[il].p,
+                                                bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
                 CUDA_CHECK(cudaHostAlloc((void **) &q.ckc_host[il], rows * c.head_dim * sizeof(half),
                                          cudaHostAllocMapped | cudaHostAllocPortable));
                 CUDA_CHECK(cudaHostGetDevicePointer(&q.ckc_host_dev[il], q.ckc_host[il], 0));
@@ -868,6 +885,14 @@ void DsEngine::reset_here() {
     cur_->pending_T = 0;
     for (auto & k : cur_->ckpts) k.pos = -1;
     each_state([&](float * d, size_t n) { CUDA_CHECK(cudaMemsetAsync(d, 0, n * 4, st_)); });
+    if (kv_bnkv()) {
+        const DsConfig & c = model_.ds;
+        for (int il = pf_l0(); il < l1_; ++il)
+            if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+                ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
+                                                cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
+                                                bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+    }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     if (cur_->ctx_mapped > kCtxBaseline) map_ctx(std::min(opt_.max_ctx, kCtxBaseline));
     if (spark_) spark_->restart(0);
@@ -1159,11 +1184,14 @@ void DsEngine::attn(int il, int T) {
                                    pos0, cand_scratch_.p + r * n_blocks_max_, cand_.p + r * ds_candidate_words(n_blocks_max_), st_);
                 ds_topk_select(scores_.p + r * lds_, lds_, w.T, ratio, c.idx_topk, pos0, cand, c.cand_bs, idx_.p + r * c.idx_topk, st_);
             }
-            if (use_bnkv)
+            if (use_bnkv) {
+                DsBnkvCache dcache{w.q->ckc_cache[ks].p, w.q->ckc_cache_tag[ks].p, w.q->ckc_cache_stamp[ks].p,
+                                   bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p};
                 ds_attention_bnkv(q_.p + r * H * D, w.q->ring[il], w.q->ckc_q4[ks], w.q->ckc_sc[ks],
                                   w.q->ckc_host_dev[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
-                                  attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_);
-            else
+                                  attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_, -1,
+                                  dcache);
+            } else
                 ds_attention(q_.p + r * H * D, w.q->ring[il], w.q->ckc[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
                              attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_);
         } else {

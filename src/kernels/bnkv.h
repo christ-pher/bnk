@@ -29,8 +29,10 @@ constexpr int kBnkvLocal = 64;          // Last 64 tokens always evaluated in ex
 constexpr int kBnkvTile = 32;           // Tile size for Pass 1 & exact tile_max summary
 constexpr int kBnkvMeanWarmup = 512;    // Freeze online running mean mu_K, mu_V at pos == 512 from [16..512)
 constexpr int kBnkvMaxRef = 4096;       // Max refined tokens per (t, hk) per decode step
-constexpr int kBnkvSplitsMax = 64;      // Max split-KV partitions in Pass 1
-constexpr int kBnkvCacheCap = 4096;     // Power-of-2 VRAM exact-token cache slots per KV head
+constexpr int kBnkvSplitsMax = 80;      // Max split-KV partitions in Pass 1 (80 * 2 = 160 CTAs = 2 CTAs/SM on V100)
+constexpr int kBnkvPass0Splits = 3;     // Pass 0 exact sink+local tile splits (3 * 32 = 96 >= 16 + 64 + 8)
+constexpr int kBnkvCacheColdSets = 4096;  // 4096 x 2-way = 8192 cold exact-token slots per KV head
+constexpr int kBnkvCacheCap = kBnkvSinks + kBnkvLocal + kBnkvCacheColdSets * 2;  // 8272 slots (~4.2 MB/KV-head at D=128)
 
 // Runtime refinement threshold tau (p_coarse > tau triggers exact FP16 refinement).
 // Default 3e-4 (3-4x tighter than Q8, cos ~ 0.999998). Override with BNK_DREA_TAU (e.g. 1e-3 for min PCIe).
