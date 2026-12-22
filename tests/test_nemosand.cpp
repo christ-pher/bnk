@@ -1546,7 +1546,6 @@ static int test_engine_only(const std::string & dir) {
         full.mtp = "mtp.gguf";
         full.mmproj = "mmproj.gguf";
         full.park_gib = 8;
-        full.idle_park_secs = 60;
         full.expert_cache_gib = 4;
         full.stage_cache_gib = {4, 4};
         bool passed = true;

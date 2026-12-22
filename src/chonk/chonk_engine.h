@@ -100,7 +100,6 @@ public:
     int reusable(const std::vector<int32_t> & prompt) const override;
     bool can_fork() const override;
     int park_min() const override { return opt_.park_min; }
-    bool park_idle() override;
     int snap_every() const override {
         static const int n = getenv("BNK_SNAP_EVERY") ? atoi(getenv("BNK_SNAP_EVERY")) : 8192;
         return n;

@@ -1116,10 +1116,6 @@ int ChonkEngine::reusable(const std::vector<int32_t> & prompt) const {
     return reuse_of(cs.history, cs.ckpts, prompt);
 }
 
-bool ChonkEngine::park_idle() {
-    return false;  // as without the sidecar: ChonkEngine has no idle-park sweep of its own
-}
-
 bool ChonkEngine::can_fork() const {
     return fork_min_env(fork_min_) > 0;
 }
