@@ -6,11 +6,21 @@
 // prefill: the prompt path over every token; decode: the first P tokens as a prompt, the rest one token at a time;
 // verify: the rest in windows of 8, each committed in part (as a speculative decode would) and the remainder read
 // again. --streams: the residual streams after every block of a prefill (float [blocks][N][3][E]).
+//
+// NemoSand spike mode (tools/nemosand_check.py): selected when --nemosand-manifest/--manifest or
+// BNK_NEMOSAND_MANIFEST names a manifest, or the named --model/--mode form is used:
+//   test_chonk --model MODEL --tokens TOKENS --manifest MANIFEST --mode prefill|decode [--prompt P] --streams OUT
+// One GPU, one slot, eager execution, no MTP/parking, and no Generator: prefill runs through
+// ChonkEngine::prefill, decode prefills the first P tokens then forwards one token at a time
+// (forward(..., 1, true)), and each window's residual-stream dump is appended to --streams before
+// the next window clears it. REF_IDS/OUT are not used in this mode (a residual-only
+// BNK_CHONK_BLOCKS load has no head). Without a manifest in any form the modes above run unchanged.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -20,20 +30,76 @@
 using namespace bnk;
 
 int main(int argc, char ** argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: test_chonk MODEL TOKENS REF_IDS OUT [prefill|decode|verify] [P] [--streams FILE]\n");
-        return 1;
-    }
-    std::string streams_out;
+    auto usage = []() {
+        fprintf(stderr,
+                "usage: test_chonk MODEL TOKENS REF_IDS OUT [prefill|decode|verify] [P] [--streams FILE]\n"
+                "       test_chonk --model MODEL --tokens TOKENS [--nemosand-manifest FILE] --mode prefill|decode "
+                "[--prompt P] --streams FILE\n");
+    };
+    std::string streams_out, cli_manifest, named_model, named_tokens, named_ref, named_out, named_mode;
+    int named_prompt = -1;
     std::vector<std::string> pos;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--streams" && i + 1 < argc) streams_out = argv[++i];
-        else pos.push_back(argv[i]);
+        const std::string a = argv[i];
+        auto value = [&](const char * flag) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "test_chonk: %s needs a value\n", flag);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        const char * v = nullptr;
+        if (a == "--streams") {
+            if (!(v = value("--streams"))) return 1;
+            streams_out = v;
+        } else if (a == "--nemosand-manifest" || a == "--manifest") {
+            if (!(v = value("--nemosand-manifest"))) return 1;
+            cli_manifest = v;
+        } else if (a == "--model") {
+            if (!(v = value("--model"))) return 1;
+            named_model = v;
+        } else if (a == "--tokens") {
+            if (!(v = value("--tokens"))) return 1;
+            named_tokens = v;
+        } else if (a == "--ref" || a == "--ref-ids") {
+            if (!(v = value("--ref"))) return 1;
+            named_ref = v;
+        } else if (a == "--out") {
+            if (!(v = value("--out"))) return 1;
+            named_out = v;
+        } else if (a == "--mode") {
+            if (!(v = value("--mode"))) return 1;
+            named_mode = v;
+        } else if (a == "--prompt" || a == "--P") {
+            if (!(v = value("--prompt"))) return 1;
+            named_prompt = atoi(v);
+        } else if (a.rfind("--", 0) == 0) {
+            fprintf(stderr, "test_chonk: unknown option %s\n", a.c_str());
+            usage();
+            return 1;
+        } else {
+            pos.push_back(a);
+        }
     }
-    const std::string mode = pos.size() > 4 ? pos[4] : "prefill";
+    const std::string manifest = resolve_nemosand_manifest(cli_manifest.c_str(), getenv("BNK_NEMOSAND_MANIFEST"));
+    const bool spike = !manifest.empty() || !named_model.empty() || !named_mode.empty();
+    // Positional fields fill whichever named fields are absent, in MODEL TOKENS REF OUT MODE P order.
+    size_t pi = 0;
+    auto take_pos = [&]() -> std::string { return pi < pos.size() ? pos[pi++] : std::string(); };
+    const std::string model_path = !named_model.empty() ? named_model : take_pos();
+    const std::string tokens_path = !named_tokens.empty() ? named_tokens : take_pos();
+    const std::string ref_path = !named_ref.empty() ? named_ref : take_pos();
+    const std::string out_path = !named_out.empty() ? named_out : take_pos();
+    std::string mode = !named_mode.empty() ? named_mode : take_pos();
+    if (mode.empty()) mode = "prefill";
+    int P = named_prompt >= 0 ? named_prompt : (pi < pos.size() ? atoi(pos[pi].c_str()) : -1);
+    if (model_path.empty() || tokens_path.empty() || (!spike && (ref_path.empty() || out_path.empty()))) {
+        usage();
+        return 1;
+    }
     std::vector<int32_t> toks;
     {
-        std::ifstream f(pos[1]);
+        std::ifstream f(tokens_path);
         std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         for (char & ch : all) if (ch == ',') ch = ' ';
         size_t i = 0;
@@ -46,12 +112,23 @@ int main(int argc, char ** argv) {
         }
     }
     const int N = (int) toks.size();
-    const int P = pos.size() > 5 ? atoi(pos[5].c_str()) : std::min(N - 1, 16);
-    std::vector<int32_t> ref_ids((size_t) N * 64);
-    {
-        FILE * f = fopen(pos[2].c_str(), "rb");
+    if (P < 0) P = std::min(N - 1, 16);
+    if (spike) {
+        if (toks.empty() || (mode != "prefill" && mode != "decode") || streams_out.empty() ||
+            (mode == "decode" && (P < 1 || P > N))) {
+            fprintf(stderr,
+                    "test_chonk (nemosand spike): --mode prefill|decode, a non-empty --tokens file and "
+                    "--streams OUT are required, and decode needs 1 <= --prompt <= %d (got mode '%s', P=%d)\n",
+                    N, mode.c_str(), P);
+            return 1;
+        }
+    }
+    std::vector<int32_t> ref_ids;
+    if (!spike) {
+        ref_ids.assign((size_t) N * 64, 0);
+        FILE * f = fopen(ref_path.c_str(), "rb");
         if (!f || fread(ref_ids.data(), 4, ref_ids.size(), f) != ref_ids.size()) {
-            fprintf(stderr, "cannot read %s\n", pos[2].c_str());
+            fprintf(stderr, "cannot read %s\n", ref_path.c_str());
             return 1;
         }
         fclose(f);
@@ -59,8 +136,63 @@ int main(int argc, char ** argv) {
     EngineOptions opt;
     opt.max_ctx = std::max(4096, (N + 255) / 256 * 256 + 256);
     opt.verbose = true;
+    if (spike) {
+        opt.gpus = {0};
+        opt.slots = 1;
+        opt.use_graphs = false;
+        opt.park_gib = 0;
+        opt.mtp = "off";
+        opt.nemosand_manifest = manifest;
+    }
     ChonkEngine eng;
-    eng.load(pos[0], opt);
+    try {
+        eng.load(model_path, opt);
+    } catch (const std::exception & e) {
+        if (!spike) throw;
+        fprintf(stderr, "test_chonk (nemosand spike): %s\n", e.what());
+        return 1;
+    }
+    if (spike) {
+        // Direct driver (no Generator): prefill the prompt, then one single-token forward per
+        // decode token, appending each window's stream dump before the next window clears it.
+        FILE * sf = fopen(streams_out.c_str(), "wb");
+        if (!sf) {
+            fprintf(stderr, "test_chonk (nemosand spike): cannot open %s for writing\n", streams_out.c_str());
+            return 1;
+        }
+        eng.dump_streams = true;
+        size_t windows = 0, blocks_written = 0;
+        auto flush_streams = [&]() {
+            for (const auto & s : eng.streams_dump) {
+                fwrite(s.data(), 4, s.size(), sf);
+                ++blocks_written;
+            }
+            eng.streams_dump.clear();
+            fflush(sf);
+            ++windows;
+        };
+        try {
+            if (mode == "prefill") {
+                eng.prefill(toks);
+                flush_streams();
+            } else {
+                eng.prefill(std::vector<int32_t>(toks.begin(), toks.begin() + P));
+                flush_streams();
+                for (int p = P; p < N; ++p) {
+                    eng.forward(&toks[p], 1, true);
+                    flush_streams();
+                }
+            }
+        } catch (const std::exception & e) {
+            fclose(sf);
+            fprintf(stderr, "test_chonk (nemosand spike): %s\n", e.what());
+            return 1;
+        }
+        fclose(sf);
+        printf("nemosand spike %s: %d tokens, %zu windows, %zu stream blocks written to %s\n", mode.c_str(), N,
+               windows, blocks_written, streams_out.c_str());
+        return 0;
+    }
     const int V = eng.cfg().n_vocab;
     std::vector<float> lp((size_t) N * 64, 0.f), nll(N, 0.f);
     std::vector<int32_t> am(N, -1);
@@ -135,7 +267,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    FILE * f = fopen(pos[3].c_str(), "wb");
+    FILE * f = fopen(out_path.c_str(), "wb");
     fwrite(lp.data(), 4, lp.size(), f);
     fwrite(am.data(), 4, am.size(), f);
     fwrite(nll.data(), 4, nll.size(), f);
