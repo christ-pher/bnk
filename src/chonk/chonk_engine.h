@@ -125,6 +125,7 @@ public:
     std::vector<std::vector<float>> streams_dump;
 
 private:
+    friend struct ChonkOffloadTestAccess;
     struct WinSpan {
         int slot = 0;
         int r0 = 0;
@@ -336,6 +337,34 @@ private:
     void moe_offload_prefill(Stage & s, int lb, int T);
     void offload_finish_swaps();
     void offload_maybe_adapt();
+};
+
+// Test-only accessors for the fabricated-Stage offload tests (tests/test_chonk_counters.cu):
+// cfg_/host_store_/cpu_pool_ and the offload entry points stay private in production.
+struct ChonkOffloadTestAccess {
+    using Stage = ChonkEngine::Stage;
+    static ChonkConfig & config(ChonkEngine & e) { return e.cfg_; }
+    static ChonkHostStore & host_store(ChonkEngine & e) { return e.host_store_; }
+    static ChonkCpuPool & cpu_pool(ChonkEngine & e) { return e.cpu_pool_; }
+    static void seed_host_store(ChonkHostStore & s, uint8_t * base, size_t total, size_t up, size_t dn,
+                                size_t blob, const RLayout & up_l, const RLayout & dn_l, int n_exp, int n_moe,
+                                std::vector<int> block_to_moe) {
+        s.base_ = base;
+        s.total_bytes_ = total;
+        s.up_bytes_ = up;
+        s.dn_bytes_ = dn;
+        s.blob_bytes_ = blob;
+        s.up_L_ = up_l;
+        s.dn_L_ = dn_l;
+        s.n_exp_ = n_exp;
+        s.n_moe_ = n_moe;
+        s.block_to_moe_ = std::move(block_to_moe);
+        s.pinned_ = false;  // ~ChonkHostStore munmaps base_ with total_bytes_: an mmap matches.
+    }
+    static void decode_finish(ChonkEngine & e, Stage & s, int lb, int T, float * out_u, cudaStream_t st) {
+        e.moe_offload_decode_finish(s, lb, T, false, out_u, st);
+    }
+    static void prefill(ChonkEngine & e, Stage & s, int lb, int T) { e.moe_offload_prefill(s, lb, T); }
 };
 
 }  // namespace bnk
