@@ -1,0 +1,38 @@
+{
+  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with bnkv Dual-Regime Exact Attention KV cache (BNK_KV_TYPE=bnkv): 2 slots x 786,432 (1.57M total context, 2x larger per slot than FP16 384Kx2). Measured: 3.31 GiB bnkv KV per slot per GPU (6.62 GiB + 3.42 GiB MTP KV on GPU 1 when both slots are full), 100% resident experts on both V100s, MTP drafter and vision encoder active. Shares routing counts with Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2.",
+  "variant": "2 slots x 786,432 (bnkv)",
+  "aliases": [
+    "qwen4-bnkv-768k",
+    "qwen4-bnkv-2x"
+  ],
+  "counts_from": "Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2",
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "2",
+    "--ctx",
+    "786432"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none",
+    "BNK_KV_TYPE": "bnkv"
+  }
+}

@@ -12,6 +12,11 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 | `inkling-1m` | Inkling-2-Mini-UD-Q8_K_XL-1M | one slot, the native 1,048,576-token context |
 | `qwen27b-kv8` | Qwen3.8-27B-Q8_0-kv8 | 8-bit KV, four slots |
 | `ds-xs-v100` | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-V100 | a preset tuned for the V100s |
+| `inkling-bnkv` | Inkling-2-Mini-UD-Q8_K_XL-BNKV-1Mx2 | bnkv KV, 2 slots x 1M (4x FP16) |
+| `ds-xs-bnkv` | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-BNKV-1Mx2 | bnkv MLA KV + V100 preset, 2 slots x 1M (4x FP16) |
+| `nano-bnkv` | Mistral-5-Nano-MXFP4-Q8_0-BNKV-512Kx2 | bnkv KV, 2 slots x 512K (2x FP16) |
+| `qwen4-bnkv-768k` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-768Kx2 | bnkv KV, 2 slots x 768K (2x FP16) |
+| `qwen4-bnkv` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-1M | bnkv KV, 1 slot x 1M (native max) |
 
 Every Qwen4 layout holds at most 786,432 tokens in all (its KV pool on two 32 GB cards); the default, `qwen4`, is
 one slot of 786,432.
