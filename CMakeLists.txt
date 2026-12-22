@@ -140,6 +140,23 @@ add_executable(test_chonk_vision tests/test_chonk_vision.cpp)
 target_link_libraries(test_chonk_vision PRIVATE bnk_core)
 add_executable(test_chonk tests/test_chonk.cpp)
 target_link_libraries(test_chonk PRIVATE bnk_core)
+add_executable(test_nemosand tests/test_nemosand.cpp)
+target_link_libraries(test_nemosand PRIVATE bnk_core)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  set(NEMOSAND_FIXTURES
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00001-of-00002.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00002-of-00002.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-truncated.gguf)
+  add_custom_command(
+    OUTPUT ${NEMOSAND_FIXTURES}
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_nemosand_fixtures.py
+            ${CMAKE_BINARY_DIR}/test-fixtures/nemosand
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_nemosand_fixtures.py
+    COMMENT "Writing nemosand GGUF test fixtures")
+  add_custom_target(nemosand_fixtures DEPENDS ${NEMOSAND_FIXTURES})
+  add_dependencies(test_nemosand nemosand_fixtures)
+endif()
 add_executable(test_muse tests/test_muse.cpp)
 target_link_libraries(test_muse PRIVATE bnk_core)
 add_executable(bench_chonk tests/bench_chonk.cu)

@@ -38,6 +38,13 @@ public:
 
     // Opens `path` and, when its split metadata says so, every sibling shard.
     void open(const std::string & path);
+    // Opens only the named shard: no first-shard requirement and no siblings are read.
+    // The shard is mapped and tensor bounds are validated, exactly as in open().
+    void open_single(const std::string & path);
+    // Parses only `path`'s header: fills tensor names/types/dims/offsets/sizes with
+    // data == nullptr, and never maps or validates the payload (a truncated or
+    // still-growing file still yields its metadata).
+    void open_metadata(const std::string & path);
 
     const TensorRef * find(const std::string & name) const;
     const TensorRef & get(const std::string & name) const;  // throws when absent
@@ -72,6 +79,8 @@ private:
     // row ranges of fused tensors under the separate names (find() only: not in tensors(), so nothing is read twice)
     std::deque<TensorRef> aliases_;
     std::unordered_map<std::string, const TensorRef *> alias_index_;
+    enum class OpenMode { kMulti, kSingle, kMetadata };
+    void open_mode(const std::string & path, OpenMode mode);
     void split_fused();
 };
 
