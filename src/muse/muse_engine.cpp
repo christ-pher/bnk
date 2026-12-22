@@ -602,14 +602,8 @@ int MuseEngine::rollback_here(int max_pos) {
         const MuseConfig & c = model_.lc;
         for (int il = 0; il < c.n_layer; ++il) {
             if (model_.layers[il].swa) continue;
-            if (p < kBnkvMeanWarmup) {
-                cur_->bnkv[il].mu_frozen = false;
-                bnkv_layer_reset(cur_->bnkv[il], c.n_head_kv, c.head_dim, st_);
-            } else {
-                // Keep frozen mean, just clear cache tags so no stale rolled-back tokens linger
-                CUDA_CHECK(cudaMemsetAsync(cur_->bnkv_cache_tag[il].p, 0xff,
-                                           cur_->bnkv_cache_tag[il].n * sizeof(int32_t), st_));
-            }
+            // Preserve mu_k/mu_v and mu_frozen so [0..p) stays consistent with mu; reset cache tags/stamps.
+            bnkv_cache_reset(cur_->bnkv[il], c.n_head_kv, st_);
         }
     }
     // Remove checkpoints beyond p

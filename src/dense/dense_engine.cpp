@@ -665,6 +665,11 @@ int DenseEngine::rollback_here(int max_pos) {
         CUDA_CHECK(cudaMemcpyAsync(d, best->host + off, n * 4, cudaMemcpyHostToDevice, st_));
         off += n;
     });
+    if (kv_bnkv()) {
+        const Config & c = model_.lc;
+        for (int il = l0_; il < l1_; ++il)
+            if (c.is_attn(il) && cur_->bnkv[il].k_q4) bnkv_cache_reset(cur_->bnkv[il], c.n_head_kv, st_);
+    }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history.resize(best->pos);
     cur_->mtp_cell = best->mtp_cell;

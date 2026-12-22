@@ -943,6 +943,14 @@ int DsEngine::rollback_here(int max_pos) {
         CUDA_CHECK(cudaMemcpyAsync(d, best->host + off, b, cudaMemcpyHostToDevice, st_));
         off += b;
     });
+    if (kv_bnkv()) {
+        const DsConfig & c = model_.ds;
+        for (int il = l0_; il < l1_; ++il)
+            if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+                ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
+                                                cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
+                                                bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+    }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history.resize(best->pos);
     cur_->pending_T = 0;

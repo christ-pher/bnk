@@ -361,12 +361,9 @@ void InkEngine::load_ckpt(int slot) {
             CUDA_CHECK(cudaMemcpyAsync(V.V.p, k.ring.data() + orr, V.V.n * 2, cudaMemcpyHostToDevice, st_));
             orr += V.V.n;
         } else if (kv_bnkv()) {
-            if (k.pos < kBnkvMeanWarmup) {
-                V.bnkv.mu_frozen = false;
-                bnkv_layer_reset(V.bnkv, model_.cfg.n_head_kv, model_.cfg.head_dim, st_);
-            } else {
-                CUDA_CHECK(cudaMemsetAsync(V.bnkv_cache_tag.p, 0xff, V.bnkv_cache_tag.n * sizeof(int32_t), st_));
-            }
+            // Preserve mu_k/mu_v and mu_frozen so already-packed [0..k.pos) stays consistent with mu;
+            // reset cache tags/stamps so rolled-back tokens cannot produce stale VRAM cache hits.
+            bnkv_cache_reset(V.bnkv, model_.cfg.n_head_kv, st_);
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -1127,6 +1124,25 @@ bool InkEngine::run_batched(const std::vector<BatchWin> & wins) {
         r->nseg_ = 2;
         r->segs_[0] = Seg{0, A.T, pa, &r->visits_};
         r->segs_[1] = Seg{A.T, B.T, pbp, &r->parked_[B.slot].visits};
+        if (kv_bnkv()) {
+            DeviceScope dr(r->dev_);
+            if (pa >= kBnkvMeanWarmup) {
+                for (auto & V : r->visits_) {
+                    if (!V.window && !V.bnkv.mu_frozen) {
+                        bnkv_freeze_mean_and_repack(V.bnkv, c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pa, r->st_);
+                        V.bnkv.mu_frozen = true;
+                    }
+                }
+            }
+            if (pbp >= kBnkvMeanWarmup) {
+                for (auto & V : r->parked_[B.slot].visits) {
+                    if (!V.window && !V.bnkv.mu_frozen) {
+                        bnkv_freeze_mean_and_repack(V.bnkv, c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pbp, r->st_);
+                        V.bnkv.mu_frozen = true;
+                    }
+                }
+            }
+        }
     }
     lg_ = logits_.p;
     feat_out_ = feat_.p;

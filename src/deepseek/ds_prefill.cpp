@@ -1049,7 +1049,7 @@ void DsEngine::help_sync(bool to_helper, int n) {
         if (kv_bnkv()) {
             copy(b.ckc_q4[il].p, a.ckc_q4[il].p, rows * (D / 2));
             copy(b.ckc_sc[il].p, a.ckc_sc[il].p, rows * 2 * sizeof(half));
-            if (rows) memcpy(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half));
+            if (rows) CUDA_CHECK(cudaMemcpyAsync(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half), cudaMemcpyDefault, st));
             total += rows * (D / 2 + 4);
         } else {
             copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
@@ -1064,6 +1064,16 @@ void DsEngine::help_sync(bool to_helper, int n) {
     }
     const double t0 = now_ms();
     CUDA_CHECK(cudaStreamSynchronize(st));
+    if (kv_bnkv() && !to_helper) {
+        DeviceScope dsd(dst->dev_);
+        for (int il = h->pl0_; il < h->l0_; ++il)
+            if (c.is_kv_src(il) && dst->cur_->ckc_cache_tag[il].p)
+                ds_bnkv_cache_reset(DsBnkvCache{dst->cur_->ckc_cache[il].p, dst->cur_->ckc_cache_tag[il].p,
+                                                dst->cur_->ckc_cache_stamp[il].p, dst->bnkv_miss_tok_.p,
+                                                dst->bnkv_miss_cnt_.p, dst->bnkv_miss_bits_.p, dst->bnkv_step_ctr_.p},
+                                    dst->st_);
+        CUDA_CHECK(cudaStreamSynchronize(dst->st_));
+    }
     if (g_pf_prof)
         fprintf(stderr, "bnk: prompt helper: layers %d-%d's state for %d positions %s (%.1f MiB) in %.1f ms\n", h->pl0_, h->l0_ - 1, n,
                 to_helper ? "to the helper" : "back to the first stage", total / 1048576.0, now_ms() - t0);
