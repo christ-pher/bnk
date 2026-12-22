@@ -280,6 +280,19 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
         cps = all;
     }
     size_t from = keep;
+    const size_t fresh_total = prompt.size() - keep;
+    auto orig_progress = eng_.on_prefill_progress;
+    size_t seg_base = 0;
+    struct ProgressGuard {
+        EngineApi & e;
+        std::function<void(size_t, size_t)> cb;
+        ~ProgressGuard() { e.on_prefill_progress = std::move(cb); }
+    } pg{eng_, orig_progress};
+    if (orig_progress && !cps.empty()) {
+        eng_.on_prefill_progress = [&](size_t done, size_t /*seg_total*/) {
+            orig_progress(seg_base + done, fresh_total);
+        };
+    }
     for (size_t cp : cps) {
         const double a = now_ms();
         eng_.prefill(std::vector<int32_t>(prompt.begin() + from, prompt.begin() + cp));
@@ -288,6 +301,7 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
         if (prof)
             fprintf(stderr, "start: %zu new tokens %.0f ms (rebalance %.0f ms), snapshot at %zu %.0f ms\n",
                     cp - from, b - a, eng_.last_rebalance_ms, cp, now_ms() - b);
+        seg_base += cp - from;
         from = cp;
     }
     if (from < prompt.size()) {

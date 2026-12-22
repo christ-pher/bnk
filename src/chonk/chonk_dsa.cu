@@ -3,6 +3,7 @@
 // tensor-core sparse MQA (16 query heads over 1 KV head of 256, fp16 cache). docs/NEMOCHONK.md.
 #include "chonk/chonk_ops.h"
 #include "chonk/chonk_cache.cuh"
+#include "core/util.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -1426,6 +1427,252 @@ void chonk_dsa_select_tc(Gemm & gemm, const float * q, const float * w, float ws
 
 size_t chonk_sparse_attn_scratch_floats(int T, int H, int nsplit) { return (size_t) nsplit * T * H * (kD + 2); }
 
+// Compact each query row's selected indices falling in [k_lo, k_hi) into [0, k_hi - k_lo) for VRAM-staged prefill.
+__global__ void __launch_bounds__(256) k_filter_sel_tile(const int32_t * __restrict__ idx, const int * __restrict__ cnt,
+                                                         int Ksel, int k_lo, int k_hi,
+                                                         int32_t * __restrict__ tile_idx, int * __restrict__ tile_cnt) {
+    __shared__ int wtot[8];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int n = cnt[t];
+    const int32_t * src = idx + (int64_t) t * Ksel;
+    int32_t * dst = tile_idx + (int64_t) t * Ksel;
+    int out_n = 0;
+    for (int base = 0; base < n; base += 256) {
+        const int i = base + tid;
+        const int s = i < n ? src[i] : -1;
+        const bool take = (i < n && s >= k_lo && s < k_hi);
+        const unsigned bal = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wtot[wp] = __popc(bal);
+        __syncthreads();
+        int wpre = 0;
+        if (wp > 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < wp) wpre += wtot[j];
+        }
+        int tot = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) tot += wtot[j];
+        if (take) {
+            const int pos = out_n + wpre + __popc(bal & ((1u << lane) - 1u));
+            dst[pos] = s - k_lo;
+        }
+        out_n += tot;
+        __syncthreads();
+    }
+    if (tid == 0) tile_cnt[t] = out_n;
+}
+
+// Tile-accumulating variant of k_sparse_attn_tc for VRAM-staged exact FP16 bnkv prefill when n_tot > kChonkBnkvStageToks.
+__global__ void __launch_bounds__(256, 2) k_sparse_attn_tc_staged(const float * __restrict__ q, int64_t ldq,
+                                                                  const half * __restrict__ Kc, const half * __restrict__ Vc,
+                                                                  const int32_t * __restrict__ idx, const int * __restrict__ cnt,
+                                                                  int Ksel, float scale, float * __restrict__ acc_part,
+                                                                  float * __restrict__ out, half * __restrict__ out_h,
+                                                                  int is_first, int is_last) {
+    __shared__ __align__(16) half ks[kTile * kKS];
+    __shared__ __align__(16) half vs[kTile * kKS];
+    __shared__ float ss[16][kTile + 1];
+    __shared__ __align__(16) half ps[16][kTile + 4];
+    __shared__ int ks_idx[2][kTile];
+    __shared__ float m_smem[16], l_smem[16], corr_smem[16];
+
+    const int t = blockIdx.x;
+    const int n = cnt[t];
+    if (!is_first && !is_last && n == 0) return;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hg = warp & 1, w4 = warp >> 1;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
+
+    float o[2][8];
+    if (is_first) {
+        if (tid < 16) { m_smem[tid] = -FLT_MAX; l_smem[tid] = 0.f; corr_smem[tid] = 1.f; }
+#pragma unroll
+        for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[nn][i] = 0.f;
+    } else {
+        if (tid < 16) {
+            const float * pr = acc_part + ((int64_t) t * 16 + tid) * (kD + 2);
+            m_smem[tid] = pr[kD];
+            l_smem[tid] = pr[kD + 1];
+            corr_smem[tid] = 1.f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int hh = hg * 8 + ((i & 2) ? crow1 : crow0);
+            const float * pr = acc_part + ((int64_t) t * 16 + hh) * (kD + 2);
+#pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                const int d = (w4 * 8 + qp + 4 * nn) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                o[nn][i] = pr[d];
+            }
+        }
+    }
+
+    uint32_t qa[2][16];
+    if (n > 0) {
+        const float sc2 = scale * 1.4426950408889634f;
+        const float * qr = q + (int64_t) t * ldq + (hg * 8 + j) * kD;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const int d0 = (qp + 4 * b) * 32;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 f = *(const float4 *) (qr + d0 + 4 * i);
+                qa[b][2 * i] = h2u(__floats2half2_rn(sat_h(f.x * sc2), sat_h(f.y * sc2)));
+                qa[b][2 * i + 1] = h2u(__floats2half2_rn(sat_h(f.z * sc2), sat_h(f.w * sc2)));
+            }
+        }
+    }
+
+    const int32_t * sel = idx + (int64_t) t * Ksel;
+    if (n > 0 && tid < kTile) ks_idx[0][tid] = tid < min(kTile, n) ? sel[tid] : -1;
+    __syncthreads();
+    int tile_i = 0;
+    for (int base = 0; base < n; base += kTile, ++tile_i) {
+        const int nk = min(kTile, n - base);
+        const int cur = tile_i & 1, nxt = cur ^ 1;
+        for (int i = tid; i < kTile * (kD / 8); i += 256) {
+            const int key = i >> 5, c8 = (i & 31) * 8;
+            const int s = ks_idx[cur][key];
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u), vv = make_uint4(0u, 0u, 0u, 0u);
+            if (s >= 0) {
+                kv = __ldg((const uint4 *) (Kc + (int64_t) s * kD + c8));
+                vv = __ldg((const uint4 *) (Vc + (int64_t) s * kD + c8));
+            }
+            *(uint4 *) (ks + key * kKS + c8) = kv;
+            *(uint4 *) (vs + key * kKS + c8) = vv;
+        }
+        if (base + kTile < n && tid < kTile) {
+            const int nk_n = min(kTile, n - (base + kTile));
+            ks_idx[nxt][tid] = tid < nk_n ? sel[base + kTile + tid] : -1;
+        }
+        __syncthreads();
+
+        float sv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sv[i] = 0.f;
+        const half * kr = ks + (w4 * 8 + j) * kKS;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            uint32_t kb[16];
+            const uint4 * kp = (const uint4 *) (kr + (qp + 4 * b) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) kb)[i] = kp[i];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                mma884(sv, qa[b][2 * kk], qa[b][2 * kk + 1], kb[2 * kk], kb[2 * kk + 1]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sv[i] += __shfl_xor_sync(0xffffffffu, sv[i], 4);
+            sv[i] += __shfl_xor_sync(0xffffffffu, sv[i], 8);
+        }
+        if (qp == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int hh = hg * 8 + ((i & 2) ? crow1 : crow0);
+                const int kk = w4 * 8 + (i & 4) + (lane & 2) + (i & 1);
+                ss[hh][kk] = sv[i];
+            }
+        }
+        __syncthreads();
+
+        {
+            const int sh_h = tid >> 4, sl = tid & 15;
+            const int ka = sl, kb = sl + 16;
+            const float va = ka < nk ? ss[sh_h][ka] : -FLT_MAX;
+            const float vb = kb < nk ? ss[sh_h][kb] : -FLT_MAX;
+            float mt = fmaxf(va, vb);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float m_old = m_smem[sh_h];
+            const float mn = fmaxf(m_old, mt);
+            const float corr = mn == -FLT_MAX ? 1.f : exp2f(m_old - mn);
+            const float pa = (ka < nk && mn != -FLT_MAX) ? exp2f(va - mn) : 0.f;
+            const float pb = (kb < nk && mn != -FLT_MAX) ? exp2f(vb - mn) : 0.f;
+            ps[sh_h][ka] = __float2half_rn(pa);
+            ps[sh_h][kb] = __float2half_rn(pb);
+            float ls = pa + pb;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            if (sl == 0) {
+                m_smem[sh_h] = mn;
+                l_smem[sh_h] = l_smem[sh_h] * corr + ls;
+                corr_smem[sh_h] = corr;
+            }
+        }
+        __syncthreads();
+
+        {
+            const float c0 = corr_smem[hg * 8 + crow0], c1 = corr_smem[hg * 8 + crow1];
+            if (!__all_sync(0xffffffffu, c0 == 1.f && c1 == 1.f)) {
+#pragma unroll
+                for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[nn][i] *= (i & 2) ? c1 : c0;
+            }
+            uint32_t pa[8][2];
+            const uint2 * pp = (const uint2 *) &ps[hg * 8 + j][0];
+#pragma unroll
+            for (int sstep = 0; sstep < 8; ++sstep) {
+                const uint2 v = pp[sstep];
+                pa[sstep][0] = v.x;
+                pa[sstep][1] = v.y;
+            }
+            const int b_row = lane & 3, b_col4 = (lane >> 4) * 4;
+#pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                const int col_tile = w4 * 8 + qp + 4 * nn;
+                const int vc0 = col_tile * 8 + b_col4;
+#pragma unroll
+                for (int sstep = 0; sstep < 8; ++sstep) {
+                    const uint2 b = *(const uint2 *) (vs + (sstep * 4 + b_row) * kKS + vc0);
+                    mma884_rr(o[nn], pa[sstep][0], pa[sstep][1], b.x, b.y);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (is_last) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int hh = hg * 8 + ((i & 2) ? crow1 : crow0);
+            const float lv = l_smem[hh];
+            const float inv = lv > 0.f ? 1.f / lv : 0.f;
+            float * orow = out ? out + ((int64_t) t * 16 + hh) * kD : nullptr;
+            half * hrow = out_h ? out_h + ((int64_t) t * 16 + hh) * kD : nullptr;
+#pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                const int d = (w4 * 8 + qp + 4 * nn) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const float val = o[nn][i] * inv;
+                if (orow) orow[d] = val;
+                if (hrow) hrow[d] = __float2half_rn(sat_h(val));
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int hh = hg * 8 + ((i & 2) ? crow1 : crow0);
+            float * pr = acc_part + ((int64_t) t * 16 + hh) * (kD + 2);
+#pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                const int d = (w4 * 8 + qp + 4 * nn) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                pr[d] = o[nn][i];
+            }
+            if (w4 == 0 && qp == 0 && (lane & 2) == 0 && (i & 5) == 0) {
+                pr[kD] = m_smem[hh];
+                pr[kD + 1] = l_smem[hh];
+            }
+        }
+    }
+}
+
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
                        int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
                        int64_t ldq, ActQ8 * aq, half * out_h) {
@@ -1452,6 +1699,42 @@ void chonk_sparse_attn(const float * q, const half * K, const half * V, const in
         k_sparse_combine<<<T * H, kD, 0, s>>>(scratch, T, H, nsplit, out, qout);
     }
     check_launch("chonk_sparse_attn");
+}
+
+void chonk_sparse_attn_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
+                              const int32_t * idx, const int * cnt, int32_t * tile_idx, int * tile_cnt,
+                              float * acc_part, int Ksel, int n_tot, int T, int H, int D, float scale, float * out,
+                              cudaStream_t s, int64_t ldq, half * out_h) {
+    if (T <= 0 || n_tot <= 0) return;
+    if (D != kD || H != 16) {
+        chonk_sparse_attn(q, host_k, host_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
+        return;
+    }
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    const size_t row_bytes = (size_t) D * sizeof(half);
+    if (n_tot <= kChonkBnkvStageToks) {
+        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
+        chonk_sparse_attn(q, stage_k, stage_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
+        return;
+    }
+    static bool carved_s[8] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 8 && !carved_s[dev]) {
+        cudaFuncSetAttribute(k_sparse_attn_tc_staged, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        carved_s[dev] = true;
+    }
+    for (int k_lo = 0; k_lo < n_tot; k_lo += kChonkBnkvStageToks) {
+        const int k_cnt = std::min(kChonkBnkvStageToks, n_tot - k_lo);
+        const int k_hi = k_lo + k_cnt;
+        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
+        k_filter_sel_tile<<<T, 256, 0, s>>>(idx, cnt, Ksel, k_lo, k_hi, tile_idx, tile_cnt);
+        k_sparse_attn_tc_staged<<<T, 256, 0, s>>>(q, ldq, stage_k, stage_v, tile_idx, tile_cnt, Ksel, scale, acc_part,
+                                                  out, out_h, k_lo == 0 ? 1 : 0, k_hi >= n_tot ? 1 : 0);
+    }
+    check_launch("chonk_sparse_attn_staged");
 }
 
 }  // namespace bnk

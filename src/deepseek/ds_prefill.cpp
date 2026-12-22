@@ -112,6 +112,13 @@ void DsEngine::prefill_alloc(int N, int G) {
     p.qr.alloc((size_t) N * QL); p.qrn.alloc((size_t) N * QL); p.q.alloc((size_t) N * H * D); p.kvr.alloc((size_t) N * D);
     p.attn_o.alloc((size_t) N * H * D); p.oa.alloc((size_t) N * OG * OL); p.ckv.alloc((size_t) N * D); p.sc.alloc((size_t) N * D);
     p.kwin.alloc((size_t) (N + c.window) * D);
+    if (kv_bnkv()) {
+        p.bnkv_stage_rows = std::min(opt_.max_ctx, 65536);
+        p.bnkv_stage_ckc.alloc((size_t) p.bnkv_stage_rows * D);
+        p.bnkv_staged_ks = -1;
+        p.bnkv_staged_rows = 0;
+        p.bnkv_staged_seq = nullptr;
+    }
     p.iq.alloc((size_t) N * IH * ID); p.iw.alloc((size_t) N * IH);
     // the indexer's scores for a piece of the chunk at a time: at most ~128 MiB
     p.score_rows = std::max(1, std::min(N, (int) ((128u << 20) / (lds_ * 4))));
@@ -316,10 +323,37 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 ds_topk_select(p.scores, lds_, n, ratio, c.idx_topk, pj, cand, c.cand_bs, p.idx.p + row * c.idx_topk, st_);
             }
         }
-        ds_attention(p.q, p.kwin, kv_bnkv() ? cur_->ckc_host_dev[ks] : cur_->ckc[ks].p,
-                     p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o, N, H, D,
-                     c.window, R, d_pos0, rope_of(il),
-                     scale, st_, origin);
+        if (kv_bnkv()) {
+            const int n_rows = (pos0 + N) / ratio;
+            if (n_rows <= p.bnkv_stage_rows) {
+                const bool same = (p.bnkv_staged_ks == ks && p.bnkv_staged_seq == cur_);
+                int from_row = 0;
+                if (same) {
+                    from_row = (il == ks) ? std::min(p.bnkv_staged_rows, pos0 / ratio) : p.bnkv_staged_rows;
+                }
+                if (n_rows > from_row) {
+                    CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_ckc.p + (size_t) from_row * D,
+                                               cur_->ckc_host[ks] + (size_t) from_row * D,
+                                               (size_t) (n_rows - from_row) * D * sizeof(half),
+                                               cudaMemcpyHostToDevice, st_));
+                }
+                p.bnkv_staged_ks = ks;
+                p.bnkv_staged_seq = cur_;
+                p.bnkv_staged_rows = same ? std::max(p.bnkv_staged_rows, n_rows) : n_rows;
+                ds_attention(p.q, p.kwin, p.bnkv_stage_ckc.p,
+                             p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks),
+                             p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin);
+            } else {
+                ds_attention_bnkv(p.q, p.kwin, cur_->ckc_q4[ks].p, cur_->ckc_sc[ks].p, cur_->ckc_host_dev[ks],
+                                  p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks),
+                                  p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin,
+                                  DsBnkvCache{});
+            }
+        } else {
+            ds_attention(p.q, p.kwin, cur_->ckc[ks].p,
+                         p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o,
+                         N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin);
+        }
     } else {
         ds_attention(p.q, p.kwin, nullptr, nullptr, 0, F(L.sinks), p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_,
                      origin);
@@ -832,6 +866,9 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     g_prof = PfProf{};
     { std::lock_guard<std::mutex> lk(head_->stats_mu_); pf_eg_ms_ = 0; }
     const int pos0 = pos();
+    p.bnkv_staged_ks = -1;
+    p.bnkv_staged_rows = 0;
+    p.bnkv_staged_seq = nullptr;
     ensure_ctx_here(pos0 + N + kMaxWindow);
     cur_->history.insert(cur_->history.end(), tokens, tokens + N);
     // image cells (negative placeholder ids, src/vision/images.h): the encoder's rows replace their embeddings, they route

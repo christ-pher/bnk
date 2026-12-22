@@ -8,6 +8,7 @@
 #include "dense/dense_engine.h"
 #include "dense/dense_ops.h"
 #include "kernels/ops.h"
+#include "kernels/qsa.h"
 
 namespace bnk {
 
@@ -26,6 +27,12 @@ void DenseEngine::prefill_alloc(int N) {
     p.ao.alloc((size_t) N * c.n_head * c.head_dim);
     p.sg.alloc((size_t) N * FF); p.su.alloc((size_t) N * FF);
     p.tok.alloc(N);
+    if (kv_bnkv()) {
+        const size_t stoks = std::min<size_t>((size_t) opt_.max_ctx, (size_t) kQsaBnkvStageToks);
+        p.bnkv_stage_k.alloc(stoks * c.n_head_kv * c.head_dim);
+        p.bnkv_stage_v.alloc(stoks * c.n_head_kv * c.head_dim);
+        p.bnkv_acc_ml.alloc((size_t) N * c.n_head * 2);
+    }
     if (model_.lora_width) p.lt.alloc((size_t) N * model_.lora_width);
     // GEMM workspace: the largest matrix dequantized at once (gate / up / down: FF x E), and N x max K inputs
     size_t maxw = (size_t) FF * E;
@@ -68,8 +75,11 @@ void DenseEngine::pf_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
     if (L.lora_qkv.valid()) pf_lora(L.lora_qkv, gemm_.xbuf(), nullptr, E, N, p.qfull, H * D * 2, p.k, Hkv * D, p.v, Hkv * D);
-    const half * kc_pf = kv_bnkv() ? cur_->bnkv[il].host_k : cur_->kc[il].p;
-    const half * vc_pf = kv_bnkv() ? cur_->bnkv[il].host_v : cur_->vc[il].p;
+    const int n_tot = pos0 + N;
+    const bool bnkv_single_stage = kv_bnkv() && n_tot <= kQsaBnkvStageToks;
+    const bool bnkv_tiled_stage = kv_bnkv() && n_tot > kQsaBnkvStageToks;
+    const half * kc_pf = bnkv_single_stage ? p.bnkv_stage_k.p : (kv_bnkv() ? cur_->bnkv[il].host_k : cur_->kc[il].p);
+    const half * vc_pf = bnkv_single_stage ? p.bnkv_stage_v.p : (kv_bnkv() ? cur_->bnkv[il].host_v : cur_->vc[il].p);
     if (kv_bnkv()) {
         BnkvLayerBuf & lb = cur_->bnkv[il];
         attn_prep_bnkv(p.qfull, p.k, F(L.q_norm), F(L.k_norm), p.q, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
@@ -79,15 +89,28 @@ void DenseEngine::pf_attn(int il, int N) {
             bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
             lb.mu_frozen = true;
         }
+        if (bnkv_single_stage) {
+            const size_t bytes = (size_t) n_tot * Hkv * D * sizeof(half);
+            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_k.p, cur_->bnkv_host_k[il], bytes, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_v.p, cur_->bnkv_host_v[il], bytes, cudaMemcpyHostToDevice, st_));
+        }
     } else {
         attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[il], cur_->vc[il], N, H, Hkv, D, c.n_rot,
                   c.rope_base, &d_par_->pos0, c.rms_eps, st_, mrope_of(cur_));
     }
     // the tensor-core kernel (head dim 256); BNK_PF_ATTN_TC=0: the one-warp-per-row kernel
     static const bool tc = !getenv("BNK_PF_ATTN_TC") || atoi(getenv("BNK_PF_ATTN_TC")) != 0;
-    if (!(tc &&
-          attention_prefill_tc(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_)))
+    if (bnkv_tiled_stage) {
+        QsaShape dsh{};
+        dsh.H = H; dsh.Hkv = Hkv; dsh.D = D; dsh.ratio = 1; dsh.top_blocks = 0;
+        qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[il], cur_->bnkv_host_v[il], p.bnkv_stage_k.p,
+                                     p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, nullptr, nullptr, p.ao, 0, N, dsh,
+                                     pos0, n_tot, 1.f / sqrtf((float) D), st_);
+    } else if (!(tc &&
+                 attention_prefill_tc(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
+                                      st_))) {
         attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+    }
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
     if (L.lora_o.valid()) pf_lora(L.lora_o, nullptr, p.ao, H * D, N, p.out, E);
 }

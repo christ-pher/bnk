@@ -433,6 +433,14 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             s.bnkv_sc_buf.alloc(sc_bytes);
             CUDA_CHECK(cudaMemset(s.bnkv_sc_buf.p, 0, sc_bytes));
             bnkv_scratch_bind(s.bnkv_sc, s.bnkv_sc_buf.p, kChonkWin, c.n_head, 1, c.head_dim, opt.max_ctx);
+            const size_t stage_toks = std::min<size_t>((size_t) opt.max_ctx, (size_t) kChonkBnkvStageToks);
+            s.bnkv_pf_k.alloc(stage_toks * c.head_dim);
+            s.bnkv_pf_v.alloc(stage_toks * c.head_dim);
+            if (opt.max_ctx > kChonkBnkvStageToks) {
+                s.bnkv_pf_acc.alloc((size_t) W * c.n_head * (c.head_dim + 2));
+                s.bnkv_pf_sel.alloc((size_t) W * c.idx_topk);
+                s.bnkv_pf_cnt.alloc(W);
+            }
         }
         s.rlog.alloc((size_t) W * c.n_exp);
         s.iq.alloc((size_t) W * c.idx_heads * c.idx_dim);
@@ -1862,18 +1870,33 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                                         ikc, n, IH, ID, pos0 + r0, K, s.iscore, active_ld, s.gemm.xbuf(),
                                         s.hbuf.p, (int) s.hbuf.n, s.isel.p + (size_t) r0 * K, s.icnt.p + r0, st);
                 }
-                chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
-                                  s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf());
+                if (use_bnkv) {
+                    chonk_sparse_attn_staged(s.proj, sl.bnkv_host_k[lb], sl.bnkv_host_v[lb], s.bnkv_pf_k, s.bnkv_pf_v,
+                                             s.isel, s.icnt, s.bnkv_pf_sel, s.bnkv_pf_cnt, s.bnkv_pf_acc, K, pos0 + T, T,
+                                             c.n_head, D, scale, nullptr, st, W_all, s.gemm.xbuf());
+                } else {
+                    chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
+                                      s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf());
+                }
             }
         } else {
             if (dec && use_bnkv) {
                 bnkv_attn_decode(s.q, sl.bnkv[lb], nullptr, s.ao, T, c.n_head, 1, D, d_pos_p, pos0, scale, s.bnkv_sc, st);
             } else {
+                const half * kc_use = kc;
+                const half * vc_use = vc;
+                if (!dec && use_bnkv && pos0 + T <= kChonkBnkvStageToks) {
+                    const size_t bytes = (size_t) (pos0 + T) * D * sizeof(half);
+                    CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_k.p, sl.bnkv_host_k[lb], bytes, cudaMemcpyHostToDevice, st));
+                    CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_v.p, sl.bnkv_host_v[lb], bytes, cudaMemcpyHostToDevice, st));
+                    kc_use = s.bnkv_pf_k.p;
+                    vc_use = s.bnkv_pf_v.p;
+                }
                 const bool ok = dec
                                     ? attention_decode_tc(s.q, kc, vc, nullptr, s.ao, T, c.n_head, 1, D, d_pos_p, scale,
                                                           s.attn_scratch, st)
-                                    : attention_prefill_tc(s.proj, kc, vc, nullptr, nullptr, T, c.n_head, 1, D, pos0,
-                                                           scale, st, W_all, s.gemm.xbuf());
+                                    : attention_prefill_tc(s.proj, kc_use, vc_use, nullptr, nullptr, T, c.n_head, 1, D,
+                                                           pos0, scale, st, W_all, s.gemm.xbuf());
                 if (!ok) throw std::runtime_error("nemochonk: attention kernel unsupported");
             }
         }

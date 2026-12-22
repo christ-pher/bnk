@@ -339,6 +339,8 @@ private:
     struct {
         DevBuf<float> res, xn, out, conv, co, z, g, b, o, n, qfull, k, v, q, ao, sg, su, x, lt;
         DevBuf<int32_t> tok;
+        DevBuf<half> bnkv_stage_k, bnkv_stage_v;
+        DevBuf<float> bnkv_acc_ml;
     } pf_;
 };
 

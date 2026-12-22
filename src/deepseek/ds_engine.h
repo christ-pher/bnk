@@ -557,6 +557,11 @@ private:
         double link_free = 0;                    // host clock: when the copy stream's last queued copy should land
         int score_rows = 0;                      // rows of the indexer's score buffer (the chunk in pieces)
         int n_sub = 0;                           // score sub-chunks per chunk
+        DevBuf<half> bnkv_stage_ckc;             // VRAM-staged exact FP16 compressed KV for bnkv prefill
+        int bnkv_stage_rows = 0;
+        int bnkv_staged_ks = -1;
+        int bnkv_staged_rows = 0;
+        const Seq * bnkv_staged_seq = nullptr;
     } pf_;
 };
 

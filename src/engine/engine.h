@@ -663,6 +663,8 @@ private:
         DevBuf<float> cpu;                        // [N][E] the CPU part on the device
         DevBuf<float> ik, iq, scores;             // QSA for prompt rows
         DevBuf<int32_t> sel, nsel;
+        DevBuf<half> bnkv_stage_k, bnkv_stage_v;  // VRAM-staged exact FP16 KV tile for bnkv prefill
+        DevBuf<float> bnkv_acc_ml;                // [N][H][2] multi-tile softmax accumulator for >32K bnkv prefill
         DevBuf<int8_t> xq, hq;                    // list path: the chunk's input quantized; h per pair
         DevBuf<float> xd, hd, gu32;
         DevBuf<uint8_t> items;                    // PfItem[]

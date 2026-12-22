@@ -60,6 +60,12 @@ size_t Engine::prefill_carve(int N, bool dry_only) {
         carve(p.dd, (size_t) (N * k + 1) * E);   // + a zero row for pairs computed elsewhere
         carve(p.cpu, (size_t) N * E);
         if (qsa_on_) { carve(p.ik, (size_t) N * c.idx_dim); carve(p.iq, (size_t) N * c.idx_heads * c.idx_dim); }
+        if (kv_bnkv()) {
+            const size_t stoks = std::min<size_t>((size_t) opt_.max_ctx, (size_t) kQsaBnkvStageToks);
+            carve(p.bnkv_stage_k, stoks * c.n_head_kv * c.head_dim);
+            carve(p.bnkv_stage_v, stoks * c.n_head_kv * c.head_dim);
+            carve(p.bnkv_acc_ml, (size_t) N * c.n_head * 2);
+        }
         carve(p.xq, tc ? 0 : (size_t) N * E); carve(p.xd, tc ? 0 : (size_t) N * E / 32);
         carve(p.hq, tc ? 0 : (size_t) N * k * F); carve(p.hd, tc ? 0 : (size_t) N * k * F / 32);
         carve(p.gu32, tc ? 0 : (size_t) N * k * 2 * F);
@@ -351,12 +357,20 @@ void Engine::pf_attn(int il, int N) {
     const int E = c.n_embd, H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     auto & p = pf_;
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
-    const half * kc_pf = kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p;
-    const half * vc_pf = kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p;
+    const int n_tot = pos0 + N;
+    const bool bnkv_single_stage = kv_bnkv() && n_tot <= kQsaBnkvStageToks;
+    const bool bnkv_tiled_stage = kv_bnkv() && n_tot > kQsaBnkvStageToks;
+    const half * kc_pf = bnkv_single_stage ? p.bnkv_stage_k.p : (kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p);
+    const half * vc_pf = bnkv_single_stage ? p.bnkv_stage_v.p : (kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p);
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
-        qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
-                              1.f / sqrtf((float) D), st_);
+        if (bnkv_tiled_stage)
+            qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[si_], cur_->bnkv_host_v[si_], p.bnkv_stage_k.p,
+                                         p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_,
+                                         pos0, n_tot, 1.f / sqrtf((float) D), st_);
+        else
+            qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
+                                  1.f / sqrtf((float) D), st_);
     };
     if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
     pf_mixed_h_ = false;
@@ -372,6 +386,11 @@ void Engine::pf_attn(int il, int N) {
         if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
             bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
             lb.mu_frozen = true;
+        }
+        if (bnkv_single_stage) {
+            const size_t bytes = (size_t) n_tot * Hkv * D * sizeof(half);
+            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_k.p, cur_->bnkv_host_k[si_], bytes, cudaMemcpyHostToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_v.p, cur_->bnkv_host_v[si_], bytes, cudaMemcpyHostToDevice, st_));
         }
     } else {
         attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[si_], cur_->vc[si_], N, H, Hkv, D, c.n_rot,
@@ -401,9 +420,15 @@ void Engine::pf_attn(int il, int N) {
             int32_t * nsel = old ? p.nsel.p : p.nsel.p + (t0 - ts);
             qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[si_], p.scores, stride, sel,
                        nsel, t1 - t0, qsh_, &d_par_->pos0, t0, st_);
-            if (old)
-                qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
-                                      1.f / sqrtf((float) D), st_);
+            if (old) {
+                if (bnkv_tiled_stage)
+                    qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[si_], cur_->bnkv_host_v[si_], p.bnkv_stage_k.p,
+                                                 p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, sel, nsel, p.ao, t0, t1,
+                                                 qsh_, pos0, n_tot, 1.f / sqrtf((float) D), st_);
+                else
+                    qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
+                                          1.f / sqrtf((float) D), st_);
+            }
             static const char * dsel = getenv("BNK_DUMP_SEL");
             if (dsel && il == env_int("BNK_DUMP_SEL_LAYER", 3)) {
                 std::vector<int32_t> h((size_t) (t1 - t0) * qsh_.top_blocks), hn(t1 - t0);
@@ -423,13 +448,27 @@ void Engine::pf_attn(int il, int N) {
         // query rows a block of the sparse prompt attention: 2 when 2 rows' heads fill a 16-row tensor-core tile
         // (8 heads a KV head, Qwen4-35B-A3B: 16K / 64K reads +5%, bench/qwen4/PLAN.md E5); BNK_QSA_ROWS=1|2|4
         static const int qsa_rows = env_int("BNK_QSA_ROWS", qsh_.H / qsh_.Hkv <= 8 ? 2 : 1);
-        if (!old && ts < N &&
-            !qsa_attention_prefill_multi(qsa_rows, p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
-                                         1.f / sqrtf((float) D), st_))
-            qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
-                                  1.f / sqrtf((float) D), st_);
+        if (!old && ts < N) {
+            if (bnkv_tiled_stage) {
+                qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[si_], cur_->bnkv_host_v[si_], p.bnkv_stage_k.p,
+                                             p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, p.sel, p.nsel, p.ao, ts, N,
+                                             qsh_, pos0, n_tot, 1.f / sqrtf((float) D), st_);
+            } else if (!qsa_attention_prefill_multi(qsa_rows, p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N,
+                                                    qsh_, pos0, 1.f / sqrtf((float) D), st_)) {
+                qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+                                      1.f / sqrtf((float) D), st_);
+            }
+        }
     } else {
-        attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+        if (bnkv_tiled_stage) {
+            QsaShape dsh{};
+            dsh.H = H; dsh.Hkv = Hkv; dsh.D = D; dsh.ratio = 1; dsh.top_blocks = 0;
+            qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[si_], cur_->bnkv_host_v[si_], p.bnkv_stage_k.p,
+                                         p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, nullptr, nullptr, p.ao, 0, N, dsh,
+                                         pos0, n_tot, 1.f / sqrtf((float) D), st_);
+        } else {
+            attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+        }
     }
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
 }

@@ -194,6 +194,10 @@ private:
         DevBuf<float> proj, cy, dbb, o, q, ao, attn_scratch;
         DevBuf<uint8_t> bnkv_sc_buf;
         BnkvScratch bnkv_sc;
+        DevBuf<half> bnkv_pf_k, bnkv_pf_v;     // VRAM-staged exact FP16 KV tile for bnkv prefill
+        DevBuf<float> bnkv_pf_acc;             // [W][H][D+2] multi-tile accumulator for >32K bnkv prefill
+        DevBuf<int32_t> bnkv_pf_sel;           // [W][K] per-tile filtered selection indices
+        DevBuf<int> bnkv_pf_cnt;               // [W] per-tile filtered selection counts
         DevBuf<float> rlog, lat, hbuf;
         DevBuf<float> iq, iw, iscore, sp_scratch;   // DSA: indexer queries / head weights, scores
         DevBuf<int32_t> isel, dsa_topk_scratch;

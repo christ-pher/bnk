@@ -121,6 +121,12 @@ size_t chonk_sparse_attn_scratch_floats(int T, int H, int nsplit);
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
                        int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
                        int64_t ldq = 0, ActQ8 * aq = nullptr, half * out_h = nullptr);
+// VRAM-staged exact FP16 sparse prefill reading pinned host_k/host_v in coalesced kChonkBnkvStageToks tiles (bnkv).
+constexpr int kChonkBnkvStageToks = 32768;
+void chonk_sparse_attn_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
+                              const int32_t * idx, const int * cnt, int32_t * tile_idx, int * tile_cnt,
+                              float * acc_part, int Ksel, int n_tot, int T, int H, int D, float scale, float * out,
+                              cudaStream_t s, int64_t ldq = 0, half * out_h = nullptr);
 
 // ---- the MoE: routed pairs grouped by expert on the device (any number of rows)
 struct ChonkMoe {

@@ -55,5 +55,11 @@ bool qsa_attention_prefill_multi(int rows, const float * q, const half * kc, con
 void qsa_attention_prefill_ref(const float * q, const half * kc, const half * vc, const float * qfull_gate,
                                const int32_t * sel, const int32_t * n_sel, float * out, int t0, int t1,
                                const QsaShape & sh, int pos0, float scale, cudaStream_t s);
+// VRAM-staged exact FP16 prefill reading pinned host_k/host_v in coalesced kQsaBnkvStageToks tiles (bnkv).
+constexpr int kQsaBnkvStageToks = 32768;
+void qsa_attention_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k,
+                                  half * stage_v, float * acc_ml, const float * qfull_gate, const int32_t * sel,
+                                  const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh, int pos0,
+                                  int n_tot, float scale, cudaStream_t s);
 
 }  // namespace bnk
