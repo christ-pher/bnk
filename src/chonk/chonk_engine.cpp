@@ -213,6 +213,8 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     gguf_.prefetch();
     cfg_ = ChonkWeights::read_config(gguf_);
     const ChonkConfig & c = cfg_;
+    layer_routed.assign(c.n_block, 0);
+    layer_misses.assign(c.n_block, 0);
     const int n_slots = std::max(1, opt.slots);
     std::vector<int> gpus;
     int ndev = 0;
@@ -1632,6 +1634,8 @@ void ChonkEngine::moe_offload_decode_finish(Stage & s, int lb, int T, bool fp16_
     }
     times.routed += P;
     times.misses += (int64_t) misses.size();
+    layer_routed[s.W.b0 + lb] += P;
+    layer_misses[s.W.b0 + lb] += (int64_t) misses.size();
 
     const float * d_cpu_ptr = nullptr;
     if (!misses.empty()) {
@@ -1666,6 +1670,7 @@ void ChonkEngine::moe_offload_prefill(Stage & s, int lb, int T) {
     const ChonkConfig & c = cfg_;
     const ChonkBlock & B = s.W.blocks[lb];
     const int P = T * c.n_used;
+    layer_routed[s.W.b0 + lb] += P;  // prefill misses run on the GPU from PCIe staging, not the CPU pool
     s.cache.wait_swaps(s.st);
 
     ChonkMoe a;
