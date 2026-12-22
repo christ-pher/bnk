@@ -15,6 +15,10 @@
 #include "chonk/chonk_model.h"
 #include "chonk/chonk_mtp.h"
 #include "chonk/chonk_offload.h"
+#include "chonk/nemosand_bridge.h"
+#include "chonk/nemosand_config.h"
+#include "chonk/nemosand_hash.h"
+#include "chonk/nemosand_sidecar.h"
 #include "core/util.h"
 #include "core/vmem.h"
 #include "engine/engine.h"
@@ -32,6 +36,19 @@ class ChonkEngine : public EngineApi {
 public:
     ~ChonkEngine();
     void load(const std::string & path, const EngineOptions & opt);
+
+    // ---- NemoSand PLE sidecar (opt-in manifest; only the direct prefill / single-token
+    // forward path of a one-slot, one-stage, eager engine is supported)
+    bool nemosand_active() const { return nemosand_ != nullptr; }
+    // Throws unless the spike constraints hold for an active config: one slot, one stage,
+    // no graphs/MTP/vision/parking/offload, and the manifest layer inside [stage_b0, stage_b1).
+    // A no-op for an inactive (disabled/alpha=0) config.
+    static void nemosand_check_load(const NemosandConfig & cfg, const EngineOptions & opt, int n_stages,
+                                    int stage_b0, int stage_b1, bool offload);
+    // Builds this window's bounded contexts from convs_[slot]->history (unmodified), requests
+    // donor IDs from the bridge, hashes them, and stages the sidecar rows. Exactly once per
+    // supported run window, before any stage executes; a no-op when the sidecar is inactive.
+    void prepare_nemosand(int slot, const int32_t * tokens, int T, int pos0);
 
     // ---- EngineApi
     std::vector<int> devices() const override;
@@ -62,6 +79,7 @@ public:
     int reusable(const std::vector<int32_t> & prompt) const override;
     bool can_fork() const override;
     int park_min() const override { return opt_.park_min; }
+    bool park_idle() override;
     int snap_every() const override {
         static const int n = getenv("BNK_SNAP_EVERY") ? atoi(getenv("BNK_SNAP_EVERY")) : 8192;
         return n;
@@ -122,6 +140,17 @@ public:
     // tests: the streams after every block of the last forward (host, [block][T][3][E]) when set before it
     bool dump_streams = false;
     std::vector<std::vector<float>> streams_dump;
+
+    // tests: called with "flush_write" / "nemosand" / "block" as the manifest-layer hook runs
+    std::function<void(const char *)> nemosand_trace;
+    // tests: install an already-built sidecar stack without loading a model (load() builds
+    // the same stack from the manifest), seed a slot's history, and run the hook sequence
+    // (flush_write -> nemosand_apply) on a scratch stage holding S0 [T][3][E]
+    void nemosand_test_install(std::unique_ptr<NemosandConfig> cfg, std::unique_ptr<NemosandBridge> bridge,
+                               std::unique_ptr<NemosandHasher> hasher, std::unique_ptr<NemosandSidecar> sidecar);
+    void nemosand_test_history(int slot, std::vector<int32_t> history);
+    std::vector<float> nemosand_test_hook(int T, const std::vector<float> & S0, const WideWr * wr,
+                                          const std::vector<float> & u, bool * pend_cleared = nullptr);
 
 private:
     struct WinSpan {
@@ -275,6 +304,22 @@ private:
     int64_t ckpt_age_ = 0;
     int mtp_stage_ = 0;
     ChonkMtp mtp_;
+
+    // NemoSand sidecar (null unless an active manifest was loaded)
+    std::unique_ptr<NemosandConfig> nemosand_cfg_;
+    std::unique_ptr<NemosandBridge> nemosand_bridge_;
+    std::unique_ptr<NemosandHasher> nemosand_hasher_;
+    std::unique_ptr<NemosandSidecar> nemosand_;
+    bool nemosand_prepared_ = false;   // a window is staged, waiting for its hook
+    int nemosand_prepared_T_ = 0;
+    int nemosand_prepared_slot_ = -1;
+    int nemosand_prepared_pos0_ = -1;
+    int nemosand_dev_ = 0;             // the device the sidecar buffers live on
+
+    void nemosand_guard(const char * what) const;   // throws a sidecar error when active
+    void nemosand_finish_install();                 // shared tail of load() and the test seam
+    void nemosand_hook(Stage & s, int T);           // flush_write -> apply -> (caller runs block)
+    void nemosand_apply(Stage & s, int T);          // gather + KV projection + gate on s.S_cur
 
     void stage_res_to_mtp(int T);
     void feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0);

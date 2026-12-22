@@ -1,5 +1,5 @@
 // tests/test_nemosand.cpp [--gguf-only] [--config-only] [--hash-only]
-//     [--bridge-only] [--sidecar-only] [--fixture-dir DIR]
+//     [--bridge-only] [--sidecar-only] [--engine-only] [--fixture-dir DIR]
 //
 // NemoSand sidecar tests. --gguf-only: single-shard and metadata-only GGUF
 // opening (GgufModel::open_single / open_metadata) on the tiny fixtures
@@ -13,7 +13,10 @@
 // (src/chonk/nemosand_bridge.*) against small fake bridge scripts. --sidecar-only: the
 // table/adapter loader, gather/dequantize/scatter, and the CUDA gate
 // (src/chonk/nemosand_sidecar.*, src/chonk/nemosand_ops.cu) on tiny synthetic
-// Q8_0 and MXFP4 GGUF tables written into a temp dir by this test.
+// Q8_0 and MXFP4 GGUF tables written into a temp dir by this test. --engine-only:
+// the ChonkEngine insertion hook ordering (flush_write -> sidecar -> block), window
+// preparation, and the fail-fast guards for unsupported paths, on an unloaded engine
+// with a seam-installed synthetic sidecar stack (no model weights).
 //
 // Fixture dir resolution: --fixture-dir, then $NEMOSAND_FIXTURE_DIR, then
 // "build/test-fixtures/nemosand", "test-fixtures/nemosand" (cwd-relative), then
@@ -39,11 +42,13 @@
 #include <cuda_runtime.h>
 #include <unistd.h>
 
+#include "chonk/chonk_engine.h"
 #include "chonk/nemosand_bridge.h"
 #include "chonk/nemosand_config.h"
 #include "chonk/nemosand_hash.h"
 #include "chonk/nemosand_sidecar.h"
 #include "core/gguf_model.h"
+#include "engine/generate.h"
 #include "kernels/gemv.h"
 #include "server/json.h"
 
@@ -581,7 +586,7 @@ static int test_bridge_only(const std::string & dir) {
     // Context construction: last `window` ids of history+current per token,
     // pos0 must equal the history size, and history is never appended to.
     {
-        std::vector<int32_t> history(100);
+    std::vector<int32_t> history(100);
         for (size_t i = 0; i < history.size(); ++i) history[i] = (int32_t) i;
         const int32_t cur[] = {1000, 1001};
         const std::vector<NemosandContext> ctxs = nemosand_build_contexts(history, cur, 2, 100, 4);
@@ -1318,9 +1323,376 @@ static int test_sidecar_only(const std::string & dir) {
     return fails;
 }
 
+// ---- --engine-only: Chonk hook ordering, preparation, and fail-fast guards --
+//
+// An unloaded ChonkEngine with a seam-installed synthetic sidecar stack (tiny
+// Q8_0 table/adapter/token-map fixtures + an echo bridge script, written into
+// a temp dir). The guards must throw before touching any engine state, so they
+// are exercised here without model weights; the hook runs on a scratch stage.
+
+static bool eng_write_i64s(const fs::path & path, const std::vector<int64_t> & vals) {
+    std::vector<uint8_t> bytes;
+    for (int64_t v : vals) sc_put_u64(bytes, (uint64_t) v);
+    return sc_write_bytes(path, bytes);
+}
+
+static NemosandConfig eng_cfg(const fs::path & dir, const std::vector<float> & kv_host,
+                              const std::vector<float> & gate_host) {
+    CHECK(sc_write_bytes(dir / "kv.bin", sc_f16_bytes(kv_host)), "engine fixture: KV adapter");
+    CHECK(sc_write_bytes(dir / "gate.bin", sc_f32_bytes(gate_host)), "engine fixture: gate adapter");
+    CHECK(sc_write_table((dir / "table_q8.gguf").string(), GGML_TYPE_Q8_0, 16, 32, sc_q8_payload()),
+          "engine fixture: table");
+    std::vector<int64_t> tmap(20);
+    for (size_t i = 0; i < tmap.size(); ++i) tmap[i] = (int64_t) i;
+    tmap[5] = -1;  // recipient token 5 has no donor mapping: a dead current token
+    CHECK(eng_write_i64s(dir / "token-map.bin", tmap), "engine fixture: token map");
+    const std::string echo_script =
+        "import sys, json\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip():\n"
+        "        continue\n"
+        "    req = json.loads(line)\n"
+        "    items = [{\"pos\": it[\"pos\"], \"global_pos\": it[\"global_pos\"], \"dead\": False,\n"
+        "              \"donor\": it[\"context\"]} for it in req[\"items\"]]\n"
+        "    sys.stdout.write(json.dumps({\"id\": req[\"id\"], \"items\": items}) + \"\\n\")\n"
+        "    sys.stdout.flush()\n";
+    CHECK(write_text_file(dir / "echo_bridge.py", echo_script), "engine fixture: echo bridge");
+
+    NemosandConfig c = sc_cfg((dir / "table_q8.gguf").string(), (dir / "kv.bin").string(),
+                              (dir / "gate.bin").string());
+    c.hash.window = 4;
+    c.hash.multipliers = {1001, 2002, 3003};
+    c.hash.head_offsets = {100, 100, 100, 100};  // every bucket lands inside the 16-row table
+    c.hash.head_primes = {16, 16, 16, 16};
+    c.tokenizer.token_map_path = (dir / "token-map.bin").string();
+    c.tokenizer.token_map_size = 20;
+    c.tokenizer.bridge_argv = {"python3", (dir / "echo_bridge.py").string()};
+    c.manifest_path = "";
+    return c;
+}
+
+static int test_engine_only(const std::string & dir) {
+    // Load-option validation (the static guard load() calls): every rejected
+    // configuration names the nemosand constraint it violates.
+    {
+        NemosandConfig cfg = sc_cfg("t", "k", "g");
+        EngineOptions ok;
+        ok.slots = 1;
+        ok.use_graphs = false;
+        ok.mtp = "";
+        ok.mmproj = "";
+        ok.park_gib = 0;
+        ok.idle_park_secs = 0;
+        ok.expert_cache_gib = -1;
+        bool passed = true;
+        try {
+            ChonkEngine::nemosand_check_load(cfg, ok, 1, 0, 48, false);
+        } catch (const std::exception & e) {
+            passed = false;
+            CHECK(false, "engine guards: the valid spike configuration must pass: %s", e.what());
+        }
+        CHECK(passed, "engine guards: valid one-slot/one-stage/eager configuration must pass");
+        auto bad_opt = [&](EngineOptions o, int n_stages, int b0, int b1, bool offload, const char * needle,
+                           const char * what) {
+            CHECK(throws_containing([&] { ChonkEngine::nemosand_check_load(cfg, o, n_stages, b0, b1, offload); },
+                                    needle),
+                  "%s", what);
+        };
+        { EngineOptions o = ok; o.slots = 2; bad_opt(o, 1, 0, 48, false, "slot", "guards: two slots rejected"); }
+        bad_opt(ok, 2, 0, 24, false, "stage", "guards: two stages rejected");
+        { EngineOptions o = ok; o.use_graphs = true; bad_opt(o, 1, 0, 48, false, "graph", "guards: graphs rejected"); }
+        { EngineOptions o = ok; o.mtp = "mtp.gguf"; bad_opt(o, 1, 0, 48, false, "MTP", "guards: MTP rejected"); }
+        { EngineOptions o = ok; o.mmproj = "mmproj.gguf"; bad_opt(o, 1, 0, 48, false, "vision", "guards: vision rejected"); }
+        { EngineOptions o = ok; o.park_gib = 1; bad_opt(o, 1, 0, 48, false, "park", "guards: parking rejected"); }
+        { EngineOptions o = ok; o.idle_park_secs = 60; bad_opt(o, 1, 0, 48, false, "park", "guards: idle parking rejected"); }
+        { EngineOptions o = ok; o.expert_cache_gib = 1; bad_opt(o, 1, 0, 48, false, "offload", "guards: expert cache (offload) rejected"); }
+        { EngineOptions o = ok; o.stage_cache_gib = {1}; bad_opt(o, 1, 0, 48, false, "offload", "guards: per-stage cache (offload) rejected"); }
+        bad_opt(ok, 1, 0, 48, true, "offload", "guards: effective offload rejected");
+        bad_opt(ok, 1, 0, 1, false, "layer", "guards: manifest layer past the stage end rejected");
+        bad_opt(ok, 1, 2, 5, false, "layer", "guards: manifest layer before the stage start rejected");
+        // A disabled config imposes no constraints at all.
+        {
+            NemosandConfig off = cfg;
+            off.runtime.enabled = false;
+            EngineOptions o;
+            o.slots = 4; o.use_graphs = true; o.mtp = "m"; o.mmproj = "v"; o.park_gib = 8; o.expert_cache_gib = 2;
+            bool ok_pass = true;
+            try {
+                ChonkEngine::nemosand_check_load(off, o, 4, 0, 0, true);
+            } catch (const std::exception & e) {
+                ok_pass = false;
+                CHECK(false, "engine guards: a disabled config must not constrain load: %s", e.what());
+            }
+            CHECK(ok_pass, "engine guards: disabled config takes the original path (no load constraints)");
+        }
+    }
+
+    // Load integration: the phase-1 option guards fire before the model file is
+    // opened for weight loading (the tiny fixture recipient is not a nemochonk
+    // model, so a passed guard surfaces as the architecture error instead).
+    {
+        const std::string recipient = dir + "/nemosand-recipient.gguf";
+        const std::string valid = dir + "/nemosand-manifest.json";
+        auto load_err = [&](const std::string & manifest, const EngineOptions & o) {
+            std::string err;
+            try {
+                ChonkEngine e;
+                EngineOptions oo = o;
+                oo.nemosand_manifest = manifest;
+                e.load(recipient, oo);
+            } catch (const std::exception & ex) {
+                err = ex.what();
+            }
+            return err;
+        };
+        EngineOptions base;
+        base.slots = 2;
+        base.use_graphs = false;
+        base.gpus = {0};
+        std::string err = load_err(valid, base);
+        CHECK(err.find("nemosand") != std::string::npos && err.find("slot") != std::string::npos,
+              "engine load: an active manifest with two slots must fail fast (got: %s)", err.c_str());
+        base.slots = 1;
+        base.use_graphs = true;
+        err = load_err(valid, base);
+        CHECK(err.find("nemosand") != std::string::npos && err.find("graph") != std::string::npos,
+              "engine load: an active manifest with graphs must fail fast (got: %s)", err.c_str());
+        for (const char * man_name : {"nemosand-manifest-disabled.json", "nemosand-manifest-alpha0.json"}) {
+            EngineOptions o;
+            o.slots = 2;
+            o.use_graphs = true;
+            o.mtp = "mtp.gguf";
+            err = load_err(dir + "/" + man_name, o);
+            CHECK(err.find("nemochonk:") != std::string::npos &&
+                      err.find("nemosand") == std::string::npos,
+                  "engine load: %s must not activate sidecar guards or artifacts (got: %s)", man_name,
+                  err.c_str());
+        }
+    }
+
+    // A disabled engine: no sidecar, preparation is a no-op.
+    {
+        ChonkEngine e;
+        CHECK(!e.nemosand_active(), "engine disabled: a fresh engine must have no active sidecar");
+        const int32_t tok = 3;
+        bool ok = true;
+        try {
+            e.prepare_nemosand(0, &tok, 1, 0);
+        } catch (const std::exception & ex) {
+            ok = false;
+            CHECK(false, "engine disabled: prepare_nemosand must be a no-op: %s", ex.what());
+        }
+        CHECK(ok, "engine disabled: prepare_nemosand is an exact no-op");
+    }
+
+    // Seam-installed active engine: guard battery, preparation, and hook ordering.
+    const fs::path tdir =
+        fs::temp_directory_path() / ("nemosand-engine-test-" + std::to_string((long long) getpid()));
+    {
+        std::error_code ec;
+        fs::create_directories(tdir, ec);
+    }
+    std::vector<float> kv_host(16 * 128), gate_host(3 * 4);
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 128; ++c)
+            kv_host[(size_t) r * 128 + c] = (float) (((r * 5 + c * 11) % 9) - 4) + (c % 2 ? 0.5f : 0.f);
+    gate_host = {1.f, -0.5f, 2.f, 0.25f, -1.f, 0.5f, 0.75f, -2.f, 0.125f, 1.5f, -0.25f, 3.f};
+    const NemosandConfig cfg = eng_cfg(tdir, kv_host, gate_host);
+
+    ChonkEngine eng;
+    NemosandSidecar *raw_sc = nullptr;
+    {
+        auto bridge = std::make_unique<NemosandBridge>(cfg);
+        auto hasher = std::make_unique<NemosandHasher>(cfg);
+        auto sc = std::make_unique<NemosandSidecar>(cfg);
+        raw_sc = sc.get();
+        eng.nemosand_test_install(std::make_unique<NemosandConfig>(cfg), std::move(bridge), std::move(hasher),
+                                  std::move(sc));
+    }
+    CHECK(eng.nemosand_active(), "engine fixture: the seam-installed sidecar must be active");
+    CHECK(raw_sc != nullptr && raw_sc->layer() == 1 && raw_sc->hidden_dim() == 4,
+          "engine fixture: sidecar dimensions wrong");
+
+    std::vector<int32_t> history(100);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (int32_t) ((i * 7) % 17) + 1;
+    eng.nemosand_test_history(0, history);
+
+    // Fail-fast guard battery: every unsupported entry point throws a
+    // sidecar-specific error instead of silently skipping the injection.
+    {
+        const int32_t one_tok[] = {7};
+        const int32_t two_toks[] = {7, 8};
+        const EngineApi::BatchWin w1{0, one_tok, 1, true};
+        CHECK(throws_containing([&] { eng.checkpoint(); }, "nemosand"), "guards: checkpoint must throw");
+        CHECK(throws_containing([&] { eng.rollback(0); }, "nemosand"), "guards: rollback must throw");
+        CHECK(throws_containing([&] { eng.select_conversation({1, 2}); }, "nemosand"),
+              "guards: conversation selection must throw");
+        CHECK(throws_containing([&] { eng.select_conversation({}); }, "nemosand"),
+              "guards: conversation selection must throw even for an empty prompt");
+        CHECK(throws_containing([&] { eng.reusable({1}); }, "nemosand"), "guards: reuse query must throw");
+        CHECK(throws_containing([&] { (void) eng.can_fork(); }, "nemosand"), "guards: fork query must throw");
+        CHECK(throws_containing([&] { eng.drop_parked_all(); }, "nemosand"), "guards: park drop must throw");
+        CHECK(throws_containing([&] { eng.forward(two_toks, 2, true); }, "nemosand"),
+              "guards: multi-token forward must throw");
+        CHECK(throws_containing([&] { eng.forward(one_tok, 1, false); }, "nemosand"),
+              "guards: a partial-commit forward must throw");
+        CHECK(throws_containing([&] { eng.forward_batch({w1}); }, "nemosand"),
+              "guards: single-window forward_batch must throw");
+        CHECK(throws_containing([&] { eng.forward_batch({w1, w1}); }, "nemosand"),
+              "guards: multi-window forward_batch must throw");
+        CHECK(throws_containing([&] { eng.forward_pipe({w1}, 0, {}, 1); }, "nemosand"),
+              "guards: forward_pipe must throw");
+        bool built_first = false;
+        CHECK(throws_containing(
+                  [&] {
+                      eng.forward_pipe_overlap(
+                          [&] { built_first = true; return std::vector<EngineApi::BatchWin>{w1}; }, 0, {w1}, 1);
+                  },
+                  "nemosand"),
+              "guards: forward_pipe_overlap must throw");
+        CHECK(!built_first, "guards: forward_pipe_overlap must throw before calling build_first");
+        CHECK(throws_containing([&] { eng.forward_lookahead(w1, 0, nullptr, false); }, "nemosand"),
+              "guards: forward_lookahead must throw");
+        CHECK(!eng.lookahead_ok(), "guards: lookahead_ok must be false while the sidecar is active");
+        CHECK(throws_containing([&] { eng.spec_confirm(); }, "nemosand"), "guards: spec_confirm must throw");
+        CHECK(throws_containing([&] { eng.spec_discard(); }, "nemosand"), "guards: spec_discard must throw");
+        CHECK(throws_containing([&] { eng.spec_abort(); }, "nemosand"), "guards: spec_abort must throw");
+        CHECK(throws_containing([&] { eng.commit(1); }, "nemosand"), "guards: a partial commit must throw");
+        CHECK(throws_containing([&] { eng.prefill({7}); }, "nemosand"),
+              "guards: prefill away from exactly one stage must throw");
+        // The normal generator path is not silently suppressed: a fresh
+        // Generator::start reaches conversation selection and fails there.
+        Generator gen(eng, nullptr);
+        CHECK(throws_containing([&] { gen.start({1, 2, 3}, SamplingParams{}); }, "nemosand"),
+              "guards: Generator::start must fail explicitly at conversation selection");
+    }
+
+    // Preparation: bounded contexts from prior history (window 4 over a
+    // 100-token history), pos0/slot validation, no early history mutation,
+    // and exactly-once preparation per window.
+    const int32_t cur2[] = {7, 8};
+    CHECK(throws_containing([&] { eng.prepare_nemosand(0, cur2, 2, 99); }, "pos0"),
+          "prepare: pos0 != history size must throw");
+    CHECK(throws_containing([&] { eng.prepare_nemosand(1, cur2, 2, 100); }, "slot"),
+          "prepare: a non-current slot must throw");
+    {
+        bool ok = true;
+        try {
+            eng.prepare_nemosand(0, cur2, 2, 100);
+        } catch (const std::exception & e) {
+            ok = false;
+            CHECK(false, "prepare: a valid window over a long history must prepare: %s", e.what());
+        }
+        CHECK(ok, "prepare: bounded contexts over a 100-token history must succeed (window truncates)");
+    }
+    CHECK(eng.history() == history, "prepare: must not modify ConvSlot::history");
+    CHECK(throws_containing([&] { eng.prepare_nemosand(0, cur2, 2, 100); }, "already"),
+          "prepare: preparing the same window twice must throw");
+
+    // Hook ordering with pend_wr == nullptr: flush is a no-op, the trace is
+    // flush_write -> nemosand -> block, and the result is gate(S0) exactly
+    // (masked streams bit-identical, per the scalar reference).
+    const int E = 4, T = 2;
+    std::vector<float> S0((size_t) T * 3 * E);
+    for (size_t i = 0; i < S0.size(); ++i) S0[i] = (float) ((int) ((i * 11) % 13) - 6) * 0.4f + 0.3f;
+    std::vector<std::string> trace;
+    eng.nemosand_trace = [&](const char * phase) { trace.emplace_back(phase); };
+    {
+        const std::vector<float> got = eng.nemosand_test_hook(T, S0, nullptr, {}, nullptr);
+        CHECK(trace == std::vector<std::string>({"flush_write", "nemosand", "block"}),
+              "hook: order with pend_wr == nullptr must be flush_write -> nemosand -> block");
+        std::vector<float> expected = S0;
+        sc_ref_gate(expected, sc_copy_dev(raw_sc->kv_output(), (size_t) T * 4 * E),
+                    sc_copy_dev(raw_sc->gate_weights(), (size_t) 3 * E),
+                    sc_copy_dev(raw_sc->live_keep(), T), T, E, raw_sc->rms_eps(), raw_sc->gate_params());
+        bool same = got.size() == expected.size();
+        for (size_t i = 0; same && i < got.size(); ++i)
+            same = std::fabs(got[i] - expected[i]) <= 2e-4 + 2e-4 * std::fabs(expected[i]);
+        CHECK(same, "hook: with no pending write the result must be gate(S0) (flush no-op, then gate)");
+        CHECK(sc_copy_dev(raw_sc->live_keep(), T) == std::vector<float>({1.f, 1.f}),
+              "prepare: both current tokens must be live through the echo bridge and hasher");
+    }
+
+    // Hook ordering with a pending write: the flush is applied BEFORE the
+    // gate reads the residual, proven numerically against both orders.
+    {
+        eng.prepare_nemosand(0, cur2, 2, 100);
+        WideWr wr;
+        wr.w[0] = 2.f; wr.w[1] = 1.f; wr.w[2] = 0.5f;
+        wr.r[0] = 0.25f; wr.r[1] = 0.5f; wr.r[2] = 0.f;
+        std::vector<float> u((size_t) T * E);
+        for (size_t i = 0; i < u.size(); ++i) u[i] = (float) ((int) ((i * 5) % 7) - 3) * 0.7f;
+        auto flushed = [&](const std::vector<float> & in) {
+            std::vector<float> out = in;
+            for (int t = 0; t < T; ++t)
+                for (int s = 0; s < 3; ++s)
+                    for (int e = 0; e < E; ++e) {
+                        const size_t i = ((size_t) t * 3 + s) * E + e;
+                        out[i] = in[i] * wr.r[s] + wr.w[s] * u[(size_t) t * E + e];
+                    }
+            return out;
+        };
+        bool cleared = false;
+        trace.clear();
+        const std::vector<float> got = eng.nemosand_test_hook(T, S0, &wr, u, &cleared);
+        CHECK(trace == std::vector<std::string>({"flush_write", "nemosand", "block"}),
+              "hook: order with a pending write must be flush_write -> nemosand -> block");
+        CHECK(cleared, "hook: flush_write must clear the pending write before the gate");
+        const std::vector<float> kv = sc_copy_dev(raw_sc->kv_output(), (size_t) T * 4 * E);
+        const std::vector<float> gw = sc_copy_dev(raw_sc->gate_weights(), (size_t) 3 * E);
+        const std::vector<float> live = sc_copy_dev(raw_sc->live_keep(), T);
+        std::vector<float> want = flushed(S0);
+        sc_ref_gate(want, kv, gw, live, T, E, raw_sc->rms_eps(), raw_sc->gate_params());
+        std::vector<float> wrong = S0;
+        sc_ref_gate(wrong, kv, gw, live, T, E, raw_sc->rms_eps(), raw_sc->gate_params());
+        wrong = flushed(wrong);
+        bool same = got.size() == want.size(), differs = false;
+        for (size_t i = 0; i < got.size(); ++i) {
+            same = same && std::fabs(got[i] - want[i]) <= 2e-4 + 2e-4 * std::fabs(want[i]);
+            differs = differs || std::fabs(got[i] - wrong[i]) > 1e-3;
+        }
+        CHECK(same, "hook: the result must be gate(flush(S0)) — the pending write lands before the gate reads S");
+        CHECK(differs, "hook: flush(S0) fixture must discriminate the wrong order flush(gate(S0))");
+    }
+
+    // A dead current token (token-map entry -1) prepares live=0 and the gate
+    // leaves S bit-identical.
+    {
+        const int32_t dead_tok[] = {5};
+        eng.prepare_nemosand(0, dead_tok, 1, 100);
+        eng.nemosand_trace = nullptr;
+        const std::vector<float> s1(S0.begin(), S0.begin() + (size_t) 3 * E);
+        const std::vector<float> got = eng.nemosand_test_hook(1, s1, nullptr, {}, nullptr);
+        CHECK(sc_copy_dev(raw_sc->live_keep(), 1) == std::vector<float>({0.f}),
+              "prepare: an unmapped current token must be dead");
+        bool identical = got.size() == s1.size();
+        for (size_t i = 0; i < s1.size(); ++i) identical = identical && std::memcmp(&got[i], &s1[i], 4) == 0;
+        CHECK(identical, "hook: a dead token must leave S bit-identical");
+    }
+
+    // A missing prepared window fails loudly instead of running unprepared.
+    {
+        trace.clear();
+        eng.nemosand_trace = [&](const char * phase) { trace.emplace_back(phase); };
+        CHECK(throws_containing([&] { eng.nemosand_test_hook(1, std::vector<float>((size_t) 3 * E, 1.f), nullptr, {}, nullptr); },
+                                "prepared"),
+              "hook: applying without a prepared window must throw");
+        CHECK(trace == std::vector<std::string>({"flush_write", "nemosand"}),
+              "hook: a missing window must fail inside the sidecar step, before block");
+        eng.nemosand_trace = nullptr;
+    }
+
+    {
+        std::error_code ec;
+        fs::remove_all(tdir, ec);
+    }
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     std::string flag_dir;
-    bool gguf_only = false, config_only = false, hash_only = false, bridge_only = false, sidecar_only = false;
+    bool gguf_only = false, config_only = false, hash_only = false, bridge_only = false, sidecar_only = false,
+         engine_only = false;
     bool any_mode = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1329,11 +1701,12 @@ int main(int argc, char ** argv) {
         else if (a == "--hash-only") hash_only = true, any_mode = true;
         else if (a == "--bridge-only") bridge_only = true, any_mode = true;
         else if (a == "--sidecar-only") sidecar_only = true, any_mode = true;
+        else if (a == "--engine-only") engine_only = true, any_mode = true;
         else if (a == "--fixture-dir" && i + 1 < argc) flag_dir = argv[++i];
         else {
             fprintf(stderr,
                     "usage: test_nemosand [--gguf-only] [--config-only] [--hash-only] [--bridge-only] "
-                    "[--sidecar-only] [--fixture-dir DIR]\n");
+                    "[--sidecar-only] [--engine-only] [--fixture-dir DIR]\n");
             return 1;
         }
     }
@@ -1369,6 +1742,12 @@ int main(int argc, char ** argv) {
         f += test_sidecar_only(dir);
         if (fails > before) printf("nemosand sidecar-only: %d FAILURE(S)\n", fails - before);
         else printf("nemosand sidecar-only: all OK\n");
+    }
+    if (engine_only) {
+        const int before = fails;
+        f += test_engine_only(dir);
+        if (fails > before) printf("nemosand engine-only: %d FAILURE(S)\n", fails - before);
+        else printf("nemosand engine-only: all OK (fixtures in %s)\n", dir.c_str());
     }
     return (f || fails) ? 1 : 0;
 }
