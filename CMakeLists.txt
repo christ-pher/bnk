@@ -93,6 +93,8 @@ add_library(bnk_core STATIC
   src/chonk/nemosand_config.cpp
   src/chonk/nemosand_bridge.cpp
   src/chonk/nemosand_hash.cpp
+  src/chonk/nemosand_sidecar.cpp
+  src/chonk/nemosand_ops.cu
   src/muse/muse_model.cpp
   src/muse/muse_ops.cu
   src/muse/muse_dflash.cpp

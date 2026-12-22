@@ -1,5 +1,5 @@
 // tests/test_nemosand.cpp [--gguf-only] [--config-only] [--hash-only]
-//     [--bridge-only] [--fixture-dir DIR]
+//     [--bridge-only] [--sidecar-only] [--fixture-dir DIR]
 //
 // NemoSand sidecar tests. --gguf-only: single-shard and metadata-only GGUF
 // opening (GgufModel::open_single / open_metadata) on the tiny fixtures
@@ -10,7 +10,10 @@
 // donor-ID hasher (src/chonk/nemosand_hash.*) against the synthetic vectors
 // in tests/fixtures/nemosand_hash_vectors.json. --bridge-only: recipient
 // context construction and the persistent bridge process protocol
-// (src/chonk/nemosand_bridge.*) against small fake bridge scripts.
+// (src/chonk/nemosand_bridge.*) against small fake bridge scripts. --sidecar-only: the
+// table/adapter loader, gather/dequantize/scatter, and the CUDA gate
+// (src/chonk/nemosand_sidecar.*, src/chonk/nemosand_ops.cu) on tiny synthetic
+// Q8_0 and MXFP4 GGUF tables written into a temp dir by this test.
 //
 // Fixture dir resolution: --fixture-dir, then $NEMOSAND_FIXTURE_DIR, then
 // "build/test-fixtures/nemosand", "test-fixtures/nemosand" (cwd-relative), then
@@ -28,15 +31,20 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include <cuda_runtime.h>
 #include <unistd.h>
 
 #include "chonk/nemosand_bridge.h"
 #include "chonk/nemosand_config.h"
 #include "chonk/nemosand_hash.h"
+#include "chonk/nemosand_sidecar.h"
 #include "core/gguf_model.h"
+#include "kernels/gemv.h"
 #include "server/json.h"
 
 using namespace bnk;
@@ -739,9 +747,494 @@ static int test_bridge_only(const std::string & dir) {
     return fails;
 }
 
+// ---- --sidecar-only: table/adapter loading, gather, and the CUDA gate -----
+//
+// Synthetic shapes: head_dim=32 (one quant block), ngram=3, heads=2 -> n_cols=4,
+// row_dim=128, E=4 -> KV 16x128, gate 3x4, table 16 rows at row_base 100. Each
+// table row dequantizes to head_dim values for one [token][column] slice.
+
+static void sc_put_u16(std::vector<uint8_t> & b, uint16_t v) {
+    b.push_back((uint8_t) (v & 0xff));
+    b.push_back((uint8_t) ((v >> 8) & 0xff));
+}
+static void sc_put_u32(std::vector<uint8_t> & b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back((uint8_t) ((v >> (8 * i)) & 0xff));
+}
+static void sc_put_u64(std::vector<uint8_t> & b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back((uint8_t) ((v >> (8 * i)) & 0xff));
+}
+static void sc_put_str(std::vector<uint8_t> & b, const std::string & s) {
+    sc_put_u64(b, (uint64_t) s.size());
+    b.insert(b.end(), s.begin(), s.end());
+}
+static bool sc_write_bytes(const fs::path & path, const std::vector<uint8_t> & data) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    out.write((const char *) data.data(), (std::streamsize) data.size());
+    return (bool) out;
+}
+static bool sc_write_table(const fs::path & path, int ggml_type, int64_t rows, int64_t cols,
+                           const std::vector<uint8_t> & payload, int truncate_to = -1) {
+    std::vector<uint8_t> h = {'G', 'G', 'U', 'F'};
+    sc_put_u32(h, 3);
+    sc_put_u64(h, 1);  // tensor count
+    sc_put_u64(h, 1);  // metadata count
+    sc_put_str(h, "general.architecture");
+    sc_put_u32(h, 8);  // GGUF_TYPE_STRING
+    sc_put_str(h, "bnk-test");
+    sc_put_str(h, "blk.1.engram_embed.weight");
+    sc_put_u32(h, 2);
+    sc_put_u64(h, (uint64_t) cols);
+    sc_put_u64(h, (uint64_t) rows);
+    sc_put_u32(h, (uint32_t) ggml_type);
+    sc_put_u64(h, 0);
+    while (h.size() % 32) h.push_back(0);
+    std::vector<uint8_t> file = h;
+    if (truncate_to >= 0) {
+        const size_t n = std::min<size_t>((size_t) truncate_to, payload.size());
+        file.insert(file.end(), payload.begin(), payload.begin() + (ptrdiff_t) n);
+    } else {
+        file.insert(file.end(), payload.begin(), payload.end());
+        while (file.size() % 32) file.push_back(0);
+    }
+    return sc_write_bytes(path, file);
+}
+
+static float sc_q8_expected(int r, int j) { return r == 3 ? (float) (j - 16) : (float) (r + 1); }
+static std::vector<uint8_t> sc_q8_payload() {
+    std::vector<uint8_t> b;
+    for (int r = 0; r < 16; ++r) {
+        sc_put_u16(b, ggml_fp32_to_fp16(1.0f));
+        for (int j = 0; j < 32; ++j) b.push_back((uint8_t) (int8_t) (r == 3 ? (j - 16) : (r + 1)));
+    }
+    return b;
+}
+static const int sc_mx_kvalues[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+static int sc_mx_code(int r, int j) { return r == 5 ? (j * 7 + 3) % 16 : 7; }
+static float sc_mx_expected(int r, int j) {
+    return (float) sc_mx_kvalues[sc_mx_code(r, j)] * std::ldexp(1.0f, (120 + r) - 128);
+}
+static std::vector<uint8_t> sc_mx_payload() {
+    std::vector<uint8_t> b;
+    for (int r = 0; r < 16; ++r) {
+        b.push_back((uint8_t) (120 + r));  // E8M0 scale byte: 2^(byte-128)
+        for (int i = 0; i < 16; ++i)
+            b.push_back((uint8_t) (sc_mx_code(r, i) | (sc_mx_code(r, i + 16) << 4)));
+    }
+    return b;
+}
+
+static std::vector<uint8_t> sc_f16_bytes(const std::vector<float> & vals) {
+    std::vector<uint8_t> b;
+    for (float v : vals) sc_put_u16(b, ggml_fp32_to_fp16(v));
+    return b;
+}
+static std::vector<uint8_t> sc_f32_bytes(const std::vector<float> & vals) {
+    std::vector<uint8_t> b;
+    for (float v : vals) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        sc_put_u32(b, bits);
+    }
+    return b;
+}
+static float sc_f16_roundtrip(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
+
+static NemosandConfig sc_cfg(const std::string & table, const std::string & kv, const std::string & gate) {
+    NemosandConfig c;
+    c.version = 1;
+    c.layer = 1;
+    c.table.path = table;
+    c.table.tensor = "blk.1.engram_embed.weight";
+    c.table.row_base = 100;
+    c.table.format = "auto";
+    c.hash.ngram = 3;
+    c.hash.heads = 2;
+    c.hash.head_dim = 32;
+    c.hash.window = 8;
+    c.hash.mode = "true";
+    c.hash.shuffle_seed = 42;
+    c.hash.pad_id = 2;
+    c.hash.pad_mapped = 2;
+    c.n_cols = 4;
+    c.row_dim = 128;
+    c.tokenizer.token_map_endian = "little";
+    c.adapter.kv_path = kv;
+    c.adapter.kv_format = "f16";
+    c.adapter.kv_rows = 16;
+    c.adapter.kv_cols = 128;
+    c.adapter.gate_path = gate;
+    c.adapter.gate_format = "f32";
+    c.adapter.gate_rows = 3;
+    c.adapter.gate_cols = 4;
+    c.adapter.endian = "little";
+    c.runtime.enabled = true;
+    c.runtime.alpha = 0.8;
+    c.runtime.tau = 0.05;
+    c.runtime.smooth_temp = 0.0;
+    c.runtime.keep = 1.0;
+    c.runtime.rms_eps = 1e-5;
+    c.runtime.stream_mask[0] = 0.0;
+    c.runtime.stream_mask[1] = 0.0;
+    c.runtime.stream_mask[2] = 1.0;
+    c.hidden_dim = 4;
+    c.streams = 3;
+    return c;
+}
+
+static std::vector<float> sc_copy_dev(const float * d, size_t n) {
+    std::vector<float> out(n, -9999.f);
+    if (n) {
+        const cudaError_t e = cudaMemcpy(out.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost);
+        CHECK(e == cudaSuccess, "sidecar test: device->host copy failed: %s", cudaGetErrorString(e));
+    }
+    return out;
+}
+
+static void sc_table_case(const fs::path & dir, bool mx, const std::vector<float> & kv_host,
+                          const std::vector<float> & gate_host) {
+    const std::string kv_path = (dir / "kv.bin").string(), gate_path = (dir / "gate.bin").string();
+    const std::string table = (dir / (mx ? "table_mx.gguf" : "table_q8.gguf")).string();
+    CHECK(sc_write_table(table, mx ? GGML_TYPE_MXFP4 : GGML_TYPE_Q8_0, 16, 32,
+                         mx ? sc_mx_payload() : sc_q8_payload()),
+          "sidecar %s: table fixture must be written", mx ? "mxfp4" : "q8_0");
+    auto expected = [&](int r, int j) { return mx ? sc_mx_expected(r, j) : sc_q8_expected(r, j); };
+
+    std::unique_ptr<NemosandSidecar> sc;
+    bool ok = true;
+    try {
+        sc.reset(new NemosandSidecar(sc_cfg(table, kv_path, gate_path)));
+    } catch (const std::exception & e) {
+        ok = false;
+        CHECK(false, "sidecar %s: construction must succeed: %s", mx ? "mxfp4" : "q8_0", e.what());
+    }
+    if (!ok || !sc) return;
+    CHECK(sc->layer() == 1, "sidecar: layer=%d, want 1", sc->layer());
+    CHECK(sc->n_cols() == 4 && sc->row_dim() == 128 && sc->head_dim() == 32 && sc->hidden_dim() == 4 &&
+              sc->streams() == 3,
+          "sidecar: derived dimensions wrong");
+    {
+        const QMat & kvq = sc->kv_matrix();
+        CHECK(kvq.rows == 16 && kvq.cols == 128 && kvq.type == GGML_TYPE_F32,
+              "sidecar: KV matrix shape/type wrong (rows %lld cols %lld type %d)",
+              (long long) kvq.rows, (long long) kvq.cols, kvq.type);
+        const std::vector<float> got = sc_copy_dev((const float *) kvq.data, kv_host.size());
+        bool same = got.size() == kv_host.size();
+        for (size_t i = 0; same && i < got.size(); ++i)
+            same = std::fabs(got[i] - sc_f16_roundtrip(kv_host[i])) < 1e-6f;
+        CHECK(same, "sidecar: F16 KV adapter must convert to the exact F32 values");
+        const std::vector<float> gw = sc_copy_dev(sc->gate_weights(), gate_host.size());
+        bool gsame = gw.size() == gate_host.size();
+        for (size_t i = 0; gsame && i < gw.size(); ++i) gsame = std::fabs(gw[i] - gate_host[i]) < 1e-6f;
+        CHECK(gsame, "sidecar: F32 gate adapter values must upload exactly");
+    }
+
+    auto alive = [](std::vector<uint64_t> rows) {
+        NemosandHashItem it;
+        it.dead = false;
+        it.rows = std::move(rows);
+        return it;
+    };
+    auto dead = []() {
+        NemosandHashItem it;
+        it.dead = true;
+        return it;
+    };
+    const std::vector<NemosandHashItem> items = {alive({101, 105, 102, 109}), dead(),
+                                                 alive({100, 115, 103, 107})};
+    {
+        cudaStream_t fresh = nullptr;
+        CHECK(cudaStreamCreate(&fresh) == cudaSuccess, "sidecar test: stream create");
+        CHECK(throws_containing([&] { sc->gather(fresh); }, "prepare"),
+              "sidecar gather: calling gather before prepare must throw");
+        cudaStreamDestroy(fresh);
+    }
+    CHECK(throws_containing([&] { sc->prepare(items, 2); }, "size"),
+          "sidecar prepare: items.size() != T must throw");
+    CHECK(throws_containing([&] { sc->prepare({alive({99, 105, 102, 109})}, 1); }, "row"),
+          "sidecar prepare: a row below row_base must throw");
+    CHECK(throws_containing([&] { sc->prepare({alive({116, 105, 102, 109})}, 1); }, "row"),
+          "sidecar prepare: a row past the tensor end must throw");
+    CHECK(throws_containing([&] { sc->prepare({alive({101, 102})}, 1); }, "rows"),
+          "sidecar prepare: a live item with the wrong row count must throw");
+    {
+        NemosandHashItem bad = alive({101, 105, 102, 109});
+        bad.dead = true;
+        CHECK(throws_containing([&] { sc->prepare({bad}, 1); }, "dead"),
+              "sidecar prepare: a dead item carrying rows must throw");
+    }
+
+    sc->prepare(items, 3);
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess, "sidecar test: stream create");
+    sc->gather(stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: gather stream sync");
+
+    const int locals[2][4] = {{1, 5, 2, 9}, {0, 15, 3, 7}};
+    const std::vector<float> eng = sc_copy_dev(sc->engram_rows(), 3 * 128);
+    bool eng_ok = eng.size() == 3 * 128;
+    for (int t = 0; t < 3 && eng_ok; ++t)
+        for (int c = 0; c < 4 && eng_ok; ++c)
+            for (int j = 0; j < 32; ++j) {
+                const float want = (t == 1) ? 0.f : expected(locals[t == 0 ? 0 : 1][c], j);
+                if (std::fabs(eng[((size_t) t * 4 + c) * 32 + j] - want) > 1e-5f) eng_ok = false;
+            }
+    CHECK(eng_ok, "sidecar %s: [token][column][head_dim] gather order, row-base translation, "
+                  "and dead-row zeroing must match the known rows",
+          mx ? "mxfp4" : "q8_0");
+    const std::vector<float> live = sc_copy_dev(sc->live_keep(), 3);
+    CHECK(live == std::vector<float>({1.f, 0.f, 1.f}), "sidecar: per-token liveness must be {1,0,1}");
+
+    CHECK(sc->kv_output() != nullptr, "sidecar: KV output buffer must exist after prepare");
+    gemv(sc->kv_matrix(), nullptr, sc->engram_rows(), sc->row_dim(), 3, const_cast<float *>(sc->kv_output()),
+         16, false, stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: KV projection sync");
+    const std::vector<float> kvout = sc_copy_dev(sc->kv_output(), 3 * 16);
+    bool kv_ok = kvout.size() == 48;
+    std::vector<float> eng_want(3 * 128, 0.f);
+    for (int t = 0; t < 3; ++t)
+        for (int c = 0; c < 4; ++c)
+            for (int j = 0; j < 32; ++j)
+                eng_want[((size_t) t * 4 + c) * 32 + j] = (t == 1) ? 0.f : expected(locals[t == 0 ? 0 : 1][c], j);
+    for (int t = 0; t < 3 && kv_ok; ++t)
+        for (int r = 0; r < 16; ++r) {
+            double want = 0;
+            for (int c = 0; c < 128; ++c) want += (double) eng_want[(size_t) t * 128 + c] * sc_f16_roundtrip(kv_host[(size_t) r * 128 + c]);
+            const float got = kvout[(size_t) t * 16 + r];
+            if (std::fabs(got - (float) want) > 1e-2 + 1e-4 * std::fabs(want)) kv_ok = false;
+        }
+    CHECK(kv_ok, "sidecar: token-major KV projection (rows 0..3E keys, then the value row) must match");
+
+    sc->prepare({dead()}, 1);
+    sc->gather(stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: all-dead gather sync");
+    const std::vector<float> eng_dead = sc_copy_dev(sc->engram_rows(), 128);
+    bool dead_ok = eng_dead.size() == 128;
+    for (float v : eng_dead) dead_ok = dead_ok && (v == 0.f);
+    CHECK(dead_ok, "sidecar: an all-dead window must gather exact zeros");
+    CHECK(sc_copy_dev(sc->live_keep(), 1) == std::vector<float>({0.f}),
+          "sidecar: an all-dead window must report liveness zero");
+    sc->prepare({}, 0);
+    sc->gather(stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: zero-token gather sync");
+    cudaStreamDestroy(stream);
+}
+
+static void sc_rejections(const fs::path & dir) {
+    const std::string kv_path = (dir / "kv.bin").string(), gate_path = (dir / "gate.bin").string();
+    const std::string table = (dir / "table_q8.gguf").string();
+    CHECK(sc_write_table(table, GGML_TYPE_Q8_0, 16, 32, sc_q8_payload()), "sidecar rejections: table write");
+    auto expect_ctor_throws = [&](NemosandConfig c, const std::string & needle, const char * what) {
+        CHECK(throws_containing([&] { NemosandSidecar s(c); (void) s; }, needle), "%s", what);
+    };
+    {
+        NemosandConfig c = sc_cfg(table, kv_path, gate_path);
+        c.runtime.enabled = false;
+        expect_ctor_throws(c, "active", "sidecar: an inactive config must be rejected");
+    }
+    {
+        NemosandConfig c = sc_cfg(table, kv_path, gate_path);
+        c.adapter.endian = "big";
+        expect_ctor_throws(c, "endian", "sidecar: a non-little-endian adapter marker must be rejected");
+    }
+    {
+        NemosandConfig c = sc_cfg(table, kv_path, gate_path);
+        c.tokenizer.token_map_endian = "big";
+        expect_ctor_throws(c, "endian", "sidecar: a non-little-endian token-map marker must be rejected");
+    }
+    {
+        const fs::path short_kv = dir / "kv-short.bin";
+        CHECK(sc_write_bytes(short_kv, std::vector<uint8_t>(10, 0)), "sidecar: short KV fixture");
+        expect_ctor_throws(sc_cfg(table, short_kv.string(), gate_path), "bytes",
+                           "sidecar: a short KV adapter file must be rejected");
+    }
+    {
+        const fs::path short_gate = dir / "gate-short.bin";
+        CHECK(sc_write_bytes(short_gate, std::vector<uint8_t>(8, 0)), "sidecar: short gate fixture");
+        expect_ctor_throws(sc_cfg(table, kv_path, short_gate.string()), "bytes",
+                           "sidecar: a short gate adapter file must be rejected");
+    }
+    {
+        NemosandConfig c = sc_cfg(table, kv_path, gate_path);
+        c.adapter.kv_rows = 15;
+        expect_ctor_throws(c, "shape", "sidecar: a declared KV shape mismatch must be rejected");
+    }
+    {
+        NemosandConfig c = sc_cfg(table, kv_path, gate_path);
+        c.table.format = "mxfp4";
+        expect_ctor_throws(c, "format", "sidecar: a table-format mismatch must be rejected");
+    }
+    {
+        const std::string f32_table = (dir / "table_f32.gguf").string();
+        CHECK(sc_write_table(f32_table, GGML_TYPE_F32, 16, 32, sc_f32_bytes(std::vector<float>(16 * 32, 0.f))),
+              "sidecar: F32 table fixture");
+        expect_ctor_throws(sc_cfg(f32_table, kv_path, gate_path), "type",
+                           "sidecar: an F32 table tensor must be rejected");
+    }
+    {
+        const std::string wide_table = (dir / "table_wide.gguf").string();
+        CHECK(sc_write_table(wide_table, GGML_TYPE_Q8_0, 16, 64, std::vector<uint8_t>(16 * 68, 0)),
+              "sidecar: wide table fixture");
+        expect_ctor_throws(sc_cfg(wide_table, kv_path, gate_path), "shape",
+                           "sidecar: a table wider than head_dim must be rejected");
+    }
+    {
+        const std::string trunc_table = (dir / "table_trunc.gguf").string();
+        CHECK(sc_write_table(trunc_table, GGML_TYPE_Q8_0, 16, 32, sc_q8_payload(), 10),
+              "sidecar: truncated table fixture");
+        expect_ctor_throws(sc_cfg(trunc_table, kv_path, gate_path), "bounds",
+                           "sidecar: a truncated table payload must be rejected");
+    }
+}
+
+// Scalar reference for the gate, following the task's formulas in double.
+static double sc_sigmoid(double x) { return x >= 0 ? 1.0 / (1.0 + std::exp(-x)) : std::exp(x) / (1.0 + std::exp(x)); }
+static void sc_ref_gate(std::vector<float> & S, const std::vector<float> & kv, const std::vector<float> & gw,
+                        const std::vector<float> & live, int T, int E, float eps, const NemosandGateParams & p) {
+    for (int t = 0; t < T; ++t)
+        for (int s = 0; s < 3; ++s) {
+            if (live[t] == 0.f || p.mask[s] == 0.f) continue;
+            float * srow = &S[((size_t) t * 3 + s) * E];
+            const float * krow = &kv[(size_t) t * 4 * E + (size_t) s * E];
+            const float * vrow = &kv[(size_t) t * 4 * E + (size_t) 3 * E];
+            double ssx = 0, ssk = 0;
+            for (int e = 0; e < E; ++e) {
+                ssx += (double) srow[e] * srow[e];
+                ssk += (double) krow[e] * krow[e];
+            }
+            const double invx = 1.0 / std::sqrt(ssx / E + eps), invk = 1.0 / std::sqrt(ssk / E + eps);
+            double dot = 0;
+            for (int e = 0; e < E; ++e) dot += (srow[e] * invx) * (krow[e] * invk) * gw[(size_t) s * E + e];
+            dot /= std::sqrt((double) E);
+            const double mag = std::sqrt(std::max(std::fabs(dot), 1e-6));
+            double gate = sc_sigmoid(dot < 0 ? -mag : mag);
+            if (p.smooth_temp == 0.f) {
+                gate = std::min(1.0, std::max(0.0, gate - p.tau));
+            } else {
+                const double ind =
+                    std::min(1.0, std::max(0.0, 1.03019738 * sc_sigmoid((gate - p.tau) / p.smooth_temp) - 0.03019738));
+                gate *= ind;
+            }
+            gate *= p.mask[s];
+            gate *= live[t];
+            gate *= p.alpha;
+            if (gate == 0) continue;
+            for (int e = 0; e < E; ++e) srow[e] = (float) (srow[e] + vrow[e] * gate);
+        }
+}
+
+static float * sc_dev_from_host(const std::vector<float> & h) {
+    float * d = nullptr;
+    CHECK(cudaMalloc(&d, h.size() * sizeof(float)) == cudaSuccess, "sidecar gate test: cudaMalloc");
+    if (d && !h.empty())
+        CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+              "sidecar gate test: upload");
+    return d;
+}
+
+static void sc_gate_case() {
+    const int E = 8, T = 3;
+    std::vector<float> S0((size_t) T * 3 * E), kv((size_t) T * 4 * E), gw((size_t) 3 * E);
+    for (size_t i = 0; i < S0.size(); ++i) S0[i] = (float) ((int) ((i * 7) % 13) - 6) * 0.45f + 0.2f;
+    for (size_t i = 0; i < gw.size(); ++i) gw[i] = (float) ((int) (i % 5) - 2) * 0.8f + 0.3f;
+    auto srow = [&](std::vector<float> & v, int t, int s) -> float * { return &v[((size_t) t * 3 + s) * E]; };
+    auto krow = [&](int t, int s) -> float * { return &kv[(size_t) t * 4 * E + (size_t) s * E]; };
+    // Token 0: stream 0 has a zero key (dot == 0, masked in case 1); stream 1 a
+    // positive multiple of the residual; stream 2 a positive near-multiple.
+    // Token 2: stream 2 a negative multiple (negative dot).
+    for (int e = 0; e < E; ++e) {
+        krow(0, 1)[e] = 2.f * srow(S0, 0, 1)[e];
+        krow(0, 2)[e] = 1.5f * srow(S0, 0, 2)[e] + 0.25f * (float) ((e % 3) - 1);
+        krow(2, 1)[e] = srow(S0, 2, 1)[e];
+        krow(2, 2)[e] = -1.5f * srow(S0, 2, 2)[e];
+        for (int t = 0; t < T; ++t) {
+            krow(t, 0)[e] = (t == 1) ? ((e % 4) - 1.5f) : 0.f;
+            if (t == 1) {
+                krow(1, 1)[e] = ((e % 3) - 1.f);
+                krow(1, 2)[e] = (1.f - (e % 2));
+            }
+            kv[((size_t) t * 4 + 3) * E + e] = (float) (e - 3) * 0.6f + (float) t * 1.3f;
+        }
+    }
+    const std::vector<float> live = {1.f, 0.f, 1.f};
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess, "sidecar gate test: stream create");
+
+    auto run_case = [&](const NemosandGateParams & p, const char * label, bool bit_exact_all) {
+        std::vector<float> expected = S0;
+        sc_ref_gate(expected, kv, gw, live, T, E, 1e-5f, p);
+        float * sd = sc_dev_from_host(S0), * kvd = sc_dev_from_host(kv), * gwd = sc_dev_from_host(gw),
+              * lived = sc_dev_from_host(live);
+        nemosand_gate(sd, kvd, gwd, lived, T, E, 1e-5f, p, stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar gate test: gate sync (%s)", label);
+        const std::vector<float> got = sc_copy_dev(sd, S0.size());
+        bool ok = got.size() == S0.size();
+        int bad = -1;
+        for (int t = 0; t < T && ok; ++t)
+            for (int s = 0; s < 3 && ok; ++s)
+                for (int e = 0; e < E; ++e) {
+                    const size_t i = ((size_t) t * 3 + s) * E + e;
+                    const bool bit_exact = bit_exact_all || live[t] == 0.f || p.mask[s] == 0.f;
+                    if (bit_exact) {
+                        uint32_t a = 0, b = 0;
+                        std::memcpy(&a, &got[i], 4);
+                        std::memcpy(&b, &S0[i], 4);
+                        if (a != b) { ok = false; bad = (int) i; }
+                    } else if (std::fabs(got[i] - expected[i]) > 2e-4 + 2e-4 * std::fabs(expected[i])) {
+                        ok = false; bad = (int) i;
+                    }
+                }
+        CHECK(ok, "sidecar gate (%s): mismatch at flat index %d (got %.6g want %.6g)", label, bad,
+              bad >= 0 ? got[(size_t) bad] : 0.f, bad >= 0 ? expected[(size_t) bad] : 0.f);
+        cudaFree(sd);
+        cudaFree(kvd);
+        cudaFree(gwd);
+        cudaFree(lived);
+    };
+
+    NemosandGateParams p1{};
+    p1.alpha = 0.8f; p1.tau = 0.05f; p1.smooth_temp = 0.f; p1.mask[0] = 0.f; p1.mask[1] = 0.f; p1.mask[2] = 1.f;
+    run_case(p1, "tau, mask {0,0,1}, dead token, zero key on a masked stream", false);
+    NemosandGateParams p2{};
+    p2.alpha = 1.f; p2.tau = 0.f; p2.smooth_temp = 0.f; p2.mask[0] = 1.f; p2.mask[1] = 0.f; p2.mask[2] = 0.f;
+    run_case(p2, "dot == 0 on the unmasked stream", false);
+    NemosandGateParams p3{};
+    p3.alpha = 0.9f; p3.tau = 0.35f; p3.smooth_temp = 0.1f; p3.mask[0] = 0.f; p3.mask[1] = 0.f; p3.mask[2] = 1.f;
+    run_case(p3, "rectified smooth-step", false);
+    NemosandGateParams p4{};
+    p4.alpha = 1.f; p4.tau = 0.99f; p4.smooth_temp = 0.f; p4.mask[0] = 1.f; p4.mask[1] = 0.f; p4.mask[2] = 0.f;
+    run_case(p4, "tau above every gate leaves S bit-identical", true);
+    cudaStreamDestroy(stream);
+}
+
+static int test_sidecar_only(const std::string & /*dir*/) {
+    const fs::path tdir =
+        fs::temp_directory_path() / ("nemosand-sidecar-test-" + std::to_string((long long) getpid()));
+    {
+        std::error_code ec;
+        fs::create_directories(tdir, ec);
+    }
+    std::vector<float> kv_host(16 * 128), gate_host(3 * 4);
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 128; ++c)
+            kv_host[(size_t) r * 128 + c] = (float) (((r * 5 + c * 11) % 9) - 4) + (c % 2 ? 0.5f : 0.f);
+    gate_host = {1.f, -0.5f, 2.f, 0.25f, -1.f, 0.5f, 0.75f, -2.f, 0.125f, 1.5f, -0.25f, 3.f};
+    CHECK(sc_write_bytes(tdir / "kv.bin", sc_f16_bytes(kv_host)), "sidecar: KV fixture must be written");
+    CHECK(sc_write_bytes(tdir / "gate.bin", sc_f32_bytes(gate_host)), "sidecar: gate fixture must be written");
+    sc_table_case(tdir, false, kv_host, gate_host);
+    sc_table_case(tdir, true, kv_host, gate_host);
+    sc_rejections(tdir);
+    sc_gate_case();
+    {
+        std::error_code ec;
+        fs::remove_all(tdir, ec);
+    }
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     std::string flag_dir;
-    bool gguf_only = false, config_only = false, hash_only = false, bridge_only = false;
+    bool gguf_only = false, config_only = false, hash_only = false, bridge_only = false, sidecar_only = false;
     bool any_mode = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -749,11 +1242,12 @@ int main(int argc, char ** argv) {
         else if (a == "--config-only") config_only = true, any_mode = true;
         else if (a == "--hash-only") hash_only = true, any_mode = true;
         else if (a == "--bridge-only") bridge_only = true, any_mode = true;
+        else if (a == "--sidecar-only") sidecar_only = true, any_mode = true;
         else if (a == "--fixture-dir" && i + 1 < argc) flag_dir = argv[++i];
         else {
             fprintf(stderr,
                     "usage: test_nemosand [--gguf-only] [--config-only] [--hash-only] [--bridge-only] "
-                    "[--fixture-dir DIR]\n");
+                    "[--sidecar-only] [--fixture-dir DIR]\n");
             return 1;
         }
     }
@@ -783,6 +1277,12 @@ int main(int argc, char ** argv) {
         f += test_bridge_only(dir);
         if (fails > before) printf("nemosand bridge-only: %d FAILURE(S)\n", fails - before);
         else printf("nemosand bridge-only: all OK (fixtures in %s)\n", dir.c_str());
+    }
+    if (sidecar_only) {
+        const int before = fails;
+        f += test_sidecar_only(dir);
+        if (fails > before) printf("nemosand sidecar-only: %d FAILURE(S)\n", fails - before);
+        else printf("nemosand sidecar-only: all OK\n");
     }
     return (f || fails) ? 1 : 0;
 }
