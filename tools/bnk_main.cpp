@@ -18,6 +18,7 @@
 #include "deepseek/ds_engine.h"
 #include "inkling/ink_engine.h"
 #include "chonk/chonk_engine.h"
+#include "chonk/nemosand_config.h"
 #include "muse/muse_engine.h"
 #include "engine/engine.h"
 #include "kernels/ops.h"
@@ -142,6 +143,7 @@ int main(int argc, char ** argv) {
     SamplingParams run_sp;
     GenOptions gopt;
     EngineOptions opt;
+    opt.nemosand_manifest = resolve_nemosand_manifest(nullptr, getenv("BNK_NEMOSAND_MANIFEST"));
     opt.kv8 = env_int("BNK_KV8", 0) != 0;   // fp16 K/V by default; --kv8 wins
     if (const char * kt = getenv("BNK_KV_TYPE"); kt && *kt) {
         opt.kv_mode = kv_mode_parse(kt);
@@ -164,6 +166,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ablit") opt.ablit = next();
         else if (a == "--ablit-alpha") opt.ablit_alpha = std::stof(next());
         else if (a == "--ple-gguf") opt.ple_gguf = next();
+        else if (a == "--nemosand-manifest") opt.nemosand_manifest = next();
         else if (a == "--cold-experts") opt.cold_experts = next();
         else if (a == "--mmproj") opt.mmproj = next();
         else if (a == "--vision-cache-gib") opt.vision_cache_gib = std::stod(next());

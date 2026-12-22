@@ -57,6 +57,7 @@ struct EngineOptions {
     std::string ablit;               // main engine: hot-loadable rank-1 abliteration vector file (.bnka, tools/extract_ablit.py)
     float ablit_alpha = -1.f;        // CLI override for projection strength (< 0: use the .bnka file's default)
     std::string ple_gguf;            // GGUF holding the PLE table when the model file has none
+    std::string nemosand_manifest;   // NemoSand PLE sidecar manifest JSON (--nemosand-manifest / BNK_NEMOSAND_MANIFEST); empty = off
     std::string cold_experts;        // the least-routed experts in a smaller format (tools/requant_experts), all kept resident
     std::string mmproj;              // the vision encoder GGUF (empty: text only); docs/VISION.md
     double vision_cache_gib = 2;     // host RAM for encoded images (reused by later turns that resend them)

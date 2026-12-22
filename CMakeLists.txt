@@ -90,6 +90,7 @@ add_library(bnk_core STATIC
   src/chonk/chonk_dsa.cu
   src/chonk/chonk_mtp.cpp
   src/chonk/chonk_engine.cpp
+  src/chonk/nemosand_config.cpp
   src/muse/muse_model.cpp
   src/muse/muse_ops.cu
   src/muse/muse_dflash.cpp
@@ -147,7 +148,16 @@ if(Python3_Interpreter_FOUND)
   set(NEMOSAND_FIXTURES
     ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00001-of-00002.gguf
     ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00002-of-00002.gguf
-    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-truncated.gguf)
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-truncated.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest-disabled.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-table.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-recipient.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-donor.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-meta.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-token-map.bin
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-kv.bin
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-gate.bin)
   add_custom_command(
     OUTPUT ${NEMOSAND_FIXTURES}
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_nemosand_fixtures.py

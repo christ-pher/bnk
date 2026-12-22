@@ -254,6 +254,10 @@ class State:
             eargs += ["--adapt-swaps", str(args.adapt_swaps)]
         if args.no_graphs:
             eargs += ["--no-graphs"]
+        # NemoSand PLE sidecar manifest: appended after the config's engine_args
+        # (above) so this explicit server option wins over the config's.
+        if args.nemosand_manifest:
+            eargs += ["--nemosand-manifest", args.nemosand_manifest]
         eargs += args.engine_args
         self.telemetry = Telemetry()
         self.console = Console(self.telemetry.bus, args.log_level)
@@ -1778,6 +1782,8 @@ def main():
                     help="max expert swaps started per adaptive cache update")
     ap.add_argument("--no-graphs", action="store_true",
                     help="disable CUDA graph capture for decode")
+    ap.add_argument("--nemosand-manifest", default=os.environ.get("BNK_NEMOSAND_MANIFEST", ""),
+                    help="NemoSand PLE sidecar manifest JSON (BNK_NEMOSAND_MANIFEST likewise); empty = off")
     ap.add_argument("--config", default="",
                     help="model config JSON (configs/*.json): sampling, speculation, guard, engine_args, server_args")
     ap.add_argument("--effort", default=os.environ.get("BNK_EFFORT", ""),
