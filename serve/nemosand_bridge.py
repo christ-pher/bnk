@@ -131,8 +131,13 @@ class Bridge:
             return dead()
         try:
             text = raw.decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise BridgeError(f"nemosand bridge: invalid UTF-8 in recipient suffix: {e}") from e
+        except UnicodeDecodeError:
+            # Byte pieces split multi-byte characters across tokens; the causal
+            # suffix can start or end mid-character. Drop the incomplete bytes
+            # at the edges instead of failing the whole request.
+            text = raw.decode("utf-8", errors="ignore")
+            if not text:
+                return dead()
         donor_ids = list(self.donor.encode(text, parse_special=False))
         for donor_id in donor_ids:
             if not _is_int(donor_id) or not 0 <= donor_id < len(self.donor.tokens):

@@ -120,12 +120,15 @@ def test_empty_byte_suffix_is_dead(v):
     assert got["dead"] is False and got["donor"] == [v.d_ab]
 
 
-def test_invalid_utf8_throws(v):
+def test_invalid_utf8_trimmed_not_fatal(v):
+    # Byte pieces split multi-byte characters across tokens, so a causal
+    # suffix can end mid-character (or be a lone invalid byte). The bridge
+    # drops the incomplete bytes instead of failing the request.
     bridge = Bridge(v.recipient, v.donor, window_tokens=8)
-    with pytest.raises(BridgeError, match="UTF-8"):
-        one(bridge, [255])                 # a lone 0xFF byte is not valid UTF-8
-    with pytest.raises(BridgeError, match="UTF-8"):
-        one(bridge, [97, 0xC3])            # truncated multi-byte sequence
+    got = one(bridge, [255])               # a lone 0xFF byte is not valid UTF-8
+    assert got["dead"] is True and got["donor"] == []
+    got = one(bridge, [97, 0xC3])          # truncated multi-byte sequence
+    assert got["dead"] is False and got["donor"] == [97]
 
 
 def test_request_validation(v):
@@ -237,8 +240,8 @@ def test_subprocess_protocol(tmp_path, v):
         assert resp == {"id": 5, "items": [{"pos": 1, "global_pos": 42,
                                             "dead": False, "donor": [v.d_abc]}]}
         bad = call(request([item([255])], req_id=6))
-        assert bad["id"] == 6 and "UTF-8" in bad["error"]
-        # The process survived the error and stays stateless for later calls.
+        assert bad["id"] == 6 and bad["items"][0]["dead"] is True
+        # The process stays stateless for later calls.
         again = call(request([item([v.r_ctrl])], req_id=7))
         assert again["items"][0]["dead"] is True
     finally:
