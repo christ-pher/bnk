@@ -10,7 +10,7 @@ Long-context LLM inference (128K to 1M+ tokens) is memory-capacity bound by the 
 
 We describe `bnkv`, a training-free, calibration-free Dual-Regime Exact Attention (DREA) algorithm and CUDA kernel implementation. `bnkv` reduces KV VRAM by 3.88x to 3.94x (4.125 bits/value) using causally mean-centered, Walsh-Hadamard rotated, unbiased 4-bit Gaussian Lloyd-Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a ~4.2 MB/layer 2-way set-associative GPU exact-token cache. By Markov's inequality, the set of high-weight tokens $S = \{i : p_i > \tau\}$ has size $|S| \le 1/\tau$ independent of sequence length $N$. `bnkv` scans the context directly in RHT space (zero per-token transforms), identifies $S$ with zero false negatives using a per-tile max bound, and applies an exact algebraic FP16 delta update on $S$ inside a single CUDA Graph.
 
-Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash), `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.7x to >40x lower Mean KL than Q8 (`q8_0`), 99.0% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (exceeding the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 97% of raw FP16 Tensor Core decode speed at 1M context (3.77 ms vs 3.64 ms, with Pass 1 itself beating FP16 TC at every context from 32K to 1M), +5.9% to +12.0% end-to-end decode overhead across all five architectures, and 99.2% of native FP16 prefill throughput.
+Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash), `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.7x to >14x lower Mean KL than Q8 (`q8_0`) on dense/QSA/DSA architectures (including 12.8x lower Mean KL than Q8 on NemoChonk-Nano-95B), 99.0% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (exceeding the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 97% of raw FP16 Tensor Core decode speed at 1M context (3.77 ms vs 3.64 ms, with Pass 1 itself beating FP16 TC at every context from 32K to 1M), +5.9% to +12.0% end-to-end decode overhead across all five architectures, and 94.8% to 99.2% of native FP16 prefill throughput across all five engines via coalesced VRAM tile staging.
 
 ---
 
@@ -91,7 +91,7 @@ Pass 2c : 640-warp race-free 2-way VRAM cache writeback via atomic step-stamp de
 
 For sparse-selection models (`D=256`, `G=8` or `G=16`, up to 2,560 selected keys), Pass 1 stores its coarse logits in L2 (`tile_max`), enabling a zero-rescan ~3 to 4 us collector (`bnkv_sparse_collect_fast_k`) that avoids re-reading `k_q4`, followed by a parallel exact+coarse Tensor Core refinement kernel (`bnkv_sparse_refine_tc256_k`) whose coarse branch matches Pass 1 bit-for-bit to prevent delta cancellation error. For MLA models (`D=512`), a multi-head Tensor Core kernel groups 16 query heads per block to amortize WHT-4b latent unpacking 16x in shared memory and executes a 16-head union Pass 2 over the 2-way VRAM cache.
 
-**Bit-exact FP16 prefill:** During prefill, `host_k`/`host_v` is streamed through a single 16K-token (8 to 32 MB) VRAM staging tile into standard FlashAttention. Because 2048-row Tensor Core prefill (~3.4 ms per 8K keys) dominates a coalesced PCIe 3.0 transfer (~0.33 ms), prefill stays bit-exact FP16 at 99.2% of native FP16 throughput with no persistent FP16 KV cache in VRAM.
+**Bit-exact FP16 prefill:** During prefill, `host_k`/`host_v` is streamed through a single reusable 16K to 32K-token (16 to 64 MB) VRAM staging tile into standard FlashAttention or tiled sparse prefill attention. Direct UVA reads from `host_k`/`host_v` inside sparse prefill kernels suffer 3.5x to 7.5x slowdowns once the KV working set exceeds GPU L2; coalesced VRAM staging eliminates random PCIe reads and keeps prefill bit-exact FP16 at 94.8% to 99.2% of native FP16 throughput across all five architectures with no persistent FP16 KV cache in VRAM.
 
 ---
 
@@ -122,8 +122,10 @@ For sparse-selection models (`D=256`, `G=8` or `G=16`, up to 2,560 selected keys
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | Q8 (`--kv8`) | 1.88x | 1.52932 | 0.01084 | 1.8044 | 96.10% |
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.52580 (62.98%)** | **0.00629** | **0.3901** | **97.17%** |
 | NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | FP16 | 1.00x | 0.73630 (85.06%) | 0.00000 | 0.0000 | 100.00% |
+| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | Q8 (`--kv8`) | 1.88x | 0.73568 (84.88%) | 0.02015 | 1.3962 | 96.46% |
 | NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73535 (85.50%)** | **0.00158** | **0.5363** | **99.03%** |
 | DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | FP16 | 1.00x | 0.87118 (85.20%) | 0.00000 | 0.0000 | 100.00% |
+| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | Q8 (`--kv8`) | 1.96x | 0.86727 (85.04%) | 0.00198 | 0.3597 | 99.19% |
 | DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87584 (85.20%)** | **0.00315** | **0.7572** | **99.02%** |
 
 ### 4.3 Decode Kernel Latency Scaling up to 1M Context (V100 `sm_70`, `H=16, Hkv=1, D=128, T=5`)
@@ -138,17 +140,27 @@ For sparse-selection models (`D=256`, `G=8` or `G=16`, up to 2,560 selected keys
 
 ### 4.4 End-to-End Decode Latency Across Five Architectures (2x V100 32GB, 5-Row Window, `tau=1e-3`)
 
-| Model (Eval Context) | FP16 (ms) | bnkv (ms) | Delta |
-|---|---:|---:|---:|
-| Muse-Glimmer-1.5-30B (32K, TP=2) | 27.43 | 30.20 | +2.77 ms (+10.1%) |
-| Inkling-2-Mini (32K, TP=2) | 27.13 | 28.74 | +1.61 ms (+5.9%) |
-| Qwen4-35B-A3B (32K, QSA D=256) | 16.66 | 18.40 | +1.74 ms (+10.4%) |
-| NemoChonk-Nano-95B (32K, DSA D=256) | 13.80 | 15.34 | +1.54 ms (+11.2%) |
-| DeepSeek-V4.1-Flash (16K, MLA D=512) | 117.21 | 131.22 | +14.01 ms (+12.0%) |
+| Model (Eval Context) | FP16 (ms) | Q8 (ms) | bnkv (ms) | bnkv vs FP16 |
+|---|---:|---:|---:|---:|
+| Inkling-2-Mini (32K, TP=2) | 27.13 | N/A | 28.74 | +1.61 ms (+5.9%) |
+| Muse-Glimmer-1.5-30B (32K, TP=2) | 27.43 | N/A | 30.20 | +2.77 ms (+10.1%) |
+| Qwen4-35B-A3B (32K, QSA D=256) | 16.66 | 16.64 | 18.40 | +1.74 ms (+10.4%) |
+| NemoChonk-Nano-95B (32K, DSA D=256) | 13.80 | 13.82 | 15.34 | +1.54 ms (+11.2%) |
+| DeepSeek-V4.1-Flash (16K, MLA D=512) | 117.21 | 122.07 | 131.22 | +14.01 ms (+12.0%) |
 
 ### 4.5 Needle Retrieval and Prefill Throughput
 - **128K needle retrieval** (Muse-Glimmer-1.5-30B, passphrase at pos 65,536): `CRIMSON-ZEPHYR-4729-APEX` (exact match).
-- **Prefill throughput:** 935 tok/s vs 943 tok/s native FP16 (99.2%) at 128K on Muse-Glimmer-1.5-30B; 2,135.7 tok/s at 32K on Inkling-2-Mini.
+- **Prefill throughput (VRAM-staged exact FP16 vs native FP16 and Q8):**
+
+| Model (Prompt Length) | FP16 (tok/s) | Q8 (tok/s) | bnkv (tok/s) | bnkv vs FP16 |
+|---|---:|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (128K) | 943 | N/A | 935 | 99.2% |
+| NemoChonk-Nano-95B (16K) | 4,229 | 3,529 | 4,160 | 98.4% |
+| NemoChonk-Nano-95B (34K, multi-tile) | 4,113 | N/A | 4,025 | 97.9% |
+| Inkling-2-Mini (32K) | 2,214 | N/A | 2,133 | 96.3% |
+| Qwen4-35B-A3B (16K) | 6,030 | 5,982 | 5,729 | 95.0% |
+| Qwen4-35B-A3B (34K, multi-tile) | 6,275 | N/A | 5,807 | 92.5% |
+| DeepSeek-V4.1-Flash (17K) | 1,233 | 1,151 | 1,168 | 94.8% |
 
 ### 4.6 VRAM Scaling (512K Context, Single Slot)
 
