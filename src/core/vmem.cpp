@@ -191,10 +191,19 @@ void ElasticBuf::ensure(size_t bytes) {
                                  budget_->describe() + ")");
     const double e1 = tm ? vnow() : 0;
     if (!map_pieces(mapped_, bytes)) {
-        // the budget agreed but the driver is out of memory: something allocated outside the budget since it was
-        // last synced. Sync, reclaim the shortfall from the cache, and try once more.
-        if (!budget_ || !reclaim_on_oom_ || budget_->reclaiming_ || !budget_->make_room(need) || !map_pieces(mapped_, bytes))
-            throw std::runtime_error(name_ + ": out of VRAM mapping " + std::to_string(need >> 20) + " MiB");
+        // The budget agreed but the driver is out of memory. Pooled pieces count as room in sync(), yet
+        // map_pieces reuses only exact sizes, so the bytes the budget promised may sit in the pool in pieces
+        // this mapping cannot use. Release the pool so the driver's free count is real, then (for buffers
+        // that may reclaim) take the shortfall from the cache and try once more.
+        bool ok = false;
+        if (budget_ && !budget_->reclaiming_) {
+            budget_->drain_pool();
+            ok = budget_->make_room(need) && map_pieces(mapped_, bytes);
+            if (!ok && reclaim_on_oom_) ok = budget_->make_room(need) && map_pieces(mapped_, bytes);
+        }
+        if (!ok)
+            throw std::runtime_error(name_ + ": out of VRAM mapping " + std::to_string(need >> 20) + " MiB" +
+                                     (budget_ ? " (" + budget_->describe() + ")" : ""));
     }
     CUmemAccessDesc acc = {};
     acc.location = prop_for_device().location;
