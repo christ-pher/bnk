@@ -37,18 +37,39 @@ public:
     ~ChonkEngine();
     void load(const std::string & path, const EngineOptions & opt);
 
-    // ---- NemoSand PLE sidecar (opt-in manifest; only the direct prefill / single-token
-    // forward path of a one-slot, one-stage, eager engine is supported)
+    // ---- NemoSand PLE sidecar (opt-in manifest). The bridge is stateless and
+    // contexts are rebuilt from ConvSlot::history + the current window's tokens
+    // on every run, so the sidecar works with multiple slots/stages, CUDA
+    // graphs, built-in MTP + partial commits/speculation, pipelined prefill,
+    // vision (image placeholders are suffix breaks), expert offload, and
+    // parking/checkpoint/rollback/reuse/fork -- sidecar state is weights +
+    // scratch only, with no per-conversation state to save or restore.
     bool nemosand_active() const { return nemosand_ != nullptr; }
-    // Throws unless the spike constraints hold for an active config: one slot, one stage,
-    // no graphs/MTP/vision/parking/offload, and the manifest layer inside [stage_b0, stage_b1).
-    // A no-op for an inactive (disabled/alpha=0) config.
+    // Throws only when the manifest layer is outside the loaded block range
+    // [stage_b0, stage_b1): every other runtime option (slots, stages, graphs,
+    // MTP, mmproj, parking, offload) is supported. A no-op for an inactive
+    // (disabled/alpha=0) config.
     static void nemosand_check_load(const NemosandConfig & cfg, const EngineOptions & opt, int n_stages,
                                     int stage_b0, int stage_b1, bool offload);
+    // One window of a multi-slot batch: contexts are built against that slot's
+    // own history at pos0 and concatenated in span order.
+    struct NemosandSpan {
+        int slot = 0;
+        const int32_t * tokens = nullptr;
+        int T = 0;
+        int pos0 = 0;
+    };
     // Builds this window's bounded contexts from convs_[slot]->history (unmodified), requests
     // donor IDs from the bridge, hashes them, and stages the sidecar rows. Exactly once per
-    // supported run window, before any stage executes; a no-op when the sidecar is inactive.
+    // run window, before the stage holding the manifest layer executes; a no-op when the
+    // sidecar is inactive. pos0 may be < history.size() when the window's tokens were
+    // already appended to the history (lookahead stage-1 replay): contexts then use the
+    // history prefix [0, pos0) plus tokens.
     void prepare_nemosand(int slot, const int32_t * tokens, int T, int pos0);
+    // prepare_nemosand for a whole forward_batch/forward_pipe window set:
+    // per-span contexts concatenated in span order, one bridge request, one
+    // sidecar staging of T_tot rows. Exactly once per batched window.
+    void prepare_nemosand_batch(const std::vector<NemosandSpan> & spans);
 
     // ---- EngineApi
     std::vector<int> devices() const override;
@@ -149,6 +170,9 @@ public:
     void nemosand_test_install(std::unique_ptr<NemosandConfig> cfg, std::unique_ptr<NemosandBridge> bridge,
                                std::unique_ptr<NemosandHasher> hasher, std::unique_ptr<NemosandSidecar> sidecar);
     void nemosand_test_history(int slot, std::vector<int32_t> history);
+    // tests: give an unloaded engine a parking budget so park_slot/restore_parked
+    // can run their (stage-free) bookkeeping without loading a model
+    void nemosand_test_park_gib(double gib) { opt_.park_gib = gib; }
     std::vector<float> nemosand_test_hook(int T, const std::vector<float> & S0, const WideWr * wr,
                                           const std::vector<float> & u, bool * pend_cleared = nullptr);
 
@@ -316,7 +340,11 @@ private:
     int nemosand_prepared_pos0_ = -1;
     int nemosand_dev_ = 0;             // the device the sidecar buffers live on
 
-    void nemosand_guard(const char * what) const;   // throws a sidecar error when active
+    void nemosand_clear_prepared();                 // drop the staged-window bookkeeping (history changed under it)
+    int nemosand_layer_stage() const;               // index of the stage holding the manifest layer, or -1
+    void prepare_nemosand_prefix(int slot, const std::vector<int32_t> & hist_prefix, const int32_t * tokens, int T,
+                                 int pos0);
+    void nemosand_stage_prepared(std::vector<NemosandContext> && ctxs, int T_tot, int rec_slot, int rec_pos0);
     void nemosand_finish_install();                 // shared tail of load() and the test seam
     void nemosand_hook(Stage & s, int T);           // flush_write -> apply -> (caller runs block)
     void nemosand_apply(Stage & s, int T);          // gather + KV projection + gate on s.S_cur

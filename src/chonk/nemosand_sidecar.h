@@ -67,6 +67,21 @@ public:
     // Dequantizes the staged rows on `stream`, zeroes the engram buffer,
     // scatters the live rows into it, and uploads the liveness mask.
     void gather(cudaStream_t stream);
+    // Pre-sizes every per-window scratch buffer (pinned staging, engram,
+    // compact rows, scatter offsets, kv_out, liveness) for windows of up to
+    // max_T tokens, once at install, so no buffer grows, frees or moves after
+    // a CUDA graph has been captured over gather()/mm/gate. prepare() reuses
+    // the reserved host vectors in place, keeping their data pointers stable
+    // for the graph's captured host->device copies.
+    void reserve(int max_T);
+    // Graph mode: stage a full T*n_cols rows for every window (dead tokens
+    // stage table row 0, whose projected values the gate ignores via
+    // live_keep==0), so the dequantize/scatter row counts are a pure function
+    // of T and a graph captured for one window replays correctly for the next
+    // window of the same T regardless of its liveness pattern. Off (eager):
+    // only live rows are staged and dead engram rows stay zero.
+    void set_pad_all_rows(bool on) { pad_all_rows_ = on; }
+    bool pad_all_rows() const { return pad_all_rows_; }
 
     int layer() const { return layer_; }
     int n_cols() const { return n_cols_; }
@@ -111,6 +126,7 @@ private:
 
     std::vector<float> live_host_;
     std::vector<int64_t> scatter_host_;
+    bool pad_all_rows_ = false;
     size_t staged_rows_ = 0;
     int prepared_T_ = 0;
     bool prepared_ = false;

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 
 #include <cublas_v2.h>
@@ -46,7 +47,7 @@ int fork_min_env(int dflt) {
 }
 
 ChonkEngine::~ChonkEngine() {
-    // Clear the sidecar first so drop_parked_all's guard cannot fire during teardown.
+    // Clear the sidecar first so its buffers/stream sync cannot outlive teardown.
     nemosand_.reset();
     nemosand_bridge_.reset();
     nemosand_hasher_.reset();
@@ -285,8 +286,9 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
     }
     // NemoSand, phase 2: the actual stage count, the manifest layer inside the loaded
-    // stage, and effective (including VRAM-detected) offload, before any weights load.
-    if (nemosand_cfg_) nemosand_check_load(*nemosand_cfg_, opt, n, bounds[0], bounds[1], offload_);
+    // block range (any stage of a multi-stage load may hold it), and effective
+    // (including VRAM-detected) offload, before any weights load.
+    if (nemosand_cfg_) nemosand_check_load(*nemosand_cfg_, opt, n, bounds.front(), bounds.back(), offload_);
     if (offload_) {
         graphs_on_ = false;
         host_store_.build(gguf_, cfg_, opt.cpu_threads, opt.verbose);
@@ -643,14 +645,18 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     // process and hasher. Built last so a failed load never leaves a bridge behind
     // unaccounted (the members' destructors reap it on any throw path).
     if (nemosand_cfg_) {
-        DeviceScope ds(stages_[0]->dev);
+        // The sidecar's device buffers live on the GPU of the stage holding the
+        // manifest layer: the hook runs on that stage's stream there.
+        int ldev = stages_[0]->dev;
+        for (const auto & sp : stages_)
+            if (nemosand_cfg_->layer >= sp->W.b0 && nemosand_cfg_->layer < sp->W.b1) ldev = sp->dev;
+        DeviceScope ds(ldev);
         nemosand_ = std::make_unique<NemosandSidecar>(*nemosand_cfg_);
         nemosand_finish_install();
         nemosand_hasher_ = std::make_unique<NemosandHasher>(*nemosand_cfg_);
         nemosand_bridge_ = std::make_unique<NemosandBridge>(*nemosand_cfg_);
         if (opt.verbose)
-            fprintf(stderr, "bnk: nemochonk: nemosand sidecar active at blk.%d (one slot, one stage, eager)\n",
-                    nemosand_->layer());
+            fprintf(stderr, "bnk: nemochonk: nemosand sidecar active at blk.%d\n", nemosand_->layer());
     }
 
     if (opt.verbose) {
@@ -672,28 +678,34 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
 void ChonkEngine::nemosand_check_load(const NemosandConfig & cfg, const EngineOptions & opt, int n_stages,
                                       int stage_b0, int stage_b1, bool offload) {
     if (!cfg.active()) return;
-    auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
-    if (std::max(1, opt.slots) != 1)
-        bad("the spike supports exactly one slot (--slots 1), got " + std::to_string(opt.slots));
-    if (n_stages != 1)
-        bad("the spike supports exactly one stage (--gpus 0), got " + std::to_string(n_stages));
-    if (opt.use_graphs) bad("CUDA graphs are not supported with the sidecar (--no-graphs)");
-    if (!opt.mtp.empty() && opt.mtp != "none" && opt.mtp != "off")
-        bad("MTP/speculation is not supported with the sidecar");
-    if (!opt.mmproj.empty()) bad("vision (mmproj) is not supported with the sidecar");
-    if (opt.park_gib > 0 || opt.idle_park_secs > 0)
-        bad("conversation parking is not supported with the sidecar (--park-gib 0)");
-    if (offload || opt.expert_cache_gib >= 0.0 || !opt.stage_cache_gib.empty())
-        bad("expert offload is not supported with the sidecar");
+    // Slots, stages, CUDA graphs, built-in MTP, vision (mmproj), parking and
+    // expert offload are all supported: the bridge is stateless, contexts are
+    // rebuilt from history on every window (parking/checkpoint/rollback/
+    // fork/speculation-discard safe), sidecar scratch is pre-sized at install
+    // (graph-capture safe), and offload only moves expert weights. The one
+    // genuinely impossible configuration is a manifest layer outside the
+    // loaded blocks: there is no stage that could run the hook.
+    (void) opt;
+    (void) n_stages;
+    (void) offload;
     if (cfg.layer < stage_b0 || cfg.layer >= stage_b1)
-        bad("manifest layer " + std::to_string(cfg.layer) + " is not in the loaded stage [" +
-            std::to_string(stage_b0) + ", " + std::to_string(stage_b1) + ")");
+        throw std::runtime_error("nemosand: manifest layer " + std::to_string(cfg.layer) +
+                                 " is not in the loaded blocks [" + std::to_string(stage_b0) + ", " +
+                                 std::to_string(stage_b1) + ")");
 }
 
-void ChonkEngine::nemosand_guard(const char * what) const {
-    if (nemosand_)
-        throw std::runtime_error(std::string("nemosand: ") + what +
-                                 " is not supported while the NemoSand PLE sidecar is active");
+void ChonkEngine::nemosand_clear_prepared() {
+    nemosand_prepared_ = false;
+    nemosand_prepared_T_ = 0;
+    nemosand_prepared_slot_ = -1;
+    nemosand_prepared_pos0_ = -1;
+}
+
+int ChonkEngine::nemosand_layer_stage() const {
+    if (!nemosand_) return -1;
+    for (size_t i = 0; i < stages_.size(); ++i)
+        if (nemosand_->layer() >= stages_[i]->W.b0 && nemosand_->layer() < stages_[i]->W.b1) return (int) i;
+    return -1;
 }
 
 void ChonkEngine::nemosand_finish_install() {
@@ -704,42 +716,101 @@ void ChonkEngine::nemosand_finish_install() {
     cfg_.E = nemosand_->hidden_dim();
     cfg_.eps = nemosand_->rms_eps();  // the loader already validated this against the model
     CUDA_CHECK(cudaGetDevice(&nemosand_dev_));
-    nemosand_prepared_ = false;
-    nemosand_prepared_T_ = 0;
-    nemosand_prepared_slot_ = -1;
-    nemosand_prepared_pos0_ = -1;
+    // Pre-size all per-window scratch to the maximum window (chunk_ rows: the
+    // largest run()/prefill-chunk window; batched and decode windows are
+    // smaller) so buffers never grow or move after a CUDA graph capture.
+    // With graphs on, also stage a fixed T*n_cols rows per window so the
+    // captured dequantize/scatter shapes depend only on T.
+    nemosand_->reserve(std::max(chunk_, kChonkWin));
+    nemosand_->set_pad_all_rows(graphs_on_);
+    nemosand_clear_prepared();
 }
 
 void ChonkEngine::prepare_nemosand(int slot, const int32_t * tokens, int T, int pos0) {
     if (!nemosand_) return;
     auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
     if (slot < 0 || slot >= (int) convs_.size()) bad("prepare: bad slot " + std::to_string(slot));
-    if (slot != cur_slot_) bad("prepare: slot must be the current slot");
-    if (!nemosand_cfg_ || !nemosand_bridge_ || !nemosand_hasher_)
-        bad("prepare: sidecar stack is incomplete (bridge/hasher not installed)");
     if (T < 0) bad("prepare: T must be nonnegative");
-    for (int t = 0; t < T; ++t)
-        if (is_image_id(tokens[t])) bad("prepare: image tokens are not supported while the sidecar is active");
+    if (T > 0 && !tokens) bad("prepare: tokens must not be null when T is positive");
     ConvSlot & cs = *convs_[slot];
-    if (pos0 != (int) cs.history.size())
+    // Image placeholder tokens (negative ids) in the history or the window are
+    // legal: the bridge treats them as suffix breaks and a current image
+    // token as dead. pos0 may lag history.size() when the window's tokens
+    // were already appended (lookahead stage-1 replay); contexts then come
+    // from the history prefix [0, pos0) plus tokens. pos0 beyond the history
+    // is the pipelined-prefill case, which uses prepare_nemosand_prefix with
+    // the in-flight prompt as the prefix instead.
+    if (pos0 == (int) cs.history.size()) {
+        prepare_nemosand_prefix(slot, cs.history, tokens, T, pos0);
+    } else if (pos0 >= 0 && pos0 < (int) cs.history.size()) {
+        std::vector<int32_t> prefix(cs.history.begin(), cs.history.begin() + pos0);
+        prepare_nemosand_prefix(slot, prefix, tokens, T, pos0);
+    } else {
         bad("prepare: pos0=" + std::to_string(pos0) + " does not match history size " +
             std::to_string(cs.history.size()));
+    }
+}
+
+void ChonkEngine::prepare_nemosand_prefix(int slot, const std::vector<int32_t> & hist_prefix,
+                                          const int32_t * tokens, int T, int pos0) {
+    if (!nemosand_) return;
+    auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
+    if (slot < 0 || slot >= (int) convs_.size()) bad("prepare: bad slot " + std::to_string(slot));
+    if (T < 0) bad("prepare: T must be nonnegative");
+    if (T > 0 && !tokens) bad("prepare: tokens must not be null when T is positive");
+    // Bounded contexts from prior history plus the current window; the history
+    // itself is appended only by the caller after execution, never here.
+    std::vector<NemosandContext> ctxs =
+        nemosand_build_contexts(hist_prefix, tokens, T, pos0, nemosand_cfg_->hash.window);
+    nemosand_stage_prepared(std::move(ctxs), T, slot, pos0);
+}
+
+void ChonkEngine::prepare_nemosand_batch(const std::vector<NemosandSpan> & spans) {
+    if (!nemosand_) return;
+    auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
+    std::vector<NemosandContext> ctxs;
+    int T_tot = 0;
+    for (const NemosandSpan & sp : spans) {
+        if (sp.slot < 0 || sp.slot >= (int) convs_.size())
+            bad("prepare_batch: bad slot " + std::to_string(sp.slot));
+        if (sp.T < 0) bad("prepare_batch: T must be nonnegative");
+        if (sp.T > 0 && !sp.tokens) bad("prepare_batch: tokens must not be null when T is positive");
+        ConvSlot & cs = *convs_[sp.slot];
+        if (sp.pos0 != (int) cs.history.size())
+            bad("prepare_batch: pos0=" + std::to_string(sp.pos0) + " does not match history size " +
+                std::to_string(cs.history.size()) + " for slot " + std::to_string(sp.slot));
+        std::vector<NemosandContext> one =
+            nemosand_build_contexts(cs.history, sp.tokens, sp.T, sp.pos0, nemosand_cfg_->hash.window);
+        ctxs.insert(ctxs.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
+        T_tot += sp.T;
+    }
+    nemosand_stage_prepared(std::move(ctxs), T_tot, spans.empty() ? -1 : spans[0].slot,
+                            spans.empty() ? -1 : spans[0].pos0);
+}
+
+void ChonkEngine::nemosand_stage_prepared(std::vector<NemosandContext> && ctxs, int T_tot, int rec_slot,
+                                          int rec_pos0) {
+    auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
+    if (!nemosand_cfg_ || !nemosand_bridge_ || !nemosand_hasher_)
+        bad("prepare: sidecar stack is incomplete (bridge/hasher not installed)");
     if (nemosand_prepared_)
         bad("prepare: a window is already prepared (slot " + std::to_string(nemosand_prepared_slot_) +
             ", pos0 " + std::to_string(nemosand_prepared_pos0_) + "); prepare exactly once per run window");
-    // Bounded contexts from prior history plus the current window; the history
-    // itself is appended only by run() after execution, never here.
-    const std::vector<NemosandContext> ctxs =
-        nemosand_build_contexts(cs.history, tokens, T, pos0, nemosand_cfg_->hash.window);
     const std::vector<NemosandDonorItem> donors = nemosand_bridge_->request(ctxs);
     std::vector<NemosandHashItem> items;
     items.reserve(donors.size());
     for (const NemosandDonorItem & d : donors) items.push_back((*nemosand_hasher_)(d));
-    nemosand_->prepare(items, T);
+    {
+        // Stage on the sidecar's device even when the caller currently holds
+        // another stage's device scope (pipelined lanes): prepare synchronizes
+        // the last gather stream and copies into pinned staging.
+        DeviceScope ds(nemosand_dev_);
+        nemosand_->prepare(items, T_tot);
+    }
     nemosand_prepared_ = true;
-    nemosand_prepared_T_ = T;
-    nemosand_prepared_slot_ = slot;
-    nemosand_prepared_pos0_ = pos0;
+    nemosand_prepared_T_ = T_tot;
+    nemosand_prepared_slot_ = rec_slot;
+    nemosand_prepared_pos0_ = rec_pos0;
 }
 
 void ChonkEngine::nemosand_hook(Stage & s, int T) {
@@ -768,10 +839,7 @@ void ChonkEngine::nemosand_apply(Stage & s, int T) {
            nemosand_->kv_output(), nemosand_->kv_matrix().rows);
     nemosand_gate(s.S_cur, nemosand_->kv_output(), nemosand_->gate_weights(), nemosand_->live_keep(), T,
                   nemosand_->hidden_dim(), nemosand_->rms_eps(), nemosand_->gate_params(), s.st);
-    nemosand_prepared_ = false;
-    nemosand_prepared_T_ = 0;
-    nemosand_prepared_slot_ = -1;
-    nemosand_prepared_pos0_ = -1;
+    nemosand_clear_prepared();
 }
 
 void ChonkEngine::nemosand_test_install(std::unique_ptr<NemosandConfig> cfg,
@@ -787,6 +855,9 @@ void ChonkEngine::nemosand_test_install(std::unique_ptr<NemosandConfig> cfg,
 
 void ChonkEngine::nemosand_test_history(int slot, std::vector<int32_t> history) {
     while ((int) convs_.size() <= slot) convs_.push_back(std::make_unique<ConvSlot>());
+    // Mirror a loaded slot (load() sizes the snapshot ring): checkpoint() and
+    // friends index cs.ckpts unconditionally.
+    convs_[slot]->ckpts.resize(kCkpts);
     convs_[slot]->history = std::move(history);
 }
 
@@ -917,6 +988,7 @@ void ChonkEngine::select(int slot) {
 }
 
 void ChonkEngine::reset() {
+    nemosand_clear_prepared();  // the history this window was built from is going away
     ConvSlot & cs = *convs_[cur_slot_];
     if (mtp_.loaded()) mtp_.reset();
     cs.mtp_pending_cell = -1;
@@ -945,7 +1017,6 @@ void ChonkEngine::set_mtp_pending(const float * R_row_dev, int cell) {
 }
 
 void ChonkEngine::checkpoint() {
-    nemosand_guard("checkpoint");
     ConvSlot & cs = *convs_[cur_slot_];
     const int p = (int) cs.history.size();
     if (p == 0 || cs.pending_T) return;
@@ -997,7 +1068,6 @@ void ChonkEngine::checkpoint() {
 }
 
 int ChonkEngine::rollback(int max_pos) {
-    nemosand_guard("rollback");
     ConvSlot & cs = *convs_[cur_slot_];
     int best = -1;
     for (int i = 0; i < (int) cs.ckpts.size(); ++i) {
@@ -1021,6 +1091,7 @@ int ChonkEngine::rollback(int max_pos) {
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
     const int p = k.pos;
+    nemosand_clear_prepared();  // contexts rebuild from the truncated history on the next prepare
     cs.history.resize(p);
     cs.pending_T = 0;
     cs.mtp_pending_cell = k.mtp_cell;
@@ -1038,18 +1109,15 @@ int ChonkEngine::rollback(int max_pos) {
 }
 
 int ChonkEngine::reusable(const std::vector<int32_t> & prompt) const {
-    nemosand_guard("conversation reuse (reusable)");
     const auto & cs = *convs_[cur_slot_];
     return reuse_of(cs.history, cs.ckpts, prompt);
 }
 
 bool ChonkEngine::park_idle() {
-    nemosand_guard("idle parking (park_idle)");
-    return false;
+    return false;  // as without the sidecar: ChonkEngine has no idle-park sweep of its own
 }
 
 bool ChonkEngine::can_fork() const {
-    nemosand_guard("conversation fork (can_fork)");
     return fork_min_env(fork_min_) > 0;
 }
 
@@ -1141,12 +1209,10 @@ void ChonkEngine::drop_parked(size_t idx) {
 }
 
 void ChonkEngine::drop_parked_all() {
-    nemosand_guard("parking (drop_parked_all)");
     while (!parked_.empty()) drop_parked(parked_.size() - 1);
 }
 
 uint64_t ChonkEngine::park_slot(int slot, uint64_t keep_id, bool move_ckpts) {
-    nemosand_guard("parking (park_slot)");
     if (mtp_.loaded()) mtp_.sync_async();
     ConvSlot & cs = *convs_.at(slot);
     const int n = (int) cs.history.size();
@@ -1242,7 +1308,6 @@ uint64_t ChonkEngine::park_slot(int slot, uint64_t keep_id, bool move_ckpts) {
 }
 
 void ChonkEngine::restore_parked(uint64_t id) {
-    nemosand_guard("parking restore (restore_parked)");
     if (mtp_.loaded()) mtp_.sync_async();
     const double t0 = now_ms();
     auto find_id = [&]() -> size_t {
@@ -1288,6 +1353,7 @@ void ChonkEngine::restore_parked(uint64_t id) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    nemosand_clear_prepared();  // contexts rebuild from the restored history on the next prepare
     cs.history = std::move(p.history);
     cs.mtp_pending_cell = p.mtp_cell;
     cs.pending_T = 0;
@@ -1307,7 +1373,6 @@ void ChonkEngine::restore_parked(uint64_t id) {
 }
 
 void ChonkEngine::fork_parked(uint64_t id, int pos) {
-    nemosand_guard("conversation fork (fork_parked)");
     if (mtp_.loaded()) mtp_.sync_async();
     const double t0 = now_ms();
     auto find_id = [&]() -> size_t {
@@ -1358,6 +1423,7 @@ void ChonkEngine::fork_parked(uint64_t id, int pos) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    nemosand_clear_prepared();
     cs.history.assign(p.history.begin(), p.history.begin() + pos);
     cs.mtp_pending_cell = c->mtp_cell;
     cs.pending_T = 0;
@@ -1373,7 +1439,6 @@ void ChonkEngine::fork_parked(uint64_t id, int pos) {
 }
 
 void ChonkEngine::fork_slot(int src, int pos) {
-    nemosand_guard("conversation fork (fork_slot)");
     if (mtp_.loaded()) mtp_.sync_async();
     const double t0 = now_ms();
     const ConvSlot & qs = *convs_.at(src);
@@ -1430,6 +1495,7 @@ void ChonkEngine::fork_slot(int src, int pos) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    nemosand_clear_prepared();
     cs.history.assign(qs.history.begin(), qs.history.begin() + pos);
     cs.mtp_pending_cell = c->mtp_cell;
     cs.pending_T = 0;
@@ -1445,7 +1511,6 @@ void ChonkEngine::fork_slot(int src, int pos) {
 }
 
 void ChonkEngine::select_conversation(const std::vector<int32_t> & prompt) {
-    nemosand_guard("conversation selection (select_conversation)");
     if (prompt.empty()) return;
     const ConvSlot & cur = *convs_[cur_slot_];
     const int fork_min = fork_min_env(fork_min_);
@@ -2106,6 +2171,10 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
         s.act.T = T_tot; s.act.cols = s.act.cols_pad = E;
         s.act_sc.T = T_tot; s.act_sc.cols = s.act_sc.cols_pad = E;
     }
+    // NemoSand: at the manifest layer, flush the previous block's pending write
+    // over all T_tot batched rows, inject the sidecar, and only then let the
+    // block body read the residual (the prepared window spans every slot).
+    if (nemosand_ && bi == nemosand_->layer()) nemosand_hook(s, T_tot);
     if (B.ffn == 'E') {
         chonk_wide(s.S_cur, T_tot, E, s.pend_wr, s.pend_u, s.pend_u2,
                    B.attn_rd, B.attn_norm, s.h,
@@ -2367,9 +2436,8 @@ void ChonkEngine::enqueue_stage(size_t si, int slot, int T, int pos0, int buf, b
     Stage & s = *stages_[si];
     SlotState & sl = *s.slots[slot];
     DeviceScope ds(s.dev);
-    if (nemosand_ && (nemosand_->layer() < s.W.b0 || nemosand_->layer() >= s.W.b1))
-        throw std::runtime_error("nemosand: this stage does not contain manifest layer " +
-                                 std::to_string(nemosand_->layer()));
+    // Multi-stage: only the stage holding the manifest layer runs the hook
+    // below; the others pass the residual through untouched.
     s.S_cur = s.S_buf[buf].p;
     if (T <= kMaxGemvRows) {
         s.act.h = T >= 4 ? s.acth.p : nullptr;
@@ -2482,7 +2550,6 @@ void ChonkEngine::feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0) {
 
 void ChonkEngine::enqueue_stage_batch(size_t si, const std::vector<WinSpan> & spans, int T_tot, int buf, bool with_head,
                                       bool wait_prev, bool push_next) {
-    nemosand_guard("batched execution (block_batch)");
     const ChonkConfig & c = cfg_;
     Stage & s = *stages_[si];
     DeviceScope ds(s.dev);
@@ -2518,9 +2585,6 @@ void ChonkEngine::enqueue_stage_batch(size_t si, const std::vector<WinSpan> & sp
 }
 
 void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit_all, bool feed_mtp) {
-    if (nemosand_ && stages_.size() != 1)
-        throw std::runtime_error("nemosand: run requires exactly one stage while the sidecar is active");
-    if (nemosand_ && feed_mtp) throw std::runtime_error("nemosand: MTP feed is not supported while the sidecar is active");
     if (mtp_.loaded()) mtp_.sync_async();
     const ChonkConfig & c = cfg_;
     const int slot = cur_slot_;
@@ -2528,26 +2592,28 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
     const int pos0 = (int) cs.history.size();
     if (T < 1 || T > chunk_) throw std::runtime_error("nemochonk: window out of range");
     if (pos0 + T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-    if (nemosand_ && graphs_on_)
-        throw std::runtime_error("nemosand: CUDA graphs are not supported while the sidecar is active");
-    // NemoSand: stage this window's rows exactly once, before any stage executes
-    // (the history is appended at the end of this call, as usual).
-    if (nemosand_) prepare_nemosand(slot, tokens, T, pos0);
     ensure_ctx(slot, pos0 + T + kChonkWin);
     bool imgs = false;
-    for (int t = 0; t < T; ++t) {
-        imgs |= is_image_id(tokens[t]);
-        h_tok_[0][t] = is_image_id(tokens[t]) ? 0 : tokens[t];
-    }
+    for (int t = 0; t < T; ++t) imgs |= is_image_id(tokens[t]);
+    if (imgs && !images())
+        throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
+    // NemoSand: stage this window's rows exactly once, before any stage executes
+    // (the history is appended at the end of this call, as usual). This also
+    // covers feed_mtp windows and runs before the graph branch below, whose
+    // captured gather/mm/gate launches replay the staged rows (scratch is
+    // pre-sized at install and staging is fixed-size per T in graph mode).
+    // It runs after every check above that can throw, so a rejected window
+    // never leaves a prepared window stranded.
+    if (nemosand_) prepare_nemosand(slot, tokens, T, pos0);
+    for (int t = 0; t < T; ++t) h_tok_[0][t] = is_image_id(tokens[t]) ? 0 : tokens[t];
     if (imgs) {
-        if (!images()) throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
         seq_.assign(cs.history.begin(), cs.history.end());
         seq_.insert(seq_.end(), tokens, tokens + T);
     }
     h_tok_[0][chunk_] = pos0;
     cs.row0 = 0;
     const bool dsa_active = pos0 + T > c.idx_topk;
-    const bool use_graph = !nemosand_ && graphs_on_ && T <= kChonkWin && with_head && !imgs && !dump_streams && !logits_hook && !feed_mtp;
+    const bool use_graph = graphs_on_ && T <= kChonkWin && with_head && !imgs && !dump_streams && !logits_hook && !feed_mtp;
     const double t0 = now_ms();
     if (use_graph) {
         cudaGraphExec_t & g = cs.graphs[T][dsa_active ? 1 : 0][commit_all ? 1 : 0];
@@ -2606,10 +2672,6 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
 }
 
 void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
-    // The pipelined two-stage prefill below bypasses run() (and its preparation);
-    // reject anything but the one-stage synchronous path while the sidecar is active.
-    if (nemosand_ && stages_.size() != 1)
-        throw std::runtime_error("nemosand: prefill requires exactly one stage while the sidecar is active");
     const int slot = cur_slot_;
     ConvSlot & cs_slot = *convs_[slot];
     if (cs_slot.pending_T) throw std::runtime_error("nemochonk: prefill with a verify window pending");
@@ -2652,6 +2714,11 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
         int c_idx = 0;
         size_t slot_end[2] = {0, 0};
         int pm_n[2] = {0, 0}, pm_pos[2] = {0, 0};
+        // NemoSand: chunks prepare against history + this prompt's earlier
+        // chunks (the slot history only grows at the end of prefill), so the
+        // running prefix is maintained alongside the pipe loop.
+        std::vector<int32_t> pipe_hist;
+        if (nemosand_) pipe_hist = cs_slot.history;
         int first_cs = cs;
         if (total >= (size_t) (2 * cs) && cs >= 1024) {
             const int rem = (int) (total % (size_t) cs);
@@ -2687,6 +2754,10 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
             if (c_idx >= 2) {
                 DeviceScope ds0(s0.dev);
                 CUDA_CHECK(cudaStreamWaitEvent(s0.st, s1.copied[buf], 0));
+            }
+            if (nemosand_) {
+                prepare_nemosand_prefix(slot, pipe_hist, tokens.data() + i, n, pos0);
+                pipe_hist.insert(pipe_hist.end(), tokens.begin() + (long) i, tokens.begin() + (long) (i + n));
             }
             enqueue_stage(0, slot, n, pos0, buf, false, true, chunk_imgs, false, dsa_active, false, true, false, false,
                           mtp_emb);
@@ -2752,13 +2823,11 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
 }
 
 void ChonkEngine::forward(const int32_t * tokens, int T, bool commit_all) {
-    if (nemosand_) {
-        if (T != 1)
-            throw std::runtime_error("nemosand: multi-token forward is not supported while the sidecar is active "
-                                     "(use prefill, then single-token decode)");
-        if (!commit_all)
-            throw std::runtime_error("nemosand: partial commits are not supported while the sidecar is active");
-    }
+    // Multi-token windows and partial commits (commit_all=false) are fine with
+    // the sidecar: prepare uses the tokens passed to run() (drafted tokens
+    // included), history grows by append in run(), and a later partial commit
+    // or speculation discard truncates it -- the next prepare rebuilds
+    // contexts from the truncated history because the bridge is stateless.
     ConvSlot & cs = *convs_[cur_slot_];
     if (cs.pending_T) throw std::runtime_error("nemochonk: forward with a verify window pending");
     if (T > kChonkWin) throw std::runtime_error("nemochonk: windows of at most 16 rows");
@@ -2774,7 +2843,6 @@ void ChonkEngine::forward(const int32_t * tokens, int T, bool commit_all) {
 
 void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
     if (wins.empty()) return;
-    nemosand_guard("forward_batch");
     offload_finish_swaps();
     if (wins.size() == 1) {
         select(wins[0].slot);
@@ -2797,6 +2865,18 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
         T_tot += w.T;
     }
     if (T_tot < 1 || T_tot > kChonkWin) throw std::runtime_error("nemochonk: forward_batch exceeds kChonkWin rows");
+    // NemoSand: prepare every span against its own slot's history (histories
+    // grow only after all stages below), concatenated in span order, once
+    // with T_tot items. The hook in block_batch consumes it at the manifest
+    // layer over the concatenated rows. (A single window routes to
+    // forward()/run() above and prepares there.)
+    if (nemosand_) {
+        std::vector<NemosandSpan> nspans;
+        nspans.reserve(wins.size());
+        for (size_t i = 0; i < wins.size(); ++i)
+            nspans.push_back(NemosandSpan{wins[i].slot, wins[i].tokens, wins[i].T, spans[i].pos0});
+        prepare_nemosand_batch(nspans);
+    }
     for (size_t si = 0; si < stages_.size(); ++si)
         enqueue_stage_batch(si, spans, T_tot, 0, true, true, false);
     {
@@ -2824,7 +2904,6 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
 // both GPUs execute per-stage CUDA graphs in parallel!
 void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_lane,
                                const std::vector<BatchWin> & second, int second_lane) {
-    nemosand_guard("forward_pipe");
     if (stages_.size() != 2) throw std::runtime_error("nemochonk: forward_pipe needs a 2-GPU pipeline");
     if (!first.empty() && !second.empty() && first_lane == second_lane)
         throw std::runtime_error("nemochonk: forward_pipe needs distinct lanes");
@@ -2866,6 +2945,21 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
     }
     if (T1 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe second exceeds kChonkWin");
 
+    // NemoSand: a window is prepared against the lane that will execute the
+    // manifest layer. Layer in stage 0: prepare `first` before its launch.
+    // Layer in stage 1: `first` prepares on the NEXT call, when it is the
+    // `second` lane (its tokens/history are unchanged until then); prepare
+    // `second` below before the stage-1 launch instead. One prepared window
+    // is ever outstanding, matching the single sidecar staging buffer.
+    const int nemo_lsi = nemosand_layer_stage();
+    if (nemosand_ && nemo_lsi == 0 && !first.empty()) {
+        std::vector<NemosandSpan> nspans;
+        nspans.reserve(first.size());
+        for (size_t i = 0; i < first.size(); ++i)
+            nspans.push_back(NemosandSpan{first[i].slot, first[i].tokens, first[i].T, sp0[i].pos0});
+        prepare_nemosand_batch(nspans);
+    }
+
     // Launch Stage 0 on GPU 0 (asynchronously!)
     if (!first.empty()) {
         DeviceScope ds0(s0.dev);
@@ -2891,6 +2985,14 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         } else {
             enqueue_stage_batch(0, sp0, T0, first_lane, false, false, true);
         }
+    }
+
+    if (nemosand_ && nemo_lsi == 1 && !second.empty()) {
+        std::vector<NemosandSpan> nspans;
+        nspans.reserve(second.size());
+        for (size_t i = 0; i < second.size(); ++i)
+            nspans.push_back(NemosandSpan{second[i].slot, second[i].tokens, second[i].T, sp1[i].pos0});
+        prepare_nemosand_batch(nspans);
     }
 
     // Launch Stage 1 on GPU 1 CONCURRENTLY with GPU 0!
@@ -2951,7 +3053,6 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
 // GPU 1 Stage 1, then launches Stage 0 on `first` (GPU 0) and syncs both GPUs before staging new residuals!
 void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
                                        const std::vector<BatchWin> & second, int second_lane) {
-    nemosand_guard("forward_pipe_overlap");
     if (offload_ || !mtp_overlaps_stage1() || second.empty()) {
         auto first = build_first ? build_first() : std::vector<BatchWin>{};
         forward_pipe(first, first_lane, second, second_lane);
@@ -2980,6 +3081,18 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
         T1 += w.T;
     }
     if (T1 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe_overlap second exceeds kChonkWin");
+    // NemoSand: as in forward_pipe, prepare the lane executing the manifest
+    // layer -- here `second` (stage 1) launches first, so a stage-1 layer
+    // prepares before this launch; a stage-0 layer prepares `first` below,
+    // after build_first() has produced its tokens.
+    const int nemo_lsi = nemosand_layer_stage();
+    if (nemosand_ && nemo_lsi == 1 && !second.empty()) {
+        std::vector<NemosandSpan> nspans;
+        nspans.reserve(second.size());
+        for (size_t i = 0; i < second.size(); ++i)
+            nspans.push_back(NemosandSpan{second[i].slot, second[i].tokens, second[i].T, sp1[i].pos0});
+        prepare_nemosand_batch(nspans);
+    }
     {
         DeviceScope ds1(s1.dev);
         if (second.size() == 1 && graphs_on_ && !dump_streams) {
@@ -3026,6 +3139,13 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
     }
     if (T0 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe_overlap first exceeds kChonkWin");
     if (first.size() == 1) h_tok_[first_lane][chunk_] = sp0[0].pos0;
+    if (nemosand_ && nemo_lsi == 0 && !first.empty()) {
+        std::vector<NemosandSpan> nspans;
+        nspans.reserve(first.size());
+        for (size_t i = 0; i < first.size(); ++i)
+            nspans.push_back(NemosandSpan{first[i].slot, first[i].tokens, first[i].T, sp0[i].pos0});
+        prepare_nemosand_batch(nspans);
+    }
     if (!first.empty()) {
         DeviceScope ds0(s0.dev);
         if (first.size() == 1 && graphs_on_ && !dump_streams) {
@@ -3080,13 +3200,12 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
 // (s0.spec_state) concurrently while GPU 1 finishes verifying `W`! On HIT (`spec_confirm`), shadow promotes into real
 // Stage 0 state (~75 us D2D, zero host sync); on MISS (`spec_discard`), real Stage 0 state is untouched.
 bool ChonkEngine::lookahead_ok() const {
-    return !nemosand_ && !offload_ && stages_.size() == 2 && stages_[0]->dev != stages_[1]->dev && stages_[0]->spec_state != nullptr &&
+    return !offload_ && stages_.size() == 2 && stages_[0]->dev != stages_[1]->dev && stages_[0]->spec_state != nullptr &&
            mtp_.loaded() && !dump_streams && !logits_hook;
 }
 
 void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
                                     bool stage0_done) {
-    nemosand_guard("forward_lookahead");
     if (!lookahead_ok()) throw std::runtime_error("nemochonk lookahead: not supported");
     if (win.slot != cur_slot_) select(win.slot);
     ConvSlot & cs = *convs_[win.slot];
@@ -3105,11 +3224,23 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     const bool dsa_active = P + T > cfg_.idx_topk;
     const double t0 = now_ms();
     cs.row0 = 0;
+    // NemoSand: prepare the window against whichever lane executes the layer.
+    // Stage-0 layer: W prepares before step 1 (its stage 0), and the
+    // speculative W' prepares before step 3 (its stage 0 into the shadow) --
+    // W's history append in step 1 makes W' a normal pos0==size prepare. A
+    // stage0_done W was already prepared as W' last round. Stage-1 layer: W
+    // prepares before step 2 (its stage 1; W's tokens are in history by then,
+    // so prepare_nemosand builds contexts from the [0, P) prefix), and W'
+    // needs nothing (its stage 0 never reaches the layer; on confirm it
+    // prepares as W in the next call). Discards truncate history and the next
+    // prepare rebuilds -- safe because the bridge is stateless.
+    const int nemo_lsi = nemosand_layer_stage();
 
     // 1. Launch Stage 0 on W if not already pre-computed by the prior round's speculation
     if (!stage0_done) {
         for (int t = 0; t < T; ++t) h_tok_[lane][t] = is_image_id(win.tokens[t]) ? 0 : win.tokens[t];
         h_tok_[lane][chunk_] = P;
+        if (nemosand_ && nemo_lsi == 0) prepare_nemosand(win.slot, win.tokens, T, P);
         DeviceScope ds0(s0.dev);
         if (graphs_on_) {
             cudaGraphExec_t & g = cs.s0_graphs[lane][T][dsa_active ? 1 : 0][win.commit_all ? 1 : 0];
@@ -3133,6 +3264,7 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     }
 
     // 2. Launch Stage 1 on W asynchronously on GPU 1 (waits on s0.done[lane]!)
+    if (nemosand_ && nemo_lsi == 1) prepare_nemosand(win.slot, win.tokens, T, P);
     {
         DeviceScope ds1(s1.dev);
         CUDA_CHECK(cudaStreamWaitEvent(s1.st, s0.done[lane], 0));
@@ -3164,6 +3296,7 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
         const bool spec_dsa = spec_pos0 + nspec > cfg_.idx_topk;
         for (int t = 0; t < nspec; ++t) h_tok_[slane][t] = is_image_id(spec[t]) ? 0 : spec[t];
         h_tok_[slane][chunk_] = spec_pos0;
+        if (nemosand_ && nemo_lsi == 0) prepare_nemosand(win.slot, spec.data(), nspec, spec_pos0);
         DeviceScope ds0(s0.dev);
         SlotState & sl = *s0.slots[win.slot];
         SlotState & sh = *s0.spec_state;
@@ -3214,7 +3347,6 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
 }
 
 void ChonkEngine::spec_confirm() {
-    nemosand_guard("spec_confirm");
     ConvSlot & cs = *convs_[cur_slot_];
     if (!cs.spec_T) throw std::runtime_error("nemochonk lookahead: nothing to confirm");
     const int T_prev = cs.pending_T;
@@ -3252,7 +3384,6 @@ void ChonkEngine::spec_confirm() {
 }
 
 void ChonkEngine::spec_discard() {
-    nemosand_guard("spec_discard");
     ConvSlot & cs = *convs_[cur_slot_];
     if (!cs.spec_T) return;
     Stage & s0 = *stages_[0];
@@ -3260,13 +3391,13 @@ void ChonkEngine::spec_discard() {
         DeviceScope ds0(s0.dev);
         CUDA_CHECK(cudaStreamSynchronize(s0.st));
     }
+    nemosand_clear_prepared();  // the speculative window's contexts are gone with its history tail
     cs.history.resize(cs.history.size() - cs.spec_T);
     cs.spec_T = 0;
     cs.spec_lane = -1;
 }
 
 void ChonkEngine::spec_abort() {
-    nemosand_guard("spec_abort");
     spec_discard();
     ConvSlot & cs = *convs_[cur_slot_];
     if (!cs.pending_T || stages_.size() < 2 || !stages_[0]->spec_state) return;
@@ -3287,7 +3418,6 @@ void ChonkEngine::spec_abort() {
 // Zero-replay commit for cur_slot_: advance all GDP conv states by `cnt` rows from win_in (1 launch/stage),
 // and when cnt < T restore all GDP ssm states directly from snapshot `cnt - 1` (1 launch/stage).
 void ChonkEngine::commit(int cnt) {
-    nemosand_guard("commit (partial commits)");
     ConvSlot & cs = *convs_[cur_slot_];
     if (cs.pending_T == 0) throw std::runtime_error("commit: no verify window pending");
     if (cnt < 1 || cnt > cs.pending_T) throw std::runtime_error("commit: count out of range");
@@ -3309,6 +3439,7 @@ void ChonkEngine::commit(int cnt) {
             CUDA_CHECK(cudaStreamWaitEvent(stages_[0]->st, sp.done[1], 0));
         }
     }
+    nemosand_clear_prepared();  // history shrank: the next prepare rebuilds contexts from it
     cs.history.resize(cs.history.size() - (T - cnt));
 }
 

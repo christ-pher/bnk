@@ -201,7 +201,10 @@ std::vector<NemosandDonorItem> NemosandBridge::request(const std::vector<Nemosan
             fail("invalid global_pos " + std::to_string(ctx.global_pos));
         if (recipient_vocab_ > 0) {
             for (int32_t id : ctx.ids) {
-                if (id < 0 || id >= recipient_vocab_)
+                // Negative ids are image placeholders (is_image_id): the bridge
+                // treats them as suffix breaks / dead current tokens, so they
+                // pass through instead of failing the range check.
+                if (id >= recipient_vocab_)
                     fail("recipient token id " + std::to_string(id) + " out of range [0, " +
                          std::to_string(recipient_vocab_) + ") at global_pos " +
                          std::to_string(ctx.global_pos));

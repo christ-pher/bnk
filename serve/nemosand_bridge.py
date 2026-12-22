@@ -15,7 +15,9 @@ ids for the causal UTF-8 byte suffix ending at the current token:
 Only think_bridge_mode 0 is supported: the suffix is the last window_tokens
 recipient pieces ending at the current token, reset after any control token.
 A control token at the current position or an empty byte suffix is dead (an
-empty donor list). Invalid UTF-8 and protocol violations are errors, reported
+empty donor list). Negative ids (image placeholder tokens) break the suffix
+exactly like a control token and are dead at the current position. Invalid
+UTF-8 and protocol violations are errors, reported
 as {"id": N, "error": "..."} so the native side can throw with the message.
 The bridge keeps no donor history between requests; every request carries its
 full context.
@@ -41,6 +43,28 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def recipient_is_control(recipient, token_id: int) -> bool:
+    """True when a recipient id ends a retokenization suffix.
+
+    Negative ids are image placeholders (the engine's is_image_id): they
+    always break the suffix and are never looked up in the tokenizer, so an
+    image current token is dead and an image token inside the history just
+    resets the byte suffix. Tokenizer metadata errors (missing/short type
+    tables, a malformed special map) also read as control rather than
+    raising: the item then comes back dead instead of failing the window.
+    """
+    if token_id < 0:
+        return True
+    try:
+        types = getattr(recipient, "types", None) or []
+        if token_id < len(types) and types[token_id] in (3, 4):
+            return True
+        special = getattr(recipient, "special", None) or {}
+        return token_id in special.values()
+    except Exception:
+        return True
+
+
 class Bridge:
     """Mode-0 causal suffix bridge over one recipient and one donor tokenizer."""
 
@@ -57,13 +81,11 @@ class Bridge:
         self.think_bridge_mode = think_bridge_mode
 
     def _is_control(self, token_id: int) -> bool:
-        if not 0 <= token_id < len(self.recipient.tokens):
-            raise BridgeError(f"nemosand bridge: recipient token id {token_id} out of range")
-        types = getattr(self.recipient, "types", None) or []
-        if token_id < len(types) and types[token_id] in (3, 4):
-            return True
-        special = getattr(self.recipient, "special", None) or {}
-        return token_id in special.values()
+        # Negative ids (image placeholders) and any tokenizer-metadata problem
+        # read as control inside recipient_is_control; a positive id outside
+        # the recipient vocabulary is a genuine protocol violation and handle
+        # _item has already rejected it before this is consulted.
+        return recipient_is_control(self.recipient, token_id)
 
     def handle_item(self, item) -> dict:
         if not isinstance(item, dict):
@@ -87,7 +109,9 @@ class Bridge:
         if not _is_int(global_pos) or global_pos < 0:
             raise BridgeError(f"nemosand bridge: invalid global_pos {global_pos!r}")
         for token_id in context:
-            if not 0 <= token_id < len(self.recipient.tokens):
+            # Negative ids are image placeholders: legal here, handled as
+            # suffix breaks / a dead current token by recipient_is_control.
+            if token_id >= len(self.recipient.tokens):
                 raise BridgeError(f"nemosand bridge: recipient token id {token_id} out of range")
 
         def dead() -> dict:

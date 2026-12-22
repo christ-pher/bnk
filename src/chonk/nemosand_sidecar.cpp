@@ -1,5 +1,6 @@
 #include "chonk/nemosand_sidecar.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -217,6 +218,15 @@ void NemosandSidecar::prepare(const std::vector<NemosandHashItem> & items, int T
         const NemosandHashItem & item = items[(size_t) t];
         if (item.dead) {
             if (!item.rows.empty()) fail("prepare: a dead item carries rows (hasher contract violation)");
+            if (pad_all_rows_) {
+                // Fixed-size staging for graph replay (see the header): table
+                // row 0 fills the dead token's slices; the gate skips the
+                // token (live_keep stays 0), so these values never reach S.
+                for (int c = 0; c < n_cols_; ++c) {
+                    locals.push_back(0);
+                    offsets.push_back((int64_t) t * row_dim_ + (int64_t) c * head_dim_);
+                }
+            }
             continue;
         }
         if ((int64_t) item.rows.size() != n_cols_)
@@ -248,11 +258,30 @@ void NemosandSidecar::prepare(const std::vector<NemosandHashItem> & items, int T
         std::memcpy(staged_host_ + i * table_row_bytes_, table_data_ + (size_t) locals[i] * table_row_bytes_,
                     table_row_bytes_);
 
-    live_host_ = std::move(live);
-    scatter_host_ = std::move(offsets);
+    // Reuse the reserved host buffers in place (resize within capacity keeps
+    // the data pointer): a captured graph's host->device copies bake in these
+    // addresses, so they must not move between windows.
+    live_host_.resize(live.size());
+    std::copy(live.begin(), live.end(), live_host_.begin());
+    scatter_host_.resize(offsets.size());
+    std::copy(offsets.begin(), offsets.end(), scatter_host_.begin());
     staged_rows_ = locals.size();
     prepared_T_ = T;
     prepared_ = true;
+}
+
+void NemosandSidecar::reserve(int max_T) {
+    if (last_stream_) CUDA_CHECK(cudaStreamSynchronize(last_stream_));
+    if (max_T <= 0) return;
+    const size_t rows = (size_t) max_T * (size_t) n_cols_;
+    ensure_pinned(rows * table_row_bytes_);
+    ensure_dev_float(engram_, (size_t) max_T * row_dim_);
+    ensure_dev_float(compact_, rows * (size_t) head_dim_);
+    ensure_dev_float(kv_out_, (size_t) max_T * (streams_ + 1) * hidden_dim_);
+    ensure_dev_float(live_dev_, (size_t) max_T);
+    if (scatter_dev_.n < rows) scatter_dev_.alloc(rows);
+    live_host_.resize((size_t) max_T);
+    scatter_host_.resize(rows);
 }
 
 void NemosandSidecar::gather(cudaStream_t stream) {

@@ -15,8 +15,9 @@
 // (src/chonk/nemosand_sidecar.*, src/chonk/nemosand_ops.cu) on tiny synthetic
 // Q8_0 and MXFP4 GGUF tables written into a temp dir by this test. --engine-only:
 // the ChonkEngine insertion hook ordering (flush_write -> sidecar -> block), window
-// preparation, and the fail-fast guards for unsupported paths, on an unloaded engine
-// with a seam-installed synthetic sidecar stack (no model weights).
+// preparation (single + batched multi-slot, image placeholders, rollback/replay,
+// checkpoint and park/restore), and the load-option validation, on an unloaded
+// engine with a seam-installed synthetic sidecar stack (no model weights).
 //
 // Fixture dir resolution: --fixture-dir, then $NEMOSAND_FIXTURE_DIR, then
 // "build/test-fixtures/nemosand", "test-fixtures/nemosand" (cwd-relative), then
@@ -754,14 +755,24 @@ static int test_bridge_only(const std::string & dir) {
         std::error_code ec;
         fs::create_directories(tdir, ec);
     }
+    // Like the real bridge: echo the suffix after the last negative (image
+    // placeholder) id; a negative current id is dead with no donor ids.
     const std::string echo_script =
         "import sys, json\n"
         "for line in sys.stdin:\n"
         "    if not line.strip():\n"
         "        continue\n"
         "    req = json.loads(line)\n"
-        "    items = [{\"pos\": it[\"pos\"], \"global_pos\": it[\"global_pos\"], \"dead\": False,\n"
-        "              \"donor\": it[\"context\"]} for it in req[\"items\"]]\n"
+        "    items = []\n"
+        "    for it in req[\"items\"]:\n"
+        "        ctx = it[\"context\"]\n"
+        "        start = 0\n"
+        "        for k, v in enumerate(ctx):\n"
+        "            if v < 0:\n"
+        "                start = k + 1\n"
+        "        dead = ctx[-1] < 0 or start > len(ctx) - 1\n"
+        "        items.append({\"pos\": it[\"pos\"], \"global_pos\": it[\"global_pos\"],\n"
+        "                      \"dead\": dead, \"donor\": [] if dead else ctx[start:]})\n"
         "    sys.stdout.write(json.dumps({\"id\": req[\"id\"], \"items\": items}) + \"\\n\")\n"
         "    sys.stdout.flush()\n";
     const std::string badpos_script =
@@ -1181,6 +1192,28 @@ static void sc_table_case(const fs::path & dir, bool mx, const std::vector<float
                       "earlier cycles' gathered rows");
         cudaFreeHost(pinned);
     }
+
+    // reserve() + fixed-size staging (the graph mode the engine enables when
+    // CUDA graphs are on): a dead token stages table row 0 into every slice
+    // (the gate ignores it via live_keep == 0), live_keep still reports dead,
+    // and the prepared rows are exactly T*n_cols regardless of liveness.
+    {
+        sc->reserve(8);
+        sc->set_pad_all_rows(true);
+        sc->prepare({dead()}, 1);
+        sc->gather(stream);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar pad test: gather sync");
+        const std::vector<float> eng_pad = sc_copy_dev(sc->engram_rows(), 128);
+        bool pad_ok = eng_pad.size() == 128;
+        for (int c = 0; c < 4 && pad_ok; ++c)
+            for (int j = 0; j < 32; ++j)
+                if (std::fabs(eng_pad[(size_t) c * 32 + j] - expected(0, j)) > 1e-5f) pad_ok = false;
+        CHECK(pad_ok, "sidecar pad: a dead token in fixed-size staging must gather table row 0 in "
+                      "every slice (values the gate ignores)");
+        CHECK(sc_copy_dev(sc->live_keep(), 1) == std::vector<float>({0.f}),
+              "sidecar pad: fixed-size staging must still report a dead token as not live");
+        sc->set_pad_all_rows(false);
+    }
     cudaStreamDestroy(stream);
 }
 
@@ -1466,14 +1499,24 @@ static NemosandConfig eng_cfg(const fs::path & dir, const std::vector<float> & k
     for (size_t i = 0; i < tmap.size(); ++i) tmap[i] = (int64_t) i;
     tmap[5] = -1;  // recipient token 5 has no donor mapping: a dead current token
     CHECK(eng_write_i64s(dir / "token-map.bin", tmap), "engine fixture: token map");
+    // Like the real bridge: echo the suffix after the last negative (image
+    // placeholder) id; a negative current id is dead with no donor ids.
     const std::string echo_script =
         "import sys, json\n"
         "for line in sys.stdin:\n"
         "    if not line.strip():\n"
         "        continue\n"
         "    req = json.loads(line)\n"
-        "    items = [{\"pos\": it[\"pos\"], \"global_pos\": it[\"global_pos\"], \"dead\": False,\n"
-        "              \"donor\": it[\"context\"]} for it in req[\"items\"]]\n"
+        "    items = []\n"
+        "    for it in req[\"items\"]:\n"
+        "        ctx = it[\"context\"]\n"
+        "        start = 0\n"
+        "        for k, v in enumerate(ctx):\n"
+        "            if v < 0:\n"
+        "                start = k + 1\n"
+        "        dead = ctx[-1] < 0 or start > len(ctx) - 1\n"
+        "        items.append({\"pos\": it[\"pos\"], \"global_pos\": it[\"global_pos\"],\n"
+        "                      \"dead\": dead, \"donor\": [] if dead else ctx[start:]})\n"
         "    sys.stdout.write(json.dumps({\"id\": req[\"id\"], \"items\": items}) + \"\\n\")\n"
         "    sys.stdout.flush()\n";
     CHECK(write_text_file(dir / "echo_bridge.py", echo_script), "engine fixture: echo bridge");
@@ -1492,44 +1535,37 @@ static NemosandConfig eng_cfg(const fs::path & dir, const std::vector<float> & k
 }
 
 static int test_engine_only(const std::string & dir) {
-    // Load-option validation (the static guard load() calls): every rejected
-    // configuration names the nemosand constraint it violates.
+    // Load-option validation (the static guard load() calls): slots, stages,
+    // graphs, MTP, vision, parking and offload are all allowed now; the only
+    // rejection left is a manifest layer outside the loaded block range.
     {
         NemosandConfig cfg = sc_cfg("t", "k", "g");
-        EngineOptions ok;
-        ok.slots = 1;
-        ok.use_graphs = false;
-        ok.mtp = "";
-        ok.mmproj = "";
-        ok.park_gib = 0;
-        ok.idle_park_secs = 0;
-        ok.expert_cache_gib = -1;
+        EngineOptions full;
+        full.slots = 3;
+        full.use_graphs = true;
+        full.mtp = "mtp.gguf";
+        full.mmproj = "mmproj.gguf";
+        full.park_gib = 8;
+        full.idle_park_secs = 60;
+        full.expert_cache_gib = 4;
+        full.stage_cache_gib = {4, 4};
         bool passed = true;
         try {
-            ChonkEngine::nemosand_check_load(cfg, ok, 1, 0, 48, false);
+            ChonkEngine::nemosand_check_load(cfg, full, 2, 0, 48, true);
         } catch (const std::exception & e) {
             passed = false;
-            CHECK(false, "engine guards: the valid spike configuration must pass: %s", e.what());
+            CHECK(false, "engine guards: the full serving configuration must pass: %s", e.what());
         }
-        CHECK(passed, "engine guards: valid one-slot/one-stage/eager configuration must pass");
+        CHECK(passed, "engine guards: multi-slot/multi-stage/graphs/MTP/vision/parking/offload must pass");
         auto bad_opt = [&](EngineOptions o, int n_stages, int b0, int b1, bool offload, const char * needle,
                            const char * what) {
             CHECK(throws_containing([&] { ChonkEngine::nemosand_check_load(cfg, o, n_stages, b0, b1, offload); },
                                     needle),
                   "%s", what);
         };
-        { EngineOptions o = ok; o.slots = 2; bad_opt(o, 1, 0, 48, false, "slot", "guards: two slots rejected"); }
-        bad_opt(ok, 2, 0, 24, false, "stage", "guards: two stages rejected");
-        { EngineOptions o = ok; o.use_graphs = true; bad_opt(o, 1, 0, 48, false, "graph", "guards: graphs rejected"); }
-        { EngineOptions o = ok; o.mtp = "mtp.gguf"; bad_opt(o, 1, 0, 48, false, "MTP", "guards: MTP rejected"); }
-        { EngineOptions o = ok; o.mmproj = "mmproj.gguf"; bad_opt(o, 1, 0, 48, false, "vision", "guards: vision rejected"); }
-        { EngineOptions o = ok; o.park_gib = 1; bad_opt(o, 1, 0, 48, false, "park", "guards: parking rejected"); }
-        { EngineOptions o = ok; o.idle_park_secs = 60; bad_opt(o, 1, 0, 48, false, "park", "guards: idle parking rejected"); }
-        { EngineOptions o = ok; o.expert_cache_gib = 1; bad_opt(o, 1, 0, 48, false, "offload", "guards: expert cache (offload) rejected"); }
-        { EngineOptions o = ok; o.stage_cache_gib = {1}; bad_opt(o, 1, 0, 48, false, "offload", "guards: per-stage cache (offload) rejected"); }
-        bad_opt(ok, 1, 0, 48, true, "offload", "guards: effective offload rejected");
-        bad_opt(ok, 1, 0, 1, false, "layer", "guards: manifest layer past the stage end rejected");
-        bad_opt(ok, 1, 2, 5, false, "layer", "guards: manifest layer before the stage start rejected");
+        bad_opt(full, 1, 0, 1, false, "layer", "guards: manifest layer past the loaded blocks rejected");
+        bad_opt(full, 1, 2, 5, false, "layer", "guards: manifest layer before the loaded blocks rejected");
+        bad_opt(full, 2, 0, 1, true, "layer", "guards: layer outside every stage of a truncated load rejected");
         // A disabled config imposes no constraints at all.
         {
             NemosandConfig off = cfg;
@@ -1547,9 +1583,10 @@ static int test_engine_only(const std::string & dir) {
         }
     }
 
-    // Load integration: the phase-1 option guards fire before the model file is
-    // opened for weight loading (the tiny fixture recipient is not a nemochonk
-    // model, so a passed guard surfaces as the architecture error instead).
+    // Load integration: an active manifest with the full serving configuration
+    // passes phase 1 and fails later on the fixture (the tiny recipient is not
+    // a nemochonk model, so a passed guard surfaces as the architecture error
+    // instead of a nemosand option rejection).
     {
         const std::string recipient = dir + "/nemosand-recipient.gguf";
         const std::string valid = dir + "/nemosand-manifest.json";
@@ -1566,17 +1603,19 @@ static int test_engine_only(const std::string & dir) {
             return err;
         };
         EngineOptions base;
-        base.slots = 2;
-        base.use_graphs = false;
+        base.slots = 3;
+        base.use_graphs = true;
+        base.mtp = "mtp.gguf";
+        base.mmproj = "mmproj.gguf";
+        base.park_gib = 4;
+        base.expert_cache_gib = 2;
         base.gpus = {0};
         std::string err = load_err(valid, base);
-        CHECK(err.find("nemosand") != std::string::npos && err.find("slot") != std::string::npos,
-              "engine load: an active manifest with two slots must fail fast (got: %s)", err.c_str());
-        base.slots = 1;
-        base.use_graphs = true;
-        err = load_err(valid, base);
-        CHECK(err.find("nemosand") != std::string::npos && err.find("graph") != std::string::npos,
-              "engine load: an active manifest with graphs must fail fast (got: %s)", err.c_str());
+        CHECK(err.find("nemochonk:") != std::string::npos && err.find("nemosand:") == std::string::npos &&
+                  err.find("slot") == std::string::npos && err.find("graph") == std::string::npos,
+              "engine load: an active manifest with the full serving configuration must pass the "
+              "nemosand load guards and fail on the fixture architecture instead (got: %s)",
+              err.c_str());
         for (const char * man_name : {"nemosand-manifest-disabled.json", "nemosand-manifest-alpha0.json"}) {
             EngineOptions o;
             o.slots = 2;
@@ -1637,64 +1676,66 @@ static int test_engine_only(const std::string & dir) {
     for (size_t i = 0; i < history.size(); ++i) history[i] = (int32_t) ((i * 7) % 17) + 1;
     eng.nemosand_test_history(0, history);
 
-    // Fail-fast guard battery: every unsupported entry point throws a
-    // sidecar-specific error instead of silently skipping the injection.
+    // Supported-path battery: none of the formerly guarded entry points may
+    // throw a sidecar error any more. On this unloaded engine the stageful
+    // paths throw their ordinary state errors instead (no stages, nothing
+    // pending); forward()/forward_batch()/prefill() are not called here
+    // because run() dereferences pinned token buffers that only load()
+    // allocates -- their preparation is exercised below at the
+    // prepare/hook seam instead.
     {
         const int32_t one_tok[] = {7};
-        const int32_t two_toks[] = {7, 8};
         const EngineApi::BatchWin w1{0, one_tok, 1, true};
-        CHECK(throws_containing([&] { eng.checkpoint(); }, "nemosand"), "guards: checkpoint must throw");
-        CHECK(throws_containing([&] { eng.rollback(0); }, "nemosand"), "guards: rollback must throw");
-        CHECK(throws_containing([&] { eng.select_conversation({1, 2}); }, "nemosand"),
-              "guards: conversation selection must throw");
-        CHECK(throws_containing([&] { eng.select_conversation({}); }, "nemosand"),
-              "guards: conversation selection must throw even for an empty prompt");
-        CHECK(throws_containing([&] { eng.reusable({1}); }, "nemosand"), "guards: reuse query must throw");
-        CHECK(throws_containing([&] { (void) eng.can_fork(); }, "nemosand"), "guards: fork query must throw");
-        CHECK(throws_containing([&] { eng.drop_parked_all(); }, "nemosand"), "guards: park drop must throw");
-        CHECK(throws_containing([&] { eng.forward(two_toks, 2, true); }, "nemosand"),
-              "guards: multi-token forward must throw");
-        CHECK(throws_containing([&] { eng.forward(one_tok, 1, false); }, "nemosand"),
-              "guards: a partial-commit forward must throw");
-        CHECK(throws_containing([&] { eng.forward_batch({w1}); }, "nemosand"),
-              "guards: single-window forward_batch must throw");
-        CHECK(throws_containing([&] { eng.forward_batch({w1, w1}); }, "nemosand"),
-              "guards: multi-window forward_batch must throw");
-        CHECK(throws_containing([&] { eng.forward_pipe({w1}, 0, {}, 1); }, "nemosand"),
-              "guards: forward_pipe must throw");
+        bool no_throw = true;
+        try {
+            eng.checkpoint();
+            (void) eng.rollback(0);
+            eng.select_conversation({1, 2});
+            eng.select_conversation({});
+            (void) eng.reusable({1});
+            (void) eng.can_fork();
+            eng.drop_parked_all();
+            eng.spec_discard();
+            eng.spec_abort();
+        } catch (const std::exception & e) {
+            no_throw = false;
+            CHECK(false, "supported paths: checkpoint/rollback/selection/reuse/fork/park/spec-discard "
+                         "must not throw while the sidecar is active: %s",
+                  e.what());
+        }
+        CHECK(no_throw, "supported paths: checkpoint/rollback/selection/reuse/fork query/park drop/"
+                        "spec discard+abort must run with the sidecar active");
+        CHECK(eng.can_fork(), "supported paths: can_fork must answer normally with the sidecar active");
+        CHECK(throws_containing([&] { eng.spec_confirm(); }, "lookahead"),
+              "supported paths: spec_confirm with nothing pending must fail with the ordinary lookahead error");
+        CHECK(throws_containing([&] { eng.commit(1); }, "no verify"),
+              "supported paths: commit with no verify window pending must fail with the ordinary commit error");
+        CHECK(throws_containing([&] { eng.forward_pipe({w1}, 0, {}, 1); }, "2-GPU"),
+              "supported paths: forward_pipe on an unloaded engine must fail on the pipeline shape, "
+              "not on a sidecar guard");
         bool built_first = false;
         CHECK(throws_containing(
                   [&] {
                       eng.forward_pipe_overlap(
                           [&] { built_first = true; return std::vector<EngineApi::BatchWin>{w1}; }, 0, {w1}, 1);
                   },
-                  "nemosand"),
-              "guards: forward_pipe_overlap must throw");
-        CHECK(!built_first, "guards: forward_pipe_overlap must throw before calling build_first");
-        CHECK(throws_containing([&] { eng.forward_lookahead(w1, 0, nullptr, false); }, "nemosand"),
-              "guards: forward_lookahead must throw");
-        CHECK(!eng.lookahead_ok(), "guards: lookahead_ok must be false while the sidecar is active");
-        CHECK(throws_containing([&] { eng.spec_confirm(); }, "nemosand"), "guards: spec_confirm must throw");
-        CHECK(throws_containing([&] { eng.spec_discard(); }, "nemosand"), "guards: spec_discard must throw");
-        CHECK(throws_containing([&] { eng.spec_abort(); }, "nemosand"), "guards: spec_abort must throw");
-        CHECK(throws_containing([&] { eng.commit(1); }, "nemosand"), "guards: a partial commit must throw");
-        CHECK(throws_containing([&] { eng.prefill({7}); }, "nemosand"),
-              "guards: prefill away from exactly one stage must throw");
-        // The normal generator path is not silently suppressed: a fresh
-        // Generator::start reaches conversation selection and fails there.
-        Generator gen(eng, nullptr);
-        CHECK(throws_containing([&] { gen.start({1, 2, 3}, SamplingParams{}); }, "nemosand"),
-              "guards: Generator::start must fail explicitly at conversation selection");
+                  "2-GPU"),
+              "supported paths: forward_pipe_overlap must fall back to forward_pipe (shape error here)");
+        CHECK(built_first, "supported paths: forward_pipe_overlap fallback must build the first lane");
+        CHECK(throws_containing([&] { eng.forward_lookahead(w1, 0, nullptr, false); }, "lookahead"),
+              "supported paths: forward_lookahead without a lookahead setup must fail with the ordinary error");
+        CHECK(!eng.lookahead_ok(),
+              "supported paths: lookahead_ok must be false here only because no stages/MTP are loaded");
     }
 
     // Preparation: bounded contexts from prior history (window 4 over a
     // 100-token history), pos0/slot validation, no early history mutation,
     // and exactly-once preparation per window.
     const int32_t cur2[] = {7, 8};
-    CHECK(throws_containing([&] { eng.prepare_nemosand(0, cur2, 2, 99); }, "pos0"),
-          "prepare: pos0 != history size must throw");
+    CHECK(throws_containing([&] { eng.prepare_nemosand(0, cur2, 2, 101); }, "pos0"),
+          "prepare: pos0 beyond the history size must throw (pos0 < size is the legal prefix case, below)");
     CHECK(throws_containing([&] { eng.prepare_nemosand(1, cur2, 2, 100); }, "slot"),
-          "prepare: a non-current slot must throw");
+          "prepare: a slot that does not exist must throw (a non-current existing slot prepares fine, below)");
     {
         bool ok = true;
         try {
@@ -1800,6 +1841,147 @@ static int test_engine_only(const std::string & dir) {
         CHECK(trace == std::vector<std::string>({"flush_write", "nemosand"}),
               "hook: a missing window must fail inside the sidecar step, before block");
         eng.nemosand_trace = nullptr;
+    }
+
+    // ---- Full-support additions at the seam level: two-slot batched
+    // preparation (numerics vs per-slot single forwards), checkpoint +
+    // rollback/replay, image placeholder tokens, and prepare after
+    // park/restore. forward_batch/forward_pipe/lookahead themselves need
+    // loaded stages, so they are covered by the battery above and live runs;
+    // the preparation arithmetic they delegate to is proven here.
+    {
+        auto same_rows = [](const std::vector<float> & a, const std::vector<float> & b) {
+            bool same = a.size() == b.size();
+            for (size_t i = 0; same && i < a.size(); ++i)
+                same = std::fabs(a[i] - b[i]) <= 2e-4 + 2e-4 * std::fabs(b[i]);
+            return same;
+        };
+        const std::vector<float> s1row(S0.begin(), S0.begin() + (size_t) 3 * E);
+
+        std::vector<int32_t> hist1(50);
+        for (size_t i = 0; i < hist1.size(); ++i) hist1[i] = (int32_t) ((i * 5) % 13) + 1;
+        eng.nemosand_test_history(1, hist1);
+        CHECK(eng.current_slot() == 0, "batch fixture: slot 1 must be seeded as a non-current slot");
+        const int32_t tokB[] = {3, 9};
+        std::vector<float> SB(S0.size());
+        for (size_t i = 0; i < SB.size(); ++i) SB[i] = (float) ((int) ((i * 7) % 11) - 5) * 0.5f + 0.2f;
+        eng.prepare_nemosand(0, cur2, 2, 100);
+        const std::vector<float> rows_slot0 = eng.nemosand_test_hook(2, S0, nullptr, {}, nullptr);
+        eng.prepare_nemosand(1, tokB, 2, 50);  // slot 1 prepares fine while slot 0 is current
+        const std::vector<float> rows_slot1 = eng.nemosand_test_hook(2, SB, nullptr, {}, nullptr);
+        std::vector<float> Sall = S0;
+        Sall.insert(Sall.end(), SB.begin(), SB.end());
+        std::vector<std::string> btrace;
+        eng.nemosand_trace = [&](const char * phase) { btrace.emplace_back(phase); };
+        eng.prepare_nemosand_batch({{0, cur2, 2, 100}, {1, tokB, 2, 50}});
+        const std::vector<float> rows_batch = eng.nemosand_test_hook(4, Sall, nullptr, {}, nullptr);
+        eng.nemosand_trace = nullptr;
+        CHECK(btrace == std::vector<std::string>({"flush_write", "nemosand", "block"}),
+              "batch: the concatenated window must run the hook exactly once, in order");
+        CHECK(rows_batch.size() == Sall.size() &&
+                  same_rows(std::vector<float>(rows_batch.begin(), rows_batch.begin() + (long) S0.size()),
+                            rows_slot0) &&
+                  same_rows(std::vector<float>(rows_batch.begin() + (long) S0.size(), rows_batch.end()),
+                            rows_slot1),
+              "batch: two-slot concatenated rows must match the per-slot single forwards");
+        CHECK(eng.history() == history, "batch: preparation must not append to slot 0 history");
+        eng.select(1);
+        CHECK(eng.history() == hist1, "batch: preparation must not append to slot 1 history");
+        eng.select(0);
+
+        // Checkpoint + rollback/replay: rows after a rollback must reproduce
+        // the pre-rollback rows bit for bit (contexts rebuild from history).
+        std::vector<int32_t> h102 = history;
+        h102.insert(h102.end(), cur2, cur2 + 2);
+        eng.nemosand_test_history(0, h102);
+        {
+            bool ok = true;
+            try {
+                eng.checkpoint();
+            } catch (const std::exception & e) {
+                ok = false;
+                CHECK(false, "checkpoint: must work with the sidecar active: %s", e.what());
+            }
+            CHECK(ok, "checkpoint: must record a snapshot with the sidecar active");
+        }
+        const int32_t tok9[] = {9};
+        eng.prepare_nemosand(0, tok9, 1, 102);
+        const std::vector<float> rows_pre = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        std::vector<int32_t> h103 = h102;
+        h103.push_back(9);
+        eng.nemosand_test_history(0, h103);
+        const int rp = eng.rollback(102);
+        CHECK(rp == 102 && eng.history() == h102,
+              "rollback: must truncate history to the checkpoint at 102 (got %d)", rp);
+        CHECK(eng.reusable(h103) == 102, "rollback: the checkpoint at 102 must stay reusable");
+        eng.prepare_nemosand(0, tok9, 1, 102);
+        const std::vector<float> rows_post = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        bool identical = rows_pre.size() == rows_post.size();
+        for (size_t i = 0; identical && i < rows_pre.size(); ++i)
+            identical = std::memcmp(&rows_pre[i], &rows_post[i], 4) == 0;
+        CHECK(identical, "rollback+replay: re-preparing the same token after rollback must "
+                         "reproduce the pre-rollback rows bit for bit");
+
+        // Prefix prepare (pos0 < history.size(), the lookahead stage-1 replay
+        // shape): contexts must come from the [0, pos0) prefix, exactly as if
+        // the history had been truncated there.
+        eng.prepare_nemosand(0, tok9, 1, 100);
+        const std::vector<float> rows_prefix = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        eng.nemosand_test_history(0, std::vector<int32_t>(h102.begin(), h102.begin() + 100));
+        eng.prepare_nemosand(0, tok9, 1, 100);
+        const std::vector<float> rows_h100 = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        bool prefix_same = rows_prefix.size() == rows_h100.size();
+        for (size_t i = 0; prefix_same && i < rows_prefix.size(); ++i)
+            prefix_same = std::memcmp(&rows_prefix[i], &rows_h100[i], 4) == 0;
+        CHECK(prefix_same, "prefix: pos0 < history size must prepare exactly like the truncated history");
+        eng.nemosand_test_history(0, h102);
+
+        // Image placeholders: a current negative id is dead (S untouched); a
+        // historical one is a suffix break and the suffix after it is alive.
+        const int32_t img_tok[] = {-3};
+        eng.prepare_nemosand(0, img_tok, 1, 102);
+        const std::vector<float> rows_img = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        CHECK(sc_copy_dev(raw_sc->live_keep(), 1) == std::vector<float>({0.f}),
+              "image: a current image token must prepare dead (keep=0), not throw");
+        bool img_identical = rows_img.size() == s1row.size();
+        for (size_t i = 0; img_identical && i < s1row.size(); ++i)
+            img_identical = std::memcmp(&rows_img[i], &s1row[i], 4) == 0;
+        CHECK(img_identical, "image: a dead image token must leave S bit-identical");
+        std::vector<int32_t> h1img = hist1;
+        h1img.push_back(-2);
+        h1img.push_back(11);
+        eng.nemosand_test_history(1, h1img);
+        eng.prepare_nemosand(1, tok9, 1, (int) h1img.size());
+        (void) eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        CHECK(sc_copy_dev(raw_sc->live_keep(), 1) == std::vector<float>({1.f}),
+              "image: a token after a historical image placeholder must prepare live");
+
+        // Park/restore: park a 3000-token conversation by selecting away,
+        // reset the slot, restore it with an extending prompt, and confirm
+        // preparation reproduces the pre-park rows.
+        std::vector<int32_t> big(3000);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = (int32_t) ((i * 3) % 15) + 1;
+        eng.nemosand_test_history(0, big);
+        eng.checkpoint();
+        eng.prepare_nemosand(0, tok9, 1, 3000);
+        const std::vector<float> rows_park_pre = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        eng.nemosand_test_park_gib(1.0);
+        eng.select_conversation({1, 2, 3});
+        CHECK(eng.parked() == 1, "park: selecting away from a 3000-token conversation must park it");
+        eng.reset();
+        CHECK(eng.history().empty(), "park fixture: reset must clear the live slot");
+        std::vector<int32_t> prompt2 = big;
+        prompt2.push_back(9);
+        eng.select_conversation(prompt2);
+        CHECK(eng.parked() == 0 && eng.history() == big,
+              "park: an extending prompt must restore the parked conversation (parked=%d, history=%zu)",
+              eng.parked(), eng.history().size());
+        eng.prepare_nemosand(0, tok9, 1, 3000);
+        const std::vector<float> rows_park_post = eng.nemosand_test_hook(1, s1row, nullptr, {}, nullptr);
+        bool park_identical = rows_park_pre.size() == rows_park_post.size();
+        for (size_t i = 0; park_identical && i < rows_park_pre.size(); ++i)
+            park_identical = std::memcmp(&rows_park_pre[i], &rows_park_post[i], 4) == 0;
+        CHECK(park_identical, "park/restore: preparing after restore must reproduce the pre-park rows");
     }
 
     // Same-object reload with a disabled manifest must take the exact no-op
