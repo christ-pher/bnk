@@ -56,6 +56,13 @@ public:
     // in token-then-column order into the pinned staging buffer, and records
     // the liveness mask and scatter destinations. Dead items read no table
     // bytes. Throws without mutating the previous prepared state.
+    //
+    // Synchronization contract: prepare() synchronizes the stream of the most
+    // recent gather() before overwriting or freeing the staging buffer, so a
+    // queued dequantize from the previous window can never race the host
+    // copies below. Callers therefore need no synchronization of their own
+    // between windows (one negligible stream sync per window in this eager
+    // spike); the gather stream must still be alive at the next prepare().
     void prepare(const std::vector<NemosandHashItem> & items, int T);
     // Dequantizes the staged rows on `stream`, zeroes the engram buffer,
     // scatters the live rows into it, and uploads the liveness mask.
@@ -100,6 +107,7 @@ private:
     void * staged_dev_ = nullptr;
     size_t staged_cap_ = 0;
     int device_ = 0;
+    cudaStream_t last_stream_ = nullptr;  // stream of the most recent gather(); synced by prepare()
 
     std::vector<float> live_host_;
     std::vector<int64_t> scatter_host_;

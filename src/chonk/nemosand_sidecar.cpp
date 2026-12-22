@@ -191,6 +191,11 @@ void NemosandSidecar::ensure_pinned(size_t bytes) {
 }
 
 void NemosandSidecar::prepare(const std::vector<NemosandHashItem> & items, int T) {
+    // A previous gather's dequantize may still be reading the staging buffer
+    // through its mapped alias on that stream; same-stream queuing does not
+    // order host writes against queued kernels, so finish it before
+    // ensure_pinned can free the buffer or the copies below overwrite it.
+    if (last_stream_) CUDA_CHECK(cudaStreamSynchronize(last_stream_));
     if (T < 0) fail("prepare: T must be nonnegative");
     if (items.size() != (size_t) T)
         fail("prepare: items.size() (" + std::to_string(items.size()) + ") != T (" + std::to_string(T) + ")");
@@ -241,6 +246,7 @@ void NemosandSidecar::prepare(const std::vector<NemosandHashItem> & items, int T
 
 void NemosandSidecar::gather(cudaStream_t stream) {
     if (!prepared_) fail("gather: prepare() must be called first");
+    last_stream_ = stream;  // the next prepare() synchronizes this stream first
     if (prepared_T_ == 0) return;
     CUDA_CHECK(cudaMemcpyAsync(live_dev_.p, live_host_.data(), (size_t) prepared_T_ * sizeof(float),
                                cudaMemcpyHostToDevice, stream));

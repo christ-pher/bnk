@@ -1017,6 +1017,45 @@ static void sc_table_case(const fs::path & dir, bool mx, const std::vector<float
     sc->prepare({}, 0);
     sc->gather(stream);
     CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: zero-token gather sync");
+
+    // Consecutive prepare/gather cycles on one stream with NO caller sync
+    // between a gather and the next prepare: prepare must synchronize the
+    // last gather stream itself before overwriting/freeing staging. Async
+    // copies queued on the same stream capture each cycle's engram rows so
+    // all cycles can be verified after a single final sync.
+    {
+        const int cycles = 6, TT = 3;
+        float * pinned = nullptr;
+        CHECK(cudaHostAlloc((void **) &pinned, (size_t) cycles * TT * 128 * sizeof(float),
+                            cudaHostAllocDefault) == cudaSuccess,
+              "sidecar test: pinned capture buffer");
+        for (int k = 0; k < cycles; ++k) {
+            std::vector<NemosandHashItem> cyc;
+            for (int t = 0; t < TT; ++t) {
+                NemosandHashItem it;
+                it.dead = false;
+                for (int c = 0; c < 4; ++c) it.rows.push_back((uint64_t) (100 + ((k * 3 + t + c) % 16)));
+                cyc.push_back(std::move(it));
+            }
+            sc->prepare(cyc, TT);
+            sc->gather(stream);
+            CHECK(cudaMemcpyAsync(pinned + (size_t) k * TT * 128, sc->engram_rows(),
+                                  (size_t) TT * 128 * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                  "sidecar test: cycle capture copy");
+        }
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sidecar test: cycle sync");
+        bool cyc_ok = pinned != nullptr;
+        for (int k = 0; k < cycles && cyc_ok; ++k)
+            for (int t = 0; t < TT && cyc_ok; ++t)
+                for (int c = 0; c < 4 && cyc_ok; ++c)
+                    for (int j = 0; j < 32; ++j)
+                        if (std::fabs(pinned[(((size_t) k * TT + t) * 4 + c) * 32 + j] -
+                                      expected((k * 3 + t + c) % 16, j)) > 1e-5f)
+                            cyc_ok = false;
+        CHECK(cyc_ok, "sidecar: consecutive prepare/gather cycles without caller sync must not corrupt "
+                      "earlier cycles' gathered rows");
+        cudaFreeHost(pinned);
+    }
     cudaStreamDestroy(stream);
 }
 
