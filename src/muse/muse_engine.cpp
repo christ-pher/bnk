@@ -1,4 +1,5 @@
 #include "muse/muse_engine.h"
+#include "core/kv_xray.h"
 
 #include <algorithm>
 #include <cmath>
@@ -165,9 +166,10 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
     tp_n_ = tp_n;
     tp_rank_ = tp_rank;
     opt_ = opt;
-    if (opt.kv_mode >= 2)
-        throw std::runtime_error("muse: KV cache supports fp16 or 8-bit (--kv8); FP8 / NVFP4 cells are not supported yet");
-    kv_set_q8(opt.kv_mode_eff() == 1);
+    const int kvm = opt.kv_mode_eff();
+    if (kvm != 0 && kvm != 1 && kvm != 4)
+        throw std::runtime_error("muse: KV cache supports fp16, q8 (--kv8), or bnkv (--kv-type bnkv)");
+    kv_set_mode(kvm);
 
     CUDA_CHECK(cudaSetDevice(dev_));
     if (cudaSetDeviceFlags(cudaDeviceMapHost) != cudaSuccess) cudaGetLastError();
@@ -201,6 +203,11 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
     v_.alloc((size_t) W * Hkv * D);
     attn_o_.alloc((size_t) W * H * D);
     attn_scratch_.alloc(muse_attn_scratch_floats(W, H, D));
+    if (kv_bnkv()) {
+        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, H, Hkv, D, opt_.max_ctx));
+        CUDA_CHECK(cudaMemset(bnkv_sc_buf_.p, 0, bnkv_sc_buf_.n));
+        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, H, Hkv, D, opt_.max_ctx);
+    }
     sg_.alloc((size_t) W * FF);
     su_.alloc((size_t) W * FF);
     // Rank 0 holds full [W, n_vocab] logits; rank 1 holds its slice [W, lc.vocab_n]
@@ -280,12 +287,17 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
 
     if (opt.verbose && tp_rank == 0) {
         const size_t swa_per_slot = (size_t) model_.cfg.n_swa_layers() * 2 * ring_ * Hkv * kv_row_halves(D) * sizeof(half);
-        const size_t full_per_tok = (size_t) model_.cfg.n_full_layers() * 2 * Hkv * kv_row_halves(D) * sizeof(half);
+        const size_t full_row_b = kv_bnkv() ? ((size_t) Hkv * (D / 2 + sizeof(half))) : ((size_t) Hkv * kv_row_halves(D) * sizeof(half));
+        const size_t full_per_tok = (size_t) model_.cfg.n_full_layers() * 2 * full_row_b;
+        const size_t bnkv_cache_b = kv_bnkv()
+            ? (size_t) model_.cfg.n_full_layers() * Hkv * kBnkvCacheCap * (2 * D * sizeof(half) + 8)
+            : 0;
         fprintf(stderr,
                 "bnk: muse ready: %d slot(s) x %d ctx, %s KV (SWA ring %d = %.1f MiB/slot/GPU, global %.2f KiB/tok/GPU, "
-                "%.2f GiB at full ctx/slot/GPU)\n",
+                "%.2f GiB at full ctx/slot/GPU%s)\n",
                 nslots, opt_.max_ctx, kv_mode_name(kv_mode()), ring_, swa_per_slot / 1048576.0,
-                full_per_tok / 1024.0, (double) full_per_tok * opt_.max_ctx / 1073741824.0);
+                full_per_tok / 1024.0, ((double) full_per_tok * opt_.max_ctx + bnkv_cache_b) / 1073741824.0,
+                kv_bnkv() ? ", exact FP16 RAM backup" : "");
     }
 }
 
@@ -302,6 +314,14 @@ void MuseEngine::prefill_alloc(int N) {
     p.v.alloc((size_t) N * Hkv * D);
     p.sgu.alloc((size_t) N * 2 * FF);
     p.tok.alloc(N);
+    if (kv_bnkv()) {
+        p.stage_k.alloc((size_t) kMusePfStageToks * Hkv * D);
+        p.stage_v.alloc((size_t) kMusePfStageToks * Hkv * D);
+        p.acc_o.alloc((size_t) N * H * D);
+        p.acc_ml.alloc((size_t) N * H * 2);
+        p.tile_o.alloc((size_t) N * H * D);
+        p.tile_ml.alloc((size_t) N * H * 2);
+    }
 
     size_t maxw = (size_t) FF * E;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -316,37 +336,92 @@ void MuseEngine::prefill_alloc(int N) {
 void MuseEngine::alloc_seq(Seq & q) {
     const MuseConfig & c = model_.lc;
     const int Hkv = c.n_head_kv, D = c.head_dim;
-    const size_t row_bytes = (size_t) Hkv * kv_row_halves(D) * sizeof(half);
+    const size_t row_bytes = kv_bnkv() ? ((size_t) Hkv * (D / 2)) : ((size_t) Hkv * kv_row_halves(D) * sizeof(half));
     q.swa_k.resize(c.n_layer);
     q.swa_v.resize(c.n_layer);
     q.full_k.resize(c.n_layer);
     q.full_v.resize(c.n_layer);
+    if (kv_bnkv()) {
+        q.full_k_sc.resize(c.n_layer);
+        q.full_v_sc.resize(c.n_layer);
+        q.bnkv_mu_k.resize(c.n_layer);
+        q.bnkv_mu_v.resize(c.n_layer);
+        q.bnkv_cache_k.resize(c.n_layer);
+        q.bnkv_cache_v.resize(c.n_layer);
+        q.bnkv_cache_tag.resize(c.n_layer);
+        q.bnkv_cache_stamp.resize(c.n_layer);
+        q.bnkv_host_k.assign(c.n_layer, nullptr);
+        q.bnkv_host_v.assign(c.n_layer, nullptr);
+        q.bnkv.resize(c.n_layer);
+    }
     for (int il = 0; il < c.n_layer; ++il) {
         if (model_.layers[il].swa) {
             q.swa_k[il].alloc((size_t) ring_ * Hkv * kv_row_halves(D));
             q.swa_v[il].alloc((size_t) ring_ * Hkv * kv_row_halves(D));
         } else {
             const size_t max_bytes = (size_t) opt_.max_ctx * row_bytes;
-            q.full_k[il].reserve(max_bytes, &budget_, "muse_k");
-            q.full_v[il].reserve(max_bytes, &budget_, "muse_v");
+            q.full_k[il].reserve(max_bytes, &budget_, kv_bnkv() ? "bnkv_kq4" : "muse_k");
+            q.full_v[il].reserve(max_bytes, &budget_, kv_bnkv() ? "bnkv_vq4" : "muse_v");
+            if (kv_bnkv()) {
+                const size_t sc_bytes = (size_t) opt_.max_ctx * Hkv * sizeof(half);
+                q.full_k_sc[il].reserve(sc_bytes, &budget_, "bnkv_ksc");
+                q.full_v_sc[il].reserve(sc_bytes, &budget_, "bnkv_vsc");
+                q.bnkv_mu_k[il].alloc((size_t) Hkv * D);
+                q.bnkv_mu_v[il].alloc((size_t) Hkv * D);
+                q.bnkv_cache_k[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_v[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_tag[il].alloc((size_t) Hkv * kBnkvCacheCap);
+                q.bnkv_cache_stamp[il].alloc((size_t) Hkv * kBnkvCacheCap);
+                const size_t host_bytes = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
+                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[il], host_bytes,
+                                         cudaHostAllocMapped | cudaHostAllocPortable));
+                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[il], host_bytes,
+                                         cudaHostAllocMapped | cudaHostAllocPortable));
+                BnkvLayerBuf & lb = q.bnkv[il];
+                lb.k_q4 = q.full_k[il].as<uint8_t>();
+                lb.v_q4 = q.full_v[il].as<uint8_t>();
+                lb.k_sc = q.full_k_sc[il].as<half>();
+                lb.v_sc = q.full_v_sc[il].as<half>();
+                lb.host_k = q.bnkv_host_k[il];
+                lb.host_v = q.bnkv_host_v[il];
+                lb.mu_k = q.bnkv_mu_k[il].p;
+                lb.mu_v = q.bnkv_mu_v[il].p;
+                lb.cache_k = q.bnkv_cache_k[il].p;
+                lb.cache_v = q.bnkv_cache_v[il].p;
+                lb.cache_tag = q.bnkv_cache_tag[il].p;
+                lb.cache_stamp = q.bnkv_cache_stamp[il].p;
+                lb.mu_frozen = false;
+                bnkv_layer_reset(lb, Hkv, D, st_);
+            }
         }
     }
+    if (kv_bnkv()) CUDA_CHECK(cudaStreamSynchronize(st_));
 }
 
 void MuseEngine::map_ctx(int cells) {
     cells = std::min(opt_.max_ctx, cells);
     if (cells == cur_->ctx_mapped) return;
     const MuseConfig & c = model_.lc;
-    const size_t bytes = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+    const size_t bytes = kv_bnkv() ? ((size_t) cells * c.n_head_kv * (c.head_dim / 2))
+                                   : ((size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half));
+    const size_t sc_bytes = (size_t) cells * c.n_head_kv * sizeof(half);
     if (cells > cur_->ctx_mapped) budget_.sync();
     for (int il = 0; il < c.n_layer; ++il) {
         if (model_.layers[il].swa) continue;
         if (cells > cur_->ctx_mapped) {
             cur_->full_k[il].ensure(bytes);
             cur_->full_v[il].ensure(bytes);
+            if (kv_bnkv()) {
+                cur_->full_k_sc[il].ensure(sc_bytes);
+                cur_->full_v_sc[il].ensure(sc_bytes);
+            }
         } else {
             cur_->full_k[il].shrink_to(bytes);
             cur_->full_v[il].shrink_to(bytes);
+            if (kv_bnkv()) {
+                cur_->full_k_sc[il].shrink_to(sc_bytes);
+                cur_->full_v_sc[il].shrink_to(sc_bytes);
+            }
         }
     }
     cur_->ctx_mapped = cells;
@@ -377,6 +452,12 @@ size_t MuseEngine::kv_bytes_mapped() const {
                 b += (q->swa_k[il].n + q->swa_v[il].n) * sizeof(half);
             } else {
                 b += q->full_k[il].mapped() + q->full_v[il].mapped();
+                if (kv_bnkv()) {
+                    b += q->full_k_sc[il].mapped() + q->full_v_sc[il].mapped();
+                    b += (q->bnkv_cache_k[il].n + q->bnkv_cache_v[il].n) * sizeof(half);
+                    b += (q->bnkv_cache_tag[il].n + q->bnkv_cache_stamp[il].n) * sizeof(int32_t);
+                    b += (q->bnkv_mu_k[il].n + q->bnkv_mu_v[il].n) * sizeof(float);
+                }
             }
         }
     }
@@ -405,6 +486,14 @@ void MuseEngine::reset_here() {
     cur_->history.clear();
     cur_->ckpts.clear();
     cur_->pending_T = 0;
+    if (kv_bnkv()) {
+        const MuseConfig & c = model_.lc;
+        for (int il = 0; il < c.n_layer; ++il) {
+            if (model_.layers[il].swa) continue;
+            cur_->bnkv[il].mu_frozen = false;
+            bnkv_layer_reset(cur_->bnkv[il], c.n_head_kv, c.head_dim, st_);
+        }
+    }
     if (cur_->ctx_mapped > kCtxBaseline) map_ctx(std::min(opt_.max_ctx, kCtxBaseline));
 }
 
@@ -509,6 +598,20 @@ int MuseEngine::rollback_here(int max_pos) {
     }
     cur_->history.resize(p);
     cur_->pending_T = 0;
+    if (kv_bnkv()) {
+        const MuseConfig & c = model_.lc;
+        for (int il = 0; il < c.n_layer; ++il) {
+            if (model_.layers[il].swa) continue;
+            if (p < kBnkvMeanWarmup) {
+                cur_->bnkv[il].mu_frozen = false;
+                bnkv_layer_reset(cur_->bnkv[il], c.n_head_kv, c.head_dim, st_);
+            } else {
+                // Keep frozen mean, just clear cache tags so no stale rolled-back tokens linger
+                CUDA_CHECK(cudaMemsetAsync(cur_->bnkv_cache_tag[il].p, 0xff,
+                                           cur_->bnkv_cache_tag[il].n * sizeof(int32_t), st_));
+            }
+        }
+    }
     // Remove checkpoints beyond p
     cur_->ckpts.erase(
         std::remove_if(cur_->ckpts.begin(), cur_->ckpts.end(), [&](const Checkpoint & ck) { return ck.pos > p; }),
@@ -673,14 +776,26 @@ void MuseEngine::layer_attn(int il, int T) {
         const Win & w = wins_[wi];
         const int * pos0 = &d_par_[wi].pos0;
         const size_t r = (size_t) w.r0;
-        half * kc = kc_ptr(w.q, il);
-        half * vc = vc_ptr(w.q, il);
-        muse_qk_norm_rope_kv(q_.p + r * H * D, k_.p + r * Hkv * D, v_.p + r * Hkv * D, L.q_norm, L.k_norm, kc, vc,
-                             w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, ring, L.swa, c.rms_eps, st_);
-        // When L.wo is quantized, fuse ActQ8 directly into combine and skip writing attn_o_
-        muse_attn_decode(q_.p + r * H * D, kc, vc, gate_.p + r * H * D, wo_quant ? nullptr : (attn_o_.p + r * H * D),
-                         w.T, H, Hkv, D, pos0, win, ring, kq_scale, attn_scratch_, st_, wo_quant ? &act_ : nullptr,
-                         w.r0);
+        if (!L.swa && kv_bnkv()) {
+            const BnkvLayerBuf & lb = w.q->bnkv[il];
+            muse_qk_norm_only(q_.p + r * H * D, k_.p + r * Hkv * D, L.q_norm, L.k_norm, w.T, H, Hkv, D, c.rms_eps, st_);
+            bnkv_store_kv(k_.p + r * Hkv * D, v_.p + r * Hkv * D, lb, w.T, Hkv, D, pos0, 0, st_);
+            bnkv_attn_decode(q_.p + r * H * D, lb, gate_.p + r * H * D, wo_quant ? nullptr : (attn_o_.p + r * H * D),
+                             w.T, H, Hkv, D, pos0, 0, kq_scale, bnkv_sc_, st_, wo_quant ? &act_ : nullptr, w.r0);
+        } else {
+            half * kc = kc_ptr(w.q, il);
+            half * vc = vc_ptr(w.q, il);
+            muse_qk_norm_rope_kv(q_.p + r * H * D, k_.p + r * Hkv * D, v_.p + r * Hkv * D, L.q_norm, L.k_norm, kc, vc,
+                                 w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, ring, L.swa, c.rms_eps, st_);
+            // When L.wo is quantized, fuse ActQ8 directly into combine and skip writing attn_o_
+            muse_attn_decode(q_.p + r * H * D, kc, vc, gate_.p + r * H * D, wo_quant ? nullptr : (attn_o_.p + r * H * D),
+                             w.T, H, Hkv, D, pos0, win, ring, kq_scale, attn_scratch_, st_, wo_quant ? &act_ : nullptr,
+                             w.r0);
+            if (!L.swa && kv_xray_enabled() && tp_rank_ == 0) {
+                kv_xray_capture("muse", il, tp_rank_, H, Hkv, D, 0, w.pos0, w.T, q_.p + r * H * D, (int64_t) H * D, kc, vc,
+                                nullptr, nullptr, 0, nullptr, 0, nullptr, 0, 0, st_);
+            }
+        }
     }
 
     if (wo_quant) gemv(L.wo, &act_, nullptr, 0, T, out_, E, false, st_);
@@ -852,6 +967,15 @@ void MuseEngine::fwd_prepare(const std::vector<BatchWin> & batch) {
         if (!q->used) { q->used = true; reset_here(); }
         if ((int) q->history.size() + b.T > opt_.max_ctx) { cur_ = keep; throw std::runtime_error("muse: context full"); }
         ensure_ctx_here((int) q->history.size() + b.T + kMaxWindowDense);
+        if (kv_bnkv() && (int) q->history.size() >= kBnkvMeanWarmup) {
+            const MuseConfig & c = model_.lc;
+            for (int il = 0; il < c.n_layer; ++il) {
+                if (model_.layers[il].swa || q->bnkv[il].mu_frozen) continue;
+                bnkv_freeze_mean_and_repack(q->bnkv[il], c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup,
+                                            (int) q->history.size(), st_);
+                q->bnkv[il].mu_frozen = true;
+            }
+        }
         const int r0 = wins_.empty() ? 0 : wins_.back().r0 + wins_.back().T;
         wins_.push_back(Win{q, r0, b.T, (int) q->history.size(), b.commit_all});
         q->history.insert(q->history.end(), b.tokens, b.tokens + b.T);
@@ -982,15 +1106,28 @@ void MuseEngine::pf_layer_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
 
-    half * kc = kc_ptr(cur_, il);
-    half * vc = vc_ptr(cur_, il);
-    const int win = L.swa ? c.n_swa : 0;
-    const int ring = L.swa ? ring_ : 0;
-    muse_qk_norm_rope_kv(p.q, p.k, p.v, L.q_norm, L.k_norm, kc, vc, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
-                         ring, L.swa, c.rms_eps, st_);
-    // Write attention output directly as FP16 into gemm_.xbuf() -> skips p.ao buffer & f32_to_f16
-    muse_attn_prefill(p.q, kc, vc, p.gate, nullptr, N, H, Hkv, D, pos0, win, ring, 1.f / sqrtf((float) D), st_,
-                      gemm_.xbuf());
+    if (!L.swa && kv_bnkv()) {
+        BnkvLayerBuf & lb = cur_->bnkv[il];
+        muse_qk_norm_only(p.q, p.k, L.q_norm, L.k_norm, N, H, Hkv, D, c.rms_eps, st_);
+        bnkv_store_kv(p.k, p.v, lb, N, Hkv, D, nullptr, pos0, st_);
+        if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
+            bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
+            lb.mu_frozen = true;
+        }
+        // 100% bit-exact FP16 Tensor-Core prefill via 16K-token VRAM staging tile (zero PCIe/L2 thrashing, ~1% overhead!)
+        muse_attn_prefill_staged(p.q, lb.host_k, lb.host_v, p.stage_k, p.stage_v, p.acc_o, p.acc_ml, p.tile_o,
+                                 p.tile_ml, p.gate, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_, gemm_.xbuf());
+    } else {
+        half * kc = kc_ptr(cur_, il);
+        half * vc = vc_ptr(cur_, il);
+        const int win = L.swa ? c.n_swa : 0;
+        const int ring = L.swa ? ring_ : 0;
+        muse_qk_norm_rope_kv(p.q, p.k, p.v, L.q_norm, L.k_norm, kc, vc, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
+                             ring, L.swa, c.rms_eps, st_);
+        // Write attention output directly as FP16 into gemm_.xbuf() -> skips p.ao buffer & f32_to_f16
+        muse_attn_prefill(p.q, kc, vc, p.gate, nullptr, N, H, Hkv, D, pos0, win, ring, 1.f / sqrtf((float) D), st_,
+                          gemm_.xbuf());
+    }
     gemm_.run_h(L.wo, gemm_.xbuf(), H * D, N, p.out, E);
 }
 

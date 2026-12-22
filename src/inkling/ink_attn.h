@@ -17,6 +17,17 @@ void ink_attention_tc(const float * q, const float * R, const float * sink, cons
                       int T, int H, int KVH, int D, float scale, int nsplit, float * out, float * scratch,
                       cudaStream_t s, int64_t ldq = 0, int64_t ldr = 0, int64_t lds = 0);   // the rows' strides (0: packed)
 
+// Build the relative-position bias table [T][H][extent + 1] in log2(e) units (shared by ink_attention_tc and bnkv).
+void ink_rel_table(const float * R, const float * sink, const float * rel_bias, int extent, int n_rel, int T, int H,
+                   float * table, cudaStream_t s, int64_t ldr = 0, int64_t lds = 0);
+
+// Bit-exact FP16 prefill reading pinned host_k/host_v via a 16K-token VRAM staging tile (for --kv-type bnkv).
+constexpr int kInkStageTokens = 16384;
+void ink_attention_prefill_staged(const float * q, const float * R, const float * sink, const half * host_k,
+                                  const half * host_v, const float * rel_bias, int extent, int n_rel, int pos0, int T,
+                                  int H, int KVH, int D, float scale, float * out, float * scratch, half * stage_k,
+                                  half * stage_v, cudaStream_t s, int64_t ldq = 0, int64_t ldr = 0, int64_t lds = 0);
+
 // Plain attention (no bias table, no sink) over ring caches: the drafter's. uniform: every row sees what the last
 // row sees (non-causal within the block). scratch: nsplit * T * H * 130 floats.
 void ink_attention_plain(const float * q, int64_t ldq, const half * K, const half * V, int ring, int window,

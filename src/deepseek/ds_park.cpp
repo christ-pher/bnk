@@ -9,6 +9,7 @@
 // brings it back when the conversation's next request arrives; the request then proceeds exactly as if it had never
 // been away. The design is the Qwen engine's (src/engine/park.cpp) without slot forking (this engine runs one slot).
 #include "deepseek/ds_engine.h"
+#include "kernels/ops.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -68,10 +69,16 @@ int fork_min() {
 
 template <typename F> void DsEngine::each_ctx(int n, F && f) {
     const DsConfig & c = model_.ds;
+    const bool use_bnkv = kv_bnkv();
     for (int il = l0_; il < l1_; ++il) {
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) n / std::max(1, c.ratio[il]) + 1;   // the rows positions [0, n) wrote
-        f((void *) cur_->ckc[il].p, rows * c.head_dim * sizeof(half));
+        if (use_bnkv) {
+            f((void *) cur_->ckc_q4[il].p, rows * (c.head_dim / 2));
+            f((void *) cur_->ckc_sc[il].p, rows * 2 * sizeof(half));
+        } else {
+            f((void *) cur_->ckc[il].p, rows * c.head_dim * sizeof(half));
+        }
         f((void *) cur_->ikc[il].p, rows * c.idx_dim * sizeof(half));
     }
 }
@@ -285,6 +292,7 @@ void DsEngine::poison_here() {
     DeviceScope ds(dev_);
     for (int il = l0_; il < l1_; ++il) {
         if (cur_->ckv_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_buf[il].ptr(), 0xff, cur_->ckv_buf[il].mapped(), st_));
+        if (cur_->ckv_sc_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_sc_buf[il].ptr(), 0xff, cur_->ckv_sc_buf[il].mapped(), st_));
         if (cur_->ikc_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ikc_buf[il].ptr(), 0xff, cur_->ikc_buf[il].mapped(), st_));
     }
     each_snap([&](void * d, size_t b) { CUDA_CHECK(cudaMemsetAsync(d, 0xff, b, st_)); });

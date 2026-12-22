@@ -73,8 +73,9 @@ void kv_set_mode(int mode);
 int kv_mode();
 inline void kv_set_q8(bool on) { kv_set_mode(on ? 1 : 0); }
 inline bool kv_q8() { return kv_mode() == 1; }
+inline bool kv_bnkv() { return kv_mode() == 4; }
 const char * kv_mode_name(int mode);
-int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 (also 0 / 1 / 2 / 3); -1 for anything else
+int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 / bnkv (also 0..4); -1 for anything else
 inline int64_t kv_row_halves(int D) {
     const int m = kv_mode();
     return m == 1 ? D / 2 + D / 32 : m == 2 ? D / 2 : m == 3 ? D / 4 + D / 32 : D;
@@ -84,6 +85,10 @@ inline int64_t kv_row_halves(int D) {
 void attn_prep(const float * qfull, const float * k, const float * v, const float * qn, const float * kn,
                float * q, half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
                const int * pos0, float eps, cudaStream_t s, const MRope & mr = {});
+// Same QK norm + partial/M-RoPE, writing rotated k back in-place into k (for --kv-type bnkv, followed by bnkv_store_kv).
+void attn_prep_bnkv(const float * qfull, float * k, const float * qn, const float * kn, float * q, int T, int H,
+                    int Hkv, int D, int n_rot, float base, const int * pos0, float eps, cudaStream_t s,
+                    const MRope & mr = {});
 // out[t][h][:] = softmax(q k^T * scale) v over cache rows [0, pos0+t]   (causal), then *= sigmoid(gate)
 // pos0 lives in device memory (graph-friendly); the split count is fixed.
 void attention(const float * q, const half * kcache, const half * vcache, const float * qfull_gate, float * out,

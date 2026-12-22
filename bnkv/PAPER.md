@@ -1,0 +1,167 @@
+# bnkv: Dual-Regime Exact Attention for Near-Lossless 4x KV-Cache Compression
+
+Authors: bnk contributors
+Date: December 2026
+Implementation: Standalone CUDA C++20 library (`include/bnkv.h`, `include/bnkv.cuh`, `src/bnkv.cu`)
+
+## Abstract
+
+Long-context LLM inference (128K to 1M+ tokens) is memory-capacity bound by the KV cache. Existing compression methods carry clear limitations: lossless floating-point coding tops out around 1.2x due to near-uniform mantissa entropy; token eviction (H2O, SnapKV, StreamingLLM) degrades exact needle retrieval; uniform 2-to-4-bit quantization (NVFP4, KIVI, plain WHT) introduces KL drift by perturbing high-weight tokens; and post-hoc low-rank projection gives small savings because modern GQA heads are nearly full rank.
+
+We describe `bnkv`, a training-free, calibration-free Dual-Regime Exact Attention (DREA) algorithm and CUDA kernel implementation. `bnkv` reduces KV VRAM by 3.88x to 3.94x (4.125 bits/value) using causally mean-centered, Walsh-Hadamard rotated, unbiased 4-bit Gaussian Lloyd-Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a ~4.2 MB/layer 2-way set-associative GPU exact-token cache. By Markov's inequality, the set of high-weight tokens $S = \{i : p_i > \tau\}$ has size $|S| \le 1/\tau$ independent of sequence length $N$. `bnkv` scans the context directly in RHT space (zero per-token transforms), identifies $S$ with zero false negatives using a per-tile max bound, and applies an exact algebraic FP16 delta update on $S$ inside a single CUDA Graph.
+
+Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash), `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.7x to >40x lower Mean KL than Q8 (`q8_0`), 99.0% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (exceeding the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 97% of raw FP16 Tensor Core decode speed at 1M context (3.77 ms vs 3.64 ms, with Pass 1 itself beating FP16 TC at every context from 32K to 1M), +5.9% to +12.0% end-to-end decode overhead across all five architectures, and 99.2% of native FP16 prefill throughput.
+
+---
+
+## 1. Empirical KV Measurements and Negative Results
+
+Before designing `bnkv`, we captured ground-truth FP16 `K`, `V`, and FP32 `Q` tensors at 16K context (mixed source code, technical prose, and an injected long-range needle; verified against live V100 tensor-core `attn_o` to relative L2 error 0.000127) across three distinct architectures:
+
+1. **Muse-Glimmer-1.5-30B:** Dense 3:1 SWA + 13 global NoPE GQA layers (`H=32, Hkv=2, D=128`).
+2. **Inkling-2-Mini:** Looped MoE (48 visits), 8 global NoPE + dynamic relative bias + virtual sink layers (`D=128`).
+3. **Qwen4-35B-A3B:** Hybrid DeltaNet + 10 partial-RoPE (`64/256`) sparse-attention layers (`H=16, Hkv=2, D=256`).
+
+These measurements ruled out three common compression directions:
+
+### 1.1 Lossless Floating-Point Entropy Coding Plateaus at ~1.20x
+Across all three models, FP16 KV exponents carry 2.59 to 2.65 bits of Shannon entropy (out of 5), while the 10 mantissa bits carry 9.97 bits of entropy (essentially uniform noise). Bit-exact lossless coding therefore cannot exceed roughly 1.20x.
+
+### 1.2 Attention Is Not Uniformly Sparse Across Heads
+While retrieval heads concentrate >99% of mass on <0.5% of tokens, averaging heads distribute weight broadly: across all heads, 99.0% of softmax mass spans 19.4% to 30.4% of the context, and 99.9% spans 39.0% to 58.0%. In addition, axis-aligned page bounding boxes $U_p(q) = q^T c_p + |q|^T r_p$ incur a $\sqrt{D}$ dimensionality slack (11x to 16x looser than true dot products). Tested on both contiguous and similarity-clustered pages (`B=32`), provable geometric pruning at $\epsilon \in \{10^{-3}, 10^{-4}, 10^{-5}\}$ pruned 0.00% of pages (100.00% kept) on all three models.
+
+### 1.3 Post-Hoc Low-Rank and Cross-Layer SVD Yield 1.1x to 1.6x
+Modern GQA KV heads have little linear redundancy:
+- Per-head 99.9%-energy SVD rank: 126.2 / 128 (Muse), 125.8 / 128 (Inkling), 251.2 / 256 (Qwen4).
+- Held-out adjacent-layer linear $R^2(K_\ell \mid K_{\ell-1})$: 0.48 (Muse), 0.10 (Inkling), 0.42 (Qwen4); for $V$: 0.28, -0.13, 0.22.
+- Joint all-layer 99.9%-energy SVD compression ratio: 1.10x (Muse), 1.49x (Inkling), 1.60x (Qwen4).
+
+---
+
+## 2. Dual-Regime Exact Attention (DREA)
+
+### 2.1 Regime Decomposition
+Partition the attention sum $O = \sum_{i=1}^N p_i v_i$ into two disjoint sets controlled by a probability threshold $\tau > 0$:
+$$S = \{i \in [1, N] : p_i > \tau\} \cup S_{\text{sinks}} \cup S_{\text{local}}, \qquad \bar{S} = [1, N] \setminus S$$
+
+1. **High-weight regime ($i \in S$):** Quantization error on $i \in S$ enters the output directly as $p_i \Delta v_i$ and exponentially through $\exp(\Delta s_i)$, so it does not average out. Because $p_i \ge 0$ and $\sum_{i=1}^N p_i = 1$, Markov's inequality bounds the cardinality:
+   $$\big|\{i \in [1, N] : p_i > \tau\}\big| \le \frac{1}{\tau}$$
+   strictly independent of sequence length $N$. In practice, $|S|$ is around 185 to 650 tokens per KV head at $\tau = 10^{-3}$. Evaluating exact FP16 logits and values on $S$ removes sharp-head, sink, local-window, and needle-retrieval quantization error.
+
+2. **Diffuse cold tail ($i \in \bar{S}$):** Every token $i \in \bar{S}$ satisfies $p_i \le \tau$. When the compressed representation $(\hat{k}_i, \hat{v}_i)$ has zero mean bias, summing many small-weight cold tokens cancels quantization variance:
+   $$\left\|\sum_{i \in \bar{S}} p_i (v_i - \hat{v}_i)\right\|_2 \approx \epsilon_v \sqrt{\sum_{i \in \bar{S}} p_i^2} \le \epsilon_v \sqrt{\tau \cdot P_{\bar{S}}}$$
+   With 4-bit Gaussian Lloyd-Max ($\epsilon_v \approx 0.097$) and $\tau = 10^{-3}$, cold-tail error is bounded around 0.002 to 0.003, which is lower than full-context Q8 (0.0043 to 0.0063).
+
+### 2.2 Zero-Bias 4-Bit Representation
+Direct quantization violates the zero-bias assumption due to (a) nonzero channel means $\mu_K, \mu_V$, (b) channel outliers, and (c) Lloyd-Max shrinkage bias ($\mathbb{E}[Q(x)] = (1 - \mathcal{D})x$). `bnkv` addresses all three online:
+
+1. **Causal online mean centering (0 bytes/token):** Once a sequence reaches 512 tokens, compute $\mu_K = \frac{1}{496}\sum_{t=16}^{511} k_t$ and $\mu_V = \frac{1}{496}\sum_{t=16}^{511} v_t$ (excluding the first 16 attention sinks) and freeze them for the rest of the sequence. Then:
+   $$q^T k_i = \underbrace{q^T \mu_K}_{\text{1 scalar/query}} + q^T(k_i - \mu_K), \qquad \sum_i p_i v_i = \mu_V + \sum_i p_i (v_i - \mu_V)$$
+   Centering reduces WHT quantization error by 22% to 34% with negligible storage overhead (`2 * Hkv * D` floats per layer).
+
+2. **Orthonormal Randomized Walsh-Hadamard Transform (RHT):** Define $H_s(x) = \text{WHT}(x \odot s)$ where $s \in \{-1, +1\}^D$ is a deterministic per-coordinate sign vector. Because $H_s^T H_s = I$, inner products and weighted sums are preserved:
+   $$\langle H_s(q),\; H_s(k_i - \mu_K) \rangle = q^T(k_i - \mu_K), \qquad H_s^{-1}\!\left(\sum_i p_i H_s(v_i - \mu_V)\right) = \sum_i p_i (v_i - \mu_V)$$
+   Consequently, $H_s$ is applied once to $q$ (5 warp shuffles) and $H_s^{-1}$ is applied once to the accumulated output, with zero transforms inside the $O(N)$ token loop.
+
+3. **Unbiased 4-bit Gaussian Lloyd-Max coding:** Post-RHT coordinates follow $\mathcal{N}(0, \sigma^2)$ without heavy outliers. Each coordinate is mapped to the 16-level Gaussian Lloyd-Max codebook $\{c_0, \dots, c_{15}\}$ (`D/2` bytes, 16-byte aligned), paired with one FP16 linear projection scale per vector:
+   $$\gamma = \frac{\langle x_r, c(x_r) \rangle}{\|c(x_r)\|_2^2}$$
+   Folding linear debiasing into $\gamma$ removes shrinkage bias at zero extra bit cost (`D/2 + 2` bytes per row: 3.88x compression at `D=128`, 3.94x at `D=256`).
+
+### 2.3 Exact Algebraic Delta Refinement
+Let $(M_g, L_g, O_g)$ be the unnormalized Pass-1 coarse softmax state over all $N$ tokens (with Pass-0 exact sinks and local tokens folded in). For the window-union refined set $S$ (fetched once per decode or verify window from the GPU exact-token cache or mapped pinned host RAM on misses), let $M_{\text{new}} = \max(M_g, \max_{i \in S} s_i^{\text{exact}})$. After rescaling $(L_g, O_g)$ by $e^{M_g - M_{\text{new}}}$:
+$$L_{\text{final}} = \max\!\left(L_g - \sum_{i \in S} e^{s_i^{\text{coarse}} - M_{\text{new}}},\; 0\right) + \sum_{i \in S} e^{s_i^{\text{exact}} - M_{\text{new}}}$$
+$$O_{\text{final}} = \frac{1}{L_{\text{final}}}\left[O_g - H_s^{-1}\!\left(\sum_{i \in S} e^{s_i^{\text{coarse}} - M_{\text{new}}} \hat{v}_{i,\text{rht}}\right) - L_{\text{sub}} \mu_V + \sum_{i \in S} e^{s_i^{\text{exact}} - M_{\text{new}}} v_i^{\text{exact}}\right]$$
+Each refined token's coarse contribution is cancelled and replaced with its exact FP16 value, requiring only one inverse RHT on the subtracted accumulator.
+
+---
+
+## 3. GPU Pipeline and CUDA Graph Execution
+
+`bnkv` runs as a fixed-grid CUDA Graph pipeline with no host synchronization:
+
+```
+Pass 0  : Parallel Q-prep (q_rot = RHT(q), q . mu_k) + 3-way split sm_70 TC / smem exact sinks [0..16) & local [16..80) (~30 us)
+Pass 1  : Split-KV WHT-4b scan (72 splits = 144 CTAs = 1 full wave on V100, dead-row exp2f skip) + tile_max[tile][row][h]
+Pass 1b : 4-warp parallel combine of Pass 0 + Pass 1 splits (single inverse RHT + L_cold * mu_V) -> global (M_g, L_g, O_g)
+Pass 1c : Warp-coalesced tile filter (active_tiles/active_mask) + 144-CTA zero-spill TC window-union collector (records per-head hit bitmask)
+Pass 2a : 640-warp exact FP16 fetch: 2-way set-associative VRAM cache (4096 x 2 cold slots) -> UVA host_k/v on miss
+Pass 2b : Parallel exact+coarse Volta TC delta refinement (2 x 32 dense splits or 2 x 8 sparse splits, per-head tile skipping) + 4-warp final combine + optional sigmoid(gate)
+Pass 2c : 640-warp race-free 2-way VRAM cache writeback via atomic step-stamp deduplication
+```
+
+For sparse-selection models (`D=256`, `G=8` or `G=16`, up to 2,560 selected keys), Pass 1 stores its coarse logits in L2 (`tile_max`), enabling a zero-rescan ~3 to 4 us collector (`bnkv_sparse_collect_fast_k`) that avoids re-reading `k_q4`, followed by a parallel exact+coarse Tensor Core refinement kernel (`bnkv_sparse_refine_tc256_k`) whose coarse branch matches Pass 1 bit-for-bit to prevent delta cancellation error. For MLA models (`D=512`), a multi-head Tensor Core kernel groups 16 query heads per block to amortize WHT-4b latent unpacking 16x in shared memory and executes a 16-head union Pass 2 over the 2-way VRAM cache.
+
+**Bit-exact FP16 prefill:** During prefill, `host_k`/`host_v` is streamed through a single 16K-token (8 to 32 MB) VRAM staging tile into standard FlashAttention. Because 2048-row Tensor Core prefill (~3.4 ms per 8K keys) dominates a coalesced PCIe 3.0 transfer (~0.33 ms), prefill stays bit-exact FP16 at 99.2% of native FP16 throughput with no persistent FP16 KV cache in VRAM.
+
+---
+
+## 4. Experimental Evaluation
+
+### 4.1 Single-Layer Attention Accuracy (16K Real Context, Strictly Causal)
+
+| Method | VRAM Ratio | Muse rel L2 (cos) | Inkling rel L2 (cos) | Qwen4 rel L2 (cos) |
+|---|---:|---|---|---|
+| FP16 (exact) | 1.00x | 0.0000 (1.000000) | 0.0000 (1.000000) | 0.0000 (1.000000) |
+| Q8 (`q8_0`) | 1.88x | 0.0058 (0.999983) | 0.0063 (0.999983) | 0.0043 (0.999991) |
+| NVFP4 | 3.56x | 0.0999 (0.994739) | 0.1088 (0.994817) | 0.0716 (0.997681) |
+| **bnkv (`tau=1e-3`)** | **3.88x** | **0.0030 (0.999994)** | **0.0037 (0.999991)** | **0.0026 (0.999995)** |
+| **bnkv (`tau=3e-4`)** | **3.88x** | **0.0015 (0.999999)** | **0.0020 (0.999997)** | **0.0014 (0.999998)** |
+
+### 4.2 Full-Model End-to-End Quality Across Five Architectures (2x V100 32GB)
+
+| Model and Architecture | Depth | Format | KV VRAM Ratio | NLL (Top-1) | Mean KL | Max KL | Same Top-1 |
+|---|---|---|---:|---:|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 32K (1,024 toks) | FP16 | 1.00x | 1.85058 (56.45%) | 0.00000 | 0.0000 | 100.00% |
+| Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 32K (1,024 toks) | Q8 (`q8_0`) | 1.88x | 1.84926 | 0.00138 | 0.2176 | 98.34% |
+| Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 32K (1,024 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.85027 (56.45%)** | **<0.0001** | **0.0070** | **99.71%** |
+| Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | FP16 | 1.00x | 1.33065 | 0.00000 | 0.0000 | 100.00% |
+| Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.33064** | **0.00014** | **0.0070** | **99.22%** |
+| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | FP16 (`nsplit=32` / `16`) | 1.00x | 1.46710 (65.91%) | 0.00141 (ctrl) | 0.0492 | 97.72% (ctrl) |
+| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.46825 (66.35%)** | **0.00315** | **0.0980** | **98.07%** |
+| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | FP16 | 1.00x | 1.52107 (62.89%) | 0.00000 | 0.0000 | 100.00% |
+| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | Q8 (`--kv8`) | 1.88x | 1.52932 | 0.01084 | 1.8044 | 96.10% |
+| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.52580 (62.98%)** | **0.00629** | **0.3901** | **97.17%** |
+| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | FP16 | 1.00x | 0.73630 (85.06%) | 0.00000 | 0.0000 | 100.00% |
+| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73535 (85.50%)** | **0.00158** | **0.5363** | **99.03%** |
+| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | FP16 | 1.00x | 0.87118 (85.20%) | 0.00000 | 0.0000 | 100.00% |
+| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87584 (85.20%)** | **0.00315** | **0.7572** | **99.02%** |
+
+### 4.3 Decode Kernel Latency Scaling up to 1M Context (V100 `sm_70`, `H=16, Hkv=1, D=128, T=5`)
+
+| Context Length | FP16 TC Latency | bnkv Pass 1 | bnkv Total | bnkv / FP16 | FP16 VRAM (1L) | bnkv VRAM (1L) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32K | 147.6 us | 138.2 us | 238.8 us | 62% | 16.0 MB | 8.2 MB |
+| 128K | 478.3 us | 456.7 us | 567.0 us | 84% | 64.0 MB | 20.6 MB |
+| 256K | 916.2 us | 895.0 us | 1,020.5 us | 90% | 128.0 MB | 37.1 MB |
+| 524K | 1,818.9 us | 1,786.9 us | 1,941.4 us | 94% | 256.0 MB | 70.1 MB |
+| 1,048K (1M) | 3,643.4 us | 3,584.0 us | 3,768.0 us | 97% | 512.0 MB | 136.1 MB |
+
+### 4.4 End-to-End Decode Latency Across Five Architectures (2x V100 32GB, 5-Row Window, `tau=1e-3`)
+
+| Model (Eval Context) | FP16 (ms) | bnkv (ms) | Delta |
+|---|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (32K, TP=2) | 27.43 | 30.20 | +2.77 ms (+10.1%) |
+| Inkling-2-Mini (32K, TP=2) | 27.13 | 28.74 | +1.61 ms (+5.9%) |
+| Qwen4-35B-A3B (32K, QSA D=256) | 16.66 | 18.40 | +1.74 ms (+10.4%) |
+| NemoChonk-Nano-95B (32K, DSA D=256) | 13.80 | 15.34 | +1.54 ms (+11.2%) |
+| DeepSeek-V4.1-Flash (16K, MLA D=512) | 117.21 | 131.22 | +14.01 ms (+12.0%) |
+
+### 4.5 Needle Retrieval and Prefill Throughput
+- **128K needle retrieval** (Muse-Glimmer-1.5-30B, passphrase at pos 65,536): `CRIMSON-ZEPHYR-4729-APEX` (exact match).
+- **Prefill throughput:** 935 tok/s vs 943 tok/s native FP16 (99.2%) at 128K on Muse-Glimmer-1.5-30B; 2,135.7 tok/s at 32K on Inkling-2-Mini.
+
+### 4.6 VRAM Scaling (512K Context, Single Slot)
+
+| Model | FP16 VRAM | Q8 VRAM | bnkv VRAM | Host RAM Backing |
+|---|---:|---:|---:|---:|
+| Muse-Glimmer-1.5-30B (per GPU, TP=2) | 3.25 GiB | 1.73 GiB | 0.88 GiB | 6.50 GiB |
+| Inkling-2-Mini (per GPU, TP=2) | 8.00 GiB | 4.25 GiB | 2.15 GiB | 16.0 GiB |
+| Qwen4-35B-A3B (GPU 1 K+V) | 6.00 GiB | 3.19 GiB | 1.58 GiB | 11.0 GiB |
+
+---
+
+## 5. Future Work
+
+- **Ampere/Hopper Tensor Core path:** Adding `mma.m16n8k16` (`sm_80+`) and WGMMA (`sm_90`) specializations for Pass 0, Pass 1, and Pass 1c alongside the existing `sm_70` `mma.m8n8k4` and portable warp paths.
+- **Paged block-table addressing:** Supporting non-contiguous paged KV block tables directly inside `LayerBuf` for drop-in use with PagedAttention / FlashInfer serving runtimes.
+- **Asymmetric `K4b / V2b` profile (5.12x VRAM compression):** Our KV analysis shows that quantizing `V` to 2-bit while keeping `K` at 4-bit matches Q8 accuracy (rel L2 0.0054 to 0.0070, cos 0.99995 to 0.99998) at 5.12x VRAM reduction (2.7x smaller than Q8).

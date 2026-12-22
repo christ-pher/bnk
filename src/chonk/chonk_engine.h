@@ -19,6 +19,7 @@
 #include "core/vmem.h"
 #include "engine/engine.h"
 #include "engine/engine_api.h"
+#include "kernels/bnkv.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
 #include "kernels/moe.h"
@@ -137,9 +138,23 @@ private:
         // per block of the stage: GDP conv [3][C], state [H][K][V], verify snapshots; elastic MQA K / V / IK caches
         std::vector<DevBuf<float>> conv, ssm, conv_win, ssm_hist;
         std::vector<ElasticBuf> kc, vc, ikc;
+        std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
+        std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
+        std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;
+        std::vector<DevBuf<int32_t>> bnkv_cache_tag;
+        std::vector<DevBuf<uint32_t>> bnkv_cache_stamp;
+        std::vector<half *> bnkv_host_k, bnkv_host_v;
+        std::vector<BnkvLayerBuf> bnkv;
+        std::vector<int> bnkv_mean_frozen;
         // device pointer arrays for single-launch commit across all GDP blocks of this stage
         DevBuf<const float *> d_conv_win_ptrs, d_ssm_hist_ptrs;
         DevBuf<float *> d_conv_ptrs, d_ssm_ptrs;
+        ~SlotState() {
+            for (half * p : bnkv_host_k)
+                if (p) cudaFreeHost(p);
+            for (half * p : bnkv_host_v)
+                if (p) cudaFreeHost(p);
+        }
     };
 
     struct Stage {
@@ -177,6 +192,8 @@ private:
         DevBuf<float> h, sc, u, u2, u_moe, x;
         DevBuf<half> xh_sc;   // prefill fp16 shortcut read [W][E]
         DevBuf<float> proj, cy, dbb, o, q, ao, attn_scratch;
+        DevBuf<uint8_t> bnkv_sc_buf;
+        BnkvScratch bnkv_sc;
         DevBuf<float> rlog, lat, hbuf;
         DevBuf<float> iq, iw, iscore, sp_scratch;   // DSA: indexer queries / head weights, scores
         DevBuf<int32_t> isel, dsa_topk_scratch;
@@ -281,6 +298,7 @@ private:
 
     void ensure_ctx(int slot, int cells);
     void release_ctx(int slot, int cells);
+    void freeze_bnkv_means(int slot, int cur_pos);
     void evict_idle_for_stage(size_t si, int keep_slot, size_t need);
     void each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const;
     void each_stage_state(size_t si, int slot, const std::function<void(float *, size_t)> & fn) const;

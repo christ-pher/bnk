@@ -87,7 +87,7 @@ template <int G, int RG>
 __global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restrict__ q, const half * __restrict__ kc,
         const half * __restrict__ vc, const float * __restrict__ table, float * __restrict__ out,
         float * __restrict__ part_o, float * __restrict__ part_ml, int N, int H, int Hkv, int ring, int extent,
-        int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags) {
+        int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags, int k_off = 0, int k_lim = 0) {
     const bool uniform = flags & 1, sinkless = flags & 2;
     __shared__ __align__(16) half ks[kKeys * kKS];
     __shared__ __align__(16) half vt[kD * kVS];
@@ -100,14 +100,25 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restric
     const int rb0 = blockIdx.x * kRows * RG;          // the block's first row
     const int r0 = rb0 + (warp / G) * kRows;          // this warp's
     const int my_row = r0 + j;
-    // uniform: every row sees what the last row sees (a draft block: non-causal over itself, the window from its
-    // first row; the caller widens the window by the block's rows). The block's key range covers all its rows (the
-    // masks below are per row).
-    const int n_kv = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);   // keys the block may see, exclusive
-    const int lo = window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0;
-    const int per = nsplit > 1 ? ((n_kv - lo + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : n_kv - lo;
+    const int n_kv_raw = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);
+    const int n_kv = k_lim > 0 ? min(n_kv_raw, k_lim) : n_kv_raw;
+    const int lo = k_lim > 0 ? k_off : (window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0);
+    const int span = max(0, n_kv - lo);
+    const bool write_part = (nsplit > 1) || (k_lim > 0);
+    const int per = nsplit > 1 ? ((span + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : span;
     const int kbeg = lo + split * per, kend = min(n_kv, kbeg + per);
     const int KVD = Hkv * kD;
+    if (write_part && kbeg >= kend) {
+        if (lane < kRows) {
+            const int row = r0 + lane;
+            if (row < N) {
+                const int64_t th = ((int64_t) split * N + row) * H + h;
+                part_ml[th * 2] = -FLT_MAX;
+                part_ml[th * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
 
     const float scale2 = scale * kLog2e;
     uint32_t qa[16];
@@ -144,12 +155,14 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restric
         for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
             const int key = idx / (kD / 8), c8 = idx % (kD / 8);
             const int kk = min(k0 + key, kend - 1);
-            *(uint4 *) (ks + key * kKS + c8 * 8) = *(const uint4 *) (kc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+            const int cell = k_lim > 0 ? (kk - k_off) : (kk % ring);
+            *(uint4 *) (ks + key * kKS + c8 * 8) = *(const uint4 *) (kc + (int64_t) cell * KVD + hk * kD + c8 * 8);
         }
         for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
             const int key = idx % kKeys, c8 = idx / kKeys;
             const int kk = min(k0 + key, kend - 1);
-            const uint4 v = *(const uint4 *) (vc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+            const int cell = k_lim > 0 ? (kk - k_off) : (kk % ring);
+            const uint4 v = *(const uint4 *) (vc + (int64_t) cell * KVD + hk * kD + c8 * 8);
             const half * vh = (const half *) &v;
 #pragma unroll
             for (int i = 0; i < 8; ++i) vt[(c8 * 8 + i) * kVS + key] = vh[i];
@@ -269,7 +282,7 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restric
             }
         }
     }
-    if (nsplit == 1) {   // with the sink's zero logit: M = max(m, 0), L = l 2^(m - M) + 2^(-M)
+    if (!write_part) {   // with the sink's zero logit: M = max(m, 0), L = l 2^(m - M) + 2^(-M)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int rr = (i & 2) ? crow1 : crow0;
@@ -312,7 +325,7 @@ template <int G, int RG>
 __global__ void __launch_bounds__(32 * G * RG) k_attn_tc_keys(const float * __restrict__ q, const half * __restrict__ kc,
         const half * __restrict__ vc, const float * __restrict__ table, float * __restrict__ out,
         float * __restrict__ part_o, float * __restrict__ part_ml, int N, int H, int Hkv, int ring, int extent,
-        int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags) {
+        int window, Pos0 p0, float scale, int nsplit, int64_t ldq, int flags, int k_off = 0, int k_lim = 0) {
     const bool uniform = flags & 1, sinkless = flags & 2;
     __shared__ __align__(16) half ks[kKeys * kKS];
     __shared__ __align__(16) half vt[kD * kVS];
@@ -325,14 +338,25 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc_keys(const float * __re
     const int rb0 = blockIdx.x * kRows * RG;          // the block's first row
     const int r0 = rb0 + (warp / G) * kRows;          // this warp's
     const int my_row = r0 + j;
-    // uniform: every row sees what the last row sees (a draft block: non-causal over itself, the window from its
-    // first row; the caller widens the window by the block's rows). The block's key range covers all its rows (the
-    // masks below are per row).
-    const int n_kv = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);   // keys the block may see, exclusive
-    const int lo = window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0;
-    const int per = nsplit > 1 ? ((n_kv - lo + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : n_kv - lo;
+    const int n_kv_raw = uniform ? pos0 + N : min(pos0 + N, pos0 + rb0 + kRows * RG);
+    const int n_kv = k_lim > 0 ? min(n_kv_raw, k_lim) : n_kv_raw;
+    const int lo = k_lim > 0 ? k_off : (window > 0 ? max(0, (uniform ? pos0 + N - 1 : pos0 + rb0) - window + 1) : 0);
+    const int span = max(0, n_kv - lo);
+    const bool write_part = (nsplit > 1) || (k_lim > 0);
+    const int per = nsplit > 1 ? ((span + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : span;
     const int kbeg = lo + split * per, kend = min(n_kv, kbeg + per);
     const int KVD = Hkv * kD;
+    if (write_part && kbeg >= kend) {
+        if (lane < kRows) {
+            const int row = r0 + lane;
+            if (row < N) {
+                const int64_t th = ((int64_t) split * N + row) * H + h;
+                part_ml[th * 2] = -FLT_MAX;
+                part_ml[th * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
 
     const float scale2 = scale * kLog2e;
     uint32_t qa[64];
@@ -369,12 +393,14 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc_keys(const float * __re
         for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
             const int key = idx / (kD / 8), c8 = idx % (kD / 8);
             const int kk = min(k0 + key, kend - 1);
-            *(uint4 *) (ks + key * kKS + c8 * 8) = *(const uint4 *) (kc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+            const int cell = k_lim > 0 ? (kk - k_off) : (kk % ring);
+            *(uint4 *) (ks + key * kKS + c8 * 8) = *(const uint4 *) (kc + (int64_t) cell * KVD + hk * kD + c8 * 8);
         }
         for (int idx = threadIdx.x; idx < kKeys * (kD / 8); idx += kThreads) {
             const int key = idx % kKeys, c8 = idx / kKeys;
             const int kk = min(k0 + key, kend - 1);
-            const uint4 v = *(const uint4 *) (vc + (int64_t) (kk % ring) * KVD + hk * kD + c8 * 8);
+            const int cell = k_lim > 0 ? (kk - k_off) : (kk % ring);
+            const uint4 v = *(const uint4 *) (vc + (int64_t) cell * KVD + hk * kD + c8 * 8);
             const half * vh = (const half *) &v;
 #pragma unroll
             for (int i = 0; i < 8; ++i) vt[(c8 * 8 + i) * kVS + key] = vh[i];
@@ -472,7 +498,7 @@ __global__ void __launch_bounds__(32 * G * RG) k_attn_tc_keys(const float * __re
             }
         }
     }
-    if (nsplit == 1) {   // with the sink's zero logit: M = max(m, 0), L = l 2^(m - M) + 2^(-M)
+    if (!write_part) {   // with the sink's zero logit: M = max(m, 0), L = l 2^(m - M) + 2^(-M)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int rr = (i & 2) ? crow1 : crow0;
@@ -530,10 +556,50 @@ __global__ void k_attn_combine(const float * __restrict__ part_o, const float * 
     out[(int64_t) th * kD + i] = o / L;
 }
 
+// Merge tile (tile_o, tile_ml) into running (acc_o, acc_ml) in log2 space
+__global__ void k_ink_tile_merge(float * __restrict__ acc_o, float * __restrict__ acc_ml,
+                                 const float * __restrict__ tile_o, const float * __restrict__ tile_ml,
+                                 int first_tile) {
+    const int th = blockIdx.x;
+    const int i = threadIdx.x;
+    const float mt = tile_ml[th * 2], lt = tile_ml[th * 2 + 1];
+    if (first_tile) {
+        acc_o[(int64_t) th * kD + i] = lt > 0.f ? tile_o[(int64_t) th * kD + i] : 0.f;
+        if (i == 0) { acc_ml[th * 2] = mt; acc_ml[th * 2 + 1] = lt; }
+        return;
+    }
+    if (lt <= 0.f) return;
+    const float ma = acc_ml[th * 2], la = acc_ml[th * 2 + 1];
+    if (la <= 0.f) {
+        acc_o[(int64_t) th * kD + i] = tile_o[(int64_t) th * kD + i];
+        if (i == 0) { acc_ml[th * 2] = mt; acc_ml[th * 2 + 1] = lt; }
+        return;
+    }
+    const float M = fmaxf(ma, mt);
+    const float ca = exp2f(ma - M), ct = exp2f(mt - M);
+    acc_o[(int64_t) th * kD + i] = acc_o[(int64_t) th * kD + i] * ca + tile_o[(int64_t) th * kD + i] * ct;
+    if (i == 0) {
+        acc_ml[th * 2] = M;
+        acc_ml[th * 2 + 1] = la * ca + lt * ct;
+    }
+}
+
+// Finalize running (acc_o, acc_ml) with Inkling's virtual 0.0 sink logit
+__global__ void k_ink_tile_finalize(const float * __restrict__ acc_o, const float * __restrict__ acc_ml,
+                                    float * __restrict__ out) {
+    const int th = blockIdx.x;
+    const int i = threadIdx.x;
+    const float ma = acc_ml[th * 2], la = acc_ml[th * 2 + 1];
+    const float M = fmaxf(ma, 0.f);
+    const float ca = la > 0.f ? exp2f(ma - M) : 0.f;
+    const float inv = 1.f / (la * ca + exp2f(-M));
+    out[(int64_t) th * kD + i] = acc_o[(int64_t) th * kD + i] * ca * inv;
+}
+
 template <int G>
 void launch(const float * q, const half * kc, const half * vc, const float * table, float * out, float * part_o,
             float * part_ml, int N, int H, int Hkv, int ring, int extent, int window, Pos0 p0, float scale, int nsplit,
-            int64_t ldq, int flags, cudaStream_t s) {
+            int64_t ldq, int flags, cudaStream_t s, int k_off = 0, int k_lim = 0) {
     static const int rg_env = env_int("BNK_INK_ATTN_RG", 4);
     if (N >= 128 && rg_env == 4) {   // prompt chunks: 32 rows a block
         constexpr int RG = 4;
@@ -541,14 +607,14 @@ void launch(const float * q, const half * kc, const half * vc, const float * tab
         static const bool keys_env = env_int("BNK_INK_ATTN_KEYS", 1) != 0;
         if (keys_env)
             k_attn_tc_keys<G, RG><<<grid, 32 * G * RG, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring,
-                                                               extent, window, p0, scale, nsplit, ldq, flags);
+                                                               extent, window, p0, scale, nsplit, ldq, flags, k_off, k_lim);
         else
             k_attn_tc<G, RG><<<grid, 32 * G * RG, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring, extent,
-                                                          window, p0, scale, nsplit, ldq, flags);
+                                                          window, p0, scale, nsplit, ldq, flags, k_off, k_lim);
     } else {
         const dim3 grid((N + kRows - 1) / kRows, Hkv, nsplit);
         k_attn_tc<G, 1><<<grid, 32 * G, 0, s>>>(q, kc, vc, table, out, part_o, part_ml, N, H, Hkv, ring, extent, window,
-                                                p0, scale, nsplit, ldq, flags);
+                                                p0, scale, nsplit, ldq, flags, k_off, k_lim);
     }
     if (nsplit > 1) k_attn_combine<<<N * H, kD, 0, s>>>(part_o, part_ml, out, N, H, nsplit, (flags & 2) ? 1 : 0);
 }
@@ -585,6 +651,58 @@ void ink_attention_tc(const float * q, const float * R, const float * sink, cons
         default: throw std::runtime_error("ink_attention_tc: query heads per KV head");
     }
     check_launch("ink_attention_tc");
+}
+
+void ink_rel_table(const float * R, const float * sink, const float * rel_bias, int extent, int n_rel, int T, int H,
+                   float * table, cudaStream_t s, int64_t ldr, int64_t lds) {
+    if (!ldr) ldr = (int64_t) H * n_rel;
+    if (!lds) lds = H;
+    if (n_rel != 16) throw std::runtime_error("ink_rel_table: 16 relative channels");
+    if (T * H <= 256)
+        k_rel_table_small<<<dim3((extent + 256) / 256, T * H), 256, 0, s>>>(R, ldr, sink, lds, rel_bias, H, n_rel, extent, table);
+    else
+        k_rel_table<<<dim3((extent + 256) / 256, (T * H + 31) / 32), 256, 0, s>>>(R, ldr, sink, lds, rel_bias, T * H, H, n_rel,
+                                                                                  extent, table);
+}
+
+void ink_attention_prefill_staged(const float * q, const float * R, const float * sink, const half * host_k,
+                                  const half * host_v, const float * rel_bias, int extent, int n_rel, int pos0, int T,
+                                  int H, int KVH, int D, float scale, float * out, float * scratch, half * stage_k,
+                                  half * stage_v, cudaStream_t s, int64_t ldq, int64_t ldr, int64_t lds) {
+    if (!ldq) ldq = (int64_t) H * D;
+    if (!ldr) ldr = (int64_t) H * n_rel;
+    if (!lds) lds = H;
+    if (D != kD || H % KVH || n_rel != 16) throw std::runtime_error("ink_attention_prefill_staged: unsupported shape");
+    float * table = scratch;
+    float * acc_o = scratch + (size_t) T * H * (extent + 1);
+    float * acc_ml = acc_o + (size_t) T * H * kD;
+    float * tile_o = acc_ml + (size_t) T * H * 2;
+    float * tile_ml = tile_o + (size_t) T * H * kD;
+    ink_rel_table(R, sink, rel_bias, extent, n_rel, T, H, table, s, ldr, lds);
+
+    const int n_tot = pos0 + T;
+    const size_t row_bytes = (size_t) KVH * kD * sizeof(half);
+    const Pos0 p0{pos0, nullptr};
+    bool first = true;
+    for (int k_off = 0; k_off < n_tot; k_off += kInkStageTokens) {
+        const int k_cnt = std::min(kInkStageTokens, n_tot - k_off);
+        const int k_lim = k_off + k_cnt;
+        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
+                                   cudaMemcpyHostToDevice, s));
+        switch (H / KVH) {
+            case 1: launch<1>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;
+            case 2: launch<2>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;
+            case 3: launch<3>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;
+            case 4: launch<4>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;
+            default: throw std::runtime_error("ink_attention_prefill_staged: unsupported GQA ratio");
+        }
+        k_ink_tile_merge<<<T * H, kD, 0, s>>>(acc_o, acc_ml, tile_o, tile_ml, first ? 1 : 0);
+        first = false;
+    }
+    k_ink_tile_finalize<<<T * H, kD, 0, s>>>(acc_o, acc_ml, out);
+    check_launch("ink_attention_prefill_staged");
 }
 
 void ink_attention_plain(const float * q, int64_t ldq, const half * K, const half * V, int ring, int window,

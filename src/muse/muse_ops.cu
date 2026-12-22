@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "core/util.h"
 #include "dense/dense_dflash_ops.h"
 #include "dense/dense_ops.h"
 #include "kernels/actq.cuh"
@@ -283,6 +284,20 @@ __global__ void muse_qk_norm_rope_kv_k(float * __restrict__ q, const float * __r
     }
 }
 
+__global__ void muse_qk_norm_only_k(float * __restrict__ q, float * __restrict__ k, const float * __restrict__ qn,
+                                    const float * __restrict__ kn, int H, int Hkv, int D, float eps) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int i = threadIdx.x;
+    const bool isq = h < H;
+    const int hk = h - H;
+    float * ptr = isq ? (q + ((int64_t) t * H + h) * D) : (k + ((int64_t) t * Hkv + hk) * D);
+    const float x = ptr[i];
+    const float ss = bsum(x * x, sh);
+    ptr[i] = x * rsqrtf(ss / (float) D + eps) * (isq ? qn[i] : kn[i]);
+}
+
 // ------------------------------------------------------------------------------------------------ Tensor-Core D=128 Attention
 struct Pos0 {
     int value;
@@ -297,7 +312,8 @@ template <int G, bool Q8, int H_SPLIT = 1>
 __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
     const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16, float * __restrict__ part_o,
-    float * __restrict__ part_ml, int N, int H, int Hkv, Pos0 p0, int window, int ring, float scale, int nsplit) {
+    float * __restrict__ part_ml, int N, int H, int Hkv, Pos0 p0, int window, int ring, float scale, int nsplit,
+    int k_off = 0, int k_lim = 0) {
     __shared__ __align__(16) half ks[kKeys * kKS];
     __shared__ __align__(16) half vs[kKeys * kKS];
     __shared__ __align__(16) half ps[G][kRows * kKeys];
@@ -312,13 +328,15 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     const int r0 = blockIdx.x * kRows;
     const int my_row = r0 + j;
 
-    const int n_kv = min(pos0 + N, pos0 + r0 + kRows);
-    const int lo = window > 0 ? max(0, pos0 + r0 - window + 1) : 0;
+    const int n_kv_raw = min(pos0 + N, pos0 + r0 + kRows);
+    const int n_kv = k_lim > 0 ? min(n_kv_raw, k_lim) : n_kv_raw;
+    const int lo = k_lim > 0 ? k_off : (window > 0 ? max(0, pos0 + r0 - window + 1) : 0);
     const int span = max(0, n_kv - lo);
+    const bool write_part = (nsplit > 1) || (part_o != nullptr);
     const int per = nsplit > 1 ? ((span + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : span;
     const int kbeg = lo + split * per;
     const int kend = min(n_kv, kbeg + per);
-    if (nsplit > 1 && kbeg >= kend) {
+    if (write_part && kbeg >= kend) {
         if (lane < kRows) {
             const int row = r0 + lane;
             if (row < N) {
@@ -358,7 +376,7 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
         for (int idx = threadIdx.x; idx < kKeys * (kD128 / 8); idx += kThreads) {
             const int key = idx / (kD128 / 8), c8 = idx % (kD128 / 8);
             const int kk = min(k0 + key, kend - 1);
-            const int cell = ring > 0 ? (kk % ring) : kk;
+            const int cell = k_lim > 0 ? (kk - k_off) : (ring > 0 ? (kk % ring) : kk);
             const int64_t krow = (int64_t) cell * Hkv + hk;
             *(uint4 *) (ks + key * kKS + c8 * 8) = kv_load8<Q8>(kc, krow, kD128, c8 * 8);
             *(uint4 *) (vs + key * kKS + c8 * 8) = kv_load8<Q8>(vc, krow, kD128, c8 * 8);
@@ -472,7 +490,7 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
         }
     }
 
-    if (nsplit == 1) {
+    if (!write_part) {
         const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -652,7 +670,8 @@ bool dispatch_tc(const float * q, const half * kc, const half * vc, const float 
                  float scale, int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s) {
     static const bool tc_on = !getenv("BNK_MUSE_ATTN_TC") || atoi(getenv("BNK_MUSE_ATTN_TC")) != 0;
     static const bool use_g16 = !getenv("BNK_MUSE_ATTN_G16") || atoi(getenv("BNK_MUSE_ATTN_G16")) != 0;
-    if (!tc_on || D != kD128 || H % Hkv != 0 || N < 1 || (kv_mode() != KV_F16 && kv_mode() != KV_Q8)) return false;
+    if (!tc_on || D != kD128 || H % Hkv != 0 || N < 1 || (kv_mode() != KV_F16 && kv_mode() != KV_Q8 && kv_mode() != KV_BNKV))
+        return false;
     switch (H / Hkv) {
         case 1:
             return launch_tc<1>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
@@ -1275,14 +1294,21 @@ void muse_pf_post_pre_norm_f16(float * res, const float * x_f32, const half * a1
 void muse_qk_norm_rope_kv(float * q, const float * k, const float * v, const float * qn, const float * kn,
                           half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
                           const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s) {
-    if (kv_mode() != KV_F16 && D % 32 != 0) {
+    if (kv_mode() != KV_F16 && kv_mode() != KV_BNKV && D % 32 != 0) {
         fprintf(stderr, "muse_qk_norm_rope_kv: quantized KV requires D %% 32 == 0\n");
         abort();
     }
-    kv_dispatch(kv_mode(), [&](auto m) {
+    // Under bnkv, SWA layers stay exact FP16
+    const int eff = (kv_mode() == KV_BNKV) ? KV_F16 : kv_mode();
+    kv_dispatch(eff, [&](auto m) {
         muse_qk_norm_rope_kv_k<decltype(m)::value><<<dim3(T, H + Hkv), D, 0, s>>>(
             q, k, v, qn, kn, kcache, vcache, H, Hkv, D, n_rot, base, pos0_dev, ring, use_rope ? 1 : 0, eps);
     });
+}
+
+void muse_qk_norm_only(float * q, float * k, const float * qn, const float * kn, int T, int H, int Hkv, int D,
+                       float eps, cudaStream_t s) {
+    muse_qk_norm_only_k<<<dim3(T, H + Hkv), D, 0, s>>>(q, k, qn, kn, H, Hkv, D, eps);
 }
 
 int muse_decode_splits() {
@@ -1333,6 +1359,92 @@ void muse_attn_prefill(const float * q, const half * kcache, const half * vcache
         muse_attn_ref_k<decltype(m)::value><<<N * H, 32, 0, s>>>(
             q, kcache, vcache, gate, out, out16, N, H, Hkv, D, Pos0{pos0, nullptr}, window, ring, scale);
     });
+}
+
+__global__ void muse_attn_tile_merge_k(float * __restrict__ acc_o, float * __restrict__ acc_ml,
+                                       const float * __restrict__ tile_o, const float * __restrict__ tile_ml,
+                                       const float * __restrict__ gate, half * __restrict__ out16, int N, int H,
+                                       int is_first, int is_last) {
+    const int th = blockIdx.x;
+    const int lane = threadIdx.x;   // 0..31 -> float4 (D=128)
+    const float tm = tile_ml[th * 2];
+    const float tl = tile_ml[th * 2 + 1];
+    float am = is_first ? -FLT_MAX : acc_ml[th * 2];
+    float al = is_first ? 0.f : acc_ml[th * 2 + 1];
+
+    float4 ao = is_first ? make_float4(0.f, 0.f, 0.f, 0.f) : ((const float4 *) (acc_o + (int64_t) th * kD128))[lane];
+    if (tl > 0.f) {
+        const float4 to = ((const float4 *) (tile_o + (int64_t) th * kD128))[lane];
+        if (al == 0.f) {
+            am = tm;
+            al = tl;
+            ao = to;
+        } else {
+            const float mn = fmaxf(am, tm);
+            const float ca = exp2f(am - mn);
+            const float ct = exp2f(tm - mn);
+            al = al * ca + tl * ct;
+            ao = make_float4(ao.x * ca + to.x * ct, ao.y * ca + to.y * ct, ao.z * ca + to.z * ct, ao.w * ca + to.w * ct);
+            am = mn;
+        }
+    }
+
+    if (!is_last) {
+        ((float4 *) (acc_o + (int64_t) th * kD128))[lane] = ao;
+        if (lane == 0) {
+            acc_ml[th * 2] = am;
+            acc_ml[th * 2 + 1] = al;
+        }
+    } else {
+        const float inv = al > 0.f ? 1.f / al : 0.f;
+        const int64_t off = (int64_t) th * kD128 + lane * 4;
+        float4 res;
+        if (gate) {
+            const float4 g = *(const float4 *) (gate + off);
+            res = make_float4(ao.x * inv * sigmoid_(g.x), ao.y * inv * sigmoid_(g.y), ao.z * inv * sigmoid_(g.z),
+                              ao.w * inv * sigmoid_(g.w));
+        } else {
+            res = make_float4(ao.x * inv, ao.y * inv, ao.z * inv, ao.w * inv);
+        }
+        store_h4(out16 + off, res);
+    }
+}
+
+void muse_attn_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
+                              float * acc_o, float * acc_ml, float * tile_o, float * tile_ml, const float * gate,
+                              int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16) {
+    const int tot = pos0 + N;
+    const int G = H / Hkv;
+    for (int k0 = 0; k0 < tot; k0 += kMusePfStageToks) {
+        const int kn = std::min(kMusePfStageToks, tot - k0);
+        const size_t bytes = (size_t) kn * Hkv * D * sizeof(half);
+        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
+        const bool is_first = (k0 == 0);
+        const bool is_last = (k0 + kn >= tot);
+        const bool single = is_first && is_last;
+        const dim3 grid((N + kRows - 1) / kRows, Hkv, 1);
+        float * po = single ? nullptr : tile_o;
+        float * pml = single ? nullptr : tile_ml;
+        half * o16 = single ? out16 : nullptr;
+        if (G == 16) {
+            muse_attn_tc_k<16, false, 1><<<grid, 32 * 16, 0, s>>>(
+                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
+                k0 + kn);
+        } else if (G == 8) {
+            muse_attn_tc_k<8, false, 1><<<grid, 32 * 8, 0, s>>>(
+                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
+                k0 + kn);
+        } else {
+            muse_attn_tc_k<4, false, 1><<<grid, 32 * 4, 0, s>>>(
+                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
+                k0 + kn);
+        }
+        if (!single) {
+            muse_attn_tile_merge_k<<<N * H, 32, 0, s>>>(acc_o, acc_ml, tile_o, tile_ml, gate, out16, N, H,
+                                                        is_first ? 1 : 0, is_last ? 1 : 0);
+        }
+    }
 }
 
 void muse_swiglu_strided_f16(const float * gu, half * out16, int N, int FF, cudaStream_t s) {

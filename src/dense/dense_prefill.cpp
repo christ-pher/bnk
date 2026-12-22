@@ -68,13 +68,26 @@ void DenseEngine::pf_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
     if (L.lora_qkv.valid()) pf_lora(L.lora_qkv, gemm_.xbuf(), nullptr, E, N, p.qfull, H * D * 2, p.k, Hkv * D, p.v, Hkv * D);
-    attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[il], cur_->vc[il], N, H, Hkv, D, c.n_rot, c.rope_base,
-              &d_par_->pos0, c.rms_eps, st_, mrope_of(cur_));
+    const half * kc_pf = kv_bnkv() ? cur_->bnkv[il].host_k : cur_->kc[il].p;
+    const half * vc_pf = kv_bnkv() ? cur_->bnkv[il].host_v : cur_->vc[il].p;
+    if (kv_bnkv()) {
+        BnkvLayerBuf & lb = cur_->bnkv[il];
+        attn_prep_bnkv(p.qfull, p.k, F(L.q_norm), F(L.k_norm), p.q, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
+                       c.rms_eps, st_, mrope_of(cur_));
+        bnkv_store_kv(p.k, p.v, lb, N, Hkv, D, nullptr, pos0, st_);
+        if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
+            bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
+            lb.mu_frozen = true;
+        }
+    } else {
+        attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[il], cur_->vc[il], N, H, Hkv, D, c.n_rot,
+                  c.rope_base, &d_par_->pos0, c.rms_eps, st_, mrope_of(cur_));
+    }
     // the tensor-core kernel (head dim 256); BNK_PF_ATTN_TC=0: the one-warp-per-row kernel
     static const bool tc = !getenv("BNK_PF_ATTN_TC") || atoi(getenv("BNK_PF_ATTN_TC")) != 0;
     if (!(tc &&
-          attention_prefill_tc(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_)))
-        attention_prefill(p.q, cur_->kc[il], cur_->vc[il], p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+          attention_prefill_tc(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_)))
+        attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
     if (L.lora_o.valid()) pf_lora(L.lora_o, nullptr, p.ao, H * D, N, p.out, E);
 }

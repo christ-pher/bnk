@@ -291,8 +291,9 @@ void DenseEngine::tp_enable_p2p(DenseEngine * a, DenseEngine * b, bool verbose) 
 
 void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
-    if (opt.kv_mode >= 2) throw std::runtime_error("the dense engine's K/V cache is fp16 or 8-bit (--kv8): FP8 / NVFP4 cells are the main engine's");
-    kv_set_q8(opt.kv_mode_eff() == 1);
+    if (opt.kv_mode == 2 || opt.kv_mode == 3)
+        throw std::runtime_error("the dense engine's K/V cache is fp16, 8-bit (--kv8), or bnkv (--kv-type bnkv): FP8 / NVFP4 cells are the main engine's");
+    kv_set_mode(opt.kv_mode_eff());
     const bool head = head_ == this;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (cudaSetDeviceFlags(cudaDeviceMapHost) != cudaSuccess) cudaGetLastError();
@@ -330,6 +331,11 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
     attn_o_.alloc(W * c.n_head * c.head_dim);
     attn_scratch_.alloc(std::max(attention_scratch_floats(W, c.n_head, c.head_dim, opt.max_ctx),
                                  attention_decode_tc_scratch_floats(W, c.n_head, c.head_dim)));
+    if (kv_bnkv()) {
+        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx));
+        CUDA_CHECK(cudaMemset(bnkv_sc_buf_.p, 0, bnkv_sc_buf_.n));
+        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx);
+    }
     sg_.alloc(W * FF); su_.alloc(W * FF);
     if (model_.lora_width) lora_t_.alloc((size_t) W * model_.lora_width);
     if (last_) logits_.alloc((size_t) W * c.n_vocab);
@@ -377,7 +383,8 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
     size_t state_bytes = 0, kv_cell_bytes = 0;
     for (int il = l0_; il < l1_; ++il) {
         if (c.is_attn(il)) {
-            kv_cell_bytes += 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            kv_cell_bytes += kv_bnkv() ? (size_t) c.n_head_kv * (c.head_dim + 4)
+                                       : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
         } else {
             for (int l = 0; l < (first() && last_ ? 1 : kLanes); ++l) {
                 gdn_co_[l][il].alloc((size_t) W * C);
@@ -460,13 +467,60 @@ void DenseEngine::alloc_seq(Seq & q) {
     q.vc.resize(c.n_layer);
     q.kv_k = std::vector<ElasticBuf>(c.n_layer);
     q.kv_v = std::vector<ElasticBuf>(c.n_layer);
+    q.kv_k_sc = std::vector<ElasticBuf>(c.n_layer);
+    q.kv_v_sc = std::vector<ElasticBuf>(c.n_layer);
+    if (kv_bnkv()) {
+        q.bnkv_mu_k.resize(c.n_layer);
+        q.bnkv_mu_v.resize(c.n_layer);
+        q.bnkv_cache_k.resize(c.n_layer);
+        q.bnkv_cache_v.resize(c.n_layer);
+        q.bnkv_cache_tag.resize(c.n_layer);
+        q.bnkv_cache_stamp.resize(c.n_layer);
+        q.bnkv_host_k.assign(c.n_layer, nullptr);
+        q.bnkv_host_v.assign(c.n_layer, nullptr);
+        q.bnkv.resize(c.n_layer);
+    }
     for (int il = l0_; il < l1_; ++il) {
         if (c.is_attn(il)) {
-            const size_t kv = (size_t) opt_.max_ctx * c.n_head_kv * kv_row_halves(c.head_dim);
-            q.kv_k[il].reserve(kv * sizeof(half), &budget_, "KV cache");
-            q.kv_v[il].reserve(kv * sizeof(half), &budget_, "KV cache");
-            q.kc[il].view(q.kv_k[il].as<half>(), kv);
-            q.vc[il].view(q.kv_v[il].as<half>(), kv);
+            if (kv_bnkv()) {
+                const int Hkv = c.n_head_kv, D = c.head_dim;
+                const size_t q4_b = (size_t) opt_.max_ctx * Hkv * (D / 2);
+                const size_t sc_b = (size_t) opt_.max_ctx * Hkv * sizeof(half);
+                q.kv_k[il].reserve(q4_b, &budget_, "bnkv K4");
+                q.kv_v[il].reserve(q4_b, &budget_, "bnkv V4");
+                q.kv_k_sc[il].reserve(sc_b, &budget_, "bnkv Ksc");
+                q.kv_v_sc[il].reserve(sc_b, &budget_, "bnkv Vsc");
+                q.bnkv_mu_k[il].alloc((size_t) Hkv * D);
+                q.bnkv_mu_v[il].alloc((size_t) Hkv * D);
+                q.bnkv_cache_k[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_v[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_tag[il].alloc((size_t) Hkv * kBnkvCacheCap);
+                q.bnkv_cache_stamp[il].alloc((size_t) Hkv * kBnkvCacheCap);
+                const size_t hb = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
+                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[il], hb, cudaHostAllocMapped | cudaHostAllocPortable));
+                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[il], hb, cudaHostAllocMapped | cudaHostAllocPortable));
+                BnkvLayerBuf & lb = q.bnkv[il];
+                lb.k_q4 = q.kv_k[il].as<uint8_t>();
+                lb.v_q4 = q.kv_v[il].as<uint8_t>();
+                lb.k_sc = q.kv_k_sc[il].as<half>();
+                lb.v_sc = q.kv_v_sc[il].as<half>();
+                lb.host_k = q.bnkv_host_k[il];
+                lb.host_v = q.bnkv_host_v[il];
+                lb.mu_k = q.bnkv_mu_k[il].p;
+                lb.mu_v = q.bnkv_mu_v[il].p;
+                lb.cache_k = q.bnkv_cache_k[il].p;
+                lb.cache_v = q.bnkv_cache_v[il].p;
+                lb.cache_tag = q.bnkv_cache_tag[il].p;
+                lb.cache_stamp = q.bnkv_cache_stamp[il].p;
+                lb.mu_frozen = false;
+                bnkv_layer_reset(lb, Hkv, D, st_);
+            } else {
+                const size_t kv = (size_t) opt_.max_ctx * c.n_head_kv * kv_row_halves(c.head_dim);
+                q.kv_k[il].reserve(kv * sizeof(half), &budget_, "KV cache");
+                q.kv_v[il].reserve(kv * sizeof(half), &budget_, "KV cache");
+                q.kc[il].view(q.kv_k[il].as<half>(), kv);
+                q.vc[il].view(q.kv_v[il].as<half>(), kv);
+            }
         } else {
             q.conv_buf[il].alloc((size_t) (c.ssm_conv - 1 + W) * C);
             q.ssm_state[il].alloc((size_t) c.ssm_vheads * c.ssm_state * c.ssm_state);
@@ -524,13 +578,25 @@ void DenseEngine::map_ctx(int cells) {
     const bool grow = cells > cur_->ctx_mapped;
     for (int il = 0; il < c.n_layer; ++il) {
         if (!cur_->kv_k[il].reserved()) continue;
-        const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
-        if (grow) {
-            cur_->kv_k[il].ensure(kv);
-            cur_->kv_v[il].ensure(kv);
+        if (kv_bnkv()) {
+            const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
+            const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
+            if (grow) {
+                cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
+                cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
+            } else {
+                cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
+                cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
+            }
         } else {
-            cur_->kv_k[il].shrink_to(kv);
-            cur_->kv_v[il].shrink_to(kv);
+            const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            if (grow) {
+                cur_->kv_k[il].ensure(kv);
+                cur_->kv_v[il].ensure(kv);
+            } else {
+                cur_->kv_k[il].shrink_to(kv);
+                cur_->kv_v[il].shrink_to(kv);
+            }
         }
     }
     if (mtp_.loaded()) {
@@ -542,8 +608,12 @@ void DenseEngine::map_ctx(int cells) {
 
 size_t DenseEngine::kv_bytes_mapped() const {
     size_t b = 0;
-    for (const auto & q : seqs_)
-        for (size_t il = 0; il < q->kv_k.size(); ++il) b += q->kv_k[il].mapped() + q->kv_v[il].mapped();
+    for (const auto & q : seqs_) {
+        for (size_t il = 0; il < q->kv_k.size(); ++il)
+            b += q->kv_k[il].mapped() + q->kv_v[il].mapped() + q->kv_k_sc[il].mapped() + q->kv_v_sc[il].mapped();
+        for (size_t il = 0; il < q->bnkv_cache_k.size(); ++il)
+            b += q->bnkv_cache_k[il].n * 2 + q->bnkv_cache_v[il].n * 2 + q->bnkv_cache_tag[il].n * 4 + q->bnkv_cache_stamp[il].n * 4;
+    }
     if (mtp_.loaded()) b += mtp_.ctx_bytes_mapped();
     return b + (next_ ? next_->kv_bytes_mapped() : 0);
 }
@@ -636,6 +706,9 @@ void DenseEngine::reset_here() {
         if (!c.is_attn(il)) {
             CUDA_CHECK(cudaMemsetAsync(cur_->conv_buf[il].p, 0, cur_->conv_buf[il].n * 4, st_));
             CUDA_CHECK(cudaMemsetAsync(cur_->ssm_state[il].p, 0, cur_->ssm_state[il].n * 4, st_));
+        } else if (kv_bnkv()) {
+            cur_->bnkv[il].mu_frozen = false;
+            bnkv_layer_reset(cur_->bnkv[il], c.n_head_kv, c.head_dim, st_);
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -715,14 +788,23 @@ void DenseEngine::attn(int il, int T) {
         const int * pos0 = &d_par_[wi].pos0;
         const size_t r = (size_t) w.r0;
         float * qw = q_.p + r * H * D, * qf = qfull_.p + r * H * D * 2, * ao = attn_o_.p + r * H * D;
-        attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[il], w.q->vc[il],
-                  w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, c.rms_eps, st_, mrope_of(w.q));
-        // the tensor-core split-KV kernel (one pass over the cache for the window's rows and the KV head's
-        // query heads); BNK_ATTN_TC=0: the one-row-per-block kernel
-        static const bool tc = !getenv("BNK_ATTN_TC") || atoi(getenv("BNK_ATTN_TC")) != 0;
-        if (!(tc && attention_decode_tc(qw, w.q->kc[il], w.q->vc[il], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
-                                        attn_scratch_, st_)))
-            attention(qw, w.q->kc[il], w.q->vc[il], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D), attn_scratch_, st_);
+        if (kv_bnkv()) {
+            const BnkvLayerBuf & lb = w.q->bnkv[il];
+            attn_prep_bnkv(qf, k_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.T, H, Hkv, D, c.n_rot, c.rope_base,
+                           pos0, c.rms_eps, st_, mrope_of(w.q));
+            bnkv_store_kv(k_.p + r * Hkv * D, v_.p + r * Hkv * D, lb, w.T, Hkv, D, pos0, 0, st_);
+            bnkv_attn_decode(qw, lb, qf, ao, w.T, H, Hkv, D, pos0, 0, 1.f / sqrtf((float) D), bnkv_sc_, st_,
+                             nullptr, 0, BnkvBias{nullptr, 0, false, 0, true});
+        } else {
+            attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[il], w.q->vc[il],
+                      w.T, H, Hkv, D, c.n_rot, c.rope_base, pos0, c.rms_eps, st_, mrope_of(w.q));
+            // the tensor-core split-KV kernel (one pass over the cache for the window's rows and the KV head's
+            // query heads); BNK_ATTN_TC=0: the one-row-per-block kernel
+            static const bool tc = !getenv("BNK_ATTN_TC") || atoi(getenv("BNK_ATTN_TC")) != 0;
+            if (!(tc && attention_decode_tc(qw, w.q->kc[il], w.q->vc[il], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
+                                            attn_scratch_, st_)))
+                attention(qw, w.q->kc[il], w.q->vc[il], qf, ao, w.T, H, Hkv, D, pos0, 1.f / sqrtf((float) D), attn_scratch_, st_);
+        }
     }
     dbg(st_, tp_rank_, il, "attn_gated", attn_o_, (size_t) T * H * D);
     quantize_act(attn_o_, H * D, T, H * D, act_, st_);
@@ -1034,6 +1116,14 @@ void DenseEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane) {
         if (!q->used) { q->used = true; reset_here(); }
         if (pos() + b.T > opt_.max_ctx) { use(keep); throw std::runtime_error("context full"); }
         ensure_ctx_here(pos() + b.T + kMaxWindowDense);
+        if (kv_bnkv() && pos() >= kBnkvMeanWarmup) {
+            const Config & c = model_.lc;
+            for (int il = l0_; il < l1_; ++il) {
+                if (!c.is_attn(il) || q->bnkv[il].mu_frozen) continue;
+                bnkv_freeze_mean_and_repack(q->bnkv[il], c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pos(), st_);
+                q->bnkv[il].mu_frozen = true;
+            }
+        }
         const int r0 = wins_.empty() ? 0 : wins_.back().r0 + wins_.back().T;
         wins_.push_back(Win{q, r0, b.T, pos(), b.commit_all});
         q->history.insert(q->history.end(), b.tokens, b.tokens + b.T);

@@ -54,6 +54,7 @@ add_library(bnk_core STATIC
   src/kernels/moe.cu
   src/kernels/moe_tc.cu
   src/kernels/qsa.cu
+  src/kernels/bnkv.cu
   src/engine/engine.cpp
   src/engine/mtp.cpp
   src/engine/generate.cpp
@@ -129,6 +130,9 @@ add_executable(test_ablit tests/test_ablit.cu)
 target_link_libraries(test_ablit PRIVATE bnk_core)
 add_executable(test_kvq tests/test_kvq.cu)
 target_link_libraries(test_kvq PRIVATE bnk_core)
+add_executable(test_bnkv tests/test_bnkv.cu)
+target_link_libraries(test_bnkv PRIVATE bnk_core)
+target_compile_options(test_bnkv PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>)
 add_executable(test_inkling tests/test_inkling.cpp)
 target_link_libraries(test_inkling PRIVATE bnk_core)
 add_executable(test_chonk_dsa tests/test_chonk_dsa.cu)
