@@ -20,7 +20,7 @@
 
 namespace bnk {
 
-enum KvMode : int { KV_F16 = 0, KV_Q8 = 1, KV_FP8 = 2, KV_NVFP4 = 3 };
+enum KvMode : int { KV_F16 = 0, KV_Q8 = 1, KV_FP8 = 2, KV_NVFP4 = 3, KV_BNKV = 4 };
 
 __host__ __device__ constexpr int64_t kv_row_halves_of(int mode, int D) {
     return mode == KV_Q8 ? D / 2 + D / 32 : mode == KV_FP8 ? D / 2 : mode == KV_NVFP4 ? D / 4 + D / 32 : D;

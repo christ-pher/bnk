@@ -275,8 +275,13 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
     if (pos0 > origin) ds_ring_read(cur_->ring[il], origin, p.kwin, origin, pos0, D, st_);
     ds_kv_prep(p.kvr, F(L.kv_norm), p.kwin, N, D, R, d_pos0, rope_of(il), c.eps, st_, origin);
     if (src) {
-        ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
-                    F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+        if (kv_bnkv())
+            ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
+                             (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
+                             cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+        else
+            ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
+                        F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
         ds_compress_commit(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], N, ratio, D, d_pos0, st_);
     }
     const float scale = 1.f / sqrtf((float) D);
@@ -310,7 +315,8 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 ds_topk_select(p.scores, lds_, n, ratio, c.idx_topk, pj, cand, c.cand_bs, p.idx.p + row * c.idx_topk, st_);
             }
         }
-        ds_attention(p.q, p.kwin, cur_->ckc[ks], p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o, N, H, D,
+        ds_attention(p.q, p.kwin, kv_bnkv() ? cur_->ckc_host_dev[ks] : cur_->ckc[ks].p,
+                     p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o, N, H, D,
                      c.window, R, d_pos0, rope_of(il),
                      scale, st_, origin);
     } else {
@@ -342,8 +348,13 @@ void DsEngine::pf_kv_only(int il, int c_, int N) {
     f32_to_f16(p.xnc, gemm_.xbuf(), (int64_t) N * E, st_);
     gemm_.run_h(L.comp_kv, gemm_.xbuf(), E, N, p.ckv, D);
     if (ratio > 1) gemm_.run_h(L.comp_gate, gemm_.xbuf(), E, N, p.sc, D);
-    ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
-                F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+    if (kv_bnkv())
+        ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
+                         (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
+                         cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
+    else
+        ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
+                    F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
     ds_compress_commit(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], N, ratio, D, d_pos0, st_);
 }
 
@@ -1033,9 +1044,17 @@ void DsEngine::help_sync(bool to_helper, int n) {
         total += (size_t) kDsRing * D * sizeof(half);
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) n / c.ratio[il];
-        copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
+        if (kv_bnkv()) {
+            copy(b.ckc_q4[il].p, a.ckc_q4[il].p, rows * (D / 2));
+            copy(b.ckc_sc[il].p, a.ckc_sc[il].p, rows * 2 * sizeof(half));
+            if (rows) memcpy(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half));
+            total += rows * (D / 2 + 4);
+        } else {
+            copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
+            total += rows * D * sizeof(half);
+        }
         copy(b.ikc[il].p, a.ikc[il].p, rows * ID * sizeof(half));
-        total += rows * (D + ID) * sizeof(half);
+        total += rows * ID * sizeof(half);
         if (c.ratio[il] > 1) {
             copy(b.st_kv[il].p, a.st_kv[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));
             copy(b.st_sc[il].p, a.st_sc[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));

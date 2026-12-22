@@ -1,0 +1,212 @@
+// Standalone verification suite for bnkv:
+//   1. RHT-128 & RHT-256 exact self-inverse orthogonality
+//   2. End-to-end Dual-Regime Exact Attention accuracy on 32K context with planted needles (both D=128 & D=256)
+//   3. CUDA Graph capture & replay verification + latency benchmark
+#include "bnkv.h"
+#include "bnkv.cuh"
+
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(x)                                                               \
+    do {                                                                       \
+        cudaError_t _e = (x);                                                  \
+        if (_e != cudaSuccess) {                                               \
+            fprintf(stderr, "CUDA error %s at line %d\n", cudaGetErrorString(_e), __LINE__); \
+            exit(1);                                                           \
+        }                                                                      \
+    } while (0)
+
+template <int E>
+__global__ void wht_rt_k(const float * in, float * out) {
+    float v[E];
+    const int lane = threadIdx.x & 31;
+    for (int i = 0; i < E; ++i) v[i] = in[lane * E + i];
+    bnkv::rht_fwd<E>(v);
+    bnkv::rht_inv<E>(v);
+    for (int i = 0; i < E; ++i) out[lane * E + i] = v[i];
+}
+
+template <int E>
+__global__ void ref_fp16_k(const float * q, const half * kc, const half * vc, float * out, int T, int H, int Hkv,
+                           int pos0, float scale) {
+    constexpr int D = 32 * E;
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int hk = h / (H / Hkv);
+    const int lane = threadIdx.x & 31;
+    const int qpos = pos0 + t;
+    float qv[E], acc[E];
+    for (int i = 0; i < E; ++i) { qv[i] = q[((int64_t) t * H + h) * D + lane * E + i]; acc[i] = 0.f; }
+    float m = -FLT_MAX, l = 0.f;
+    for (int p = 0; p <= qpos; ++p) {
+        const int64_t row = (int64_t) p * Hkv + hk;
+        float dot = 0.f;
+        for (int i = 0; i < E; ++i) dot += qv[i] * __half2float(kc[row * D + lane * E + i]);
+        const float s = bnkv::wsum(dot) * scale;
+        const float mn = fmaxf(m, s);
+        const float c = (m == -FLT_MAX) ? 0.f : __expf(m - mn);
+        const float pr = __expf(s - mn);
+        l = l * c + pr;
+        for (int i = 0; i < E; ++i) acc[i] = acc[i] * c + pr * __half2float(vc[row * D + lane * E + i]);
+        m = mn;
+    }
+    const float inv = l > 0.f ? 1.f / l : 0.f;
+    for (int i = 0; i < E; ++i) out[((int64_t) t * H + h) * D + lane * E + i] = acc[i] * inv;
+}
+
+static bool test_rht() {
+    for (int D : {128, 256}) {
+        std::vector<float> hin(D), hout(D);
+        for (int i = 0; i < D; ++i) hin[i] = sinf(i * 1.13f) * 4.2f - cosf(i * 0.29f);
+        float * din, * dout;
+        CHECK(cudaMalloc(&din, D * 4));
+        CHECK(cudaMalloc(&dout, D * 4));
+        CHECK(cudaMemcpy(din, hin.data(), D * 4, cudaMemcpyHostToDevice));
+        if (D == 128) wht_rt_k<4><<<1, 32>>>(din, dout);
+        else wht_rt_k<8><<<1, 32>>>(din, dout);
+        CHECK(cudaMemcpy(hout.data(), dout, D * 4, cudaMemcpyDeviceToHost));
+        cudaFree(din); cudaFree(dout);
+        float mx = 0.f;
+        for (int i = 0; i < D; ++i) mx = fmaxf(mx, fabsf(hin[i] - hout[i]));
+        printf("[RHT D=%d] max roundtrip err = %.3e %s\n", D, mx, mx < 1e-5f ? "PASS" : "FAIL");
+        if (mx >= 1e-5f) return false;
+    }
+    return true;
+}
+
+static bool test_attention(int D, int H, int Hkv, int N, int T) {
+    const float scale = 1.f / sqrtf((float) D);
+    const int pos0 = N - T;
+
+    bnkv::LayerBuf lb;
+    CHECK(cudaMalloc(&lb.k_q4, (size_t) N * Hkv * (D / 2)));
+    CHECK(cudaMalloc(&lb.v_q4, (size_t) N * Hkv * (D / 2)));
+    CHECK(cudaMalloc(&lb.k_sc, (size_t) N * Hkv * sizeof(half)));
+    CHECK(cudaMalloc(&lb.v_sc, (size_t) N * Hkv * sizeof(half)));
+    CHECK(cudaMalloc(&lb.mu_k, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.mu_v, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.cache_k, (size_t) Hkv * bnkv::kCacheCap * D * sizeof(half)));
+    CHECK(cudaMalloc(&lb.cache_v, (size_t) Hkv * bnkv::kCacheCap * D * sizeof(half)));
+    CHECK(cudaMalloc(&lb.cache_tag, (size_t) Hkv * bnkv::kCacheCap * sizeof(int32_t)));
+    CHECK(cudaMalloc(&lb.cache_stamp, (size_t) Hkv * bnkv::kCacheCap * sizeof(uint32_t)));
+    CHECK(cudaHostAlloc(&lb.host_k, (size_t) N * Hkv * D * sizeof(half), cudaHostAllocMapped | cudaHostAllocPortable));
+    CHECK(cudaHostAlloc(&lb.host_v, (size_t) N * Hkv * D * sizeof(half), cudaHostAllocMapped | cudaHostAllocPortable));
+
+    half * d_ref_k, * d_ref_v;
+    float * d_q, * d_o, * d_oref;
+    int * d_pos;
+    void * sc_buf;
+    CHECK(cudaMalloc(&d_ref_k, (size_t) N * Hkv * D * sizeof(half)));
+    CHECK(cudaMalloc(&d_ref_v, (size_t) N * Hkv * D * sizeof(half)));
+    CHECK(cudaMalloc(&d_q, (size_t) T * H * D * sizeof(float)));
+    CHECK(cudaMalloc(&d_o, (size_t) T * H * D * sizeof(float)));
+    CHECK(cudaMalloc(&d_oref, (size_t) T * H * D * sizeof(float)));
+    CHECK(cudaMalloc(&d_pos, sizeof(int)));
+    const size_t sc_b = bnkv::scratch_bytes(T, H, Hkv, D, N);
+    CHECK(cudaMalloc(&sc_buf, sc_b));
+    CHECK(cudaMemset(sc_buf, 0, sc_b));
+    bnkv::Scratch sc;
+    bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, N);
+
+    // Synthesize realistic non-zero-mean K/V + planted high-affinity needles across the 32K context
+    uint32_t rng = 42u + (uint32_t) D;
+    auto randf = [&]() { rng = rng * 1664525u + 1013904223u; return ((float) (rng >> 8) / 16777216.f) * 2.f - 1.f; };
+    std::vector<float> mean_k(D), mean_v(D), hq((size_t) T * H * D);
+    for (int d = 0; d < D; ++d) { mean_k[d] = randf() * 1.5f; mean_v[d] = randf() * 0.8f; }
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = randf() * 1.1f;
+
+    for (int p = 0; p < N; ++p) {
+        for (int hk = 0; hk < Hkv; ++hk) {
+            const int64_t row = (int64_t) p * Hkv + hk;
+            for (int d = 0; d < D; ++d) {
+                lb.host_k[row * D + d] = __float2half(mean_k[d] + randf() * 0.5f);
+                lb.host_v[row * D + d] = __float2half(mean_v[d] + randf() * 0.5f);
+            }
+        }
+    }
+    // Plant 32 sharp needles across the context (including deep middle at p = N/2)
+    for (int j = 0; j < 32; ++j) {
+        const int p = 500 + j * ((N - 1000) / 32);
+        const int h_tgt = j % H;
+        const int hk = h_tgt / (H / Hkv);
+        const int64_t row = (int64_t) p * Hkv + hk;
+        for (int d = 0; d < D; ++d) {
+            lb.host_k[row * D + d] = __float2half(hq[h_tgt * D + d] * 2.2f);
+            lb.host_v[row * D + d] = __float2half(sinf((float) (j * D + d)) * 3.0f);
+        }
+    }
+    CHECK(cudaMemcpy(d_ref_k, lb.host_k, (size_t) N * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(d_ref_v, lb.host_v, (size_t) N * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+
+    bnkv::layer_reset(lb, Hkv, D);
+    bnkv::freeze_mean_and_repack(lb, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup, N);
+
+    // Capture CUDA graph & replay
+    cudaStream_t cap_st;
+    CHECK(cudaStreamCreate(&cap_st));
+    CHECK(cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeGlobal));
+    bnkv::attn_decode(d_q, lb, nullptr, d_o, T, H, Hkv, D, d_pos, 0, scale, sc, 1e-3f, cap_st);
+    cudaGraph_t g = nullptr;
+    CHECK(cudaStreamEndCapture(cap_st, &g));
+    cudaGraphExec_t exec = nullptr;
+    CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+    cudaGraphDestroy(g);
+    cudaStreamDestroy(cap_st);
+
+    CHECK(cudaGraphLaunch(exec, nullptr));
+    if (D == 128) ref_fp16_k<4><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_oref, T, H, Hkv, pos0, scale);
+    else ref_fp16_k<8><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_oref, T, H, Hkv, pos0, scale);
+    CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> ho((size_t) T * H * D), hr((size_t) T * H * D);
+    CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(hr.data(), d_oref, hr.size() * 4, cudaMemcpyDeviceToHost));
+    double num = 0, den = 0, dot = 0, an = 0, bn = 0;
+    for (size_t i = 0; i < ho.size(); ++i) {
+        const double a = ho[i], b = hr[i];
+        num += (a - b) * (a - b); den += b * b;
+        dot += a * b; an += a * a; bn += b * b;
+    }
+    const double rl2 = sqrt(num / (den + 1e-12));
+    const double cos = dot / (sqrt(an * bn) + 1e-12);
+    const double ratio = (double) (4 * D) / (double) (D + 4);
+
+    // Time steady-state graph launch
+    cudaEvent_t e0, e1;
+    CHECK(cudaEventCreate(&e0)); CHECK(cudaEventCreate(&e1));
+    for (int i = 0; i < 5; ++i) CHECK(cudaGraphLaunch(exec, nullptr));
+    CHECK(cudaEventRecord(e0));
+    for (int i = 0; i < 30; ++i) CHECK(cudaGraphLaunch(exec, nullptr));
+    CHECK(cudaEventRecord(e1));
+    CHECK(cudaEventSynchronize(e1));
+    float ms = 0.f;
+    CHECK(cudaEventElapsedTime(&ms, e0, e1));
+
+    const bool ok = (rl2 < 0.003 && cos > 0.99999);
+    printf("[bnkv D=%d H=%d/%d N=%d T=%d] VRAM=%.2fx smaller | rel L2=%.6f | cos=%.6f | time=%.1f us | %s\n",
+           D, H, Hkv, N, T, ratio, rl2, cos, (ms / 30.f) * 1000.f, ok ? "PASS" : "FAIL");
+
+    cudaGraphExecDestroy(exec);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(lb.k_q4); cudaFree(lb.v_q4); cudaFree(lb.k_sc); cudaFree(lb.v_sc);
+    cudaFree(lb.mu_k); cudaFree(lb.mu_v); cudaFree(lb.cache_k); cudaFree(lb.cache_v);
+    cudaFree(lb.cache_tag); cudaFree(lb.cache_stamp);
+    cudaFreeHost(lb.host_k); cudaFreeHost(lb.host_v);
+    cudaFree(d_ref_k); cudaFree(d_ref_v); cudaFree(d_q); cudaFree(d_o); cudaFree(d_oref);
+    cudaFree(d_pos); cudaFree(sc_buf);
+    return ok;
+}
+
+int main() {
+    bool ok = true;
+    ok &= test_rht();
+    ok &= test_attention(128, 16, 1, 32768, 5);
+    ok &= test_attention(256, 16, 2, 32768, 1);
+    return ok ? 0 : 1;
+}

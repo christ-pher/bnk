@@ -11,6 +11,8 @@
 
 #include "core/util.h"
 #include "kernels/actq.cuh"
+#include "kernels/bnkv.cuh"
+#include "kernels/bnkv.h"
 #include "kernels/route.cuh"
 #include "kernels/ops.h"
 
@@ -1002,6 +1004,281 @@ void ds_attention_tc_i8(const float * q, const half * ring, const int8_t * comp,
         q, ring, nullptr, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin, comp, scales);
 }
 
+// ------------------------------------------------------------------------------------------ bnkv MLA attention (D=512)
+// Single-launch two-pass exact-refinement attention for DeepSeek compressed latents:
+//   - Local sliding window (ring): exact FP16
+//   - Selected compressed rows: WHT-4b (260 B/row vs 1024 B/row FP16 = 3.94x smaller VRAM!)
+//   - Any compressed row with softmax weight p_coarse > tau is refined in-kernel to exact FP16 from host_ckc!
+__global__ void __launch_bounds__(256) attention_bnkv_k(const float * __restrict__ q, const half * __restrict__ ring,
+                                                        const uint8_t * __restrict__ ckc_q4,
+                                                        const half * __restrict__ ckc_sc,
+                                                        const half * __restrict__ host_ckc,
+                                                        const int32_t * __restrict__ idx, int k_sel,
+                                                        const float * __restrict__ sinks, float * out, int H, int W,
+                                                        int n_rot, const int * pos0p, const float * inv_freq,
+                                                        float scale, int origin, float tau) {
+    constexpr int D = 512, NW = 8;
+    __shared__ float sm_q[D];
+    __shared__ float sm_qrot[D];
+    __shared__ float sm_s[kTcMax];
+    __shared__ float s_acc[NW][D];
+    __shared__ float s_m[NW], s_l[NW], sm_f[NW];
+    __shared__ float sm_M, sm_L, sm_thr;
+
+    const int t = blockIdx.x, h = blockIdx.y;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int pos = *pos0p + t;
+
+    const float * qp = q + ((int64_t) t * H + h) * D;
+    sm_q[tid] = qp[tid] * scale;
+    sm_q[tid + 256] = qp[tid + 256] * scale;
+    __syncthreads();
+
+    if (w < 2) {
+        float x[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[i] = sm_q[w * 256 + lane * 8 + i];
+        bnkv_rht_fwd<8>(x);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sm_qrot[w * 256 + lane * 8 + i] = x[i];
+    }
+    __syncthreads();
+
+    float qv0[8], qv1[8], qr0[8], qr1[8];
+    float acc_ex0[8], acc_ex1[8], acc_rot0[8], acc_rot1[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qv0[i] = sm_q[lane * 8 + i];
+        qv1[i] = sm_q[256 + lane * 8 + i];
+        qr0[i] = sm_qrot[lane * 8 + i];
+        qr1[i] = sm_qrot[256 + lane * 8 + i];
+        acc_ex0[i] = 0.f; acc_ex1[i] = 0.f;
+        acc_rot0[i] = 0.f; acc_rot1[i] = 0.f;
+    }
+
+    float m = -1e30f, l = 0.f;
+    const int n_win = min(W, pos + 1);
+    const int p_first = pos - n_win + 1;
+
+    // Pass 0: local sliding window in exact FP16
+    for (int key = w; key < n_win; key += NW) {
+        const int p = p_first + key;
+        const half * row = ring + (int64_t) (origin >= 0 ? p - origin : p % kDsRing) * D;
+        const uint4 r0 = ((const uint4 *) (row + lane * 8))[0];
+        const uint4 r1 = ((const uint4 *) (row + 256 + lane * 8))[0];
+        const half2 * h0 = (const half2 *) &r0, * h1 = (const half2 *) &r1;
+        float kf0[8], kf1[8];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const float2 a = __half22float2(h0[d]), b = __half22float2(h1[d]);
+            kf0[2 * d] = a.x; kf0[2 * d + 1] = a.y;
+            kf1[2 * d] = b.x; kf1[2 * d + 1] = b.y;
+        }
+        float sdot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sdot += qv0[i] * kf0[i] + qv1[i] * kf1[i];
+        sdot = warp_sum(sdot);
+        const float mn = fmaxf(m, sdot);
+        const float corr = __expf(m - mn), p_w = __expf(sdot - mn);
+        l = l * corr + p_w;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc_ex0[i] = acc_ex0[i] * corr + p_w * kf0[i];
+            acc_ex1[i] = acc_ex1[i] * corr + p_w * kf1[i];
+        }
+        m = mn;
+    }
+
+    // Pass 1: selected compressed latents from VRAM WHT-4b (260 B/row)
+    const float my_lvl = bnkv_lm4_init_lane();
+    if (idx) {
+        for (int k = w; k < k_sel; k += NW) {
+            const int c = idx[(int64_t) t * k_sel + k];
+            if (c < 0) {
+                if (lane == 0) sm_s[k] = -1e30f;
+                continue;
+            }
+            const uint8_t * row_q4 = ckc_q4 + (int64_t) c * 256;
+            const float sc0 = __half2float(ckc_sc[(int64_t) c * 2]);
+            const float sc1 = __half2float(ckc_sc[(int64_t) c * 2 + 1]);
+            const float d0 = bnkv_dot_q4_lane<8>(row_q4, qr0, my_lvl) * sc0;
+            const float d1 = bnkv_dot_q4_lane<8>(row_q4 + 128, qr1, my_lvl) * sc1;
+            const float sdot = warp_sum(d0 + d1);
+            if (lane == 0) sm_s[k] = sdot;
+            const float mn = fmaxf(m, sdot);
+            const float corr = __expf(m - mn), p_w = __expf(sdot - mn);
+            l = l * corr + p_w;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc_ex0[i] *= corr; acc_ex1[i] *= corr;
+                acc_rot0[i] *= corr; acc_rot1[i] *= corr;
+            }
+            bnkv_acc_q4_lane<8>(row_q4, p_w * sc0, acc_rot0, my_lvl);
+            bnkv_acc_q4_lane<8>(row_q4 + 128, p_w * sc1, acc_rot1, my_lvl);
+            m = mn;
+        }
+    }
+
+    if (lane == 0) { s_m[w] = m; s_l[w] = l; }
+    __syncthreads();
+
+    if (tid == 0) {
+        float M = -1e30f;
+        for (int i = 0; i < NW; ++i) M = fmaxf(M, s_m[i]);
+        float L = 0.f;
+        for (int i = 0; i < NW; ++i) {
+            const float f = s_l[i] > 0.f ? __expf(s_m[i] - M) : 0.f;
+            sm_f[i] = f;
+            L += s_l[i] * f;
+        }
+        L += __expf(sinks[h] - M);
+        sm_M = M;
+        sm_L = L;
+        sm_thr = M + logf(fmaxf(tau * L, 1e-30f));
+    }
+    __syncthreads();
+
+    const float fw = sm_f[w];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc_ex0[i] *= fw; acc_ex1[i] *= fw;
+        acc_rot0[i] *= fw; acc_rot1[i] *= fw;
+    }
+
+    // Pass 2: exact FP16 refinement from pinned host_ckc for every compressed row with p_coarse > tau
+    float dl_w = 0.f;
+    if (idx && host_ckc) {
+        const float M = sm_M, thr = sm_thr;
+        for (int k = w; k < k_sel; k += NW) {
+            const float s_c = sm_s[k];
+            if (s_c <= thr) continue;
+            const int c = idx[(int64_t) t * k_sel + k];
+            const half * hrow = host_ckc + (int64_t) c * D;
+            const uint4 r0 = ((const uint4 *) (hrow + lane * 8))[0];
+            const uint4 r1 = ((const uint4 *) (hrow + 256 + lane * 8))[0];
+            const half2 * h0 = (const half2 *) &r0, * h1 = (const half2 *) &r1;
+            float ex0[8], ex1[8];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const float2 a = __half22float2(h0[d]), b = __half22float2(h1[d]);
+                ex0[2 * d] = a.x; ex0[2 * d + 1] = a.y;
+                ex1[2 * d] = b.x; ex1[2 * d + 1] = b.y;
+            }
+            float s_ex = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s_ex += qv0[i] * ex0[i] + qv1[i] * ex1[i];
+            s_ex = warp_sum(s_ex);
+            const float p_ex = __expf(fminf(s_ex - M, 40.f));
+            const float p_c = __expf(s_c - M);
+            dl_w += (p_ex - p_c);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc_ex0[i] += p_ex * ex0[i];
+                acc_ex1[i] += p_ex * ex1[i];
+            }
+            const uint8_t * row_q4 = ckc_q4 + (int64_t) c * 256;
+            const float sc0 = __half2float(ckc_sc[(int64_t) c * 2]);
+            const float sc1 = __half2float(ckc_sc[(int64_t) c * 2 + 1]);
+            bnkv_acc_q4_lane<8>(row_q4, -p_c * sc0, acc_rot0, my_lvl);
+            bnkv_acc_q4_lane<8>(row_q4 + 128, -p_c * sc1, acc_rot1, my_lvl);
+        }
+    }
+
+    // Reduce rotated accumulators + inverse WHT once in warp 0
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[w][lane * 8 + i] = acc_rot0[i];
+        s_acc[w][256 + lane * 8 + i] = acc_rot1[i];
+    }
+    if (lane == 0) s_l[w] = dl_w;
+    __syncthreads();
+
+    float rot0[8], rot1[8];
+    if (w == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float a0 = 0.f, a1 = 0.f;
+            for (int wi = 0; wi < NW; ++wi) {
+                a0 += s_acc[wi][lane * 8 + i];
+                a1 += s_acc[wi][256 + lane * 8 + i];
+            }
+            rot0[i] = a0;
+            rot1[i] = a1;
+        }
+        bnkv_rht_inv<8>(rot0);
+        bnkv_rht_inv<8>(rot1);
+    }
+    __syncthreads();
+
+    // Reduce exact accumulators, combine with inverse-rotated coarse, normalize & de-RoPE
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[w][lane * 8 + i] = acc_ex0[i];
+        s_acc[w][256 + lane * 8 + i] = acc_ex1[i];
+    }
+    __syncthreads();
+
+    if (w == 0) {
+        float L_tot = sm_L;
+        for (int wi = 0; wi < NW; ++wi) L_tot += s_l[wi];
+        const float inv = 1.f / fmaxf(L_tot, 1e-30f);
+        float out0[8], out1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float e0 = 0.f, e1 = 0.f;
+            for (int wi = 0; wi < NW; ++wi) {
+                e0 += s_acc[wi][lane * 8 + i];
+                e1 += s_acc[wi][256 + lane * 8 + i];
+            }
+            out0[i] = (e0 + rot0[i]) * inv;
+            out1[i] = (e1 + rot1[i]) * inv;
+        }
+        const int r0 = D - n_rot;
+        if (lane * 8 + 7 >= r0) {
+#pragma unroll
+            for (int d = 0; d < 8; d += 2) {
+                const int dim = lane * 8 + d;
+                if (dim >= r0) {
+                    float sn, cs;
+                    rot_sc(pos, inv_freq, (dim - r0) >> 1, sn, cs);
+                    const float a = out0[d], b = out0[d + 1];
+                    out0[d] = a * cs + b * sn;
+                    out0[d + 1] = -a * sn + b * cs;
+                }
+            }
+        }
+        if (256 + lane * 8 + 7 >= r0) {
+#pragma unroll
+            for (int d = 0; d < 8; d += 2) {
+                const int dim = 256 + lane * 8 + d;
+                if (dim >= r0) {
+                    float sn, cs;
+                    rot_sc(pos, inv_freq, (dim - r0) >> 1, sn, cs);
+                    const float a = out1[d], b = out1[d + 1];
+                    out1[d] = a * cs + b * sn;
+                    out1[d + 1] = -a * sn + b * cs;
+                }
+            }
+        }
+        float * op = out + ((int64_t) t * H + h) * D;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            op[lane * 8 + i] = out0[i];
+            op[256 + lane * 8 + i] = out1[i];
+        }
+    }
+}
+
+void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
+                       const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
+                       int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
+                       cudaStream_t s, int origin) {
+    if (D != 512 || H % 8 || k_sel > kTcMax)
+        throw std::runtime_error("ds_attention_bnkv: unsupported shape");
+    attention_bnkv_k<<<dim3(T, H), 256, 0, s>>>(q, ring, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot,
+                                                pos0, inv_freq, scale, origin, bnkv_tau());
+}
+
 // ------------------------------------------------------------------------------------------ compressor
 // grid ceil(T / ratio) (one block per group that may complete in the window), block D = 512
 __global__ void __launch_bounds__(512) compress_k(const float * kv, const float * score, const float * st_kv,
@@ -1092,6 +1369,107 @@ void ds_compress(const float * kv, const float * score, const float * st_kv, con
     const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
     compress_k<<<groups, D, 0, s>>>(kv, score, st_kv, st_sc, w, idx_k, idx_k_w, ckc, ikc, T, ratio, D, ID, n_rot, pos0,
                                     inv_freq, eps);
+}
+
+__global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const float * score, const float * st_kv,
+                                                       const float * st_sc, const float * w, const half * idx_k,
+                                                       const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc,
+                                                       half * host_ckc, half * ikc, int T, int ratio, int D, int ID,
+                                                       int n_rot, const int * pos0p, const float * inv_freq, float eps) {
+    __shared__ float sh[32];
+    __shared__ float L[512];
+    __shared__ float ik[128];
+    const int pos0 = *pos0p, d = threadIdx.x, g = blockIdx.x;
+    int j;
+    float v;
+    if (ratio == 1) {
+        if (g >= T) return;
+        j = pos0 + g;
+        v = kv[(int64_t) g * D + d];
+    } else {
+        const int first = pos0 + ((ratio - 1 - pos0 % ratio) + ratio) % ratio;
+        const int p = first + g * ratio;
+        if (p > pos0 + T - 1) return;
+        j = p / ratio;
+        float mx = -FLT_MAX;
+        for (int q = p - ratio + 1; q <= p; ++q) {
+            const float sc = q < pos0 ? st_sc[(q - (pos0 - ratio + 1)) * D + d] : score[(int64_t) (q - pos0) * D + d];
+            mx = fmaxf(mx, sc);
+        }
+        float num = 0.f, den = 0.f;
+        for (int q = p - ratio + 1; q <= p; ++q) {
+            const bool st = q < pos0;
+            const int sidx = q - (pos0 - ratio + 1);
+            const float sc = st ? st_sc[sidx * D + d] : score[(int64_t) (q - pos0) * D + d];
+            const float kvv = st ? st_kv[sidx * D + d] : kv[(int64_t) (q - pos0) * D + d];
+            const float e = __expf(sc - mx);
+            num += e * kvv;
+            den += e;
+        }
+        v = num / den;
+    }
+    const float ss = block_sum(v * v, sh);
+    L[d] = v * rsqrtf(ss / D + eps) * w[d];
+    __syncthreads();
+    float ikv = 0.f;
+    if (d < ID) {
+        const half * row = idx_k + (int64_t) d * D;
+        float acc = 0.f;
+        for (int i = 0; i < D; i += 2) {
+            const float2 f = __half22float2(*(const half2 *) (row + i));
+            acc += f.x * L[i] + f.y * L[i + 1];
+        }
+        ikv = acc;
+    }
+    const float iss = block_sum(d < ID ? ikv * ikv : 0.f, sh);
+    if (d < ID) ik[d] = ikv * rsqrtf(iss / ID + eps) * idx_k_w[d];
+    __syncthreads();
+    const int gpos = j * ratio;
+    float out_lat = L[d];
+    {
+        const int r0 = D - n_rot;
+        if (d >= r0) {
+            const int jj = d - r0, i = jj >> 1;
+            float sn, cs;
+            rot_sc(gpos, inv_freq, i, sn, cs);
+            const float a = L[r0 + 2 * i], b = L[r0 + 2 * i + 1];
+            out_lat = (jj & 1) ? a * sn + b * cs : a * cs - b * sn;
+        }
+        host_ckc[(int64_t) j * D + d] = __float2half(out_lat);
+    }
+    if (d < ID) {
+        float out = ik[d];
+        const int r0 = ID - n_rot;
+        if (d >= r0) {
+            const int jj = d - r0, i = jj >> 1;
+            float sn, cs;
+            rot_sc(gpos, inv_freq, i, sn, cs);
+            const float a = ik[r0 + 2 * i], b = ik[r0 + 2 * i + 1];
+            out = (jj & 1) ? a * sn + b * cs : a * cs - b * sn;
+        }
+        ikc[(int64_t) j * ID + d] = __float2half(out);
+    }
+    __syncthreads();
+    L[d] = out_lat;
+    __syncthreads();
+    const int warp = d >> 5, lane = d & 31;
+    if (warp < 2) {
+        float x[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[i] = L[warp * 256 + lane * 8 + i];
+        bnkv_rht_fwd<8>(x);
+        bnkv_quant_pack_warp<8>(x, ckc_q4 + (int64_t) j * 256 + warp * 128, ckc_sc + (int64_t) j * 2 + warp);
+    }
+}
+
+void ds_compress_bnkv(const float * kv, const float * score, const float * st_kv, const float * st_sc, const float * w,
+                      const half * idx_k, const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc, half * host_ckc,
+                      half * ikc, int T, int ratio, int D, int ID, int n_rot, const int * pos0, const float * inv_freq,
+                      float eps, cudaStream_t s) {
+    if (D != 512 || ID > 128 || ratio < 1 || ratio > 2) throw std::runtime_error("ds_compress_bnkv: unsupported shape");
+    const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
+    compress_bnkv_k<<<groups, D, 0, s>>>(kv, score, st_kv, st_sc, w, idx_k, idx_k_w, ckc_q4, ckc_sc, host_ckc, ikc, T,
+                                         ratio, D, ID, n_rot, pos0, inv_freq, eps);
 }
 
 __global__ void compress_commit_k(const float * kv, const float * score, float * st_kv, float * st_sc, int c, int ratio,

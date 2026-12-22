@@ -351,9 +351,11 @@ void Engine::pf_attn(int il, int N) {
     const int E = c.n_embd, H = c.n_head, Hkv = c.n_head_kv, D = c.head_dim;
     auto & p = pf_;
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
+    const half * kc_pf = kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p;
+    const half * vc_pf = kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p;
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
-        qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
+        qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, t0, t1, qsh_, pos0,
                               1.f / sqrtf((float) D), st_);
     };
     if (!pf_mixed_h_) f32_to_f16(p.mixed, gemm_.xbuf(), (int64_t) N * E, st_);   // else pf_hc_pre wrote it
@@ -362,8 +364,19 @@ void Engine::pf_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
     const MRope mr = mrope_of(cur_);
-    attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[si_], cur_->vc[si_], N, H, Hkv, D, c.n_rot, c.rope_base,
-              &d_par_->pos0, c.rms_eps, st_, mr);
+    if (kv_bnkv()) {
+        BnkvLayerBuf & lb = cur_->bnkv[si_];
+        attn_prep_bnkv(p.qfull, p.k, F(L.q_norm), F(L.k_norm), p.q, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
+                       c.rms_eps, st_, mr);
+        bnkv_store_kv(p.k, p.v, lb, N, Hkv, D, nullptr, pos0, st_);
+        if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
+            bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
+            lb.mu_frozen = true;
+        }
+    } else {
+        attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[si_], cur_->vc[si_], N, H, Hkv, D, c.n_rot,
+                  c.rope_base, &d_par_->pos0, c.rms_eps, st_, mr);
+    }
     if (cur_->kraw[si_].p) {
         gemm_.run_h(L.idx_k, gemm_.xbuf(), E, N, p.ik, c.idx_dim);
         gemm_.run_h(L.idx_q, gemm_.xbuf(), E, N, p.iq, c.idx_heads * c.idx_dim);
@@ -389,7 +402,7 @@ void Engine::pf_attn(int il, int N) {
             qsa_select(p.iq.p + (size_t) t0 * c.idx_heads * c.idx_dim, cur_->pooled[si_], p.scores, stride, sel,
                        nsel, t1 - t0, qsh_, &d_par_->pos0, t0, st_);
             if (old)
-                qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
+                qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, sel, nsel, p.ao, t0, t1, qsh_, pos0,
                                       1.f / sqrtf((float) D), st_);
             static const char * dsel = getenv("BNK_DUMP_SEL");
             if (dsel && il == env_int("BNK_DUMP_SEL_LAYER", 3)) {
@@ -411,12 +424,12 @@ void Engine::pf_attn(int il, int N) {
         // (8 heads a KV head, Qwen4-35B-A3B: 16K / 64K reads +5%, bench/qwen4/PLAN.md E5); BNK_QSA_ROWS=1|2|4
         static const int qsa_rows = env_int("BNK_QSA_ROWS", qsh_.H / qsh_.Hkv <= 8 ? 2 : 1);
         if (!old && ts < N &&
-            !qsa_attention_prefill_multi(qsa_rows, p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+            !qsa_attention_prefill_multi(qsa_rows, p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                          1.f / sqrtf((float) D), st_))
-            qsa_attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
+            qsa_attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.sel, p.nsel, p.ao, ts, N, qsh_, pos0,
                                   1.f / sqrtf((float) D), st_);
     } else {
-        attention_prefill(p.q, cur_->kc[si_], cur_->vc[si_], p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
+        attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
     }
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
 }

@@ -26,6 +26,7 @@
 #include "inkling/ink_moe.h"
 #include "inkling/ink_spark.h"
 #include "vision/images.h"
+#include "kernels/bnkv.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
 #include "kernels/moe.h"
@@ -169,10 +170,24 @@ private:
     // per visit (cache slot): K/V cache, conv state [3][conv_ch_], the pending window's conv inputs [kInkWin][conv_ch_]
     struct Visit {
         DevBuf<half> K, V;
+        // bnkv full-visit state (active when !window && kv_bnkv())
+        DevBuf<uint8_t> bnkv_kq4, bnkv_vq4;
+        DevBuf<half> bnkv_ksc, bnkv_vsc;
+        DevBuf<float> bnkv_mu_k, bnkv_mu_v;
+        DevBuf<half> bnkv_cache_k, bnkv_cache_v;
+        DevBuf<int32_t> bnkv_cache_tag;
+        DevBuf<uint32_t> bnkv_cache_stamp;
+        half * bnkv_host_k = nullptr;
+        half * bnkv_host_v = nullptr;
+        BnkvLayerBuf bnkv;
         int ring = 0, window = 0;
         DevBuf<float> conv, win_in;
     };
     std::vector<Visit> visits_;
+    void free_visits_host(std::vector<Visit> & vs);
+    DevBuf<uint8_t> bnkv_sc_buf_;
+    BnkvScratch bnkv_sc_;
+    DevBuf<half> pf_stage_k_, pf_stage_v_;
     // a forward's segments: each conversation's rows [r0, r0 + T) at its own positions, with its visits (caches, conv
     // states): one segment, or two when a batched round runs two slots' windows in one forward (row-wise work is
     // shared; only the convs, the KV stores and the attention run per segment)

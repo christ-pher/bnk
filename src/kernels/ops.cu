@@ -663,7 +663,8 @@ static int g_kv_mode = KV_F16;
 void kv_set_mode(int mode) { g_kv_mode = mode; }
 int kv_mode() { return g_kv_mode; }
 const char * kv_mode_name(int mode) {
-    return mode == KV_Q8 ? "8-bit" : mode == KV_FP8 ? "FP8" : mode == KV_NVFP4 ? "NVFP4" : "fp16";
+    return mode == KV_Q8 ? "8-bit" : mode == KV_FP8 ? "FP8" : mode == KV_NVFP4 ? "NVFP4"
+         : mode == KV_BNKV ? "bnkv" : "fp16";
 }
 int kv_mode_parse(const char * s) {
     const std::string v = s ? s : "";
@@ -671,6 +672,7 @@ int kv_mode_parse(const char * s) {
     if (v == "q8" || v == "q8_0" || v == "8" || v == "1") return KV_Q8;
     if (v == "fp8" || v == "e4m3" || v == "2") return KV_FP8;
     if (v == "nvfp4" || v == "fp4" || v == "3") return KV_NVFP4;
+    if (v == "bnkv" || v == "drea" || v == "4") return KV_BNKV;
     return -1;
 }
 
@@ -717,6 +719,41 @@ void attn_prep(const float * qfull, const float * k, const float * v, const floa
         attn_prep_k<decltype(m)::value><<<dim3(T, H + Hkv), D, 0, s>>>(
             qfull, k, v, qn, kn, q, kcache, vcache, H, Hkv, D, n_rot, base, pos0, eps, mr);
     });
+}
+
+__global__ void attn_prep_bnkv_k(const float * qfull, float * k, const float * qn, const float * kn, float * q,
+                                 int H, int Hkv, int D, int n_rot, float base, const int * pos0p, float eps,
+                                 MRope mr) {
+    const int pos0 = *pos0p;
+    __shared__ float sh[32];
+    __shared__ float buf[512];
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int i = threadIdx.x;
+    const bool isq = h < H;
+    const int hk = h - H;
+    const float x = isq ? qfull[((int64_t) t * H + h) * 2 * D + i] : k[((int64_t) t * Hkv + hk) * D + i];
+    const float ss = block_sum(x * x, sh);
+    const float y = x * rsqrtf(ss / D + eps) * (isq ? qn[i] : kn[i]);
+    buf[i] = y;
+    __syncthreads();
+    float r = y;
+    const int half_rot = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half_rot ? i : i - half_rot;
+        const float theta = mrope_pos(mr, pos0 + t, p) * powf(base, -2.f * p / n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        r = i < half_rot ? buf[i] * cs - buf[i + half_rot] * sn : buf[i] * cs + buf[i - half_rot] * sn;
+    }
+    if (isq) q[((int64_t) t * H + h) * D + i] = r;
+    else k[((int64_t) t * Hkv + hk) * D + i] = r;
+}
+
+void attn_prep_bnkv(const float * qfull, float * k, const float * qn, const float * kn, float * q, int T, int H,
+                    int Hkv, int D, int n_rot, float base, const int * pos0, float eps, cudaStream_t s,
+                    const MRope & mr) {
+    attn_prep_bnkv_k<<<dim3(T, H + Hkv), D, 0, s>>>(qfull, k, qn, kn, q, H, Hkv, D, n_rot, base, pos0, eps, mr);
 }
 
 // Split-KV flash decoding. grid (T*H, nsplit), 256 threads = 8 warps; each warp takes keys in turn.

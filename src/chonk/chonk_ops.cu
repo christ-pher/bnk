@@ -1111,7 +1111,7 @@ __global__ void __launch_bounds__(256) k_mqa_kv_ik_store(const float * __restric
     const int t = blockIdx.x, d = threadIdx.x;
     const int p = (pos0_dev ? *pos0_dev : pos0) + t;
     const float * row = kv_ik + (int64_t) t * ld;
-    if (d < D) {
+    if (d < D && K && V) {
         cache_put<256>(K, p, d, sat_h(row[d]), q8);
         cache_put<256>(V, p, d, sat_h(row[D + d]), q8);
     }
@@ -2994,7 +2994,7 @@ void chonk_mqa_kv_ik_store(const float * kv_ik, int64_t ld, half * K, half * V, 
         return;
     }
     if (chonk_q8()) throw std::runtime_error("Q8 store needs D=256 and ID=128 when indexed");
-    chonk_kv_store(kv_ik, kv_ik + D, ld, K, V, pos0_dev, pos0, T, D, s);
+    if (K && V) chonk_kv_store(kv_ik, kv_ik + D, ld, K, V, pos0_dev, pos0, T, D, s);
 }
 
 size_t chonk_moe_plan_ints(int P, int n_exp) { return 1 + (size_t) n_exp * 3 + 1 + (size_t) P * 3; }

@@ -26,6 +26,7 @@
 #include "dense/dense_mtp.h"
 #include "engine/engine.h"
 #include "engine/engine_api.h"
+#include "kernels/bnkv.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
 
@@ -265,6 +266,18 @@ private:
         std::vector<DevBuf<float>> ssm_state;   // [nv][S][S]
         std::vector<DevBuf<half>> kc, vc;       // [max_ctx][Hkv][D] per attention layer
         std::vector<ElasticBuf> kv_k, kv_v;
+        // bnkv state per attention layer (active when kv_bnkv())
+        std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
+        std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
+        std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;
+        std::vector<DevBuf<int32_t>> bnkv_cache_tag;
+        std::vector<DevBuf<uint32_t>> bnkv_cache_stamp;
+        std::vector<half *> bnkv_host_k, bnkv_host_v;
+        std::vector<BnkvLayerBuf> bnkv;
+        ~Seq() {
+            for (half * p : bnkv_host_k) if (p) cudaFreeHost(p);
+            for (half * p : bnkv_host_v) if (p) cudaFreeHost(p);
+        }
         int ctx_mapped = 0;
         cudaGraphExec_t commit_graphs[kLanes][kMaxWindowDense][kMaxWindowDense + 1] = {};
         int last_r0 = 0, last_lane = 0;
@@ -298,6 +311,8 @@ private:
     DevBuf<float> res_, xn_, out_, ffn_out_;
     DevBuf<float> conv_out_, z_, gdn_o_, gdn_n_;
     DevBuf<float> qfull_, k_, v_, q_, attn_o_, attn_scratch_;
+    DevBuf<uint8_t> bnkv_sc_buf_;
+    BnkvScratch bnkv_sc_;
     DevBuf<float> sg_, su_, logits_;
     DevBuf<float> lora_t_;   // [W][widest LoRA site]: A x
     DevBuf<int32_t> argmax_dev_, topk_ids_;

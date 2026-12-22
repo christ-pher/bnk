@@ -23,6 +23,7 @@
 #include "core/vmem.h"
 #include "engine/engine.h"
 #include "engine/engine_api.h"
+#include "kernels/bnkv.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
 #include "muse/muse_dflash.h"
@@ -184,9 +185,21 @@ private:
         // Per-layer KV caches: SWA layers use fixed DevBuf ring, global layers use ElasticBuf
         std::vector<DevBuf<half>> swa_k, swa_v;
         std::vector<ElasticBuf> full_k, full_v;
+        // bnkv global-layer state (active when kv_bnkv())
+        std::vector<ElasticBuf> full_k_sc, full_v_sc;
+        std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
+        std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;
+        std::vector<DevBuf<int32_t>> bnkv_cache_tag;
+        std::vector<DevBuf<uint32_t>> bnkv_cache_stamp;
+        std::vector<half *> bnkv_host_k, bnkv_host_v;
+        std::vector<BnkvLayerBuf> bnkv;
         int ctx_mapped = 0;
         int last_r0 = 0;
         bool used = false;
+        ~Seq() {
+            for (half * p : bnkv_host_k) if (p) cudaFreeHost(p);
+            for (half * p : bnkv_host_v) if (p) cudaFreeHost(p);
+        }
     };
     std::vector<std::unique_ptr<Seq>> seqs_;
     Seq * cur_ = nullptr;
@@ -227,6 +240,8 @@ private:
     // Decode activations (up to kMaxWindowDense rows)
     DevBuf<float> res_, xn_, out_, ffn_out_;
     DevBuf<float> q_, gate_, k_, v_, attn_o_, attn_scratch_;
+    DevBuf<uint8_t> bnkv_sc_buf_;
+    BnkvScratch bnkv_sc_;
     DevBuf<float> sg_, su_;
     DevBuf<float> logits_;       // rank 0: [W][n_vocab]; rank 1: [W][lc.vocab_n]
     DevBuf<int32_t> argmax_dev_, topk_ids_;
@@ -242,6 +257,9 @@ private:
     struct {
         DevBuf<float> res, out, ffn_out, q, gate, k, v, sgu;
         DevBuf<int32_t> tok;
+        // bnkv exact-FP16 prefill staging (~36 MB shared across all layers)
+        DevBuf<half> stage_k, stage_v;
+        DevBuf<float> acc_o, acc_ml, tile_o, tile_ml;
     } pf_;
 
     // Optional DFlash2 speculative drafter (GPU 0 owns context + taps; GPU 1 shares FFN & reuses LM head)

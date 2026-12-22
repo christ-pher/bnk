@@ -33,6 +33,7 @@
 #include "cpu/expert_pool.h"
 #include "engine/engine_api.h"
 #include "engine/mtp.h"
+#include "kernels/bnkv.h"
 #include "kernels/gemm.h"
 #include "kernels/gemv.h"
 #include "kernels/moe.h"
@@ -410,6 +411,18 @@ private:
         std::vector<DevBuf<half>> kraw;         // QSA raw indexer keys and pooled block keys per attention layer
         std::vector<DevBuf<float>> pooled;
         std::vector<ElasticBuf> kv_k, kv_v, kv_raw, kv_pool;
+        // bnkv state per attention state slot (active when kv_bnkv())
+        std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
+        std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
+        std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;
+        std::vector<DevBuf<int32_t>> bnkv_cache_tag;
+        std::vector<DevBuf<uint32_t>> bnkv_cache_stamp;
+        std::vector<half *> bnkv_host_k, bnkv_host_v;
+        std::vector<BnkvLayerBuf> bnkv;
+        ~Seq() {
+            for (half * p : bnkv_host_k) if (p) cudaFreeHost(p);
+            for (half * p : bnkv_host_v) if (p) cudaFreeHost(p);
+        }
         int ctx_mapped = 0;   // cells of context whose KV is mapped
         DevBuf<float> ple_hist;
         cudaGraphExec_t commit_graphs[kLanes][kMaxWindow][kMaxWindow + 1] = {};   // [lane][first row][kept rows]
@@ -533,6 +546,8 @@ private:
     DevBuf<float> x_, res_, xn_, lo_, gpre_, mixed_, inj_, out_;
     DevBuf<float> conv_out_, z_, alpha_, beta_, gdn_o_, gdn_n_;
     DevBuf<float> qfull_, k_, v_, q_, attn_o_, attn_scratch_;
+    DevBuf<uint8_t> bnkv_sc_buf_;
+    BnkvScratch bnkv_sc_;
     DevBuf<float> rlogits_, rw_, sg_, su_, sh_, sgate_, shared_out_, moe_out_, logits_;
     DevBuf<int32_t> rids_, argmax_dev_, topk_ids_;
     DevBuf<float> topk_vals_;

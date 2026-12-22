@@ -132,7 +132,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: bnk run|check|nll|score --model M --tokens-file F [--max-new N] [--ctx N] [--threads N] [--ref P]\n"
                         "           [--gpus 0,1 [--split L]]   (several GPUs: a pipeline, layers split between them)\n"
                         "           [--kv8 1]   (8-bit K/V cache: less VRAM at long contexts; BNK_KV8=1 likewise)\n"
-                        "           [--kv-type f16|q8|fp8|nvfp4]   (K/V cell format, main engine; BNK_KV_TYPE likewise)\n"
+                        "           [--kv-type f16|q8|fp8|nvfp4|bnkv]   (K/V cell format; BNK_KV_TYPE likewise)\n"
                         "           score: teacher-forced scoring of many items, each from a clean state (--ref P -> P.jsonl, P.top)\n");
         return 1;
     }
@@ -145,7 +145,7 @@ int main(int argc, char ** argv) {
     opt.kv8 = env_int("BNK_KV8", 0) != 0;   // fp16 K/V by default; --kv8 wins
     if (const char * kt = getenv("BNK_KV_TYPE"); kt && *kt) {
         opt.kv_mode = kv_mode_parse(kt);
-        if (opt.kv_mode < 0) { fprintf(stderr, "bnk: BNK_KV_TYPE=%s: expected f16, q8, fp8 or nvfp4\n", kt); return 2; }
+        if (opt.kv_mode < 0) { fprintf(stderr, "bnk: BNK_KV_TYPE=%s: expected f16, q8, fp8, nvfp4 or bnkv\n", kt); return 2; }
     }
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -205,7 +205,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kv-type") {
             const std::string v = next();
             opt.kv_mode = kv_mode_parse(v.c_str());
-            if (opt.kv_mode < 0) { fprintf(stderr, "bnk: --kv-type %s: expected f16, q8, fp8 or nvfp4\n", v.c_str()); return 2; }
+            if (opt.kv_mode < 0) { fprintf(stderr, "bnk: --kv-type %s: expected f16, q8, fp8, nvfp4 or bnkv\n", v.c_str()); return 2; }
         }
         else if (a == "--slots") opt.slots = std::stoi(next());
         else if (a == "--gpus") { const std::string v = next(); opt.gpus = v == "all" ? std::vector<int>{-1} : int_list(v); }

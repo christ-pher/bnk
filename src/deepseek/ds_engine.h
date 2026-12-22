@@ -257,8 +257,12 @@ private:
         std::vector<Checkpoint> ckpts;
         int pending_T = 0;
         std::vector<DevBuf<half>> ring;          // [kDsRing][D] per layer
-        std::vector<ElasticBuf> ckv_buf, ikc_buf;   // kv-source layers: [max_ctx / ratio][D] and [..][ID]
-        std::vector<DevBuf<half>> ckc, ikc;      // views
+        std::vector<ElasticBuf> ckv_buf, ckv_sc_buf, ikc_buf; // kv-source layers: [max_ctx / ratio][D or D/2], scales, [..][ID]
+        std::vector<DevBuf<half>> ckc, ikc;      // views (FP16 ckc, FP16 ikc)
+        std::vector<DevBuf<uint8_t>> ckc_q4;     // bnkv view: [rows][256]
+        std::vector<DevBuf<half>> ckc_sc;        // bnkv view: [rows][2]
+        std::vector<half *> ckc_host;            // bnkv pinned host exact FP16 backup
+        std::vector<half *> ckc_host_dev;        // bnkv device alias of ckc_host
         std::vector<DevBuf<float>> st_kv, st_sc; // kv-source layers with ratio > 1: the open group's raw rows
         int ctx_mapped = 0;
         // by lane, the window's index in its batch (the graph reads that window's d_par_ entry), first row, count

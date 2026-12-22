@@ -54,6 +54,10 @@ void muse_qk_norm_rope_kv(float * q, const float * k, const float * v, const flo
                           half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
                           const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s);
 
+// In-place QK RMSNorm for NoPE global layers (used with bnkv, which stores K/V separately via bnkv_store_kv).
+void muse_qk_norm_only(float * q, float * k, const float * qn, const float * kn, int T, int H, int Hkv, int D,
+                       float eps, cudaStream_t s);
+
 // Causal attention with fused output gate: out[t, h, d] = (softmax(q k^T * scale) v)[t, h, d] * sigmoid(gate[t, h, d]).
 // window > 0: sliding window of `window` keys [max(0, qpos - window + 1), qpos] stored in a ring of `ring` cells.
 // window == 0: full causal attention [0, qpos] in a linear cache (ring ignored).
@@ -72,6 +76,12 @@ void muse_attn_decode(const float * q, const half * kcache, const half * vcache,
 void muse_attn_prefill(const float * q, const half * kcache, const half * vcache, const float * gate, float * out,
                        int N, int H, int Hkv, int D, int pos0, int window, int ring, float scale, cudaStream_t s,
                        half * out16 = nullptr);
+
+// Bit-exact FP16 prefill reading pinned host_k/host_v via a small VRAM staging tile (zero L2/PCIe thrashing, ~1% overhead).
+constexpr int kMusePfStageToks = 16384;
+void muse_attn_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
+                              float * acc_o, float * acc_ml, float * tile_o, float * tile_ml, const float * gate,
+                              int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16);
 
 // Prefill fused SwiGLU from stacked [N, 2*FF] float buffer -> [N, FF] FP16 buffer:
 // out16[r, j] = (half)(silu(gu[r, j]) * gu[r, FF + j]).
