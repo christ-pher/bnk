@@ -793,9 +793,10 @@ void ChonkEngine::nemosand_stage_prepared(std::vector<NemosandContext> && ctxs, 
     auto bad = [](const std::string & msg) { throw std::runtime_error("nemosand: " + msg); };
     if (!nemosand_cfg_ || !nemosand_bridge_ || !nemosand_hasher_)
         bad("prepare: sidecar stack is incomplete (bridge/hasher not installed)");
-    if (nemosand_prepared_)
-        bad("prepare: a window is already prepared (slot " + std::to_string(nemosand_prepared_slot_) +
-            ", pos0 " + std::to_string(nemosand_prepared_pos0_) + "); prepare exactly once per run window");
+    // A stale prepared window (graph replay never runs apply on the CPU, or a
+    // run aborted between prepare and apply) is simply dropped: contexts are
+    // rebuilt from history on every prepare, so re-preparing is always safe.
+    nemosand_clear_prepared();
     const std::vector<NemosandDonorItem> donors = nemosand_bridge_->request(ctxs);
     std::vector<NemosandHashItem> items;
     items.reserve(donors.size());

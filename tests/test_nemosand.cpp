@@ -1747,8 +1747,10 @@ static int test_engine_only(const std::string & dir) {
         CHECK(ok, "prepare: bounded contexts over a 100-token history must succeed (window truncates)");
     }
     CHECK(eng.history() == history, "prepare: must not modify ConvSlot::history");
-    CHECK(throws_containing([&] { eng.prepare_nemosand(0, cur2, 2, 100); }, "already"),
-          "prepare: preparing the same window twice must throw");
+    // A stale prepared window (graph replay never runs apply on the CPU, or a
+    // run aborted between prepare and apply) must not wedge the engine: the
+    // next prepare drops it and re-prepares from history.
+    eng.prepare_nemosand(0, cur2, 2, 100);
 
     // Hook ordering with pend_wr == nullptr: flush is a no-op, the trace is
     // flush_write -> nemosand -> block, and the result is gate(S0) exactly
