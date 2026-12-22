@@ -21,6 +21,9 @@
 
 namespace bnk {
 
+// Test-only seam for tests/test_chonk_counters.cu: fabricates a host store without a model file.
+struct ChonkOffloadTestAccess;
+
 // Host-RAM arena holding all routed MXFP4 experts of a NemoChonk model in R-layout:
 // per MoE block and expert, one 64-byte-aligned blob [up_R (F x L) | down_R (L x F)].
 // Both GPU DMA (cache fills, adaptive swaps, prefill staging) and the CPU AVX2 kernels read
@@ -50,6 +53,7 @@ public:
     }
 
 private:
+    friend struct ChonkOffloadTestAccess;
     uint8_t * base_ = nullptr;
     size_t total_bytes_ = 0;
     size_t up_bytes_ = 0, dn_bytes_ = 0, blob_bytes_ = 0;
