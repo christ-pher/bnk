@@ -198,8 +198,8 @@ __device__ __forceinline__ void copy_q4_lane(const uint8_t * src, uint8_t * dst)
 }
 
 // Dedicated non-overlapping cache slots:
-//   [0 .. kSinks)                 -> exact sinks (never evicted!)
-//   [kSinks .. kSinks+64)     -> exact 64-token local ring (never evicted by Pass-2 writeback!)
+//   [0 .. kSinks)                 -> exact sinks (pinned)
+//   [kSinks .. kSinks+64)         -> exact 64-token local ring (not evicted by Pass-2 writeback)
 //   [kSinks+64 .. kCacheCap)  -> direct-mapped exact cache for Pass-2 refined tokens
 __device__ __forceinline__ int bnkv_cache_slot(int tok) {
     if (tok < kSinks) return tok;
@@ -277,7 +277,7 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
     float x[E], mu[E];
     load_f32_lane<E>((is_v ? v : k) + src_off, x);
     store_f16_lane<E>((is_v ? lb.host_v : lb.host_k) + dst_row * D, x);
-    // Populate exact VRAM sink slots [0..16) and local ring [16..80) without wrap-around races on large prefill chunks!
+    // Populate exact VRAM sink slots [0..16) and local ring [16..80) without wrap-around races on large prefill chunks.
     if (lb.cache_k && lb.cache_v && lb.cache_tag) {
         if (pos < kSinks) {
             const int64_t cidx = (int64_t) hk * kCacheCap + pos;
@@ -298,8 +298,7 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
 }
 
 // ------------------------------------------------------------------------------------------------ Pass 0 (Shared-Memory): Q-prep + Exact Sinks & Local (General D=128/256, T >= 1)
-// All G_BLK warps share ONE tiled load of the <=80 exact FP16 sink+local tokens (6x faster than per-warp!).
-// Also zeroes sc.tile_dirty[hk] cooperatively in <1 us (zero extra kernel launches!).
+// All G_BLK warps share one tiled load of the <=80 exact FP16 sink+local tokens.
 template <int E, int G_BLK, int H_SPLIT>
 __global__ void __launch_bounds__(32 * G_BLK) bnkv_pass0_smem_k(const float * __restrict__ q, LayerBuf lb,
                                                                 Scratch sc, int T, int H, int Hkv,
@@ -419,7 +418,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_pass0_smem_k(const float * __
 }
 
 // ------------------------------------------------------------------------------------------------ Pass 0 (Volta TC): Q-prep + Exact Sinks & Local (D = 128, T > 1)
-// Evaluates ALL <=8 rows x G_BLK heads over <=87 exact FP16 sink+local tokens in <=3 TC tiles (~18 us vs 130 us!).
+// Evaluates <=8 rows x G_BLK heads over <=87 exact FP16 sink+local tokens in <=3 TC tiles.
 template <int G_BLK, int H_SPLIT>
 __global__ void __launch_bounds__(32 * G_BLK) bnkv_pass0_tc128_k(const float * __restrict__ q, LayerBuf lb,
                                                                  Scratch sc, int T, int H, int Hkv,
@@ -659,9 +658,9 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_pass0_tc128_k(const float * _
 }
 
 // ------------------------------------------------------------------------------------------------ Pass 1 (TC): Volta mma.m8n8k4 WHT-4b Multi-Row Scan (D = 128)
-// Processes 8 query rows x G_BLK query heads simultaneously per 32-key 4-bit tile!
-// Reads 3.88x LESS HBM2 than FP16 muse_attn_tc_k, unpacks 4-bit nibbles via zero-stall __shfl_sync LUT into smem,
-// executes Volta mma.m8n8k4 tensor cores, and records exact per-tile max logits into sc.tile_max!
+// Processes 8 query rows x G_BLK query heads simultaneously per 32-key 4-bit tile.
+// Reads 3.88x less HBM2 than FP16, unpacks 4-bit nibbles via shared LUT, runs sm_70 mma.m8n8k4,
+// and records exact per-tile max logits into sc.tile_max.
 template <int G_BLK, int H_SPLIT, bool HAS_BIAS>
 __global__ void __launch_bounds__(32 * G_BLK, 2) bnkv_pass1_tc128_k(LayerBuf lb, Scratch sc, int T, int H,
                                                                     int Hkv, const int * __restrict__ pos0_dev,
@@ -856,7 +855,7 @@ __global__ void __launch_bounds__(32 * G_BLK, 2) bnkv_pass1_tc128_k(LayerBuf lb,
 
         const float mn0 = fmaxf(m0, tm0), mn1 = fmaxf(m1, tm1);
 
-        // Block-coalesced write to [tile][row][h] (all 8 warps x 8 rows of block hit 1-2 cache lines!)
+        // Block-coalesced write to [tile][row][h] (warps hit 1-2 cache lines).
         if (qp == 0 && (lane & 2) == 0) {
             half * tbase = sc.tile_max + (int64_t) tile * T * H;
             if (row0 < T) tbase[(int64_t) row0 * H + h] = bnkv_f2h(tm0 * kLn2 + 0.05f);
@@ -918,7 +917,7 @@ __global__ void __launch_bounds__(32 * G_BLK, 2) bnkv_pass1_tc128_k(LayerBuf lb,
         }
     }
 
-    // Write split partial (converting m from log2 back to natural log!)
+    // Write split partial (converting m from log2 back to natural log).
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int rr = (i & 2) ? crow1 : crow0;
@@ -1039,7 +1038,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_pass1_k(LayerBuf lb, Scratch 
     }
 }
 
-// ------------------------------------------------------------------------------------------------ Pass 1b: Combine Coarse (1 inverse WHT!)
+// ------------------------------------------------------------------------------------------------ Pass 1b: Combine Coarse (single inverse WHT)
 template <int E>
 __global__ void bnkv_combine_coarse_k(LayerBuf lb, Scratch sc, int T, int H, int Hkv, int nsplit,
                                       bool sink_zero) {
@@ -1103,8 +1102,8 @@ __global__ void bnkv_combine_coarse_k(LayerBuf lb, Scratch sc, int T, int H, int
     }
 }
 
-// ------------------------------------------------------------------------------------------------ Pass 1c-pre: Ultra-Fast Warp-Coalesced Tile Filter (~15 us even at 1M context!)
-// Layout of sc.tile_max is [tile][t][h]: each warp processes 1 tile with 100% coalesced reads across (t, g)!
+// ------------------------------------------------------------------------------------------------ Pass 1c-pre: Warp-Coalesced Tile Filter
+// Layout of sc.tile_max is [tile][t][h]: each warp processes 1 tile with coalesced reads across (t, g).
 __global__ void bnkv_filter_tiles_k(Scratch sc, int T, int H, int Hkv, const int * __restrict__ pos0_dev,
                                     int pos0_val, float tau) {
     __shared__ float sm_thr[16 * 16];   // [T <= 16][G <= 16]
@@ -1155,7 +1154,7 @@ __global__ void bnkv_filter_tiles_k(Scratch sc, int T, int H, int Hkv, const int
 }
 
 // ------------------------------------------------------------------------------------------------ Pass 1c (TC): Volta mma.m8n8k4 K-Only Window-Union Collector (D = 128, T <= 8)
-// Iterates ONLY over the compact sc.active_tiles[hk] list (~100 tiles even at 1M context!) with per-head mask skip!
+// Iterates over the compact sc.active_tiles[hk] list with per-head mask skip.
 template <int G_BLK>
 __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_tc128_k(LayerBuf lb, Scratch sc, int T, int H,
                                                                    int Hkv, const int * __restrict__ pos0_dev,
@@ -1405,7 +1404,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_collect_union_k(LayerBuf lb, 
     }
 }
 
-// ------------------------------------------------------------------------------------------------ Pass 2a: Window-Union Exact FP16 Fetch (ONCE per window!)
+// ------------------------------------------------------------------------------------------------ Pass 2a: Window-Union Exact FP16 Fetch (once per window)
 template <int E>
 __global__ void bnkv_fetch_exact_k(LayerBuf lb, Scratch sc, int Hkv) {
     constexpr int D = 32 * E;
@@ -1546,7 +1545,7 @@ __global__ void __launch_bounds__(32 * G_BLK) bnkv_refine_split_k(const float * 
             if constexpr (USE_TMASK) {
                 if (!(sm_tmask[j] & (1u << t))) continue;
             } else {
-                if (sm_tok[j] >= cold_end_t) continue;   // Window-union guard: token was already exact in Pass 0 for row t!
+                if (sm_tok[j] >= cold_end_t) continue;   // Window-union guard: token was already exact in Pass 0 for row t.
             }
             float kv[E], vv[E];
             load_f16_lane<E>(sm_rk + j * D, kv);
@@ -1602,7 +1601,6 @@ __global__ void bnkv_refine_final_k(LayerBuf lb, Scratch sc, const float * __res
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int hk = h / (H / Hkv);
-    const int lane = threadIdx.x & 31;
     const int64_t th = (int64_t) t * H + h;
 
     float M_g = sc.global_ml[th * 2];
@@ -1755,7 +1753,7 @@ void launch_bnkv_decode(const float * q, const LayerBuf & lb, const float * gate
         }
         if (prof) cudaEventRecord(ev[1], s);
 
-        // Use Volta Tensor-Core multi-row Pass 1 for D=128 when T > 1 on sm_70!
+        // Use Volta Tensor-Core multi-row Pass 1 for D=128 when T > 1 on sm_70.
         if constexpr (E == 4) {
             if (T > 1 && use_tc) {
                 static bool carve_set = false;
@@ -1868,7 +1866,7 @@ void store_kv(const float * k, const float * v, const LayerBuf & lb, int T, int 
         throw std::runtime_error("bnkv_store_kv: unsupported head dim " + std::to_string(D));
 }
 
-// ------------------------------------------------------------------------------------------------ Sparse-Selection bnkv Decode (Qwen4 QSA / NemoChonk DSA)
+// ------------------------------------------------------------------------------------------------ Sparse-Selection bnkv Decode (block-sparse / token-sparse)
 constexpr int kBnkvSparseSplits = 16;
 
 __device__ __forceinline__ int bnkv_sparse_cell(int idx, const int32_t * sl, int ns, int ratio, int tail_start,

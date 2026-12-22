@@ -7,11 +7,11 @@
 
 namespace bnkv {
 
-// bnkv: Dual-Regime Exact Attention — Universal ~3.9x KV Cache Compression with
-// Near-Zero Loss across GQA, MQA, NoPE, Partial-RoPE, Looped MoE, Sparse (QSA/DSA), and MLA models.
+// bnkv: Dual-Regime Exact Attention for ~3.9x KV-cache compression with near-zero accuracy loss.
+// Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and MLA models.
 //
-// Zero training, zero calibration files, zero model-weight changes.
-// Supports D = 128 and D = 256, any GQA ratio G = H / Hkv (1, 2, 4, 8, 16), causal decode T = 1..16.
+// No training, calibration datasets, or model-weight changes required.
+// Supports D = 128 and D = 256, GQA ratios G = H / Hkv in {1, 2, 3, 4, 8, 16}, causal decode T = 1..16.
 //
 // VRAM layout per (token, kv_head):
 //   - k_q4, v_q4 : D / 2 bytes (4-bit centered RHT Lloyd-Max nibbles, 16-byte aligned for 128-bit LDG)
@@ -113,8 +113,8 @@ void attn_decode(const float * q, const LayerBuf & lb, const float * gate, float
                  const int * pos0_dev, int pos0_val, float scale, const Scratch & sc, float tau = 0.f,
                  cudaStream_t s = nullptr, Bias bias = {});
 
-// Sparse-selection bnkv decode (for block-sparse or token-sparse attention, e.g. QSA with ratio=4 & tail,
-// or DSA with ratio=1 & no tail). Scans ONLY selected cells from VRAM WHT-4b and refines p > tau to exact FP16.
+// Sparse-selection bnkv decode (block-sparse with ratio > 1 & tail, or token-sparse with ratio = 1 & no tail).
+// Scans selected cells from VRAM WHT-4b and refines tokens with p > tau to exact FP16.
 void sparse_decode(const float * q, const LayerBuf & lb, const float * gate, const int32_t * sel,
                    const int32_t * n_sel, float * out, int T, int H, int Hkv, int D, int ratio, int top_blocks,
                    bool has_tail, const int * pos0_dev, int pos0_val, float scale, const Scratch & sc, float tau = 0.f,
