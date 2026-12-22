@@ -226,6 +226,14 @@ def main():
     overflow_meta = copy.deepcopy(strings_meta)
     overflow_meta["layer_multipliers"] = ["18446744073709551616"] + overflow_meta["layer_multipliers"][1:]
     (out / "nemosand-meta-overflow.json").write_text(json.dumps(overflow_meta))
+    # Numeric 2^53+1 as a JSON number: the C++ Json parser stores it as a
+    # double, where it rounds to 2^53, so the loader must reject it outright
+    # (the exact value is only available in string form).
+    write_meta("nemosand-meta-numoverflow.json",
+               layer_multipliers_u64=[9007199254740993] + (multipliers0 + multipliers1)[1:])
+    stringmax_meta = copy.deepcopy(strings_meta)
+    stringmax_meta["layer_multipliers"] = ["18446744073709551615"] + stringmax_meta["layer_multipliers"][1:]
+    (out / "nemosand-meta-stringmax.json").write_text(json.dumps(stringmax_meta))
 
     def int64s(values):
         return struct.pack(f"<{len(values)}q", *values)
@@ -283,6 +291,12 @@ def main():
                    lambda m: m["hash"].update(metadata="nemosand-meta-badlayer.json"))
     write_manifest("nemosand-manifest-meta-overflow.json",
                    lambda m: m["hash"].update(metadata="nemosand-meta-overflow.json"))
+    write_manifest("nemosand-manifest-meta-numoverflow.json",
+                   lambda m: m["hash"].update(metadata="nemosand-meta-numoverflow.json"))
+    write_manifest("nemosand-manifest-meta-stringmax.json",
+                   lambda m: m["hash"].update(metadata="nemosand-meta-stringmax.json"))
+    write_manifest("nemosand-manifest-rowbase-big.json",
+                   lambda m: m["table"].update(row_base=9007199254740993))
     write_manifest("nemosand-manifest-rms.json", lambda m: m["runtime"].update(rms_eps=2e-5))
     write_manifest("nemosand-manifest-keep.json", lambda m: m["runtime"].update(keep=0.5))
 

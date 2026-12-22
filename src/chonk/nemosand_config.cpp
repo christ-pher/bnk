@@ -101,9 +101,15 @@ uint64_t parse_u64_string(const std::string & s, const std::string & ctx) {
 
 uint64_t parse_u64_entry(const Json & v, const std::string & ctx) {
     if (v.kind == Json::Str) return parse_u64_string(v.s, ctx);
-    if (v.kind == Json::Num && std::isfinite(v.n) && v.n >= 0 && std::floor(v.n) == v.n &&
-        v.n < 18446744073709551616.0)
+    if (v.kind == Json::Num && std::isfinite(v.n) && v.n >= 0 && std::floor(v.n) == v.n) {
+        // Json stores numbers as doubles: above 2^53-1 the value has already
+        // been rounded by the parser, and casting it would silently change
+        // hash multipliers (and row_base) to wrong-but-plausible values. The
+        // string form stays exact, so require it beyond the safe range.
+        if (v.n > 9007199254740991.0)
+            fail(ctx + " exceeds 2^53-1 and cannot be represented exactly as a JSON number; use string form");
         return (uint64_t) v.n;
+    }
     fail(ctx + " must be a decimal unsigned-64 value");
 }
 

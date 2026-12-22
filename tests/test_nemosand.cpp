@@ -316,6 +316,22 @@ static int test_config_only(const std::string & dir) {
     CHECK(throws_containing([&] { load_nemosand_manifest(man("nemosand-manifest-meta-overflow.json")); },
                             "multiplier"),
           "multiplier string beyond u64 must be rejected");
+    // Json numbers are doubles: a numeric entry above 2^53-1 has already been
+    // rounded by the parser, so it must be rejected (use string form), while
+    // the exact string form of the largest u64 is accepted verbatim. The
+    // guard sits in the shared u64 entry parser, so row_base is pinned too.
+    CHECK(throws_containing([&] { load_nemosand_manifest(man("nemosand-manifest-meta-numoverflow.json")); },
+                            "string form"),
+          "numeric multiplier above 2^53-1 must be rejected with a use-string-form error");
+    CHECK(throws_containing([&] { load_nemosand_manifest(man("nemosand-manifest-rowbase-big.json")); },
+                            "string form"),
+          "numeric row_base above 2^53-1 must be rejected with a use-string-form error");
+    {
+        NemosandConfig cmax = load_nemosand_manifest(man("nemosand-manifest-meta-stringmax.json"));
+        CHECK(cmax.hash.multipliers.size() == 4 && cmax.hash.multipliers[0] == 18446744073709551615ULL &&
+                  cmax.hash.multipliers[1] == 2002,
+              "string \"18446744073709551615\" must be accepted exactly");
+    }
     CHECK(throws_containing([&] { load_nemosand_manifest(man("nemosand-manifest-rms.json")); }, "rms_eps"),
           "rms_eps differing from the recipient model must be rejected");
     CHECK(throws_containing([&] { load_nemosand_manifest(man("nemosand-manifest-keep.json")); }, "keep"),
