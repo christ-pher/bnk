@@ -1,0 +1,43 @@
+{
+  "notes": "Inkling 2 Mini UD-Q8_K_XL with bnkv Dual-Regime Exact Attention KV cache (BNK_KV_TYPE=bnkv): 2 slots x 1,048,576 (full native 1M on BOTH slots, 4x larger than FP16 256Kx2). Measured on 2x V100 32GB (TP=2): 8.98 GiB bnkv K/V per GPU, 8.50 GiB DSpark drafter split across both GPUs, full 2,048 prompt chunks, vision encoder active, with 4.8 GiB free on GPU 0 and 5.4 GiB free on GPU 1. Note: startup pins 64 GiB of host RAM (~90s once at boot) for exact FP16 refinement across both 1M slots.",
+  "variant": "2 slots x 1,048,576 (bnkv)",
+  "aliases": [
+    "inkling-bnkv",
+    "inkling-bnkv-1m"
+  ],
+  "counts_from": "Inkling-2-Mini-UD-Q8_K_XL",
+  "source": {
+    "repo": "unsloth/Inkling-2-Mini-GGUF",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "files": [
+      "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+      "dspark-Inkling-2-Mini-Q8_0.gguf"
+    ],
+    "mmproj": "mmproj-F16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Inkling-2-Mini",
+    "--max-tokens",
+    "65536",
+    "--slots",
+    "2",
+    "--ctx",
+    "1048576"
+  ],
+  "mtp": "dspark-Inkling-2-Mini-Q8_0.gguf",
+  "speculation": {
+    "draft": 2,
+    "draft_min_p": 0.0
+  },
+  "engine_env": {
+    "BNK_KV_TYPE": "bnkv"
+  }
+}
