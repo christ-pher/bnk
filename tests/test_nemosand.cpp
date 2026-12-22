@@ -1207,7 +1207,53 @@ static void sc_gate_case() {
     cudaStreamDestroy(stream);
 }
 
-static int test_sidecar_only(const std::string & /*dir*/) {
+// The same head_dim-wide fixture table must pass the manifest loader AND the
+// sidecar (the loader previously demanded ne[0] == row_dim, which no real
+// donor table satisfies).
+static void sc_loader_case(const std::string & dir) {
+    const std::string man = dir + "/nemosand-manifest.json";
+    if (!fs::exists(man)) {
+        CHECK(false, "loader/sidecar: fixture manifest missing: %s (run the build once)", man.c_str());
+        return;
+    }
+    NemosandConfig cfg;
+    bool loaded = true;
+    try {
+        cfg = load_nemosand_manifest(man);
+    } catch (const std::exception & e) {
+        loaded = false;
+        CHECK(false, "loader/sidecar: manifest must load: %s", e.what());
+    }
+    if (!loaded) return;
+    std::unique_ptr<NemosandSidecar> sc;
+    bool ok = true;
+    try {
+        sc.reset(new NemosandSidecar(cfg));
+    } catch (const std::exception & e) {
+        ok = false;
+        CHECK(false, "loader/sidecar: sidecar must accept the loader-validated table: %s", e.what());
+    }
+    if (!ok || !sc) return;
+    CHECK(sc->layer() == 1 && sc->head_dim() == 32 && sc->hidden_dim() == 8,
+          "loader/sidecar: derived dimensions wrong");
+    NemosandHashItem item;
+    item.dead = false;
+    item.rows = cfg.hash.head_offsets;
+    sc->prepare({item}, 1);
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess, "loader/sidecar: stream create");
+    sc->gather(stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "loader/sidecar: gather sync");
+    CHECK(sc_copy_dev(sc->live_keep(), 1) == std::vector<float>({1.f}),
+          "loader/sidecar: the bucket-offset row set must be live");
+    const std::vector<float> eng = sc_copy_dev(sc->engram_rows(), (size_t) cfg.row_dim);
+    bool zero = eng.size() == (size_t) cfg.row_dim;
+    for (float v : eng) zero = zero && (v == 0.f);
+    CHECK(zero, "loader/sidecar: the all-zero fixture table must gather exact zeros");
+    cudaStreamDestroy(stream);
+}
+
+static int test_sidecar_only(const std::string & dir) {
     const fs::path tdir =
         fs::temp_directory_path() / ("nemosand-sidecar-test-" + std::to_string((long long) getpid()));
     {
@@ -1224,6 +1270,7 @@ static int test_sidecar_only(const std::string & /*dir*/) {
     sc_table_case(tdir, false, kv_host, gate_host);
     sc_table_case(tdir, true, kv_host, gate_host);
     sc_rejections(tdir);
+    sc_loader_case(dir);
     sc_gate_case();
     {
         std::error_code ec;

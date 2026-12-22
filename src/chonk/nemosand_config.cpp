@@ -487,11 +487,11 @@ NemosandConfig load_impl(const std::string & path, const std::string & model_pat
         if ((cfg.table.format == "mxfp4" && !mx) || (cfg.table.format == "q8_0" && !q8))
             fail("table format mismatch: manifest format '" + cfg.table.format + "' but tensor type is " +
                  std::string(ggml_type_name((ggml_type) tensor->type)));
-        if (tensor->n_dims != 2 || tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] != row_dim_wide ||
+        if (tensor->n_dims != 2 || tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->ne[0] != head_dim ||
             tensor->ne[1] <= 0)
             fail("table tensor shape mismatch: '" + cfg.table.tensor + "' is [" +
                  std::to_string(tensor->ne[0]) + " x " + std::to_string(tensor->ne[1]) +
-                 "], expected row_dim=" + std::to_string((int64_t) row_dim_wide) + " columns");
+                 "], expected head_dim=" + std::to_string(head_dim) + " columns");
         tensor_rows = (uint64_t) tensor->ne[1];
         const __int128 want_bytes = (__int128) tensor_rows * ggml_row_size(tensor->type, tensor->ne[0]);
         if (want_bytes != (__int128) tensor->nbytes)

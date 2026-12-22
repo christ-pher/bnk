@@ -143,7 +143,7 @@ def main():
     # ---- --config-only fixtures ---------------------------------------------
     # Shapes: E=8, streams=3, ngram=4, heads=8, head_dim=32 -> 24 cols / 768 wide;
     # recipient vocab 20 tokens, donor vocab 16 tokens. Table: Q8_0 (34 bytes per
-    # 32 values) 512 rows of 768 at row_base 1000.
+    # 32 values) 512 rows of head_dim=32 at row_base 1000.
     recipient_tokens = [f"<t{i}>" for i in range(20)]
     donor_tokens = [f"<d{i}>" for i in range(16)]
 
@@ -182,12 +182,12 @@ def main():
         [("token_embd.weight", (16, 8), GGML_TYPE_F32, f32([0.0] * 128))],
     )
 
-    q8_row_bytes = 768 // 32 * 34
+    q8_row_bytes = 32 // 32 * 34
     write_gguf(
         out / "nemosand-table.gguf",
         [("general.architecture", GGUF_TYPE_STRING, "deepseek41-engram")],
         [
-            ("blk.1.engram_embed.weight", (512, 768), GGML_TYPE_Q8_0, bytes(512 * q8_row_bytes)),
+            ("blk.1.engram_embed.weight", (512, 32), GGML_TYPE_Q8_0, bytes(512 * q8_row_bytes)),
             ("bad_type.weight", (2, 768), GGML_TYPE_F32, f32([0.0] * (2 * 768))),
             ("bad_shape.weight", (10, 256), GGML_TYPE_Q8_0, bytes(10 * (256 // 32 * 34))),
         ],
