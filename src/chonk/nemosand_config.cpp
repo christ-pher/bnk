@@ -280,8 +280,23 @@ NemosandConfig load_impl(const std::string & path, const std::string & model_pat
         fail(std::string("invalid manifest JSON in ") + path + ": " + e.what());
     }
     if (root.kind != Json::Obj) fail("manifest must be a JSON object: " + path);
-    if (root.has("version") && root["version"].kind == Json::Num) cfg.version = (int) root["version"].n;
-    if (root.has("layer") && root["layer"].kind == Json::Num) cfg.layer = (int) root["layer"].n;
+    // Version/layer are preserved for a disabled manifest too, but only after
+    // validation: casting an unchecked double (non-finite, fractional, or out
+    // of int range) to int is undefined behavior. Guard the assignment with
+    // the req_int predicates (finite, integral, in int range -- a subset of
+    // its int64 range): a malformed numeral is simply not assigned (leaving
+    // 0), so a disabled manifest keeps its exact no-op behavior, while an
+    // active manifest still fails cleanly at the req_int checks below.
+    auto opt_int = [&](const char * key, int & out) {
+        if (!root.has(key) || root[key].kind != Json::Num) return;
+        const double n = root[key].n;
+        if (!std::isfinite(n) || std::floor(n) != n || n < (double) std::numeric_limits<int>::min() ||
+            n > (double) std::numeric_limits<int>::max())
+            return;
+        out = (int) n;
+    };
+    opt_int("version", cfg.version);
+    opt_int("layer", cfg.layer);
 
     // Disabled / alpha=0: exact no-op after the enabled/alpha fields.
     if (root.has("runtime") && root["runtime"].kind == Json::Obj) {

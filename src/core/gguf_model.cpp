@@ -39,7 +39,7 @@ static std::string fmt_shard(const std::string & prefix, int i, int n, const std
     return prefix + buf + suffix;
 }
 
-GgufModel::~GgufModel() {
+void GgufModel::clear_open_state() {
     {
         std::lock_guard<std::mutex> lk(reg_mu);
         auto & reg = registry();
@@ -56,7 +56,16 @@ GgufModel::~GgufModel() {
         if (m.fd >= 0) close(m.fd);
     }
     for (auto * c : ctx_) gguf_free(c);
+    paths_.clear();
+    ctx_.clear();
+    maps_.clear();
+    tensors_.clear();
+    index_.clear();
+    aliases_.clear();
+    alias_index_.clear();
 }
+
+GgufModel::~GgufModel() { clear_open_state(); }
 
 void GgufModel::open(const std::string & path) { open_mode(path, OpenMode::kMulti); }
 
@@ -65,7 +74,9 @@ void GgufModel::open_single(const std::string & path) { open_mode(path, OpenMode
 void GgufModel::open_metadata(const std::string & path) { open_mode(path, OpenMode::kMetadata); }
 
 void GgufModel::open_mode(const std::string & path, OpenMode mode) {
-    paths_.clear();
+    // A reused object must not retain the previous file's contexts, mappings,
+    // or tensors (metadata mode below reads the just-parsed context).
+    clear_open_state();
     paths_.push_back(path);
 
     gguf_init_params p{true, nullptr};
@@ -96,7 +107,7 @@ void GgufModel::open_mode(const std::string & path, OpenMode mode) {
         // file still being downloaded) still yields complete metadata with data
         // == nullptr. split_fused() is skipped: its aliases derive data pointers
         // from the mapped tensor, which does not exist here.
-        gguf_context * c = ctx_[0];
+        gguf_context * c = first;
         const size_t data_off = gguf_get_data_offset(c);
         for (int64_t t = 0; t < gguf_get_n_tensors(c); ++t) {
             TensorRef r;

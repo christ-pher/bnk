@@ -186,6 +186,37 @@ static int test_gguf_only(const std::string & dir) {
                   (unsigned long long) t->file_offset, (unsigned long long) single_file_offset);
     }
 
+    // Reused object: a second open_metadata must return only the new file's
+    // tensors (prior ctx_/tensors_/maps_ state must not leak into the result).
+    {
+        GgufModel g;
+        g.open_metadata(truncated);
+        CHECK(g.find("truncated.weight") != nullptr && g.tensors().size() == 1,
+              "reused open_metadata: first open must yield truncated.weight only");
+        g.open_metadata(shard2);
+        const TensorRef * t = g.find("shard2.weight");
+        CHECK(t != nullptr && t->data == nullptr,
+              "reused open_metadata: second open must yield shard2.weight metadata");
+        CHECK(g.find("truncated.weight") == nullptr,
+              "reused open_metadata: tensors from the previous file must not survive a reopen");
+        CHECK(g.tensors().size() == 1 && g.tensors()[0].name == "shard2.weight",
+              "reused open_metadata: tensors=%zu, want only shard2.weight", g.tensors().size());
+        if (t)
+            CHECK(t->file_offset == single_file_offset,
+                  "reused open_metadata: file_offset=%llu, want the open_single offset %llu",
+                  (unsigned long long) t->file_offset, (unsigned long long) single_file_offset);
+    }
+    {
+        GgufModel g;
+        g.open_single(shard2);
+        g.open_metadata(truncated);
+        const TensorRef * t = g.find("truncated.weight");
+        CHECK(t != nullptr && t->data == nullptr,
+              "reused open_single->open_metadata: must yield truncated.weight metadata");
+        CHECK(g.find("shard2.weight") == nullptr && g.tensors().size() == 1,
+              "reused open_single->open_metadata: shard2 tensors/mappings must not survive");
+    }
+
     // open_single on the truncated fixture: the existing bounds check must reject it.
     {
         GgufModel g;
@@ -395,6 +426,95 @@ static int test_config_only(const std::string & dir) {
         NemosandConfig zero = load_nemosand_manifest(man("nemosand-manifest-alpha0.json"));
         CHECK(!zero.runtime.enabled && !zero.active() && zero.runtime.alpha == 0.0,
               "alpha=0 manifest must be inactive");
+    }
+
+    // Malformed version/layer numerals must never reach an unchecked cast to
+    // int before the disabled check. On an active manifest they fail cleanly
+    // at the req_int checks below; on a disabled manifest the field is simply
+    // not assigned (0), preserving the exact no-op behavior.
+    {
+        const fs::path tdir =
+            fs::temp_directory_path() / ("nemosand-config-test-" + std::to_string((long long) getpid()));
+        std::error_code ec;
+        fs::create_directories(tdir, ec);
+        auto bad_manifest = [&](const char * name, const std::string & text) {
+            const fs::path p = tdir / name;
+            std::ofstream out(p, std::ios::binary);
+            out << text;
+            out.close();
+            return p.string();
+        };
+        const std::string off_tail = ", \"runtime\": {\"enabled\": false, \"alpha\": 0.8}}";
+        const std::string on_tail = ", \"runtime\": {\"enabled\": true, \"alpha\": 0.8}}";
+        // Active: malformed numerals fail cleanly (a throw, never UB).
+        CHECK(throws_containing(
+                  [&] { load_nemosand_manifest(bad_manifest("v-range-on.json", "{\"version\": 2147483648, \"layer\": 1" + on_tail)); },
+                  "version"),
+              "config: active version above INT_MAX must fail cleanly instead of an unchecked cast");
+        CHECK(throws_containing(
+                  [&] { load_nemosand_manifest(bad_manifest("v-huge-on.json", "{\"version\": 1e20, \"layer\": 1" + on_tail)); },
+                  "version"),
+              "config: active huge finite version must fail cleanly instead of an unchecked cast");
+        CHECK(throws_containing(
+                  [&] { load_nemosand_manifest(bad_manifest("l-frac-on.json", "{\"version\": 1, \"layer\": 1.5" + on_tail)); },
+                  "layer"),
+              "config: active fractional layer must fail cleanly instead of an unchecked cast");
+        CHECK(throws_containing(
+                  [&] { load_nemosand_manifest(bad_manifest("l-range-on.json", "{\"version\": 1, \"layer\": -2147483649" + on_tail)); },
+                  "layer"),
+              "config: active layer below INT_MIN must fail cleanly instead of an unchecked cast");
+        // Disabled: the malformed field is not assigned (0, not the garbage an
+        // unchecked cast would produce), and loading stays an inactive no-op.
+        auto disabled_cfg = [&](const char * name, const std::string & text) {
+            NemosandConfig c;
+            bool ok = true;
+            try {
+                c = load_nemosand_manifest(bad_manifest(name, text));
+            } catch (const std::exception & e) {
+                ok = false;
+                CHECK(false, "config: a disabled manifest with a malformed numeral must still load: %s", e.what());
+            }
+            CHECK(ok && !c.active(), "config: disabled manifest with a malformed numeral must be inactive");
+            return c;
+        };
+        {
+            const NemosandConfig c =
+                disabled_cfg("v-range-off.json", "{\"version\": 2147483648, \"layer\": 1" + off_tail);
+            CHECK(c.version == 0 && c.layer == 1,
+                  "config: version above INT_MAX must not be assigned on a disabled manifest (got %d)", c.version);
+        }
+        {
+            const NemosandConfig c =
+                disabled_cfg("v-huge-off.json", "{\"version\": 1e20, \"layer\": 1" + off_tail);
+            CHECK(c.version == 0 && c.layer == 1,
+                  "config: a huge finite version must not be assigned on a disabled manifest (got %d)", c.version);
+        }
+        {
+            const NemosandConfig c =
+                disabled_cfg("l-frac-off.json", "{\"version\": 1, \"layer\": 1.5" + off_tail);
+            CHECK(c.version == 1 && c.layer == 0,
+                  "config: a fractional layer must not be assigned on a disabled manifest (got %d)", c.layer);
+        }
+        {
+            const NemosandConfig c =
+                disabled_cfg("l-range-off.json", "{\"version\": 1, \"layer\": -2147483649" + off_tail);
+            CHECK(c.version == 1 && c.layer == 0,
+                  "config: layer below INT_MIN must not be assigned on a disabled manifest (got %d)", c.layer);
+        }
+        {
+            NemosandConfig off;
+            bool ok = true;
+            try {
+                off = load_nemosand_manifest(
+                    bad_manifest("v-ok.json", "{\"version\": 1, \"layer\": 1" + off_tail));
+            } catch (const std::exception & e) {
+                ok = false;
+                CHECK(false, "config: a valid disabled manifest must still load: %s", e.what());
+            }
+            CHECK(ok && !off.active() && off.version == 1 && off.layer == 1,
+                  "config: valid disabled manifest must remain an inactive no-op with version/layer preserved");
+        }
+        fs::remove_all(tdir, ec);
     }
 
     return fails;
@@ -1680,6 +1800,46 @@ static int test_engine_only(const std::string & dir) {
         CHECK(trace == std::vector<std::string>({"flush_write", "nemosand"}),
               "hook: a missing window must fail inside the sidecar step, before block");
         eng.nemosand_trace = nullptr;
+    }
+
+    // Same-object reload with a disabled manifest must take the exact no-op
+    // path: the previously seam-installed sidecar stack (and prepared flag)
+    // must be gone, not left installed with a null config. load() proceeds
+    // past the (disabled) manifest and fails on the non-nemochonk recipient
+    // fixture, exactly as a fresh disabled engine does.
+    {
+        EngineOptions o;
+        o.slots = 2;
+        o.use_graphs = true;
+        o.mtp = "mtp.gguf";
+        o.nemosand_manifest = dir + "/nemosand-manifest-disabled.json";
+        std::string err;
+        try {
+            eng.load(dir + "/nemosand-recipient.gguf", o);
+        } catch (const std::exception & e) {
+            err = e.what();
+        }
+        CHECK(err.find("nemochonk:") != std::string::npos &&
+                  err.find("sidecar stack is incomplete") == std::string::npos,
+              "reload: disabled manifest must not leave a stale sidecar stack (got: %s)", err.c_str());
+        CHECK(!eng.nemosand_active(), "reload: disabled manifest must clear the installed sidecar");
+        const int32_t tok = 3;
+        bool ok = true;
+        try {
+            eng.prepare_nemosand(0, &tok, 1, 0);
+        } catch (const std::exception & e) {
+            ok = false;
+            CHECK(false, "reload: prepare_nemosand must be a no-op after a disabled reload: %s", e.what());
+        }
+        CHECK(ok, "reload: prepare_nemosand must be an exact no-op after a disabled reload");
+        bool fork_ok = true;
+        try {
+            (void) eng.can_fork();
+        } catch (const std::exception & e) {
+            fork_ok = false;
+            CHECK(false, "reload: nemosand guards must not fire after a disabled reload: %s", e.what());
+        }
+        CHECK(fork_ok, "reload: guards must not fire after a disabled reload");
     }
 
     {

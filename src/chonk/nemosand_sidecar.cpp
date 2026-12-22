@@ -116,6 +116,13 @@ NemosandSidecar::NemosandSidecar(const NemosandConfig & cfg) {
     // the shared value; gate rows are per stream.
     {
         const std::vector<uint8_t> bytes = read_bytes(cfg.adapter.kv_path, "adapter kv");
+        // read_bytes re-derives the size from the file it actually read; if the
+        // file shrank since the stat check above, fail instead of indexing
+        // past the returned buffer in the conversion loop below.
+        if ((__int128) bytes.size() != kv_want)
+            fail("adapter kv file bytes mismatch: " + cfg.adapter.kv_path + " read " +
+                 std::to_string(bytes.size()) + " bytes, expected " + std::to_string((uint64_t) kv_want) +
+                 " bytes (file changed during load?)");
         std::vector<float> host((size_t) (kv_rows * row_dim_));
         for (size_t i = 0; i < host.size(); ++i) host[i] = ggml_fp16_to_fp32(le_u16(bytes.data() + 2 * i));
         kv_dev_.alloc(host.size());
@@ -124,6 +131,10 @@ NemosandSidecar::NemosandSidecar(const NemosandConfig & cfg) {
     }
     {
         const std::vector<uint8_t> bytes = read_bytes(cfg.adapter.gate_path, "adapter gate");
+        if ((__int128) bytes.size() != gate_want)
+            fail("adapter gate file bytes mismatch: " + cfg.adapter.gate_path + " read " +
+                 std::to_string(bytes.size()) + " bytes, expected " + std::to_string((uint64_t) gate_want) +
+                 " bytes (file changed during load?)");
         std::vector<float> host((size_t) streams_ * hidden_dim_);
         for (size_t i = 0; i < host.size(); ++i) {
             const uint32_t u = le_u32(bytes.data() + 4 * i);

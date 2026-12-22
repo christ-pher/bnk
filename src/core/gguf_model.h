@@ -80,6 +80,7 @@ private:
     std::deque<TensorRef> aliases_;
     std::unordered_map<std::string, const TensorRef *> alias_index_;
     enum class OpenMode { kMulti, kSingle, kMetadata };
+    void clear_open_state();  // unmaps/frees any prior open so the object can be reopened
     void open_mode(const std::string & path, OpenMode mode);
     void split_fused();
 };

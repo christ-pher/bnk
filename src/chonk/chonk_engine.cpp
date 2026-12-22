@@ -187,7 +187,14 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     // NemoSand: parse the manifest first (a disabled/alpha=0 manifest is an exact no-op:
     // no artifact is opened and none of the constraints below apply). An active manifest
     // is checked against the runtime options before any weights load.
+    nemosand_.reset();
+    nemosand_bridge_.reset();
+    nemosand_hasher_.reset();
     nemosand_cfg_.reset();
+    nemosand_prepared_ = false;
+    nemosand_prepared_T_ = 0;
+    nemosand_prepared_slot_ = -1;
+    nemosand_prepared_pos0_ = -1;
     if (!opt.nemosand_manifest.empty()) {
         auto c = std::make_unique<NemosandConfig>(load_nemosand_manifest(opt.nemosand_manifest, path));
         if (c->active()) {
