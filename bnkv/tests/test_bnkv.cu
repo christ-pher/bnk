@@ -367,22 +367,28 @@ static bool test_sparse(int D, int H, int Hkv, int N, int T, int ratio, int top_
     return ok;
 }
 
-static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T) {
+static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T, int fmt) {
     const float scale = 1.f / sqrtf((float) D);
     const int pos0 = N - T;
+    const int k_mode = (fmt == bnkv::FMT_E8_64) ? 64 : 45;
+    const int v_mode = (fmt == bnkv::FMT_E8_64) ? 64 : 324;
+    const int k_qh_b = bnkv::e8_mode_qh_bytes(k_mode, D);
+    const int v_qh_b = bnkv::e8_mode_qh_bytes(v_mode, D);
 
     bnkv::LayerBuf lb;
-    lb.format = bnkv::FMT_Q6_ZERO_HOST;
+    lb.format = fmt;
     lb.cache_cap = bnkv::kCacheZeroHostCap;
     lb.cache_cold_sets = 0;
     CHECK(cudaMalloc(&lb.k_q4, (size_t) N * Hkv * (D / 2)));
     CHECK(cudaMalloc(&lb.v_q4, (size_t) N * Hkv * (D / 2)));
-    CHECK(cudaMalloc(&lb.k_qh, (size_t) N * Hkv * (D / 4)));
-    CHECK(cudaMalloc(&lb.v_qh, (size_t) N * Hkv * (D / 4)));
+    CHECK(cudaMalloc(&lb.k_qh, (size_t) N * Hkv * k_qh_b));
+    CHECK(cudaMalloc(&lb.v_qh, (size_t) N * Hkv * v_qh_b));
     CHECK(cudaMalloc(&lb.k_sc, (size_t) N * Hkv * sizeof(half)));
     CHECK(cudaMalloc(&lb.v_sc, (size_t) N * Hkv * sizeof(half)));
     CHECK(cudaMalloc(&lb.mu_k, (size_t) Hkv * D * sizeof(float)));
     CHECK(cudaMalloc(&lb.mu_v, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.bw_k, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.bw_v, (size_t) Hkv * D * sizeof(float)));
     CHECK(cudaMalloc(&lb.cache_k, (size_t) Hkv * bnkv::kCacheZeroHostCap * D * sizeof(half)));
     CHECK(cudaMalloc(&lb.cache_v, (size_t) Hkv * bnkv::kCacheZeroHostCap * D * sizeof(half)));
     CHECK(cudaMalloc(&lb.cache_tag, (size_t) Hkv * bnkv::kCacheZeroHostCap * sizeof(int32_t)));
@@ -408,7 +414,7 @@ static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T) {
     bnkv::Scratch sc;
     bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, N, true);
 
-    uint32_t rng = 77u + (uint32_t) D;
+    uint32_t rng = 77u + (uint32_t) D + (uint32_t) fmt * 13u;
     auto randf = [&]() { rng = rng * 1664525u + 1013904223u; return ((float) (rng >> 8) / 16777216.f) * 2.f - 1.f; };
     std::vector<float> mean_k(D), mean_v(D), hq((size_t) T * H * D);
     std::vector<float> fk((size_t) N * Hkv * D), fv((size_t) N * Hkv * D);
@@ -443,8 +449,8 @@ static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T) {
     CHECK(cudaMemcpy(d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
 
     bnkv::layer_reset(lb, Hkv, D);
+    bnkv::freeze_from_f32(nullptr, d_fk, d_fv, lb, H, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup);
     bnkv::store_kv(d_fk, d_fv, lb, N, Hkv, D, nullptr, 0);
-    bnkv::freeze_mean_and_repack(lb, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup, N);
 
     // Verify pure-VRAM dequant_to_f16 (used for prefill staging)
     bnkv::dequant_to_f16(lb, Hkv, D, 0, 1024, d_deq_k, d_deq_v);
@@ -495,14 +501,18 @@ static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T) {
     float ms = 0.f;
     CHECK(cudaEventElapsedTime(&ms, e0, e1));
 
-    const double ratio = (double) (4 * D) / (double) (D + D / 2 + 4);
-    const bool ok = (rl2 < 0.035 && deq_rel < 0.035 && cos_v > 0.999);
-    printf("[bnkv6 zero-host D=%d H=%d/%d N=%d T=%d] VRAM=%.2fx | Host=0 B | L2=%.6f | deq=%.6f | cos=%.6f | time=%.1f us | %s\n",
-           D, H, Hkv, N, T, ratio, rl2, deq_rel, cos_v, (ms / 30.f) * 1000.f, ok ? "PASS" : "FAIL");
+    const double ratio = (double) (4 * D) / (double) (D + k_qh_b + v_qh_b + 4);
+    const double max_l2 = (fmt == bnkv::FMT_E8_64) ? 0.025 : 0.045;
+    const double max_deq = (fmt == bnkv::FMT_E8_64) ? 0.022 : 0.035;
+    const bool ok = (rl2 < max_l2 && deq_rel < max_deq && cos_v > 0.999);
+    const char * tag = (fmt == bnkv::FMT_E8_64) ? "bnkv6 E8-64/64" : "bnkv5 E8-45/32";
+    printf("[%s zero-host D=%d H=%d/%d N=%d T=%d] VRAM=%.2fx | Host=0 B | L2=%.6f | deq=%.6f | cos=%.6f | time=%.1f us | %s\n",
+           tag, D, H, Hkv, N, T, ratio, rl2, deq_rel, cos_v, (ms / 30.f) * 1000.f, ok ? "PASS" : "FAIL");
 
     cudaGraphExecDestroy(exec); cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(lb.k_q4); cudaFree(lb.v_q4); cudaFree(lb.k_qh); cudaFree(lb.v_qh);
     cudaFree(lb.k_sc); cudaFree(lb.v_sc); cudaFree(lb.mu_k); cudaFree(lb.mu_v);
+    cudaFree(lb.bw_k); cudaFree(lb.bw_v);
     cudaFree(lb.cache_k); cudaFree(lb.cache_v); cudaFree(lb.cache_tag); cudaFree(lb.cache_stamp);
     cudaFree(d_ref_k); cudaFree(d_ref_v); cudaFree(d_deq_k); cudaFree(d_deq_v);
     cudaFree(d_fk); cudaFree(d_fv); cudaFree(d_q); cudaFree(d_o); cudaFree(d_oref);
@@ -510,22 +520,28 @@ static bool test_zero_host_dense(int D, int H, int Hkv, int N, int T) {
     return ok;
 }
 
-static bool test_zero_host_sparse(int D, int H, int Hkv, int N, int T, int ratio, int top_blocks, bool has_tail) {
+static bool test_zero_host_sparse(int D, int H, int Hkv, int N, int T, int ratio, int top_blocks, bool has_tail, int fmt) {
     const float scale = 1.f / sqrtf((float) D);
     const int pos0 = N - T;
+    const int k_mode = (fmt == bnkv::FMT_E8_64) ? 64 : 45;
+    const int v_mode = (fmt == bnkv::FMT_E8_64) ? 64 : 324;
+    const int k_qh_b = bnkv::e8_mode_qh_bytes(k_mode, D);
+    const int v_qh_b = bnkv::e8_mode_qh_bytes(v_mode, D);
 
     bnkv::LayerBuf lb;
-    lb.format = bnkv::FMT_Q6_ZERO_HOST;
+    lb.format = fmt;
     lb.cache_cap = bnkv::kCacheZeroHostCap;
     lb.cache_cold_sets = 0;
     CHECK(cudaMalloc(&lb.k_q4, (size_t) N * Hkv * (D / 2)));
     CHECK(cudaMalloc(&lb.v_q4, (size_t) N * Hkv * (D / 2)));
-    CHECK(cudaMalloc(&lb.k_qh, (size_t) N * Hkv * (D / 4)));
-    CHECK(cudaMalloc(&lb.v_qh, (size_t) N * Hkv * (D / 4)));
+    CHECK(cudaMalloc(&lb.k_qh, (size_t) N * Hkv * k_qh_b));
+    CHECK(cudaMalloc(&lb.v_qh, (size_t) N * Hkv * v_qh_b));
     CHECK(cudaMalloc(&lb.k_sc, (size_t) N * Hkv * sizeof(half)));
     CHECK(cudaMalloc(&lb.v_sc, (size_t) N * Hkv * sizeof(half)));
     CHECK(cudaMalloc(&lb.mu_k, (size_t) Hkv * D * sizeof(float)));
     CHECK(cudaMalloc(&lb.mu_v, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.bw_k, (size_t) Hkv * D * sizeof(float)));
+    CHECK(cudaMalloc(&lb.bw_v, (size_t) Hkv * D * sizeof(float)));
     CHECK(cudaMalloc(&lb.cache_k, (size_t) Hkv * bnkv::kCacheZeroHostCap * D * sizeof(half)));
     CHECK(cudaMalloc(&lb.cache_v, (size_t) Hkv * bnkv::kCacheZeroHostCap * D * sizeof(half)));
     CHECK(cudaMalloc(&lb.cache_tag, (size_t) Hkv * bnkv::kCacheZeroHostCap * sizeof(int32_t)));
@@ -552,7 +568,7 @@ static bool test_zero_host_sparse(int D, int H, int Hkv, int N, int T, int ratio
     bnkv::Scratch sc;
     bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, N, true);
 
-    uint32_t rng = 1777u + (uint32_t) (H / Hkv);
+    uint32_t rng = 1777u + (uint32_t) (H / Hkv) + (uint32_t) fmt * 29u;
     auto randf = [&]() { rng = rng * 1664525u + 1013904223u; return ((float) (rng >> 8) / 16777216.f) * 2.f - 1.f; };
     std::vector<float> mean_k(D), mean_v(D), hq((size_t) T * H * D);
     std::vector<float> fk((size_t) N * Hkv * D), fv((size_t) N * Hkv * D);
@@ -595,8 +611,8 @@ static bool test_zero_host_sparse(int D, int H, int Hkv, int N, int T, int ratio
     CHECK(cudaMemcpy(d_nsel, hnsel.data(), hnsel.size() * 4, cudaMemcpyHostToDevice));
 
     bnkv::layer_reset(lb, Hkv, D);
+    bnkv::freeze_from_f32(nullptr, d_fk, d_fv, lb, H, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup);
     bnkv::store_kv(d_fk, d_fv, lb, N, Hkv, D, nullptr, 0);
-    bnkv::freeze_mean_and_repack(lb, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup, N);
 
     ref_sparse_fp16_k<8><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_sel, d_nsel, d_oref, T, H, Hkv, ratio, top_blocks,
                                              has_tail, pos0, scale);
@@ -613,12 +629,15 @@ static bool test_zero_host_sparse(int D, int H, int Hkv, int N, int T, int ratio
     }
     const double rl2 = sqrt(num / (den + 1e-12));
     const double cos_v = dot / (sqrt(an * bn) + 1e-12);
-    const bool ok = (rl2 < 0.035 && cos_v > 0.999);
-    printf("[bnkv6 zero-host sparse D=%d H=%d/%d ratio=%d blocks=%d tail=%d T=%d] Host=0 B | L2=%.6f | cos=%.6f | %s\n",
-           D, H, Hkv, ratio, top_blocks, has_tail ? 1 : 0, T, rl2, cos_v, ok ? "PASS" : "FAIL");
+    const double max_l2 = (fmt == bnkv::FMT_E8_64) ? 0.025 : 0.045;
+    const bool ok = (rl2 < max_l2 && cos_v > 0.999);
+    const char * tag = (fmt == bnkv::FMT_E8_64) ? "bnkv6 E8-64/64" : "bnkv5 E8-45/32";
+    printf("[%s zero-host sparse D=%d H=%d/%d ratio=%d blocks=%d tail=%d T=%d] Host=0 B | L2=%.6f | cos=%.6f | %s\n",
+           tag, D, H, Hkv, ratio, top_blocks, has_tail ? 1 : 0, T, rl2, cos_v, ok ? "PASS" : "FAIL");
 
     cudaFree(lb.k_q4); cudaFree(lb.v_q4); cudaFree(lb.k_qh); cudaFree(lb.v_qh);
     cudaFree(lb.k_sc); cudaFree(lb.v_sc); cudaFree(lb.mu_k); cudaFree(lb.mu_v);
+    cudaFree(lb.bw_k); cudaFree(lb.bw_v);
     cudaFree(lb.cache_k); cudaFree(lb.cache_v); cudaFree(lb.cache_tag); cudaFree(lb.cache_stamp);
     cudaFree(d_ref_k); cudaFree(d_ref_v); cudaFree(d_fk); cudaFree(d_fv);
     cudaFree(d_q); cudaFree(d_o); cudaFree(d_oref);
@@ -633,9 +652,13 @@ int main() {
     ok &= test_attention(256, 16, 2, 32768, 5);
     ok &= test_sparse(256, 16, 2, 32768, 5, 4, 512, true);
     ok &= test_sparse(256, 16, 1, 32768, 5, 1, 2048, false);
-    ok &= test_zero_host_dense(128, 16, 1, 32768, 5);
-    ok &= test_zero_host_dense(256, 16, 2, 32768, 5);
-    ok &= test_zero_host_sparse(256, 16, 2, 32768, 5, 4, 512, true);
-    ok &= test_zero_host_sparse(256, 16, 1, 32768, 5, 1, 2048, false);
+    ok &= test_zero_host_dense(128, 16, 1, 32768, 5, bnkv::FMT_E8_64);
+    ok &= test_zero_host_dense(256, 16, 2, 32768, 5, bnkv::FMT_E8_64);
+    ok &= test_zero_host_sparse(256, 16, 2, 32768, 5, 4, 512, true, bnkv::FMT_E8_64);
+    ok &= test_zero_host_sparse(256, 16, 1, 32768, 5, 1, 2048, false, bnkv::FMT_E8_64);
+    ok &= test_zero_host_dense(128, 16, 1, 32768, 5, bnkv::FMT_E8_4532);
+    ok &= test_zero_host_dense(256, 16, 2, 32768, 5, bnkv::FMT_E8_4532);
+    ok &= test_zero_host_sparse(256, 16, 2, 32768, 5, 4, 512, true, bnkv::FMT_E8_4532);
+    ok &= test_zero_host_sparse(256, 16, 1, 32768, 5, 1, 2048, false, bnkv::FMT_E8_4532);
     return ok ? 0 : 1;
 }
