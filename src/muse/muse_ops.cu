@@ -1,4 +1,5 @@
 #include "muse/muse_ops.h"
+#include "kernels/bnkv.h"
 
 #include <cfloat>
 #include <cmath>
@@ -670,7 +671,7 @@ bool dispatch_tc(const float * q, const half * kc, const half * vc, const float 
                  float scale, int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s) {
     static const bool tc_on = !getenv("BNK_MUSE_ATTN_TC") || atoi(getenv("BNK_MUSE_ATTN_TC")) != 0;
     static const bool use_g16 = !getenv("BNK_MUSE_ATTN_G16") || atoi(getenv("BNK_MUSE_ATTN_G16")) != 0;
-    if (!tc_on || D != kD128 || H % Hkv != 0 || N < 1 || (kv_mode() != KV_F16 && kv_mode() != KV_Q8 && kv_mode() != KV_BNKV))
+    if (!tc_on || D != kD128 || H % Hkv != 0 || N < 1 || (kv_mode() != KV_F16 && kv_mode() != KV_Q8 && !kv_is_bnkv(kv_mode())))
         return false;
     switch (H / Hkv) {
         case 1:
@@ -1294,12 +1295,12 @@ void muse_pf_post_pre_norm_f16(float * res, const float * x_f32, const half * a1
 void muse_qk_norm_rope_kv(float * q, const float * k, const float * v, const float * qn, const float * kn,
                           half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
                           const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s) {
-    if (kv_mode() != KV_F16 && kv_mode() != KV_BNKV && D % 32 != 0) {
+    if (kv_mode() != KV_F16 && !kv_is_bnkv(kv_mode()) && D % 32 != 0) {
         fprintf(stderr, "muse_qk_norm_rope_kv: quantized KV requires D %% 32 == 0\n");
         abort();
     }
-    // Under bnkv, SWA layers stay exact FP16
-    const int eff = (kv_mode() == KV_BNKV) ? KV_F16 : kv_mode();
+    // Under bnkv/bnkv6, SWA layers stay exact FP16
+    const int eff = kv_is_bnkv(kv_mode()) ? KV_F16 : kv_mode();
     kv_dispatch(eff, [&](auto m) {
         muse_qk_norm_rope_kv_k<decltype(m)::value><<<dim3(T, H + Hkv), D, 0, s>>>(
             q, k, v, qn, kn, kcache, vcache, H, Hkv, D, n_rot, base, pos0_dev, ring, use_rope ? 1 : 0, eps);
@@ -1412,14 +1413,20 @@ __global__ void muse_attn_tile_merge_k(float * __restrict__ acc_o, float * __res
 
 void muse_attn_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
                               float * acc_o, float * acc_ml, float * tile_o, float * tile_ml, const float * gate,
-                              int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16) {
+                              int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16,
+                              const BnkvLayerBuf * zh_lb) {
     const int tot = pos0 + N;
     const int G = H / Hkv;
+    const bool use_zh = zh_lb && zh_lb->zero_host();
     for (int k0 = 0; k0 < tot; k0 += kMusePfStageToks) {
         const int kn = std::min(kMusePfStageToks, tot - k0);
-        const size_t bytes = (size_t) kn * Hkv * D * sizeof(half);
-        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
+        if (use_zh) {
+            bnkv_dequant_to_f16(*zh_lb, Hkv, D, k0, kn, stage_k, stage_v, s);
+        } else {
+            const size_t bytes = (size_t) kn * Hkv * D * sizeof(half);
+            CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k0 * Hkv * D, bytes, cudaMemcpyHostToDevice, s));
+        }
         const bool is_first = (k0 == 0);
         const bool is_last = (k0 + kn >= tot);
         const bool single = is_first && is_last;

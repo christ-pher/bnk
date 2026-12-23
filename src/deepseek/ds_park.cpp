@@ -75,8 +75,9 @@ template <typename F> void DsEngine::each_ctx(int n, F && f) {
         const size_t rows = (size_t) n / std::max(1, c.ratio[il]) + 1;   // the rows positions [0, n) wrote
         if (use_bnkv) {
             f((void *) cur_->ckc_q4[il].p, rows * (c.head_dim / 2));
+            if (kv_bnkv6()) f((void *) cur_->ckc_qh[il].p, rows * (c.head_dim / 4));
             f((void *) cur_->ckc_sc[il].p, rows * 2 * sizeof(half));
-            f((void *) cur_->ckc_host[il], rows * c.head_dim * sizeof(half));
+            if (!kv_bnkv6()) f((void *) cur_->ckc_host[il], rows * c.head_dim * sizeof(half));
         } else {
             f((void *) cur_->ckc[il].p, rows * c.head_dim * sizeof(half));
         }
@@ -293,6 +294,7 @@ void DsEngine::poison_here() {
     DeviceScope ds(dev_);
     for (int il = l0_; il < l1_; ++il) {
         if (cur_->ckv_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_buf[il].ptr(), 0xff, cur_->ckv_buf[il].mapped(), st_));
+        if (cur_->ckv_qh_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_qh_buf[il].ptr(), 0xff, cur_->ckv_qh_buf[il].mapped(), st_));
         if (cur_->ckv_sc_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_sc_buf[il].ptr(), 0xff, cur_->ckv_sc_buf[il].mapped(), st_));
         if (cur_->ikc_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ikc_buf[il].ptr(), 0xff, cur_->ikc_buf[il].mapped(), st_));
     }

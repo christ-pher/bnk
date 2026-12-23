@@ -73,9 +73,10 @@ void kv_set_mode(int mode);
 int kv_mode();
 inline void kv_set_q8(bool on) { kv_set_mode(on ? 1 : 0); }
 inline bool kv_q8() { return kv_mode() == 1; }
-inline bool kv_bnkv() { return kv_mode() == 4; }
+inline bool kv_bnkv() { return kv_mode() == 4 || kv_mode() == 5; }
+inline bool kv_bnkv6() { return kv_mode() == 5; }
 const char * kv_mode_name(int mode);
-int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 / bnkv (also 0..4); -1 for anything else
+int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 / bnkv / bnkv6 (also 0..5); -1 for anything else
 inline int64_t kv_row_halves(int D) {
     const int m = kv_mode();
     return m == 1 ? D / 2 + D / 32 : m == 2 ? D / 2 : m == 3 ? D / 4 + D / 32 : D;

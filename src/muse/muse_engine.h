@@ -186,6 +186,7 @@ private:
         std::vector<DevBuf<half>> swa_k, swa_v;
         std::vector<ElasticBuf> full_k, full_v;
         // bnkv global-layer state (active when kv_bnkv())
+        std::vector<ElasticBuf> full_k_qh, full_v_qh;
         std::vector<ElasticBuf> full_k_sc, full_v_sc;
         std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
         std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;

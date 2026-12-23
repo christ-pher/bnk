@@ -172,6 +172,7 @@ private:
         DevBuf<half> K, V;
         // bnkv full-visit state (active when !window && kv_bnkv())
         DevBuf<uint8_t> bnkv_kq4, bnkv_vq4;
+        DevBuf<uint8_t> bnkv_kqh, bnkv_vqh;
         DevBuf<half> bnkv_ksc, bnkv_vsc;
         DevBuf<float> bnkv_mu_k, bnkv_mu_v;
         DevBuf<half> bnkv_cache_k, bnkv_cache_v;

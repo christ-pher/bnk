@@ -267,6 +267,7 @@ private:
         std::vector<DevBuf<half>> kc, vc;       // [max_ctx][Hkv][D] per attention layer
         std::vector<ElasticBuf> kv_k, kv_v;
         // bnkv state per attention layer (active when kv_bnkv())
+        std::vector<ElasticBuf> kv_k_qh, kv_v_qh;
         std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
         std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
         std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;

@@ -138,6 +138,7 @@ private:
         // per block of the stage: GDP conv [3][C], state [H][K][V], verify snapshots; elastic MQA K / V / IK caches
         std::vector<DevBuf<float>> conv, ssm, conv_win, ssm_hist;
         std::vector<ElasticBuf> kc, vc, ikc;
+        std::vector<ElasticBuf> kv_k_qh, kv_v_qh;
         std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
         std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
         std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;

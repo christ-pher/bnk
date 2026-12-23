@@ -257,9 +257,10 @@ private:
         std::vector<Checkpoint> ckpts;
         int pending_T = 0;
         std::vector<DevBuf<half>> ring;          // [kDsRing][D] per layer
-        std::vector<ElasticBuf> ckv_buf, ckv_sc_buf, ikc_buf; // kv-source layers: [max_ctx / ratio][D or D/2], scales, [..][ID]
+        std::vector<ElasticBuf> ckv_buf, ckv_qh_buf, ckv_sc_buf, ikc_buf; // kv-source layers: [max_ctx / ratio][D or D/2], qh, scales, [..][ID]
         std::vector<DevBuf<half>> ckc, ikc;      // views (FP16 ckc, FP16 ikc)
         std::vector<DevBuf<uint8_t>> ckc_q4;     // bnkv view: [rows][256]
+        std::vector<DevBuf<uint8_t>> ckc_qh;     // bnkv6 view: [rows][128]
         std::vector<DevBuf<half>> ckc_sc;        // bnkv view: [rows][2]
         std::vector<half *> ckc_host;            // bnkv pinned host exact FP16 backup
         std::vector<half *> ckc_host_dev;        // bnkv device alias of ckc_host

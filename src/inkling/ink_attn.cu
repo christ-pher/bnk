@@ -9,6 +9,7 @@
 // thread j = (lane & 3) | ((lane >> 4) << 2) supplies 4 consecutive k values of row j (A) and of column j (B); a
 // thread holds c[i] for row (lane & 1) + (i & 2) + ((lane >> 4) << 2) and column (i & 4) + (lane & 2) + (i & 1).
 #include "inkling/ink_attn.h"
+#include "kernels/bnkv.h"
 
 #include <cfloat>
 #include <stdexcept>
@@ -668,7 +669,8 @@ void ink_rel_table(const float * R, const float * sink, const float * rel_bias, 
 void ink_attention_prefill_staged(const float * q, const float * R, const float * sink, const half * host_k,
                                   const half * host_v, const float * rel_bias, int extent, int n_rel, int pos0, int T,
                                   int H, int KVH, int D, float scale, float * out, float * scratch, half * stage_k,
-                                  half * stage_v, cudaStream_t s, int64_t ldq, int64_t ldr, int64_t lds) {
+                                  half * stage_v, cudaStream_t s, int64_t ldq, int64_t ldr, int64_t lds,
+                                  const BnkvLayerBuf * zh_lb) {
     if (!ldq) ldq = (int64_t) H * D;
     if (!ldr) ldr = (int64_t) H * n_rel;
     if (!lds) lds = H;
@@ -683,14 +685,19 @@ void ink_attention_prefill_staged(const float * q, const float * R, const float 
     const int n_tot = pos0 + T;
     const size_t row_bytes = (size_t) KVH * kD * sizeof(half);
     const Pos0 p0{pos0, nullptr};
+    const bool use_zh = zh_lb && zh_lb->zero_host();
     bool first = true;
     for (int k_off = 0; k_off < n_tot; k_off += kInkStageTokens) {
         const int k_cnt = std::min(kInkStageTokens, n_tot - k_off);
         const int k_lim = k_off + k_cnt;
-        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
-                                   cudaMemcpyHostToDevice, s));
+        if (use_zh) {
+            bnkv_dequant_to_f16(*zh_lb, KVH, kD, k_off, k_cnt, stage_k, stage_v, s);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_off * KVH * kD, (size_t) k_cnt * row_bytes,
+                                       cudaMemcpyHostToDevice, s));
+        }
         switch (H / KVH) {
             case 1: launch<1>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;
             case 2: launch<2>(q, stage_k, stage_v, table, nullptr, tile_o, tile_ml, T, H, KVH, k_cnt, extent, 0, p0, scale, 1, ldq, 0, s, k_off, k_lim); break;

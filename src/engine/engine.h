@@ -412,6 +412,7 @@ private:
         std::vector<DevBuf<float>> pooled;
         std::vector<ElasticBuf> kv_k, kv_v, kv_raw, kv_pool;
         // bnkv state per attention state slot (active when kv_bnkv())
+        std::vector<ElasticBuf> kv_k_qh, kv_v_qh;
         std::vector<ElasticBuf> kv_k_sc, kv_v_sc;
         std::vector<DevBuf<float>> bnkv_mu_k, bnkv_mu_v;
         std::vector<DevBuf<half>> bnkv_cache_k, bnkv_cache_v;

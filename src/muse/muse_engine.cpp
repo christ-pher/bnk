@@ -167,8 +167,8 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
     tp_rank_ = tp_rank;
     opt_ = opt;
     const int kvm = opt.kv_mode_eff();
-    if (kvm != 0 && kvm != 1 && kvm != 4)
-        throw std::runtime_error("muse: KV cache supports fp16, q8 (--kv8), or bnkv (--kv-type bnkv)");
+    if (kvm != 0 && kvm != 1 && kvm != 4 && kvm != 5)
+        throw std::runtime_error("muse: KV cache supports fp16, q8 (--kv8), bnkv (--kv-type bnkv), or bnkv6 (--kv-type bnkv6)");
     kv_set_mode(kvm);
 
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -204,9 +204,9 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
     attn_o_.alloc((size_t) W * H * D);
     attn_scratch_.alloc(muse_attn_scratch_floats(W, H, D));
     if (kv_bnkv()) {
-        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, H, Hkv, D, opt_.max_ctx));
+        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, H, Hkv, D, opt_.max_ctx, kv_bnkv6()));
         CUDA_CHECK(cudaMemset(bnkv_sc_buf_.p, 0, bnkv_sc_buf_.n));
-        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, H, Hkv, D, opt_.max_ctx);
+        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, H, Hkv, D, opt_.max_ctx, kv_bnkv6());
     }
     sg_.alloc((size_t) W * FF);
     su_.alloc((size_t) W * FF);
@@ -287,17 +287,20 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
 
     if (opt.verbose && tp_rank == 0) {
         const size_t swa_per_slot = (size_t) model_.cfg.n_swa_layers() * 2 * ring_ * Hkv * kv_row_halves(D) * sizeof(half);
-        const size_t full_row_b = kv_bnkv() ? ((size_t) Hkv * (D / 2 + sizeof(half))) : ((size_t) Hkv * kv_row_halves(D) * sizeof(half));
+        const size_t full_row_b = kv_bnkv6() ? ((size_t) Hkv * (D / 2 + D / 4 + sizeof(half)))
+                                : kv_bnkv()  ? ((size_t) Hkv * (D / 2 + sizeof(half)))
+                                             : ((size_t) Hkv * kv_row_halves(D) * sizeof(half));
         const size_t full_per_tok = (size_t) model_.cfg.n_full_layers() * 2 * full_row_b;
+        const int cache_cap = kv_bnkv6() ? kBnkvCacheZeroHostCap : kBnkvCacheCap;
         const size_t bnkv_cache_b = kv_bnkv()
-            ? (size_t) model_.cfg.n_full_layers() * Hkv * kBnkvCacheCap * (2 * D * sizeof(half) + 8)
+            ? (size_t) model_.cfg.n_full_layers() * Hkv * cache_cap * (2 * D * sizeof(half) + 8)
             : 0;
         fprintf(stderr,
                 "bnk: muse ready: %d slot(s) x %d ctx, %s KV (SWA ring %d = %.1f MiB/slot/GPU, global %.2f KiB/tok/GPU, "
                 "%.2f GiB at full ctx/slot/GPU%s)\n",
                 nslots, opt_.max_ctx, kv_mode_name(kv_mode()), ring_, swa_per_slot / 1048576.0,
                 full_per_tok / 1024.0, ((double) full_per_tok * opt_.max_ctx + bnkv_cache_b) / 1073741824.0,
-                kv_bnkv() ? ", exact FP16 RAM backup" : "");
+                kv_bnkv6() ? ", zero-host VRAM" : (kv_bnkv() ? ", exact FP16 RAM backup" : ""));
     }
 }
 
@@ -342,6 +345,10 @@ void MuseEngine::alloc_seq(Seq & q) {
     q.full_k.resize(c.n_layer);
     q.full_v.resize(c.n_layer);
     if (kv_bnkv()) {
+        if (kv_bnkv6()) {
+            q.full_k_qh.resize(c.n_layer);
+            q.full_v_qh.resize(c.n_layer);
+        }
         q.full_k_sc.resize(c.n_layer);
         q.full_v_sc.resize(c.n_layer);
         q.bnkv_mu_k.resize(c.n_layer);
@@ -363,23 +370,34 @@ void MuseEngine::alloc_seq(Seq & q) {
             q.full_k[il].reserve(max_bytes, &budget_, kv_bnkv() ? "bnkv_kq4" : "muse_k");
             q.full_v[il].reserve(max_bytes, &budget_, kv_bnkv() ? "bnkv_vq4" : "muse_v");
             if (kv_bnkv()) {
+                const bool zh = kv_bnkv6();
+                const int cache_cap = zh ? kBnkvCacheZeroHostCap : kBnkvCacheCap;
+                if (zh) {
+                    const size_t qh_bytes = (size_t) opt_.max_ctx * Hkv * (D / 4);
+                    q.full_k_qh[il].reserve(qh_bytes, &budget_, "bnkv_kqh");
+                    q.full_v_qh[il].reserve(qh_bytes, &budget_, "bnkv_vqh");
+                }
                 const size_t sc_bytes = (size_t) opt_.max_ctx * Hkv * sizeof(half);
                 q.full_k_sc[il].reserve(sc_bytes, &budget_, "bnkv_ksc");
                 q.full_v_sc[il].reserve(sc_bytes, &budget_, "bnkv_vsc");
                 q.bnkv_mu_k[il].alloc((size_t) Hkv * D);
                 q.bnkv_mu_v[il].alloc((size_t) Hkv * D);
-                q.bnkv_cache_k[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
-                q.bnkv_cache_v[il].alloc((size_t) Hkv * kBnkvCacheCap * D);
-                q.bnkv_cache_tag[il].alloc((size_t) Hkv * kBnkvCacheCap);
-                q.bnkv_cache_stamp[il].alloc((size_t) Hkv * kBnkvCacheCap);
-                const size_t host_bytes = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
-                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[il], host_bytes,
-                                         cudaHostAllocMapped | cudaHostAllocPortable));
-                CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[il], host_bytes,
-                                         cudaHostAllocMapped | cudaHostAllocPortable));
+                q.bnkv_cache_k[il].alloc((size_t) Hkv * cache_cap * D);
+                q.bnkv_cache_v[il].alloc((size_t) Hkv * cache_cap * D);
+                q.bnkv_cache_tag[il].alloc((size_t) Hkv * cache_cap);
+                q.bnkv_cache_stamp[il].alloc((size_t) Hkv * cache_cap);
+                if (!zh) {
+                    const size_t host_bytes = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
+                    CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[il], host_bytes,
+                                             cudaHostAllocMapped | cudaHostAllocPortable));
+                    CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[il], host_bytes,
+                                             cudaHostAllocMapped | cudaHostAllocPortable));
+                }
                 BnkvLayerBuf & lb = q.bnkv[il];
                 lb.k_q4 = q.full_k[il].as<uint8_t>();
                 lb.v_q4 = q.full_v[il].as<uint8_t>();
+                lb.k_qh = zh ? q.full_k_qh[il].as<uint8_t>() : nullptr;
+                lb.v_qh = zh ? q.full_v_qh[il].as<uint8_t>() : nullptr;
                 lb.k_sc = q.full_k_sc[il].as<half>();
                 lb.v_sc = q.full_v_sc[il].as<half>();
                 lb.host_k = q.bnkv_host_k[il];
@@ -390,6 +408,9 @@ void MuseEngine::alloc_seq(Seq & q) {
                 lb.cache_v = q.bnkv_cache_v[il].p;
                 lb.cache_tag = q.bnkv_cache_tag[il].p;
                 lb.cache_stamp = q.bnkv_cache_stamp[il].p;
+                lb.cache_cap = cache_cap;
+                lb.cache_cold_sets = zh ? 0 : kBnkvCacheColdSets;
+                lb.format = zh ? BNKV_FMT_Q6_ZERO_HOST : BNKV_FMT_Q4_HOST;
                 lb.mu_frozen = false;
                 bnkv_layer_reset(lb, Hkv, D, st_);
             }
@@ -404,6 +425,7 @@ void MuseEngine::map_ctx(int cells) {
     const MuseConfig & c = model_.lc;
     const size_t bytes = kv_bnkv() ? ((size_t) cells * c.n_head_kv * (c.head_dim / 2))
                                    : ((size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half));
+    const size_t qh_bytes = (size_t) cells * c.n_head_kv * (c.head_dim / 4);
     const size_t sc_bytes = (size_t) cells * c.n_head_kv * sizeof(half);
     if (cells > cur_->ctx_mapped) budget_.sync();
     for (int il = 0; il < c.n_layer; ++il) {
@@ -412,6 +434,10 @@ void MuseEngine::map_ctx(int cells) {
             cur_->full_k[il].ensure(bytes);
             cur_->full_v[il].ensure(bytes);
             if (kv_bnkv()) {
+                if (kv_bnkv6()) {
+                    cur_->full_k_qh[il].ensure(qh_bytes);
+                    cur_->full_v_qh[il].ensure(qh_bytes);
+                }
                 cur_->full_k_sc[il].ensure(sc_bytes);
                 cur_->full_v_sc[il].ensure(sc_bytes);
             }
@@ -419,6 +445,10 @@ void MuseEngine::map_ctx(int cells) {
             cur_->full_k[il].shrink_to(bytes);
             cur_->full_v[il].shrink_to(bytes);
             if (kv_bnkv()) {
+                if (kv_bnkv6()) {
+                    cur_->full_k_qh[il].shrink_to(qh_bytes);
+                    cur_->full_v_qh[il].shrink_to(qh_bytes);
+                }
                 cur_->full_k_sc[il].shrink_to(sc_bytes);
                 cur_->full_v_sc[il].shrink_to(sc_bytes);
             }
@@ -453,6 +483,7 @@ size_t MuseEngine::kv_bytes_mapped() const {
             } else {
                 b += q->full_k[il].mapped() + q->full_v[il].mapped();
                 if (kv_bnkv()) {
+                    if (kv_bnkv6()) b += q->full_k_qh[il].mapped() + q->full_v_qh[il].mapped();
                     b += q->full_k_sc[il].mapped() + q->full_v_sc[il].mapped();
                     b += (q->bnkv_cache_k[il].n + q->bnkv_cache_v[il].n) * sizeof(half);
                     b += (q->bnkv_cache_tag[il].n + q->bnkv_cache_stamp[il].n) * sizeof(int32_t);
@@ -1110,7 +1141,8 @@ void MuseEngine::pf_layer_attn(int il, int N) {
         }
         // 100% bit-exact FP16 Tensor-Core prefill via 16K-token VRAM staging tile (zero PCIe/L2 thrashing, ~1% overhead!)
         muse_attn_prefill_staged(p.q, lb.host_k, lb.host_v, p.stage_k, p.stage_v, p.acc_o, p.acc_ml, p.tile_o,
-                                 p.tile_ml, p.gate, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_, gemm_.xbuf());
+                                 p.tile_ml, p.gate, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_, gemm_.xbuf(),
+                                 &lb);
     } else {
         half * kc = kc_ptr(cur_, il);
         half * vc = vc_ptr(cur_, il);

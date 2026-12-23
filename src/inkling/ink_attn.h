@@ -21,12 +21,14 @@ void ink_attention_tc(const float * q, const float * R, const float * sink, cons
 void ink_rel_table(const float * R, const float * sink, const float * rel_bias, int extent, int n_rel, int T, int H,
                    float * table, cudaStream_t s, int64_t ldr = 0, int64_t lds = 0);
 
-// Bit-exact FP16 prefill reading pinned host_k/host_v via a 16K-token VRAM staging tile (for --kv-type bnkv).
+// Bit-exact FP16 prefill reading pinned host_k/host_v (or pure-VRAM WHT-6/6 dequant when zh_lb is set).
+struct BnkvLayerBuf;
 constexpr int kInkStageTokens = 16384;
 void ink_attention_prefill_staged(const float * q, const float * R, const float * sink, const half * host_k,
                                   const half * host_v, const float * rel_bias, int extent, int n_rel, int pos0, int T,
                                   int H, int KVH, int D, float scale, float * out, float * scratch, half * stage_k,
-                                  half * stage_v, cudaStream_t s, int64_t ldq = 0, int64_t ldr = 0, int64_t lds = 0);
+                                  half * stage_v, cudaStream_t s, int64_t ldq = 0, int64_t ldr = 0, int64_t lds = 0,
+                                  const BnkvLayerBuf * zh_lb = nullptr);
 
 // Plain attention (no bias table, no sink) over ring caches: the drafter's. uniform: every row sees what the last
 // row sees (non-causal within the block). scratch: nsplit * T * H * 130 floats.

@@ -37,31 +37,42 @@ constexpr int kBnkvDedupCap = 8192;       // Power-of-2 lock-free window-union m
 constexpr int kBnkvCacheColdSets = 8192;  // 8192 x 4-way = 32,768 cold exact-token slots per KV head
 constexpr int kBnkvCacheWays = 4;
 constexpr int kBnkvCacheBase = kBnkvSinks + kBnkvLocal;  // 80 dedicated sink + local slots
-constexpr int kBnkvCacheCap = kBnkvCacheBase + kBnkvCacheColdSets * kBnkvCacheWays;  // 8,272 slots
+constexpr int kBnkvCacheZeroHostCap = kBnkvCacheBase;    // Zero-host WHT-6/6 needs only 80 exact sink+local slots
+constexpr int kBnkvCacheCap = kBnkvCacheBase + kBnkvCacheColdSets * kBnkvCacheWays;  // 32,848 slots (host-backed)
 
-// Runtime refinement threshold tau (p_coarse > tau on a cache miss triggers exact FP16 refinement).
+enum BnkvFormat : int {
+    BNKV_FMT_Q4_HOST = 0,       // Dual-Regime Exact Attention: WHT-4/4 + 4-way LRU cache + pinned FP16 host archive (3.88-3.94x)
+    BNKV_FMT_Q6_ZERO_HOST = 1,  // Pure-VRAM Zero-Host: WHT-6/6 + 80 exact rotated FP16 sink/local slots, 0 host RAM, 0 Pass 2 (2.61-2.64x)
+};
+
+// Runtime refinement threshold tau (p_coarse > tau on a cache miss triggers exact FP16 refinement in Q4_HOST mode).
 // Default 1e-3 (much tighter KL than Q8). Override with BNK_BNKV_TAU.
 float bnkv_tau();
 
 // Per-layer persistent bnkv state (pointers owned by engine Seq / ElasticBuf).
 struct BnkvLayerBuf {
-    uint8_t * k_q4 = nullptr;     // [max_ctx][Hkv][D/2] in VRAM
+    uint8_t * k_q4 = nullptr;     // [max_ctx][Hkv][D/2] in VRAM (4-bit nibbles, or low 4 bits in Q6_ZERO_HOST)
     uint8_t * v_q4 = nullptr;     // [max_ctx][Hkv][D/2] in VRAM
+    uint8_t * k_qh = nullptr;     // [max_ctx][Hkv][D/4] in VRAM (high 2 bits for Q6_ZERO_HOST; nullptr for Q4_HOST)
+    uint8_t * v_qh = nullptr;     // [max_ctx][Hkv][D/4] in VRAM
     half * k_sc = nullptr;        // [max_ctx][Hkv] in VRAM
     half * v_sc = nullptr;        // [max_ctx][Hkv] in VRAM
-    half * host_k = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (raw exact FP16)
-    half * host_v = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (raw exact FP16)
+    half * host_k = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (nullptr in Q6_ZERO_HOST)
+    half * host_v = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (nullptr in Q6_ZERO_HOST)
     float * mu_k = nullptr;       // [Hkv][D] in VRAM (exact FP32 mean, 0 before warmup)
     float * mu_v = nullptr;       // [Hkv][D] in VRAM (exact FP32 mean, 0 before warmup)
     // VRAM Rotated Exact-Token Cache in token-major [cache_cap][Hkv][D] layout:
-    // holds H(k - mu_K) and H(v - mu_V) in FP16 so Pass 1 executes cache hits and 4-bit misses in one space!
+    // holds H(k - mu_K) and H(v - mu_V) in FP16 so Pass 1 executes cache hits and quantized misses in one space!
     half * cache_k = nullptr;     // [cache_cap][Hkv][D] in VRAM
     half * cache_v = nullptr;     // [cache_cap][Hkv][D] in VRAM
     int32_t * cache_tag = nullptr;    // [Hkv][cache_cap] in VRAM (-1 = empty)
     uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM (LRU-like stamp & conflict-free insert lock)
     int cache_cold_sets = kBnkvCacheColdSets;
     int cache_cap = kBnkvCacheCap;
+    int format = BNKV_FMT_Q4_HOST;
     bool mu_frozen = false;
+
+    __host__ __device__ bool zero_host() const { return format == BNKV_FMT_Q6_ZERO_HOST; }
 };
 
 // Shared per-engine scratch buffers for bnkv decode (allocated once per engine).
@@ -92,8 +103,9 @@ struct BnkvScratch {
     uint32_t * step_ctr = nullptr;       // [1] monotonic step counter for cache_stamp & dedup_key
 };
 
-size_t bnkv_scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx);
-void bnkv_scratch_bind(BnkvScratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx);
+size_t bnkv_scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx, bool zero_host = false);
+void bnkv_scratch_bind(BnkvScratch & sc, void * base, int max_W, int H, int Hkv, int D, int max_ctx,
+                       bool zero_host = false);
 
 void bnkv_layer_reset(BnkvLayerBuf & lb, int Hkv, int D, cudaStream_t s);
 void bnkv_cache_reset(const BnkvLayerBuf & lb, int Hkv, cudaStream_t s);
@@ -104,6 +116,11 @@ void bnkv_freeze_mean_and_repack(const BnkvLayerBuf & lb, int Hkv, int D, int me
 
 void bnkv_store_kv(const float * k, const float * v, const BnkvLayerBuf & lb, int T, int Hkv, int D,
                    const int * pos0_dev, int pos0_val, cudaStream_t s, int64_t ldk = 0, int64_t ldv = 0);
+
+// Reconstruct n_tok FP16 K/V rows [pos0 .. pos0 + n_tok) directly in VRAM (for zero-host prefill staging).
+// Reads exact rotated FP16 from cache_k/v on sink/local hits and WHT-6/6 on cold tokens, then applies rht_inv + mu.
+void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int n_tok,
+                         half * dst_k, half * dst_v, cudaStream_t s);
 
 // Optional architecture-specific attention modifiers (e.g. Inkling relative bias + virtual zero sink + strided Q,
 // or Qwen interleaved q|gate layout [T][H][2*D]).

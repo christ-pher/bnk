@@ -2,6 +2,7 @@
 // indexer, 3-pass radix top-k (11+11+10 bits, parallel warp scan, exact tie-breaking), and 8-warp mma.m8n8k4
 // tensor-core sparse MQA (16 query heads over 1 KV head of 256, fp16 cache). docs/NEMOCHONK.md.
 #include "chonk/chonk_ops.h"
+#include "kernels/bnkv.h"
 #include "chonk/chonk_cache.cuh"
 #include "core/util.h"
 
@@ -1704,17 +1705,23 @@ void chonk_sparse_attn(const float * q, const half * K, const half * V, const in
 void chonk_sparse_attn_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
                               const int32_t * idx, const int * cnt, int32_t * tile_idx, int * tile_cnt,
                               float * acc_part, int Ksel, int n_tot, int T, int H, int D, float scale, float * out,
-                              cudaStream_t s, int64_t ldq, half * out_h) {
+                              cudaStream_t s, int64_t ldq, half * out_h, const BnkvLayerBuf * zh_lb) {
     if (T <= 0 || n_tot <= 0) return;
+    const bool use_zh = zh_lb && zh_lb->zero_host();
     if (D != kD || H != 16) {
+        if (use_zh) throw std::runtime_error("chonk_sparse_attn_staged: zero-host requires D=256, H=16");
         chonk_sparse_attn(q, host_k, host_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
         return;
     }
     if (ldq <= 0) ldq = (int64_t) H * D;
     const size_t row_bytes = (size_t) D * sizeof(half);
     if (n_tot <= kChonkBnkvStageToks) {
-        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
+        if (use_zh) {
+            bnkv_dequant_to_f16(*zh_lb, 1, D, 0, n_tot, stage_k, stage_v, s);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
+        }
         chonk_sparse_attn(q, stage_k, stage_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
         return;
     }
@@ -1728,8 +1735,12 @@ void chonk_sparse_attn_staged(const float * q, const half * host_k, const half *
     for (int k_lo = 0; k_lo < n_tot; k_lo += kChonkBnkvStageToks) {
         const int k_cnt = std::min(kChonkBnkvStageToks, n_tot - k_lo);
         const int k_hi = k_lo + k_cnt;
-        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
+        if (use_zh) {
+            bnkv_dequant_to_f16(*zh_lb, 1, D, k_lo, k_cnt, stage_k, stage_v, s);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_lo * D, (size_t) k_cnt * row_bytes, cudaMemcpyHostToDevice, s));
+        }
         k_filter_sel_tile<<<T, 256, 0, s>>>(idx, cnt, Ksel, k_lo, k_hi, tile_idx, tile_cnt);
         k_sparse_attn_tc_staged<<<T, 256, 0, s>>>(q, ldq, stage_k, stage_v, tile_idx, tile_cnt, Ksel, scale, acc_part,
                                                   out, out_h, k_lo == 0 ? 1 : 0, k_hi >= n_tot ? 1 : 0);

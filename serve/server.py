@@ -1759,8 +1759,8 @@ def main():
                     help="force hybrid VRAM/RAM expert offloading (NemoChonk auto-enables this when experts do not fit in VRAM)")
     ap.add_argument("--kv8", action="store_true",
                     help="use 8-bit Q8 K/V attention cache instead of FP16 (works across Qwen, dense, and NemoChonk)")
-    ap.add_argument("--kv-type", choices=("f16", "q8", "fp8", "nvfp4", "bnkv"), default="",
-                    help="K/V cache cell format (f16, q8, fp8, nvfp4, bnkv)")
+    ap.add_argument("--kv-type", choices=("f16", "q8", "fp8", "nvfp4", "bnkv", "bnkv6"), default="",
+                    help="K/V cache cell format (f16, q8, fp8, nvfp4, bnkv, bnkv6)")
     ap.add_argument("--vram-reserve-gib", type=float, default=None,
                     help="VRAM reserve to leave free per GPU in GiB")
     ap.add_argument("--adapt-every", type=int, default=None,

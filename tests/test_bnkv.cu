@@ -18,6 +18,7 @@
 #include "core/util.h"
 #include "kernels/bnkv.h"
 #include "kernels/bnkv.cuh"
+#include "kernels/gemm.h"
 #include "kernels/ops.h"
 #include "inkling/ink_attn.h"
 #include "muse/muse_ops.h"
@@ -260,17 +261,19 @@ static void run_scale_bench() {
     const float scale = 1.f / sqrtf((float) D);
     kv_set_mode(0);   // FP16 for baseline muse_attn_decode
 
-    printf("\n=== V100 Scaling Benchmark: FP16 TC vs bnkv (H=16, Hkv=1, D=128, T=%d, tau=%.1e) ===\n", T, bnkv_tau());
-    printf("%-10s | %-11s | %-11s | %-10s | %-10s | %-8s | %-9s\n",
-           "Context", "FP16 VRAM", "bnkv VRAM", "FP16 (us)", "bnkv (us)", "Speedup", "Ref toks");
-    printf("-------------------------------------------------------------------------------------\n");
+    printf("\n=== V100 Scaling Benchmark: FP16 TC vs bnkv (4b+host) vs bnkv6 (6b zero-host) (H=16, Hkv=1, D=128, T=%d) ===\n", T);
+    printf("%-10s | %-10s | %-10s | %-10s | %-9s | %-9s | %-9s | %-8s\n",
+           "Context", "FP16 VRAM", "bnkv VRAM", "bnkv6 VRAM", "FP16 (us)", "bnkv (us)", "bnkv6(us)", "6b vs 16");
+    printf("---------------------------------------------------------------------------------------------------\n");
 
-    // Allocate max-size FP16 + bnkv buffers for 1 layer (512 MB FP16 + 132 MB bnkv + 512 MB pinned RAM)
+    // Allocate max-size FP16 + bnkv + bnkv6 buffers for 1 layer
     DevBuf<half> fp16_k, fp16_v, d_ksc, d_vsc, d_ck, d_cv;
+    DevBuf<half> d_ksc6, d_vsc6, d_ck6, d_cv6;
     DevBuf<uint8_t> d_kq4, d_vq4, d_sc_buf;
-    DevBuf<float> d_muk, d_muv, d_q, d_o, d_fp16_sc;
-    DevBuf<int32_t> d_ctag;
-    DevBuf<uint32_t> d_cstamp;
+    DevBuf<uint8_t> d_kq46, d_vq46, d_kqh6, d_vqh6, d_sc_buf6;
+    DevBuf<float> d_muk, d_muv, d_muk6, d_muv6, d_q, d_o, d_fp16_sc;
+    DevBuf<int32_t> d_ctag, d_ctag6;
+    DevBuf<uint32_t> d_cstamp, d_cstamp6;
     DevBuf<int> d_pos;
     fp16_k.alloc((size_t) maxN * Hkv * D);
     fp16_v.alloc((size_t) maxN * Hkv * D);
@@ -284,10 +287,23 @@ static void run_scale_bench() {
     d_cv.alloc((size_t) Hkv * kBnkvCacheCap * D);
     d_ctag.alloc((size_t) Hkv * kBnkvCacheCap);
     d_cstamp.alloc((size_t) Hkv * kBnkvCacheCap);
+    d_kq46.alloc((size_t) maxN * Hkv * (D / 2));
+    d_vq46.alloc((size_t) maxN * Hkv * (D / 2));
+    d_kqh6.alloc((size_t) maxN * Hkv * (D / 4));
+    d_vqh6.alloc((size_t) maxN * Hkv * (D / 4));
+    d_ksc6.alloc((size_t) maxN * Hkv);
+    d_vsc6.alloc((size_t) maxN * Hkv);
+    d_muk6.alloc((size_t) Hkv * D);
+    d_muv6.alloc((size_t) Hkv * D);
+    d_ck6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap * D);
+    d_cv6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap * D);
+    d_ctag6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap);
+    d_cstamp6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap);
     d_q.alloc((size_t) T * H * D);
     d_o.alloc((size_t) T * H * D);
     d_fp16_sc.alloc(muse_attn_scratch_floats(T, H, D));
-    d_sc_buf.alloc(bnkv_scratch_bytes(T, H, Hkv, D, maxN));
+    d_sc_buf.alloc(bnkv_scratch_bytes(T, H, Hkv, D, maxN, false));
+    d_sc_buf6.alloc(bnkv_scratch_bytes(T, H, Hkv, D, maxN, true));
     d_pos.alloc(1);
 
     half * host_k = nullptr, * host_v = nullptr;
@@ -327,7 +343,7 @@ static void run_scale_bench() {
     }
     CUDA_CHECK(cudaMemcpy(d_q.p, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-    BnkvLayerBuf lb;
+    BnkvLayerBuf lb, lb6;
     lb.k_q4 = d_kq4.p; lb.v_q4 = d_vq4.p;
     lb.k_sc = d_ksc.p; lb.v_sc = d_vsc.p;
     lb.host_k = host_k; lb.host_v = host_v;
@@ -335,11 +351,36 @@ static void run_scale_bench() {
     lb.cache_k = d_ck.p; lb.cache_v = d_cv.p;
     lb.cache_tag = d_ctag.p; lb.cache_stamp = d_cstamp.p;
 
-    BnkvScratch sc;
-    bnkv_scratch_bind(sc, d_sc_buf.p, T, H, Hkv, D, maxN);
+    lb6.k_q4 = d_kq46.p; lb6.v_q4 = d_vq46.p;
+    lb6.k_qh = d_kqh6.p; lb6.v_qh = d_vqh6.p;
+    lb6.k_sc = d_ksc6.p; lb6.v_sc = d_vsc6.p;
+    lb6.mu_k = d_muk6.p; lb6.mu_v = d_muv6.p;
+    lb6.cache_k = d_ck6.p; lb6.cache_v = d_cv6.p;
+    lb6.cache_tag = d_ctag6.p; lb6.cache_stamp = d_cstamp6.p;
+    lb6.cache_cap = kBnkvCacheZeroHostCap;
+    lb6.cache_cold_sets = 0;
+    lb6.format = BNKV_FMT_Q6_ZERO_HOST;
+
+    BnkvScratch sc, sc6;
+    bnkv_scratch_bind(sc, d_sc_buf.p, T, H, Hkv, D, maxN, false);
+    bnkv_scratch_bind(sc6, d_sc_buf6.p, T, H, Hkv, D, maxN, true);
     CUDA_CHECK(cudaMemset(d_sc_buf.p, 0, d_sc_buf.n));
+    CUDA_CHECK(cudaMemset(d_sc_buf6.p, 0, d_sc_buf6.n));
     bnkv_layer_reset(lb, Hkv, D, nullptr);
+    bnkv_layer_reset(lb6, Hkv, D, nullptr);
     bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, maxN, nullptr);
+    // Pack bnkv6 via bnkv_store_kv in 16K chunks (0 host RAM!)
+    {
+        DevBuf<float> tmp_k, tmp_v;
+        tmp_k.alloc((size_t) 16384 * D);
+        tmp_v.alloc((size_t) 16384 * D);
+        for (int off = 0; off < maxN; off += 16384) {
+            f16_to_f32(fp16_k.p + (size_t) off * D, tmp_k.p, (int64_t) 16384 * D, nullptr);
+            f16_to_f32(fp16_v.p + (size_t) off * D, tmp_v.p, (int64_t) 16384 * D, nullptr);
+            bnkv_store_kv(tmp_k.p, tmp_v.p, lb6, 16384, Hkv, D, nullptr, off, nullptr);
+        }
+        bnkv_freeze_mean_and_repack(lb6, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, maxN, nullptr);
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
 
     cudaEvent_t e0, e1;
@@ -396,16 +437,18 @@ static void run_scale_bench() {
         const float bnkv_us = bench_graph([&](cudaStream_t st) {
             bnkv_attn_decode(d_q.p, lb, nullptr, d_o.p, T, H, Hkv, D, d_pos.p, 0, scale, sc, st);
         });
+        const float bnkv6_us = bench_graph([&](cudaStream_t st) {
+            bnkv_attn_decode(d_q.p, lb6, nullptr, d_o.p, T, H, Hkv, D, d_pos.p, 0, scale, sc6, st);
+        });
         if (std::getenv("BNK_BNKV_PROFILE")) {
             bnkv_attn_decode(d_q.p, lb, nullptr, d_o.p, T, H, Hkv, D, d_pos.p, 0, scale, sc, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
         }
-        int32_t nact = 0;
-        CUDA_CHECK(cudaMemcpy(&nact, sc.active_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
         const double fp16_mb = (double) N * Hkv * 2 * D * 2 / (1024.0 * 1024.0);
         const double bnkv_mb = ((double) N * Hkv * (D + 4) + (double) kBnkvCacheCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
-        printf("%-10d | %8.1f MB | %8.1f MB | %10.1f | %10.1f | %7.2fx | %9d\n",
-               N, fp16_mb, bnkv_mb, fp16_us, bnkv_us, fp16_us / bnkv_us, nact);
+        const double bnkv6_mb = ((double) N * Hkv * (D + D / 2 + 4) + (double) kBnkvCacheZeroHostCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
+        printf("%-10d | %7.1f MB | %7.1f MB | %7.1f MB | %9.1f | %9.1f | %9.1f | %7.2fx\n",
+               N, fp16_mb, bnkv_mb, bnkv6_mb, fp16_us, bnkv_us, bnkv6_us, fp16_us / bnkv6_us);
     }
 
     cudaEventDestroy(e0);
@@ -669,6 +712,77 @@ static bool test_single_pass_exact_cache() {
                cs.sparse ? "Sparse" : "Dense ", D, H, Hkv, rel_warm, rel_cold, rel_refilled, pass ? "PASS" : "FAIL");
         cudaFreeHost(hk); cudaFreeHost(hv);
         if (!pass) return false;
+
+        // Also test Zero-Host WHT-6/6 (0 bytes host RAM, 80-slot exact sink+local cache, pure-VRAM freeze & dequant)!
+        DevBuf<uint8_t> d_kq4_6, d_vq4_6, d_kqh_6, d_vqh_6, d_sc_6;
+        DevBuf<half> d_ksc_6, d_vsc_6, d_ck_6, d_cv_6, d_deq_k, d_deq_v;
+        DevBuf<float> d_muk_6, d_muv_6;
+        DevBuf<int32_t> d_ctag_6;
+        DevBuf<uint32_t> d_cstamp_6;
+        d_kq4_6.alloc((size_t) max_ctx * Hkv * (D / 2));
+        d_vq4_6.alloc((size_t) max_ctx * Hkv * (D / 2));
+        d_kqh_6.alloc((size_t) max_ctx * Hkv * (D / 4));
+        d_vqh_6.alloc((size_t) max_ctx * Hkv * (D / 4));
+        d_ksc_6.alloc((size_t) max_ctx * Hkv);
+        d_vsc_6.alloc((size_t) max_ctx * Hkv);
+        d_muk_6.alloc((size_t) Hkv * D);
+        d_muv_6.alloc((size_t) Hkv * D);
+        d_ck_6.alloc((size_t) kBnkvCacheZeroHostCap * Hkv * D);
+        d_cv_6.alloc((size_t) kBnkvCacheZeroHostCap * Hkv * D);
+        d_ctag_6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap);
+        d_cstamp_6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap);
+
+        BnkvLayerBuf lb6;
+        lb6.k_q4 = d_kq4_6.p; lb6.v_q4 = d_vq4_6.p;
+        lb6.k_qh = d_kqh_6.p; lb6.v_qh = d_vqh_6.p;
+        lb6.k_sc = d_ksc_6.p; lb6.v_sc = d_vsc_6.p;
+        lb6.mu_k = d_muk_6.p; lb6.mu_v = d_muv_6.p;
+        lb6.cache_k = d_ck_6.p; lb6.cache_v = d_cv_6.p;
+        lb6.cache_tag = d_ctag_6.p; lb6.cache_stamp = d_cstamp_6.p;
+        lb6.cache_cap = kBnkvCacheZeroHostCap;
+        lb6.cache_cold_sets = 0;
+        lb6.format = BNKV_FMT_Q6_ZERO_HOST;
+        bnkv_layer_reset(lb6, Hkv, D, nullptr);
+
+        bnkv_store_kv(d_k.p, d_v.p, lb6, n_pre, Hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(lb6, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, n_pre, nullptr);
+        bnkv_store_kv(d_k.p + (size_t) n_pre * Hkv * D, d_v.p + (size_t) n_pre * Hkv * D, lb6, T, Hkv, D, nullptr, n_pre, nullptr);
+
+        BnkvScratch sc6;
+        d_sc_6.alloc(bnkv_scratch_bytes(T, H, Hkv, D, max_ctx, true));
+        CUDA_CHECK(cudaMemset(d_sc_6.p, 0, d_sc_6.n));
+        bnkv_scratch_bind(sc6, d_sc_6.p, T, H, Hkv, D, max_ctx, true);
+
+        if (cs.sparse)
+            bnkv_sparse_decode(d_q.p, lb6, nullptr, d_sel.p, d_nsel.p, d_o.p, T, H, Hkv, D, 1, top_k, false,
+                               nullptr, n_pre, scale, sc6, nullptr);
+        else
+            bnkv_attn_decode(d_q.p, lb6, nullptr, d_o.p, T, H, Hkv, D, nullptr, n_pre, scale, sc6, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> got6(fQ.size());
+        CUDA_CHECK(cudaMemcpy(got6.data(), d_o.p, got6.size() * 4, cudaMemcpyDeviceToHost));
+        const double rel6 = eval_rel(got6, fQ, fK, fV, T, H, Hkv, D, n_pre, cs.sparse ? &h_sel : nullptr, top_k);
+
+        // Verify pure-VRAM dequant_to_f16 accuracy (for prefill staging)
+        d_deq_k.alloc((size_t) (n_pre + T) * Hkv * D);
+        d_deq_v.alloc((size_t) (n_pre + T) * Hkv * D);
+        bnkv_dequant_to_f16(lb6, Hkv, D, 0, n_pre + T, d_deq_k.p, d_deq_v.p, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<half> h_dk(fK.size()), h_dv(fV.size());
+        CUDA_CHECK(cudaMemcpy(h_dk.data(), d_deq_k.p, h_dk.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_dv.data(), d_deq_v.p, h_dv.size() * 2, cudaMemcpyDeviceToHost));
+        double deq_num = 0, deq_den = 0;
+        for (size_t i = 0; i < fK.size(); ++i) {
+            const double dk = __half2float(h_dk[i]) - fK[i];
+            const double dv = __half2float(h_dv[i]) - fV[i];
+            deq_num += dk * dk + dv * dv;
+            deq_den += (double) fK[i] * fK[i] + (double) fV[i] * fV[i];
+        }
+        const double rel_deq = sqrt(deq_num / (deq_den + 1e-12));
+        const bool pass6 = (rel6 < 0.045 && rel_deq < 0.045);
+        printf("[TEST 3] Zero-Host 6b %s D=%d H=%d Hkv=%d: attn_rel=%.6f deq_f16_rel=%.6f %s\n",
+               cs.sparse ? "Sparse" : "Dense ", D, H, Hkv, rel6, rel_deq, pass6 ? "PASS" : "FAIL");
+        if (!pass6) return false;
     }
     return true;
 }

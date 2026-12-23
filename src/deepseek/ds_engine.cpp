@@ -75,6 +75,7 @@ size_t DsEngine::kv_bytes_mapped() const {
     size_t b = 0;
     for (const auto & q : seqs_) {
         for (const auto & e : q->ckv_buf) b += e.mapped();
+        for (const auto & e : q->ckv_qh_buf) b += e.mapped();
         for (const auto & e : q->ckv_sc_buf) b += e.mapped();
         for (const auto & e : q->ikc_buf) b += e.mapped();
         for (const auto & r : q->ring) b += r.n * sizeof(half);
@@ -446,12 +447,15 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
         }
     if (opt.verbose) {
         size_t ctx_full = 0;
-        const size_t ckv_row_b = kv_bnkv() ? ((size_t) (D / 2) + 2 * sizeof(half)) : ((size_t) D * sizeof(half));
+        const size_t ckv_row_b = kv_bnkv6() ? ((size_t) (D / 2) + (size_t) (D / 4) + 2 * sizeof(half))
+                               : kv_bnkv()  ? ((size_t) (D / 2) + 2 * sizeof(half))
+                                            : ((size_t) D * sizeof(half));
         for (int il = l0_; il < l1_; ++il)
             if (c.is_kv_src(il)) ctx_full += (size_t) (opt.max_ctx / c.ratio[il] + kMaxWindow) * (ckv_row_b + (size_t) c.idx_dim * sizeof(half));
         fprintf(stderr, "bnk: layers %d-%d: context %d: %.1f MiB of compressed KV%s per slot when full (mapped as used), "
                         "%.1f MiB of window rings, %d CPU expert threads%s\n",
-                l0_, l1_ - 1, opt.max_ctx, ctx_full / 1048576.0, kv_bnkv() ? " (bnkv)" : "",
+                l0_, l1_ - 1, opt.max_ctx, ctx_full / 1048576.0,
+                kv_bnkv6() ? " (bnkv6 zero-host)" : (kv_bnkv() ? " (bnkv)" : ""),
                 (double) (l1_ - l0_) * kDsRing * D * sizeof(half) / 1048576.0,
                 opt.cpu_threads, seqs_.size() > 1 ? (", " + std::to_string(seqs_.size()) + " conversation slots").c_str() : "");
     }
@@ -463,12 +467,15 @@ void DsEngine::init_cache(const Ranking & rank) {
     DeviceScope ds(dev_);
     const DsConfig & c = model_.ds;
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     size_t ctx_full = 0;
     for (int il = help_elastic_ ? l0_ : pf_l0(); il < l1_; ++il)   // (an elastic helper's mirror borrows at read time)
         if (c.is_kv_src(il)) {
             const size_t rows = (size_t) (opt_.max_ctx / c.ratio[il] + kMaxWindow);
             ctx_full += use_bnkv
-                            ? (vmem_round(rows * (c.head_dim / 2)) + vmem_round(rows * 2 * sizeof(half)))
+                            ? (vmem_round(rows * (c.head_dim / 2)) +
+                               (use_zh ? vmem_round(rows * (c.head_dim / 4)) : 0) +
+                               vmem_round(rows * 2 * sizeof(half)))
                             : vmem_round(rows * c.head_dim * sizeof(half));
             ctx_full += vmem_round(rows * c.idx_dim * sizeof(half));
         }
@@ -476,6 +483,7 @@ void DsEngine::init_cache(const Ranking & rank) {
     size_t mapped = 0;
     for (auto & q : seqs_) {
         for (auto & e : q->ckv_buf) mapped += e.mapped();
+        for (auto & e : q->ckv_qh_buf) mapped += e.mapped();
         for (auto & e : q->ckv_sc_buf) mapped += e.mapped();
         for (auto & e : q->ikc_buf) mapped += e.mapped();
     }
@@ -523,13 +531,16 @@ void DsEngine::init_cache(const Ranking & rank) {
 void DsEngine::alloc_seq(Seq & q) {
     const DsConfig & c = model_.ds;
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     q.ring.resize(c.n_layer);
     q.ckv_buf = std::vector<ElasticBuf>(c.n_layer);
+    q.ckv_qh_buf = std::vector<ElasticBuf>(c.n_layer);
     q.ckv_sc_buf = std::vector<ElasticBuf>(c.n_layer);
     q.ikc_buf = std::vector<ElasticBuf>(c.n_layer);
     q.ckc.resize(c.n_layer);
     q.ikc.resize(c.n_layer);
     q.ckc_q4.resize(c.n_layer);
+    q.ckc_qh.resize(c.n_layer);
     q.ckc_sc.resize(c.n_layer);
     q.ckc_host.assign(c.n_layer, nullptr);
     q.ckc_host_dev.assign(c.n_layer, nullptr);
@@ -538,17 +549,19 @@ void DsEngine::alloc_seq(Seq & q) {
     q.ckc_cache_stamp.resize(c.n_layer);
     q.st_kv.resize(c.n_layer);
     q.st_sc.resize(c.n_layer);
-    if (use_bnkv && !bnkv_miss_tok_.p) {
-        bnkv_miss_tok_.alloc(kDsBnkvMissCap);
-        bnkv_miss_cnt_.alloc(1);
-        bnkv_miss_bits_.alloc(kDsBnkvMissBitWords);
-        bnkv_step_ctr_.alloc(1);
+    if (use_bnkv && !bnkv_part_o_.p) {
         bnkv_part_o_.alloc((size_t) kDsBnkvMaxSplits * kMaxWindow * c.n_head * c.head_dim);
         bnkv_part_ml_.alloc((size_t) kDsBnkvMaxSplits * kMaxWindow * c.n_head * 2);
-        bnkv_s_hist_.alloc((size_t) kMaxWindow * c.n_head * 512);
-        CUDA_CHECK(cudaMemsetAsync(bnkv_miss_cnt_.p, 0, sizeof(int32_t), st_));
-        CUDA_CHECK(cudaMemsetAsync(bnkv_miss_bits_.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t), st_));
-        CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
+        if (!use_zh) {
+            bnkv_miss_tok_.alloc(kDsBnkvMissCap);
+            bnkv_miss_cnt_.alloc(1);
+            bnkv_miss_bits_.alloc(kDsBnkvMissBitWords);
+            bnkv_step_ctr_.alloc(1);
+            bnkv_s_hist_.alloc((size_t) kMaxWindow * c.n_head * 512);
+            CUDA_CHECK(cudaMemsetAsync(bnkv_miss_cnt_.p, 0, sizeof(int32_t), st_));
+            CUDA_CHECK(cudaMemsetAsync(bnkv_miss_bits_.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t), st_));
+            CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
+        }
     }
     for (int il = pf_l0(); il < l1_; ++il) {
         q.ring[il].alloc((size_t) kDsRing * c.head_dim);
@@ -559,14 +572,19 @@ void DsEngine::alloc_seq(Seq & q) {
                 q.ckv_sc_buf[il].reserve(rows * 2 * sizeof(half), &budget_, "compressed KV bnkv sc");
                 q.ckc_q4[il].view(q.ckv_buf[il].as<uint8_t>(), rows * (c.head_dim / 2));
                 q.ckc_sc[il].view(q.ckv_sc_buf[il].as<half>(), rows * 2);
-                q.ckc_cache[il].alloc((size_t) kDsBnkvCacheCap * c.head_dim);
-                q.ckc_cache_tag[il].alloc(kDsBnkvCacheCap);
-                q.ckc_cache_stamp[il].alloc(kDsBnkvCacheCap);
-                ds_bnkv_cache_reset(DsBnkvCache{q.ckc_cache[il].p, q.ckc_cache_tag[il].p, q.ckc_cache_stamp[il].p,
-                                                bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
-                CUDA_CHECK(cudaHostAlloc((void **) &q.ckc_host[il], rows * c.head_dim * sizeof(half),
-                                         cudaHostAllocMapped | cudaHostAllocPortable));
-                CUDA_CHECK(cudaHostGetDevicePointer(&q.ckc_host_dev[il], q.ckc_host[il], 0));
+                if (use_zh) {
+                    q.ckv_qh_buf[il].reserve(rows * (c.head_dim / 4), &budget_, "compressed KV bnkv qh");
+                    q.ckc_qh[il].view(q.ckv_qh_buf[il].as<uint8_t>(), rows * (c.head_dim / 4));
+                } else {
+                    q.ckc_cache[il].alloc((size_t) kDsBnkvCacheCap * c.head_dim);
+                    q.ckc_cache_tag[il].alloc(kDsBnkvCacheCap);
+                    q.ckc_cache_stamp[il].alloc(kDsBnkvCacheCap);
+                    ds_bnkv_cache_reset(DsBnkvCache{q.ckc_cache[il].p, q.ckc_cache_tag[il].p, q.ckc_cache_stamp[il].p,
+                                                    bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+                    CUDA_CHECK(cudaHostAlloc((void **) &q.ckc_host[il], rows * c.head_dim * sizeof(half),
+                                             cudaHostAllocMapped | cudaHostAllocPortable));
+                    CUDA_CHECK(cudaHostGetDevicePointer(&q.ckc_host_dev[il], q.ckc_host[il], 0));
+                }
             } else {
                 q.ckv_buf[il].reserve(rows * c.head_dim * sizeof(half), &budget_, "compressed KV");
                 q.ckc[il].view(q.ckv_buf[il].as<half>(), rows * c.head_dim);
@@ -632,12 +650,14 @@ void DsEngine::map_ctx(int cells) {
     const DsConfig & c = model_.ds;
     const bool grow = cells > cur_->ctx_mapped;
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     for (int il = ctx_l0(); il < l1_; ++il) {
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) cells / c.ratio[il] + kMaxWindow;
         if (grow) {
             if (use_bnkv) {
                 cur_->ckv_buf[il].ensure(rows * (c.head_dim / 2));
+                if (use_zh) cur_->ckv_qh_buf[il].ensure(rows * (c.head_dim / 4));
                 cur_->ckv_sc_buf[il].ensure(rows * 2 * sizeof(half));
             } else {
                 cur_->ckv_buf[il].ensure(rows * c.head_dim * sizeof(half));
@@ -646,6 +666,7 @@ void DsEngine::map_ctx(int cells) {
         } else {
             if (use_bnkv) {
                 cur_->ckv_buf[il].shrink_to(rows * (c.head_dim / 2));
+                if (use_zh) cur_->ckv_qh_buf[il].shrink_to(rows * (c.head_dim / 4));
                 cur_->ckv_sc_buf[il].shrink_to(rows * 2 * sizeof(half));
             } else {
                 cur_->ckv_buf[il].shrink_to(rows * c.head_dim * sizeof(half));
@@ -823,12 +844,15 @@ bool DsEngine::help_acquire(int cells) {
     const DsConfig & c = model_.ds;
     // the weights, and the mirror of the conversation being read up to the read's end
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     const int want = std::max(ctx_bucket(cells), cur_->ctx_mapped);
     size_t mirror = 0;
     for (int il = pl0_; il < l0_; ++il)
         if (c.is_kv_src(il)) {
             const size_t rows = (size_t) want / c.ratio[il] + kMaxWindow;
-            mirror += (use_bnkv ? (vmem_round(rows * (c.head_dim / 2)) + vmem_round(rows * 2 * sizeof(half)))
+            mirror += (use_bnkv ? (vmem_round(rows * (c.head_dim / 2)) +
+                                   (use_zh ? vmem_round(rows * (c.head_dim / 4)) : 0) +
+                                   vmem_round(rows * 2 * sizeof(half)))
                                 : vmem_round(rows * c.head_dim * sizeof(half))) +
                       vmem_round(rows * c.idx_dim * sizeof(half));
         }
@@ -853,6 +877,7 @@ bool DsEngine::help_acquire(int cells) {
             const size_t rows = (size_t) cur_->ctx_mapped / c.ratio[il] + kMaxWindow;
             if (use_bnkv) {
                 cur_->ckv_buf[il].ensure(rows * (c.head_dim / 2));
+                if (use_zh) cur_->ckv_qh_buf[il].ensure(rows * (c.head_dim / 4));
                 cur_->ckv_sc_buf[il].ensure(rows * 2 * sizeof(half));
             } else {
                 cur_->ckv_buf[il].ensure(rows * c.head_dim * sizeof(half));
@@ -876,6 +901,7 @@ void DsEngine::help_release() {
         for (int il = pl0_; il < l0_; ++il)
             if (c.is_kv_src(il)) {
                 q->ckv_buf[il].shrink_to(0);
+                q->ckv_qh_buf[il].shrink_to(0);
                 q->ckv_sc_buf[il].shrink_to(0);
                 q->ikc_buf[il].shrink_to(0);
             }
@@ -1174,7 +1200,8 @@ void DsEngine::attn(int il, int T) {
             if (use_bnkv)
                 ds_compress_bnkv(ckv, sc, w.q->st_kv[il], w.q->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                                  F(L.idx_k_norm), w.q->ckc_q4[il], w.q->ckc_sc[il], w.q->ckc_host_dev[il], w.q->ikc[il],
-                                 w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_, w.q->ckc_cache_tag[il].p);
+                                 w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_, w.q->ckc_cache_tag[il].p,
+                                 w.q->ckc_qh[il].p);
             else
                 ds_compress(ckv, sc, w.q->st_kv[il], w.q->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data, F(L.idx_k_norm),
                             w.q->ckc[il], w.q->ikc[il], w.T, ratio, D, ID, R, pos0, rope_comp_, c.eps, st_);
@@ -1207,7 +1234,7 @@ void DsEngine::attn(int il, int T) {
                 ds_attention_bnkv(q_.p + r * H * D, w.q->ring[il], w.q->ckc_q4[ks], w.q->ckc_sc[ks],
                                   w.q->ckc_host_dev[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
                                   attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_, -1,
-                                  dcache, &act2_, w.r0);
+                                  dcache, &act2_, w.r0, w.q->ckc_qh[ks].p);
             } else
                 ds_attention(q_.p + r * H * D, w.q->ring[il], w.q->ckc[ks], idx_.p + r * c.idx_topk, c.idx_topk, F(L.sinks),
                              attn_o_.p + r * H * D, w.T, H, D, c.window, R, pos0, rope_of(il), scale, st_);

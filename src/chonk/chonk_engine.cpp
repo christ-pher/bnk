@@ -170,6 +170,8 @@ size_t ChonkEngine::kv_bytes_mapped() const {
         for (const auto & sl : sp->slots) {
             for (const auto & e : sl->kc) b += e.mapped();
             for (const auto & e : sl->vc) b += e.mapped();
+            for (const auto & e : sl->kv_k_qh) b += e.mapped();
+            for (const auto & e : sl->kv_v_qh) b += e.mapped();
             for (const auto & e : sl->kv_k_sc) b += e.mapped();
             for (const auto & e : sl->kv_v_sc) b += e.mapped();
             for (const auto & e : sl->ikc) b += e.mapped();
@@ -292,8 +294,11 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                     throw std::runtime_error("nemochonk Q8 requires an indexer in every attention layer");
         }
         const bool use_bnkv = kv_bnkv();
+        const bool use_zh = kv_bnkv6();
+        const int cache_cap = use_zh ? kBnkvCacheZeroHostCap : kBnkvCacheCap;
         const size_t kv_max_bytes = use_bnkv ? ((size_t) opt.max_ctx * (size_t) (c.head_dim / 2))
                                              : chonk_cache_bytes(opt.max_ctx, c.head_dim);
+        const size_t kv_qh_max_bytes = use_zh ? ((size_t) opt.max_ctx * (size_t) (c.head_dim / 4)) : 0;
         const size_t kv_sc_max_bytes = use_bnkv ? ((size_t) opt.max_ctx * sizeof(half)) : 0;
         const size_t ik_max_bytes = chonk_cache_bytes(opt.max_ctx, c.idx_dim);
         for (int sl_idx = 0; sl_idx < n_slots; ++sl_idx) {
@@ -301,6 +306,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             ss->conv.resize(nb); ss->ssm.resize(nb); ss->conv_win.resize(nb); ss->ssm_hist.resize(nb);
             ss->kc.resize(nb); ss->vc.resize(nb); ss->ikc.resize(nb);
             if (use_bnkv) {
+                if (use_zh) { ss->kv_k_qh.resize(nb); ss->kv_v_qh.resize(nb); }
                 ss->kv_k_sc.resize(nb); ss->kv_v_sc.resize(nb);
                 ss->bnkv_mu_k.resize(nb); ss->bnkv_mu_v.resize(nb);
                 ss->bnkv_cache_k.resize(nb); ss->bnkv_cache_v.resize(nb);
@@ -326,25 +332,33 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                     ss->kc[b].reserve(kv_max_bytes, &s.budget, use_bnkv ? "Chonk bnkv K4" : "Chonk K");
                     ss->vc[b].reserve(kv_max_bytes, &s.budget, use_bnkv ? "Chonk bnkv V4" : "Chonk V");
                     if (use_bnkv) {
+                        if (use_zh) {
+                            ss->kv_k_qh[b].reserve(kv_qh_max_bytes, &s.budget, "Chonk bnkv Kqh");
+                            ss->kv_v_qh[b].reserve(kv_qh_max_bytes, &s.budget, "Chonk bnkv Vqh");
+                        }
                         ss->kv_k_sc[b].reserve(kv_sc_max_bytes, &s.budget, "Chonk bnkv Ks");
                         ss->kv_v_sc[b].reserve(kv_sc_max_bytes, &s.budget, "Chonk bnkv Vs");
                         ss->bnkv_mu_k[b].alloc((size_t) c.head_dim);
                         ss->bnkv_mu_v[b].alloc((size_t) c.head_dim);
-                        ss->bnkv_cache_k[b].alloc((size_t) kBnkvCacheCap * c.head_dim);
-                        ss->bnkv_cache_v[b].alloc((size_t) kBnkvCacheCap * c.head_dim);
-                        ss->bnkv_cache_tag[b].alloc((size_t) kBnkvCacheCap);
-                        ss->bnkv_cache_stamp[b].alloc((size_t) kBnkvCacheCap);
-                        const size_t host_bytes = (size_t) opt.max_ctx * c.head_dim * sizeof(half);
-                        CUDA_CHECK(cudaHostAlloc((void **) &ss->bnkv_host_k[b], host_bytes,
-                                                 cudaHostAllocMapped | cudaHostAllocPortable));
-                        CUDA_CHECK(cudaHostAlloc((void **) &ss->bnkv_host_v[b], host_bytes,
-                                                 cudaHostAllocMapped | cudaHostAllocPortable));
+                        ss->bnkv_cache_k[b].alloc((size_t) cache_cap * c.head_dim);
+                        ss->bnkv_cache_v[b].alloc((size_t) cache_cap * c.head_dim);
+                        ss->bnkv_cache_tag[b].alloc((size_t) cache_cap);
+                        ss->bnkv_cache_stamp[b].alloc((size_t) cache_cap);
                         half * dev_hk = nullptr, * dev_hv = nullptr;
-                        CUDA_CHECK(cudaHostGetDevicePointer(&dev_hk, ss->bnkv_host_k[b], 0));
-                        CUDA_CHECK(cudaHostGetDevicePointer(&dev_hv, ss->bnkv_host_v[b], 0));
+                        if (!use_zh) {
+                            const size_t host_bytes = (size_t) opt.max_ctx * c.head_dim * sizeof(half);
+                            CUDA_CHECK(cudaHostAlloc((void **) &ss->bnkv_host_k[b], host_bytes,
+                                                     cudaHostAllocMapped | cudaHostAllocPortable));
+                            CUDA_CHECK(cudaHostAlloc((void **) &ss->bnkv_host_v[b], host_bytes,
+                                                     cudaHostAllocMapped | cudaHostAllocPortable));
+                            CUDA_CHECK(cudaHostGetDevicePointer(&dev_hk, ss->bnkv_host_k[b], 0));
+                            CUDA_CHECK(cudaHostGetDevicePointer(&dev_hv, ss->bnkv_host_v[b], 0));
+                        }
                         BnkvLayerBuf & lb = ss->bnkv[b];
                         lb.k_q4 = ss->kc[b].as<uint8_t>();
                         lb.v_q4 = ss->vc[b].as<uint8_t>();
+                        lb.k_qh = use_zh ? ss->kv_k_qh[b].as<uint8_t>() : nullptr;
+                        lb.v_qh = use_zh ? ss->kv_v_qh[b].as<uint8_t>() : nullptr;
                         lb.k_sc = ss->kv_k_sc[b].as<half>();
                         lb.v_sc = ss->kv_v_sc[b].as<half>();
                         lb.mu_k = ss->bnkv_mu_k[b].p;
@@ -355,6 +369,9 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                         lb.cache_v = ss->bnkv_cache_v[b].p;
                         lb.cache_tag = ss->bnkv_cache_tag[b].p;
                         lb.cache_stamp = ss->bnkv_cache_stamp[b].p;
+                        lb.cache_cap = cache_cap;
+                        lb.cache_cold_sets = use_zh ? 0 : kBnkvCacheColdSets;
+                        lb.format = use_zh ? BNKV_FMT_Q6_ZERO_HOST : BNKV_FMT_Q4_HOST;
                         bnkv_layer_reset(lb, 1, c.head_dim, s.st);
                     }
                     if (B.idx_wq.valid()) ss->ikc[b].reserve(ik_max_bytes, &s.budget, "Chonk IK");
@@ -429,10 +446,10 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         s.ao.alloc((size_t) kChonkWin * c.q_dim());
         s.attn_scratch.alloc(attention_decode_tc_scratch_floats(kChonkWin, c.n_head, c.head_dim));
         if (kv_bnkv()) {
-            const size_t sc_bytes = bnkv_scratch_bytes(kChonkWin, c.n_head, 1, c.head_dim, opt.max_ctx);
+            const size_t sc_bytes = bnkv_scratch_bytes(kChonkWin, c.n_head, 1, c.head_dim, opt.max_ctx, kv_bnkv6());
             s.bnkv_sc_buf.alloc(sc_bytes);
             CUDA_CHECK(cudaMemset(s.bnkv_sc_buf.p, 0, sc_bytes));
-            bnkv_scratch_bind(s.bnkv_sc, s.bnkv_sc_buf.p, kChonkWin, c.n_head, 1, c.head_dim, opt.max_ctx);
+            bnkv_scratch_bind(s.bnkv_sc, s.bnkv_sc_buf.p, kChonkWin, c.n_head, 1, c.head_dim, opt.max_ctx, kv_bnkv6());
             const size_t stage_toks = std::min<size_t>((size_t) opt.max_ctx, (size_t) kChonkBnkvStageToks);
             s.bnkv_pf_k.alloc(stage_toks * c.head_dim);
             s.bnkv_pf_v.alloc(stage_toks * c.head_dim);
@@ -676,8 +693,9 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
         fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic %s), prompt chunks of %d, graphs %s%s\n",
                 n_slots, n_slots == 1 ? "" : "s", opt.max_ctx,
-                kv_bnkv() ? "bnkv K/V (WHT-4b + exact FP16 refinement)"
-                          : (chonk_q8() ? "Q8 K/V/IK, dense K/V prefix FP16" : "FP16 K/V"),
+                kv_bnkv6() ? "bnkv6 K/V (zero-host WHT-6/6 VRAM)"
+                           : kv_bnkv() ? "bnkv K/V (WHT-4b + exact FP16 refinement)"
+                                       : (chonk_q8() ? "Q8 K/V/IK, dense K/V prefix FP16" : "FP16 K/V"),
                 chunk_, graphs_on_ ? "on" : "off",
                 offload_ ? ", hybrid MXFP4 offload" : "");
     }
@@ -720,11 +738,14 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
     // Grow in chunks of at least 4096 tokens (~20-25 MiB/GPU) to avoid frequent cuMemMap calls during decode
     const int target = std::min(opt_.max_ctx, std::max(need, (need + 4095) / 4096 * 4096));
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     const size_t kv_bytes = use_bnkv ? ((size_t) target * (size_t) (cfg_.head_dim / 2))
                                      : chonk_cache_bytes(target, cfg_.head_dim);
+    const size_t kv_qh_bytes = use_zh ? ((size_t) target * (size_t) (cfg_.head_dim / 4)) : 0;
     const size_t kv_sc_bytes = use_bnkv ? ((size_t) target * sizeof(half)) : 0;
     const size_t ik_bytes = chonk_cache_bytes(target, cfg_.idx_dim);
     const size_t kv_rnd = vmem_round(kv_bytes);
+    const size_t kv_qh_rnd = use_zh ? vmem_round(kv_qh_bytes) : 0;
     const size_t kv_sc_rnd = use_bnkv ? vmem_round(kv_sc_bytes) : 0;
     const size_t ik_rnd = vmem_round(ik_bytes);
     for (size_t si = 0; si < stages_.size(); ++si) {
@@ -736,6 +757,10 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
             if (kv_rnd > sl.kc[b].mapped()) stage_need += kv_rnd - sl.kc[b].mapped();
             if (kv_rnd > sl.vc[b].mapped()) stage_need += kv_rnd - sl.vc[b].mapped();
             if (use_bnkv) {
+                if (use_zh) {
+                    if (kv_qh_rnd > sl.kv_k_qh[b].mapped()) stage_need += kv_qh_rnd - sl.kv_k_qh[b].mapped();
+                    if (kv_qh_rnd > sl.kv_v_qh[b].mapped()) stage_need += kv_qh_rnd - sl.kv_v_qh[b].mapped();
+                }
                 if (kv_sc_rnd > sl.kv_k_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_k_sc[b].mapped();
                 if (kv_sc_rnd > sl.kv_v_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_v_sc[b].mapped();
             }
@@ -752,6 +777,10 @@ void ChonkEngine::ensure_ctx(int slot, int cells) {
             sl.kc[b].ensure(kv_bytes);
             sl.vc[b].ensure(kv_bytes);
             if (use_bnkv) {
+                if (use_zh) {
+                    sl.kv_k_qh[b].ensure(kv_qh_bytes);
+                    sl.kv_v_qh[b].ensure(kv_qh_bytes);
+                }
                 sl.kv_k_sc[b].ensure(kv_sc_bytes);
                 sl.kv_v_sc[b].ensure(kv_sc_bytes);
             }
@@ -766,8 +795,10 @@ void ChonkEngine::release_ctx(int slot, int cells) {
     ConvSlot & cs = *convs_.at(slot);
     const int target = std::min(opt_.max_ctx, std::max(0, cells));
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     const size_t kv_bytes = use_bnkv ? ((size_t) target * (size_t) (cfg_.head_dim / 2))
                                      : chonk_cache_bytes(target, cfg_.head_dim);
+    const size_t kv_qh_bytes = use_zh ? ((size_t) target * (size_t) (cfg_.head_dim / 4)) : 0;
     const size_t kv_sc_bytes = use_bnkv ? ((size_t) target * sizeof(half)) : 0;
     const size_t ik_bytes = chonk_cache_bytes(target, cfg_.idx_dim);
     for (auto & sp : stages_) {
@@ -778,6 +809,10 @@ void ChonkEngine::release_ctx(int slot, int cells) {
             sl.kc[b].shrink_to(kv_bytes);
             sl.vc[b].shrink_to(kv_bytes);
             if (use_bnkv) {
+                if (use_zh) {
+                    sl.kv_k_qh[b].shrink_to(kv_qh_bytes);
+                    sl.kv_v_qh[b].shrink_to(kv_qh_bytes);
+                }
                 sl.kv_k_sc[b].shrink_to(kv_sc_bytes);
                 sl.kv_v_sc[b].shrink_to(kv_sc_bytes);
             }
@@ -956,10 +991,12 @@ void ChonkEngine::each_stage_ctx(size_t si, int slot, int cells, const std::func
     const Stage & s = *stages_[si];
     const SlotState & sl = *s.slots[slot];
     const bool use_bnkv = kv_bnkv();
+    const bool use_zh = kv_bnkv6();
     const size_t kv = use_bnkv ? ((size_t) cells * (size_t) (cfg_.head_dim / 2))
                                : chonk_cache_bytes(cells, cfg_.head_dim);
+    const size_t kv_qh = use_zh ? ((size_t) cells * (size_t) (cfg_.head_dim / 4)) : 0;
     const size_t kv_sc = use_bnkv ? ((size_t) cells * sizeof(half)) : 0;
-    const size_t kv_host = use_bnkv ? ((size_t) cells * (size_t) cfg_.head_dim * sizeof(half)) : 0;
+    const size_t kv_host = (use_bnkv && !use_zh) ? ((size_t) cells * (size_t) cfg_.head_dim * sizeof(half)) : 0;
     const size_t kv_mu = use_bnkv ? ((size_t) cfg_.head_dim * sizeof(float)) : 0;
     const size_t ik = chonk_cache_bytes(cells, cfg_.idx_dim);
     for (size_t b = 0; b < s.W.blocks.size(); ++b) {
@@ -967,10 +1004,16 @@ void ChonkEngine::each_stage_ctx(size_t si, int slot, int cells, const std::func
         fn(sl.kc[b].ptr(), kv);
         fn(sl.vc[b].ptr(), kv);
         if (use_bnkv) {
+            if (use_zh) {
+                fn(sl.kv_k_qh[b].ptr(), kv_qh);
+                fn(sl.kv_v_qh[b].ptr(), kv_qh);
+            }
             fn(sl.kv_k_sc[b].ptr(), kv_sc);
             fn(sl.kv_v_sc[b].ptr(), kv_sc);
-            fn(sl.bnkv_host_k[b], kv_host);
-            fn(sl.bnkv_host_v[b], kv_host);
+            if (!use_zh) {
+                fn(sl.bnkv_host_k[b], kv_host);
+                fn(sl.bnkv_host_v[b], kv_host);
+            }
             fn(sl.bnkv_mu_k[b].p, kv_mu);
             fn(sl.bnkv_mu_v[b].p, kv_mu);
         }
@@ -1873,7 +1916,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                 if (use_bnkv) {
                     chonk_sparse_attn_staged(s.proj, sl.bnkv_host_k[lb], sl.bnkv_host_v[lb], s.bnkv_pf_k, s.bnkv_pf_v,
                                              s.isel, s.icnt, s.bnkv_pf_sel, s.bnkv_pf_cnt, s.bnkv_pf_acc, K, pos0 + T, T,
-                                             c.n_head, D, scale, nullptr, st, W_all, s.gemm.xbuf());
+                                             c.n_head, D, scale, nullptr, st, W_all, s.gemm.xbuf(), &sl.bnkv[lb]);
                 } else {
                     chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
                                       s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf());
@@ -1886,9 +1929,13 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                 const half * kc_use = kc;
                 const half * vc_use = vc;
                 if (!dec && use_bnkv && pos0 + T <= kChonkBnkvStageToks) {
-                    const size_t bytes = (size_t) (pos0 + T) * D * sizeof(half);
-                    CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_k.p, sl.bnkv_host_k[lb], bytes, cudaMemcpyHostToDevice, st));
-                    CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_v.p, sl.bnkv_host_v[lb], bytes, cudaMemcpyHostToDevice, st));
+                    if (kv_bnkv6()) {
+                        bnkv_dequant_to_f16(sl.bnkv[lb], 1, D, 0, pos0 + T, s.bnkv_pf_k.p, s.bnkv_pf_v.p, st);
+                    } else {
+                        const size_t bytes = (size_t) (pos0 + T) * D * sizeof(half);
+                        CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_k.p, sl.bnkv_host_k[lb], bytes, cudaMemcpyHostToDevice, st));
+                        CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_v.p, sl.bnkv_host_v[lb], bytes, cudaMemcpyHostToDevice, st));
+                    }
                     kc_use = s.bnkv_pf_k.p;
                     vc_use = s.bnkv_pf_v.p;
                 }

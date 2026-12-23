@@ -7,6 +7,7 @@
 #include <mma.h>
 
 #include "core/util.h"
+#include "kernels/bnkv.h"
 #include "kernels/qsa.h"
 #include "kernels/kvq.cuh"
 #include "kernels/ops.h"
@@ -1544,9 +1545,14 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_staged_k(const float * _
 void qsa_attention_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k,
                                   half * stage_v, float * acc_ml, const float * qfull_gate, const int32_t * sel,
                                   const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh, int pos0,
-                                  int n_tot, float scale, cudaStream_t s) {
+                                  int n_tot, float scale, cudaStream_t s, const BnkvLayerBuf * zh_lb) {
     if (t1 <= t0 || n_tot <= 0) return;
+    const bool use_zh = zh_lb && zh_lb->zero_host();
     if (sh.D != QA_D || sh.H / sh.Hkv > 16) {
+        if (use_zh) {
+            fprintf(stderr, "qsa_attention_prefill_staged: unsupported zero-host shape D=%d G=%d\n", sh.D, sh.H / sh.Hkv);
+            abort();
+        }
         qsa_attention_prefill(q, host_k, host_v, qfull_gate, sel, n_sel, out, t0, t1, sh, pos0, scale, s);
         return;
     }
@@ -1555,10 +1561,14 @@ void qsa_attention_prefill_staged(const float * q, const half * host_k, const ha
     for (int k_lo = 0; k_lo < n_tot; k_lo += step) {
         const int k_cnt = std::min(step, n_tot - k_lo);
         const int k_hi = k_lo + k_cnt;
-        CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * sh.Hkv * sh.D, (size_t) k_cnt * row_bytes,
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_lo * sh.Hkv * sh.D, (size_t) k_cnt * row_bytes,
-                                   cudaMemcpyHostToDevice, s));
+        if (use_zh) {
+            bnkv_dequant_to_f16(*zh_lb, sh.Hkv, sh.D, k_lo, k_cnt, stage_k, stage_v, s);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * sh.Hkv * sh.D, (size_t) k_cnt * row_bytes,
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v + (size_t) k_lo * sh.Hkv * sh.D, (size_t) k_cnt * row_bytes,
+                                       cudaMemcpyHostToDevice, s));
+        }
         qsa_attn_prefill_staged_k<<<dim3(t1 - t0, sh.Hkv), 128, 0, s>>>(
             q, stage_k, stage_v, qfull_gate, sel, n_sel, acc_ml, out, t0, sh.H, sh.Hkv, sh.ratio > 0 ? sh.ratio : 1,
             sh.top_blocks, pos0, k_lo, k_hi, scale, k_lo == 0 ? 1 : 0, k_hi >= n_tot ? 1 : 0);

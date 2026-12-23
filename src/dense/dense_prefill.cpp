@@ -90,9 +90,13 @@ void DenseEngine::pf_attn(int il, int N) {
             lb.mu_frozen = true;
         }
         if (bnkv_single_stage) {
-            const size_t bytes = (size_t) n_tot * Hkv * D * sizeof(half);
-            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_k.p, cur_->bnkv_host_k[il], bytes, cudaMemcpyHostToDevice, st_));
-            CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_v.p, cur_->bnkv_host_v[il], bytes, cudaMemcpyHostToDevice, st_));
+            if (kv_bnkv6()) {
+                bnkv_dequant_to_f16(lb, Hkv, D, 0, n_tot, p.bnkv_stage_k.p, p.bnkv_stage_v.p, st_);
+            } else {
+                const size_t bytes = (size_t) n_tot * Hkv * D * sizeof(half);
+                CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_k.p, cur_->bnkv_host_k[il], bytes, cudaMemcpyHostToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_v.p, cur_->bnkv_host_v[il], bytes, cudaMemcpyHostToDevice, st_));
+            }
         }
     } else {
         attn_prep(p.qfull, p.k, p.v, F(L.q_norm), F(L.k_norm), p.q, cur_->kc[il], cur_->vc[il], N, H, Hkv, D, c.n_rot,
@@ -105,7 +109,7 @@ void DenseEngine::pf_attn(int il, int N) {
         dsh.H = H; dsh.Hkv = Hkv; dsh.D = D; dsh.ratio = 1; dsh.top_blocks = 0;
         qsa_attention_prefill_staged(p.q, cur_->bnkv_host_k[il], cur_->bnkv_host_v[il], p.bnkv_stage_k.p,
                                      p.bnkv_stage_v.p, p.bnkv_acc_ml.p, p.qfull, nullptr, nullptr, p.ao, 0, N, dsh,
-                                     pos0, n_tot, 1.f / sqrtf((float) D), st_);
+                                     pos0, n_tot, 1.f / sqrtf((float) D), st_, &cur_->bnkv[il]);
     } else if (!(tc &&
                  attention_prefill_tc(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D),
                                       st_))) {
