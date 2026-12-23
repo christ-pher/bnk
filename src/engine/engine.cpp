@@ -283,9 +283,10 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
     const int nslots = std::max(1, opt.slots);
     for (int il = 0; il < L; ++il)
         if (c.is_attn(il)) {
-            double cell = kv_bnkv6() ? (double) c.n_head_kv * (c.head_dim + c.head_dim / 2 + 4)
-                        : kv_bnkv()  ? (double) c.n_head_kv * (c.head_dim + 4)
-                                     : 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
+            double cell = kv_bnkv()
+                ? (double) ((size_t) c.n_head_kv * (c.head_dim + 4) + bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                            bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
+                : 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
             if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
             lay[il] += cell * opt.max_ctx * nslots;
         }
@@ -296,9 +297,10 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
         for (int j = a + 1; j <= bb; ++j) no_cut[j] = 1;
         for (int il = a; il <= bb; ++il)
             if (c.is_attn(il)) {
-                double cell = kv_bnkv6() ? (double) c.n_head_kv * (c.head_dim + c.head_dim / 2 + 4)
-                            : kv_bnkv()  ? (double) c.n_head_kv * (c.head_dim + 4)
-                                         : 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
+                double cell = kv_bnkv()
+                    ? (double) ((size_t) c.n_head_kv * (c.head_dim + 4) + bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                                bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
+                    : 4.0 * c.n_head_kv * kv_row_halves(c.head_dim);
                 if (c.compress_ratio[il] > 0) cell += 2.0 * c.idx_dim + 4.0 * c.idx_dim / c.compress_ratio[il];
                 lay[il] += cell * opt.max_ctx * nslots * (ls.passes - 1);
             }
@@ -553,9 +555,10 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     for (int s : states_) {
         const int il = phys_[s];
         if (c.is_attn(il)) {
-            kv_cell_bytes += kv_bnkv6() ? (size_t) c.n_head_kv * (c.head_dim + c.head_dim / 2 + 4)
-                           : kv_bnkv()  ? (size_t) c.n_head_kv * (c.head_dim + 4)
-                                        : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            kv_cell_bytes += kv_bnkv()
+                ? ((size_t) c.n_head_kv * (c.head_dim + 4) + bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                   bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
+                : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
             if (model_.layers[il].idx_q.valid() && c.compress_ratio[il] > 0 && !getenv("BNK_NO_QSA")) {
                 kv_cell_bytes += c.idx_dim * sizeof(half) + c.idx_dim * sizeof(float) / c.compress_ratio[il];
                 qsa_on_ = true;
@@ -590,9 +593,9 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
         qsa_scores_.alloc((size_t) W * max_blocks_); qsa_sel_.alloc((size_t) W * (c.idx_top_k / r)); qsa_nsel_.alloc(W);
     }
     if (kv_bnkv()) {
-        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv6()));
+        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv_zh()));
         CUDA_CHECK(cudaMemset(bnkv_sc_buf_.p, 0, bnkv_sc_buf_.n));
-        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv6());
+        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv_zh());
     }
     if (opt.verbose)
         fprintf(stderr, "bnk: %scontext %d: %.2f KiB of %sKV per token (%.2f GiB when full, mapped as used), "
@@ -734,21 +737,22 @@ void Engine::alloc_seq(Seq & q) {
         if (c.is_attn(il)) {
             if (kv_bnkv()) {
                 const int Hkv = c.n_head_kv, D = c.head_dim;
-                const bool zh = kv_bnkv6();
-                const int cache_cap = zh ? kBnkvCacheZeroHostCap : kBnkvCacheCap;
+                const bool zh = kv_bnkv_zh();
+                const int cache_cap = bnkv_mode_cache_cap(kv_mode());
                 const size_t q4_b = (size_t) opt_.max_ctx * Hkv * (D / 2);
-                const size_t qh_b = (size_t) opt_.max_ctx * Hkv * (D / 4);
+                const size_t kqh_b = (size_t) opt_.max_ctx * bnkv_mode_kqh_row_bytes(kv_mode(), Hkv, D);
+                const size_t vqh_b = (size_t) opt_.max_ctx * bnkv_mode_vqh_row_bytes(kv_mode(), Hkv, D);
                 const size_t sc_b = (size_t) opt_.max_ctx * Hkv * sizeof(half);
                 q.kv_k[s].reserve(q4_b, &budget_, "bnkv K4");
                 q.kv_v[s].reserve(q4_b, &budget_, "bnkv V4");
                 if (zh) {
-                    q.kv_k_qh[s].reserve(qh_b, &budget_, "bnkv Kqh");
-                    q.kv_v_qh[s].reserve(qh_b, &budget_, "bnkv Vqh");
+                    q.kv_k_qh[s].reserve(kqh_b, &budget_, "bnkv Kqh");
+                    q.kv_v_qh[s].reserve(vqh_b, &budget_, "bnkv Vqh");
                 }
                 q.kv_k_sc[s].reserve(sc_b, &budget_, "bnkv Ksc");
                 q.kv_v_sc[s].reserve(sc_b, &budget_, "bnkv Vsc");
-                q.bnkv_mu_k[s].alloc((size_t) Hkv * D);
-                q.bnkv_mu_v[s].alloc((size_t) Hkv * D);
+                q.bnkv_mu_k[s].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
+                q.bnkv_mu_v[s].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
                 q.bnkv_cache_k[s].alloc((size_t) Hkv * cache_cap * D);
                 q.bnkv_cache_v[s].alloc((size_t) Hkv * cache_cap * D);
                 q.bnkv_cache_tag[s].alloc((size_t) Hkv * cache_cap);
@@ -769,13 +773,15 @@ void Engine::alloc_seq(Seq & q) {
                 lb.host_v = q.bnkv_host_v[s];
                 lb.mu_k = q.bnkv_mu_k[s].p;
                 lb.mu_v = q.bnkv_mu_v[s].p;
+                lb.bw_k = zh ? (q.bnkv_mu_k[s].p + (size_t) Hkv * D) : nullptr;
+                lb.bw_v = zh ? (q.bnkv_mu_v[s].p + (size_t) Hkv * D) : nullptr;
                 lb.cache_k = q.bnkv_cache_k[s].p;
                 lb.cache_v = q.bnkv_cache_v[s].p;
                 lb.cache_tag = q.bnkv_cache_tag[s].p;
                 lb.cache_stamp = q.bnkv_cache_stamp[s].p;
                 lb.cache_cap = cache_cap;
-                lb.cache_cold_sets = zh ? 0 : kBnkvCacheColdSets;
-                lb.format = zh ? BNKV_FMT_Q6_ZERO_HOST : BNKV_FMT_Q4_HOST;
+                lb.cache_cold_sets = bnkv_mode_cold_sets(kv_mode());
+                lb.format = bnkv_mode_format(kv_mode());
                 lb.mu_frozen = false;
                 bnkv_layer_reset(lb, Hkv, D, st_);
             } else {
@@ -866,13 +872,14 @@ void Engine::map_ctx(int cells) {
         for (int il = 0; il < n_state_; ++il) {   // (il: a state slot)
             if (kv_bnkv()) {
                 const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-                const size_t qh = (size_t) cells * c.n_head_kv * (c.head_dim / 4);
+                const size_t kqh = (size_t) cells * bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
+                const size_t vqh = (size_t) cells * bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
                 const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
                 add(cur_->kv_k[il], q4);
                 add(cur_->kv_v[il], q4);
-                if (kv_bnkv6()) {
-                    add(cur_->kv_k_qh[il], qh);
-                    add(cur_->kv_v_qh[il], qh);
+                if (kv_bnkv_zh()) {
+                    add(cur_->kv_k_qh[il], kqh);
+                    add(cur_->kv_v_qh[il], vqh);
                 }
                 add(cur_->kv_k_sc[il], sc);
                 add(cur_->kv_v_sc[il], sc);
@@ -894,15 +901,16 @@ void Engine::map_ctx(int cells) {
         if (!cur_->kv_k[il].reserved()) continue;
         if (kv_bnkv()) {
             const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-            const size_t qh = (size_t) cells * c.n_head_kv * (c.head_dim / 4);
+            const size_t kqh = (size_t) cells * bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
+            const size_t vqh = (size_t) cells * bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
             if (grow) {
                 cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
-                if (kv_bnkv6()) { cur_->kv_k_qh[il].ensure(qh); cur_->kv_v_qh[il].ensure(qh); }
+                if (kv_bnkv_zh()) { cur_->kv_k_qh[il].ensure(kqh); cur_->kv_v_qh[il].ensure(vqh); }
                 cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
             } else {
                 cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
-                if (kv_bnkv6()) { cur_->kv_k_qh[il].shrink_to(qh); cur_->kv_v_qh[il].shrink_to(qh); }
+                if (kv_bnkv_zh()) { cur_->kv_k_qh[il].shrink_to(kqh); cur_->kv_v_qh[il].shrink_to(vqh); }
                 cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
             }
         } else {

@@ -20,10 +20,12 @@
 
 namespace bnk {
 
-enum KvMode : int { KV_F16 = 0, KV_Q8 = 1, KV_FP8 = 2, KV_NVFP4 = 3, KV_BNKV = 4, KV_BNKV6 = 5 };
+enum KvMode : int { KV_F16 = 0, KV_Q8 = 1, KV_FP8 = 2, KV_NVFP4 = 3, KV_BNKV = 4, KV_BNKV6 = 5, KV_BNKV5 = 6 };
 
-__host__ __device__ inline bool kv_is_bnkv(int mode) { return mode == KV_BNKV || mode == KV_BNKV6; }
+__host__ __device__ inline bool kv_is_bnkv(int mode) { return mode == KV_BNKV || mode == KV_BNKV6 || mode == KV_BNKV5; }
 __host__ __device__ inline bool kv_is_bnkv6(int mode) { return mode == KV_BNKV6; }
+__host__ __device__ inline bool kv_is_bnkv5(int mode) { return mode == KV_BNKV5; }
+__host__ __device__ inline bool kv_is_bnkv_zh(int mode) { return mode == KV_BNKV6 || mode == KV_BNKV5; }
 
 __host__ __device__ constexpr int64_t kv_row_halves_of(int mode, int D) {
     return mode == KV_Q8 ? D / 2 + D / 32 : mode == KV_FP8 ? D / 2 : mode == KV_NVFP4 ? D / 4 + D / 32 : D;

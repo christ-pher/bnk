@@ -1466,7 +1466,7 @@ constexpr size_t kBnkvTcSmem = kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP + kBnkv
 static_assert(kBnkvTcQ + kBnkvTcK >= (size_t) kBnkvTcHeads * 512 * 4, "Os fits in Qs + Ks");
 static_assert(kBnkvTcSmem <= 94 * 1024, "fits V100 96 KB shared memory with static arrays");
 
-template <bool IS_Q6>
+template <int ZH_MODE>
 __global__ void __launch_bounds__(kBnkvTcThreads, 1)
 attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring,
                     const uint8_t * __restrict__ ckc_q4, const uint8_t * __restrict__ ckc_qh,
@@ -1476,6 +1476,8 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
                     const int * pos0p, const float * inv_freq, float scale, int origin, float tau,
                     DsBnkvCache cache) {
     namespace wm = nvcuda::wmma;
+    constexpr bool IS_ZH = (ZH_MODE != 0);
+    constexpr int kE8Mode = (ZH_MODE == 1) ? 64 : 45;
     constexpr int D = 512;
     extern __shared__ __align__(32) unsigned char tc_smem[];
     half * Qs = (half *) tc_smem;
@@ -1486,7 +1488,6 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
     float * Os = (float *) tc_smem;   // [16][512] FP32 = 32,768 B (reuses Qs + Ks)
 
     __shared__ half2 sm_lut[256];
-    half * sm_lut6 = (half *) sm_lut;
     __shared__ int32_t s_sel[kBnkvTcMaxSel];
     __shared__ int16_t s_ref[kBnkvTcMaxSel];
     __shared__ int s_nref;
@@ -1500,9 +1501,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
     const int n_win = min(W, pos + 1);
     const int p_first = pos - n_win + 1;
 
-    if constexpr (IS_Q6) {
-        if (tid < 64) sm_lut6[tid] = __float2half_rn(kBnkvLm6Levels[tid]);
-    } else {
+    if constexpr (!IS_ZH) {
         sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
     }
     if (idx) {
@@ -1676,10 +1675,12 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
             const int c = (j < k_sel) ? s_sel[j] : -1;
             uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
             if (c >= 0) {
-                if constexpr (IS_Q6) {
-                    const half sc_h = ckc_sc[(int64_t) c * 2 + half_id];
+                if constexpr (IS_ZH) {
+                    const int64_t row_half = (int64_t) c * 2 + half_id;
+                    const int c8_half = (lane8 & 3) * 8;
+                    const half sc_h = ckc_sc[row_half];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) d4[i] = bnkv_q6_deq8(ckc_q4, ckc_qh, c, 512, c8_base + i, sc_h, sm_lut6);
+                    for (int i = 0; i < 8; ++i) d4[i] = bnkv_e8_deq8_mode<kE8Mode>(ckc_q4, ckc_qh, row_half, 256, c8_half + i, sc_h);
                 } else {
                     const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
                     const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
@@ -1781,7 +1782,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
     __syncthreads();
 
     // Build 16-head union list of compressed keys k in [0..k_sel) with S_hist[h][k] > thr[h]
-    if constexpr (!IS_Q6) {
+    if constexpr (!IS_ZH) {
         if (idx && host_ckc && k_sel > 0) {
             for (int k = tid; k < k_sel; k += kBnkvTcThreads) {
                 if (s_sel[k] < 0) continue;
@@ -1799,7 +1800,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
     }
     __syncthreads();
 
-    const int n_ref = IS_Q6 ? 0 : s_nref;
+    const int n_ref = IS_ZH ? 0 : s_nref;
 
     // ---- Stage 2a: Subtract coarse WHT-4b contribution for refined tokens from O_rot via wmma
     if (n_ref > 0) {
@@ -2036,7 +2037,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
 constexpr size_t kBnkvSpSmem = kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP;   // 59,392 B (58.0 KB)
 static_assert(kBnkvTcQ + kBnkvTcK >= (size_t) kBnkvTcHeads * 512 * 4, "Os fits in Qs + Ks");
 
-template <bool IS_Q6>
+template <int ZH_MODE>
 __global__ void __launch_bounds__(kBnkvTcThreads, 1)
 ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring,
                     const uint8_t * __restrict__ ckc_q4, const uint8_t * __restrict__ ckc_qh,
@@ -2044,6 +2045,8 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
                     const int32_t * __restrict__ idx, int k_sel, int T, int H, int W,
                     const int * pos0p, float scale, int origin, int n_splits, DsBnkvCache cache) {
     namespace wm = nvcuda::wmma;
+    constexpr bool IS_ZH = (ZH_MODE != 0);
+    constexpr int kE8Mode = (ZH_MODE == 1) ? 64 : 45;
     constexpr int D = 512;
     extern __shared__ __align__(32) unsigned char tc_smem[];
     half * Qs = (half *) tc_smem;
@@ -2053,7 +2056,6 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
     float * Os = (float *) tc_smem;
 
     __shared__ half2 sm_lut[256];
-    half * sm_lut6 = (half *) sm_lut;
     __shared__ int32_t s_tile_sel[kBnkvTcRows];
     __shared__ float s_qf[kBnkvTcHeads], s_corr[kBnkvTcHeads];
 
@@ -2064,7 +2066,7 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
     const int pos = *pos0p + t;
 
     // Reset per-step miss tracking before Kernel 2 starts (single CTA (0,0,0) -> enables multi-block writeback!)
-    if constexpr (!IS_Q6) {
+    if constexpr (!IS_ZH) {
         if (split == 0 && blockIdx.x == 0 && t == 0) {
             if (cache.miss_bits && tid < kDsBnkvMissBitWords) cache.miss_bits[tid] = 0u;
             if (tid == 0) {
@@ -2093,9 +2095,7 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
             }
             return;
         }
-        if constexpr (IS_Q6) {
-            if (tid < 64) sm_lut6[tid] = __float2half_rn(kBnkvLm6Levels[tid]);
-        } else {
+        if constexpr (!IS_ZH) {
             sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
         }
         Ss[tid] = (float) (tid >> 4);
@@ -2140,7 +2140,7 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
         const int half_id = lane8 >> 2;
         const int c8_base = lane8 * 8;
         const int32_t * idx_row = idx + (int64_t) t * k_sel;
-        float * hist_row = IS_Q6 ? nullptr : (cache.s_hist + ((int64_t) t * H + hb + hh) * k_sel);
+        float * hist_row = IS_ZH ? nullptr : (cache.s_hist + ((int64_t) t * H + hb + hh) * k_sel);
 
         for (int tile = tbeg; tile < tend; ++tile) {
             const int r0 = tile * kBnkvTcRows;
@@ -2153,10 +2153,12 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
             const int c = s_tile_sel[fr];
             uint4 * d4 = (uint4 *) (Ks + fr * kTcLd + fv);
             if (c >= 0) {
-                if constexpr (IS_Q6) {
-                    const half sc_h = ckc_sc[(int64_t) c * 2 + half_id];
+                if constexpr (IS_ZH) {
+                    const int64_t row_half = (int64_t) c * 2 + half_id;
+                    const int c8_half = (lane8 & 3) * 8;
+                    const half sc_h = ckc_sc[row_half];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) d4[i] = bnkv_q6_deq8(ckc_q4, ckc_qh, c, 512, c8_base + i, sc_h, sm_lut6);
+                    for (int i = 0; i < 8; ++i) d4[i] = bnkv_e8_deq8_mode<kE8Mode>(ckc_q4, ckc_qh, row_half, 256, c8_half + i, sc_h);
                 } else {
                     const uint32_t * qp4 = (const uint32_t *) (ckc_q4 + (int64_t) c * 256) + c8_base;
                     const half2 sc2 = __half2half2(ckc_sc[(int64_t) c * 2 + half_id]);
@@ -2202,7 +2204,7 @@ ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring
                     const bool ok = jj < k_sel && s_tile_sel[rr] >= 0;
                     const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
                     sv[k] = ok ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
-                    if constexpr (!IS_Q6) {
+                    if constexpr (!IS_ZH) {
                         if (jj < k_sel) hist_row[jj] = sv[k];
                     }
                 }
@@ -2953,34 +2955,30 @@ static void attention_bnkv_tc_ready() {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16 || done[dev]) return;
-    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attention_bnkv_tc_k<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvTcSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_split_p01_k<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
     CUDA_CHECK(cudaFuncSetAttribute(ds_bnkv_stage2_split_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBnkvSpSmem));
     done[dev] = true;
 }
 
+template <int E8_MODE>
 __global__ void __launch_bounds__(64)
 ds_bnkv6_dequant_to_f16_k(const uint8_t * __restrict__ ckc_q4, const uint8_t * __restrict__ ckc_qh,
                           const half * __restrict__ ckc_sc, int from_row, int n_rows, half * __restrict__ dst_f16) {
     const int r = blockIdx.x;
     if (r >= n_rows) return;
-    __shared__ float sm_lut6[64];
-    sm_lut6[threadIdx.x] = kBnkvLm6Levels[threadIdx.x];
-    __syncthreads();
     const int row = from_row + r;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const uint32_t lo = ((const uint32_t *) (ckc_q4 + (int64_t) row * 256 + warp * 128))[lane];
-    const uint32_t hi = ((const uint16_t *) (ckc_qh + (int64_t) row * 128 + warp * 64))[lane];
+    constexpr int kQhHalf = (E8_MODE == 64) ? 72 : 56;
     const float sc = __half2float(ckc_sc[(int64_t) row * 2 + warp]);
     float x[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t idx = ((lo >> (4 * i)) & 0xfu) | (((hi >> (2 * i)) & 3u) << 4);
-        x[i] = sm_lut6[idx] * sc;
-    }
+    bnkv_e8_load_mode<8, E8_MODE>(ckc_q4 + (int64_t) row * 256 + warp * 128,
+                                  ckc_qh + (int64_t) row * (2 * kQhHalf) + warp * kQhHalf, sc, x);
     bnkv_rht_inv<8>(x);
     uint4 out;
     half2 * h2 = (half2 *) &out;
@@ -2992,34 +2990,42 @@ ds_bnkv6_dequant_to_f16_k(const uint8_t * __restrict__ ckc_q4, const uint8_t * _
 }
 
 void ds_bnkv6_dequant_to_f16(const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, int from_row,
-                             int n_rows, half * dst_f16, cudaStream_t s) {
+                             int n_rows, half * dst_f16, cudaStream_t s, int zh_mode) {
     if (n_rows <= 0) return;
-    ds_bnkv6_dequant_to_f16_k<<<n_rows, 64, 0, s>>>(ckc_q4, ckc_qh, ckc_sc, from_row, n_rows, dst_f16);
+    if (zh_mode == 2)
+        ds_bnkv6_dequant_to_f16_k<45><<<n_rows, 64, 0, s>>>(ckc_q4, ckc_qh, ckc_sc, from_row, n_rows, dst_f16);
+    else
+        ds_bnkv6_dequant_to_f16_k<64><<<n_rows, 64, 0, s>>>(ckc_q4, ckc_qh, ckc_sc, from_row, n_rows, dst_f16);
 }
 
 void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
                        cudaStream_t s, int origin, DsBnkvCache cache, ActQ8 * q_out, int q_row0,
-                       const uint8_t * ckc_qh) {
+                       const uint8_t * ckc_qh, int zh_mode) {
     if (D != 512 || H % 8 || k_sel > kTcMax)
         throw std::runtime_error("ds_attention_bnkv: unsupported shape");
     static const bool tc_on = env_int("BNK_DS_BNKV_TC", 1) != 0;
     static const int sp_env = env_int("BNK_DS_BNKV_SPLITS", 0);
     static const int rs_env = env_int("BNK_DS_BNKV_RSPLITS", 0);
-    const bool is_q6 = (ckc_qh != nullptr);
+    if (zh_mode == 0 && ckc_qh != nullptr) zh_mode = 1;
+    const bool is_zh = (zh_mode != 0);
     const bool use_split = tc_on && H % kBnkvTcHeads == 0 && k_sel > 0 && k_sel <= kBnkvTcMaxSel && idx &&
-                           T <= kMaxWindow && cache.part_o && cache.part_ml && (is_q6 || cache.s_hist);
+                           T <= kMaxWindow && cache.part_o && cache.part_ml && (is_zh || cache.s_hist);
     if (use_split) {
         attention_bnkv_tc_ready();
         const int h_blks = H / kBnkvTcHeads;
         const int target = std::max(4, 80 / std::max(1, h_blks * T));
-        if (is_q6) {
-            // Zero-Host WHT-6/6: 2-kernel pure-VRAM path (0 Pass 2, 0 host RAM, 0 PCIe traffic!)
+        if (is_zh) {
+            // Zero-Host E8-DSO: 2-kernel pure-VRAM path (0 Pass 2, 0 host RAM, 0 PCIe traffic!)
             const int n_splits = sp_env > 0 ? std::max(2, std::min(kDsBnkvMaxSplits, sp_env))
                                             : std::max(4, std::min(kDsBnkvMaxSplits, target));
-            ds_bnkv_split_p01_k<true><<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
-                q, ring, ckc_q4, ckc_qh, ckc_sc, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, cache);
+            if (zh_mode == 2)
+                ds_bnkv_split_p01_k<2><<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
+                    q, ring, ckc_q4, ckc_qh, ckc_sc, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, cache);
+            else
+                ds_bnkv_split_p01_k<1><<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
+                    q, ring, ckc_q4, ckc_qh, ckc_sc, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, cache);
             if (q_out)
                 ds_bnkv_final_combine_k<true><<<dim3(H, T), 64, 0, s>>>(
                     nullptr, sinks, out, T, H, n_rot, pos0, inv_freq, n_splits, 0, cache, *q_out, q_row0);
@@ -3037,7 +3043,7 @@ void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q
         const bool ds_prof = ds_prof_env && (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone);
         cudaEvent_t ev[6];
         if (ds_prof) { for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]); cudaEventRecord(ev[0], s); }
-        ds_bnkv_split_p01_k<false><<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
+        ds_bnkv_split_p01_k<0><<<dim3(h_blks, T, n_splits), kBnkvTcThreads, kBnkvSpSmem, s>>>(
             q, ring, ckc_q4, nullptr, ckc_sc, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, cache);
         if (ds_prof) cudaEventRecord(ev[1], s);
         if (host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
@@ -3074,20 +3080,24 @@ void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q
     }
     if (tc_on && H % kBnkvTcHeads == 0 && k_sel <= kBnkvTcMaxSel) {
         attention_bnkv_tc_ready();
-        if (is_q6)
-            attention_bnkv_tc_k<true><<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
+        if (zh_mode == 2)
+            attention_bnkv_tc_k<2><<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
+                q, ring, ckc_q4, ckc_qh, ckc_sc, nullptr, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale,
+                origin, bnkv_tau(), cache);
+        else if (zh_mode == 1)
+            attention_bnkv_tc_k<1><<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
                 q, ring, ckc_q4, ckc_qh, ckc_sc, nullptr, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale,
                 origin, bnkv_tau(), cache);
         else
-            attention_bnkv_tc_k<false><<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
+            attention_bnkv_tc_k<0><<<dim3(H / kBnkvTcHeads, T), kBnkvTcThreads, kBnkvTcSmem, s>>>(
                 q, ring, ckc_q4, nullptr, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale,
                 origin, bnkv_tau(), cache);
     } else {
-        if (is_q6) throw std::runtime_error("ds_attention_bnkv: bnkv6 requires TC path (H % 16 == 0, k_sel <= 512)");
+        if (is_zh) throw std::runtime_error("ds_attention_bnkv: zero-host requires TC path (H % 16 == 0, k_sel <= 512)");
         attention_bnkv_k<<<dim3(T, H), 256, 0, s>>>(q, ring, ckc_q4, ckc_sc, host_ckc, idx, k_sel, sinks, out, H, W, n_rot,
                                                     pos0, inv_freq, scale, origin, bnkv_tau(), cache);
     }
-    if (!is_q6 && idx && host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
+    if (!is_zh && idx && host_ckc && cache.data && cache.tag && cache.stamp && cache.miss_cnt && cache.miss_tok && cache.step_ctr) {
         ds_bnkv_cache_wb_k<<<1, 256, 0, s>>>(host_ckc, cache, true);
     }
     if (q_out) {
@@ -3193,7 +3203,8 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
                                                        const float * idx_k_w, uint8_t * ckc_q4, uint8_t * ckc_qh,
                                                        half * ckc_sc, half * host_ckc, half * ikc, int T, int ratio,
                                                        int D, int ID, int n_rot, const int * pos0p,
-                                                       const float * inv_freq, float eps, int32_t * cache_tag) {
+                                                       const float * inv_freq, float eps, int32_t * cache_tag,
+                                                       int zh_mode) {
     __shared__ float sh[32];
     __shared__ float L[512];
     __shared__ float ik[128];
@@ -3276,9 +3287,12 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
 #pragma unroll
         for (int i = 0; i < 8; ++i) x[i] = L[warp * 256 + lane * 8 + i];
         bnkv_rht_fwd<8>(x);
-        if (ckc_qh)
-            bnkv_quant_pack_q6_warp<8>(x, ckc_q4 + (int64_t) j * 256 + warp * 128,
-                                       ckc_qh + (int64_t) j * 128 + warp * 64, ckc_sc + (int64_t) j * 2 + warp);
+        if (zh_mode == 1)
+            bnkv_e8_pack_mode<8, 64>(x, ckc_q4 + (int64_t) j * 256 + warp * 128,
+                                     ckc_qh + (int64_t) j * 144 + warp * 72, ckc_sc + (int64_t) j * 2 + warp);
+        else if (zh_mode == 2)
+            bnkv_e8_pack_mode<8, 45>(x, ckc_q4 + (int64_t) j * 256 + warp * 128,
+                                     ckc_qh + (int64_t) j * 112 + warp * 56, ckc_sc + (int64_t) j * 2 + warp);
         else
             bnkv_quant_pack_warp<8>(x, ckc_q4 + (int64_t) j * 256 + warp * 128, ckc_sc + (int64_t) j * 2 + warp);
     }
@@ -3293,11 +3307,12 @@ __global__ void __launch_bounds__(512) compress_bnkv_k(const float * kv, const f
 void ds_compress_bnkv(const float * kv, const float * score, const float * st_kv, const float * st_sc, const float * w,
                       const half * idx_k, const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc, half * host_ckc,
                       half * ikc, int T, int ratio, int D, int ID, int n_rot, const int * pos0, const float * inv_freq,
-                      float eps, cudaStream_t s, int32_t * cache_tag, uint8_t * ckc_qh) {
+                      float eps, cudaStream_t s, int32_t * cache_tag, uint8_t * ckc_qh, int zh_mode) {
     if (D != 512 || ID > 128 || ratio < 1 || ratio > 2) throw std::runtime_error("ds_compress_bnkv: unsupported shape");
+    if (zh_mode == 0 && ckc_qh != nullptr) zh_mode = 1;
     const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
     compress_bnkv_k<<<groups, D, 0, s>>>(kv, score, st_kv, st_sc, w, idx_k, idx_k_w, ckc_q4, ckc_qh, ckc_sc, host_ckc,
-                                         ikc, T, ratio, D, ID, n_rot, pos0, inv_freq, eps, cache_tag);
+                                         ikc, T, ratio, D, ID, n_rot, pos0, inv_freq, eps, cache_tag, zh_mode);
 }
 
 __global__ void compress_commit_k(const float * kv, const float * score, float * st_kv, float * st_sc, int c, int ratio,

@@ -664,7 +664,7 @@ void kv_set_mode(int mode) { g_kv_mode = mode; }
 int kv_mode() { return g_kv_mode; }
 const char * kv_mode_name(int mode) {
     return mode == KV_Q8 ? "8-bit" : mode == KV_FP8 ? "FP8" : mode == KV_NVFP4 ? "NVFP4"
-         : mode == KV_BNKV ? "bnkv" : mode == KV_BNKV6 ? "bnkv6" : "fp16";
+         : mode == KV_BNKV ? "bnkv" : mode == KV_BNKV6 ? "bnkv6" : mode == KV_BNKV5 ? "bnkv5" : "fp16";
 }
 int kv_mode_parse(const char * s) {
     const std::string v = s ? s : "";
@@ -674,6 +674,7 @@ int kv_mode_parse(const char * s) {
     if (v == "nvfp4" || v == "fp4" || v == "3") return KV_NVFP4;
     if (v == "bnkv" || v == "drea" || v == "4") return KV_BNKV;
     if (v == "bnkv6" || v == "bnkv-q6" || v == "bnkv_q6" || v == "bnkv-zh" || v == "5") return KV_BNKV6;
+    if (v == "bnkv5" || v == "bnkv-s7" || v == "bnkv_s7" || v == "s7" || v == "6") return KV_BNKV5;
     return -1;
 }
 

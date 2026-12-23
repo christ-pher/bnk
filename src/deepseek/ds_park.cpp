@@ -74,10 +74,11 @@ template <typename F> void DsEngine::each_ctx(int n, F && f) {
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) n / std::max(1, c.ratio[il]) + 1;   // the rows positions [0, n) wrote
         if (use_bnkv) {
+            const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), c.head_dim);
             f((void *) cur_->ckc_q4[il].p, rows * (c.head_dim / 2));
-            if (kv_bnkv6()) f((void *) cur_->ckc_qh[il].p, rows * (c.head_dim / 4));
+            if (kv_bnkv_zh()) f((void *) cur_->ckc_qh[il].p, rows * qh_row_b);
             f((void *) cur_->ckc_sc[il].p, rows * 2 * sizeof(half));
-            if (!kv_bnkv6()) f((void *) cur_->ckc_host[il], rows * c.head_dim * sizeof(half));
+            if (!kv_bnkv_zh()) f((void *) cur_->ckc_host[il], rows * c.head_dim * sizeof(half));
         } else {
             f((void *) cur_->ckc[il].p, rows * c.head_dim * sizeof(half));
         }

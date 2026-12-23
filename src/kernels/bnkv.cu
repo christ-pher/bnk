@@ -29,6 +29,22 @@ float bnkv_tau() {
     return v;
 }
 
+int bnkv_zh_cold_sets() {
+    static const int v = [] {
+        const char * e = std::getenv("BNK_BNKV_ZH_SETS");
+        if (!e || !e[0]) e = std::getenv("BNK_BNKV_S7_SETS");
+        if (e && e[0]) {
+            int n = std::atoi(e);
+            if (n <= 0) return 0;
+            int p = 1;
+            while (p * 2 <= n && p * 2 <= kBnkvCacheColdSets) p *= 2;
+            return p;
+        }
+        return 0;
+    }();
+    return v;
+}
+
 static size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
 
 size_t bnkv_scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx, bool zero_host) {
@@ -44,6 +60,7 @@ size_t bnkv_scratch_bytes(int max_W, int H, int Hkv, int D, int max_ctx, bool ze
     sz += align256(WH * D * sizeof(float));
     sz += align256(Hkv_s * sizeof(int32_t));   // miss_cnt (always 0 in zero_host)
     sz += align256(sizeof(uint32_t));          // step_ctr
+    sz += align256(Hkv_s * 8192 * sizeof(float)); // sal_scratch (prefill salience scoring)
     if (!zero_host) {
         sz += align256((size_t) max_tiles * WH * sizeof(half));
         sz += align256(WH * kBnkvSparseScoreCap * sizeof(float));
@@ -84,6 +101,7 @@ void bnkv_scratch_bind(BnkvScratch & sc, void * base, int max_W, int H, int Hkv,
     sc.out_coarse = (float *) take(WH * D * sizeof(float));
     sc.miss_cnt = (int32_t *) take(Hkv_s * sizeof(int32_t));
     sc.step_ctr = (uint32_t *) take(sizeof(uint32_t));
+    sc.sal_scratch = (float *) take(Hkv_s * 8192 * sizeof(float));
     if (!zero_host) {
         sc.tile_max = (half *) take((size_t) max_tiles * WH * sizeof(half));
         sc.sp_scores = (float *) take(WH * kBnkvSparseScoreCap * sizeof(float));
@@ -383,7 +401,8 @@ __device__ __forceinline__ void quant8_store(const float (&r)[8], int64_t i, Act
 }
 
 template <int E, bool Q_OUT>
-__device__ __forceinline__ void bnkv_write_out_warp(const float (&O_wht)[E], const float (&muv)[E], float M, float L,
+__device__ __forceinline__ void bnkv_write_out_warp(const float (&O_wht)[E], const float (&muv)[E],
+                                                    const float * bw_v_hk, float M, float L,
                                                     bool sink_zero, const float * gate, float * out, int t, int h,
                                                     int H, ActQ8 act, int q_row0, bool interleaved_gate, int64_t ldg) {
     constexpr int D = 32 * E;
@@ -393,6 +412,12 @@ __device__ __forceinline__ void bnkv_write_out_warp(const float (&O_wht)[E], con
 #pragma unroll
     for (int i = 0; i < E; ++i) o_real[i] = O_wht[i];
     bnkv_rht_inv<E>(o_real);
+    if (bw_v_hk) {
+        float bv[E];
+        load_f32_lane<E>(bw_v_hk, bv);
+#pragma unroll
+        for (int i = 0; i < E; ++i) o_real[i] *= __frcp_rn(bv[i]);
+    }
     const float L_keys = sink_zero ? fmaxf(L - __expf(-M), 0.f) : L;
     const float inv = (L > 0.f) ? (1.f / L) : 0.f;
     float res[E];
@@ -415,6 +440,11 @@ __device__ __forceinline__ void bnkv_write_out_warp(const float (&O_wht)[E], con
         else
             quant8_store(res, base_q, act);
     }
+}
+
+__global__ void bnkv_fill_ones_k(float * p, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = 1.f;
 }
 
 // ------------------------------------------------------------------------------------------------ Reset / Mean / Store
@@ -454,37 +484,95 @@ __global__ void bnkv_freeze_mean_k(const half * __restrict__ host_k, const half 
     store_f32_lane<E>(dst, acc);
 }
 
+// Exact FP32 chunk-0 online calibration (mean + RoPE-safe Cauchy-Schwarz DiagBW) BEFORE bnkv_store_kv.
+// Dimensions d < n_rot (RoPE-rotated channels) keep bw_k = 1.0 to avoid chunk-0 RoPE phase overfitting.
 template <int E>
-__device__ __forceinline__ void load_q6_deq_lane(const uint8_t * q4, const uint8_t * qh, float sc_v,
-                                                 const float * sm_lut6, float (&v)[E]) {
+__global__ void bnkv_freeze_from_f32_k(const float * __restrict__ q, const float * __restrict__ k,
+                                       const float * __restrict__ v, BnkvLayerBuf lb, int H, int Hkv,
+                                       int beg, int end, int64_t ldq, int64_t ldk, int64_t ldv, int n_rot) {
+    constexpr int D = 32 * E;
+    const int hk = blockIdx.x;
     const int lane = threadIdx.x & 31;
-    if constexpr (E == 4) {
-        const uint32_t lo = ((const uint16_t *) q4)[lane];
-        const uint32_t hi = qh[lane];
+    const int G = H / Hkv;
+    const int n = end - beg;
+    if (n <= 0) return;
+    const float inv_n = 1.f / (float) n;
+    const float inv_ng = 1.f / (float) (n * G);
+
+    float mk[E], mv[E], qss[E];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t idx = ((lo >> (4 * i)) & 0xfu) | (((hi >> (2 * i)) & 3u) << 4);
-            v[i] = sm_lut6[idx] * sc_v;
-        }
-    } else {
-        const uint32_t lo = ((const uint32_t *) q4)[lane];
-        const uint32_t hi = ((const uint16_t *) qh)[lane];
+    for (int i = 0; i < E; ++i) { mk[i] = 0.f; mv[i] = 0.f; qss[i] = 0.f; }
+    for (int p = beg; p < end; ++p) {
+        float kv[E], vv[E];
+        load_f32_lane<E>(k + (int64_t) p * ldk + (int64_t) hk * D, kv);
+        load_f32_lane<E>(v + (int64_t) p * ldv + (int64_t) hk * D, vv);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t idx = ((lo >> (4 * i)) & 0xfu) | (((hi >> (2 * i)) & 3u) << 4);
-            v[i] = sm_lut6[idx] * sc_v;
+        for (int i = 0; i < E; ++i) { mk[i] += kv[i]; mv[i] += vv[i]; }
+        if (q) {
+            for (int g = 0; g < G; ++g) {
+                float qv[E];
+                load_f32_lane<E>(q + (int64_t) p * ldq + (int64_t) (hk * G + g) * D, qv);
+#pragma unroll
+                for (int i = 0; i < E; ++i) qss[i] = fmaf(qv[i], qv[i], qss[i]);
+            }
         }
+    }
+#pragma unroll
+    for (int i = 0; i < E; ++i) { mk[i] *= inv_n; mv[i] *= inv_n; }
+    store_f32_lane<E>(lb.mu_k + (int64_t) hk * D, mk);
+    store_f32_lane<E>(lb.mu_v + (int64_t) hk * D, mv);
+
+    if (lb.bw_k || lb.bw_v) {
+        float vk[E], vv_var[E];
+#pragma unroll
+        for (int i = 0; i < E; ++i) { vk[i] = 0.f; vv_var[i] = 0.f; }
+        for (int p = beg; p < end; ++p) {
+            float kv[E], vv[E];
+            load_f32_lane<E>(k + (int64_t) p * ldk + (int64_t) hk * D, kv);
+            load_f32_lane<E>(v + (int64_t) p * ldv + (int64_t) hk * D, vv);
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const float dk = kv[i] - mk[i];
+                const float dv = vv[i] - mv[i];
+                vk[i] = fmaf(dk, dk, vk[i]);
+                vv_var[i] = fmaf(dv, dv, vv_var[i]);
+            }
+        }
+        float bwk[E], bwv[E];
+        float logk = 0.f, logv = 0.f;
+        const int nope_dims = max(1, D - max(0, min(D, n_rot)));
+#pragma unroll
+        for (int i = 0; i < E; ++i) {
+            const int d = lane * E + i;
+            const bool is_rope = (d < n_rot);
+            const float sig_k = sqrtf(vk[i] * inv_n) + 1e-4f;
+            const float sig_v = sqrtf(vv_var[i] * inv_n) + 1e-4f;
+            const float sig_q = q ? (sqrtf(qss[i] * inv_ng) + 1e-4f) : 1.f;
+            bwk[i] = is_rope ? 1.f : sqrtf(sig_q / sig_k);
+            bwv[i] = rsqrtf(sig_v);
+            if (!is_rope) logk += logf(bwk[i]);
+            logv += logf(bwv[i]);
+        }
+        const float gk = expf(bnkv_wsum(logk) / (float) nope_dims);
+        const float gv = expf(bnkv_wsum(logv) / (float) D);
+        const float igk = (gk > 1e-12f) ? (1.f / gk) : 1.f;
+        const float igv = (gv > 1e-12f) ? (1.f / gv) : 1.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) {
+            const int d = lane * E + i;
+            bwk[i] = (d < n_rot) ? 1.f : fminf(fmaxf(bwk[i] * igk, 0.5f), 2.0f);
+            bwv[i] = fminf(fmaxf(bwv[i] * igv, 0.5f), 2.0f);
+        }
+        if (lb.bw_k) store_f32_lane<E>(lb.bw_k + (int64_t) hk * D, bwk);
+        if (lb.bw_v) store_f32_lane<E>(lb.bw_v + (int64_t) hk * D, bwv);
     }
 }
 
-template <int E>
-__global__ void bnkv_freeze_mean_q6_k(BnkvLayerBuf lb, int Hkv, int beg, int end) {
+template <int E, int FMT>
+__global__ void bnkv_freeze_mean_e8_k(BnkvLayerBuf lb, int Hkv, int beg, int end) {
     constexpr int D = 32 * E;
-    __shared__ float sm_lut6[64];
-    const int lane = threadIdx.x & 31;
-    sm_lut6[lane] = kBnkvLm6Levels[lane];
-    sm_lut6[lane + 32] = kBnkvLm6Levels[lane + 32];
-    __syncwarp();
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     const int hk = blockIdx.x % Hkv;
     const bool is_v = blockIdx.x >= Hkv;
     const uint8_t * q4 = is_v ? lb.v_q4 : lb.k_q4;
@@ -497,7 +585,8 @@ __global__ void bnkv_freeze_mean_q6_k(BnkvLayerBuf lb, int Hkv, int beg, int end
     for (int p = beg; p < end; ++p) {
         const int64_t row = (int64_t) p * Hkv + hk;
         float v[E];
-        load_q6_deq_lane<E>(q4 + row * (D / 2), qh + row * (D / 4), __half2float(sc[row]), sm_lut6, v);
+        if (is_v) bnkv_e8_load_mode<E, kVMode>(q4 + row * (D / 2), qh + row * bnkv_e8_mode_qh_bytes(kVMode, D), __half2float(sc[row]), v);
+        else bnkv_e8_load_mode<E, kKMode>(q4 + row * (D / 2), qh + row * bnkv_e8_mode_qh_bytes(kKMode, D), __half2float(sc[row]), v);
         bnkv_rht_inv<E>(v);
 #pragma unroll
         for (int i = 0; i < E; ++i) acc[i] += v[i];
@@ -508,25 +597,17 @@ __global__ void bnkv_freeze_mean_q6_k(BnkvLayerBuf lb, int Hkv, int beg, int end
     store_f32_lane<E>(dst, acc);
 }
 
-// Pure-VRAM zero-host repack after mean freeze:
-// Sinks [0..16) and local tail [n_tok-64..n_tok) are read from exact rotated FP16 in cache_k/v (preserving 100% exact FP16!);
-// cold rows [16..n_tok-64) are reconstructed from VRAM WHT-6/6 (mu=0), shifted by -mu, and re-packed as centered WHT-6/6.
-template <int E>
-__global__ void bnkv_repack_q6_k(BnkvLayerBuf lb, int Hkv, int n_tok) {
+template <int E, int FMT>
+__global__ void bnkv_repack_e8_k(BnkvLayerBuf lb, int Hkv, int n_tok) {
     constexpr int D = 32 * E;
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     const int pos = blockIdx.x;
     if (pos >= n_tok) return;
-    __shared__ float sm_lut6[64];
-    const int lane = threadIdx.x & 31;
-    sm_lut6[lane] = kBnkvLm6Levels[lane];
-    sm_lut6[lane + 32] = kBnkvLm6Levels[lane + 32];
-    __syncwarp();
     const int hk = blockIdx.y % Hkv;
     const bool is_v = blockIdx.y >= Hkv;
     const int64_t row = (int64_t) pos * Hkv + hk;
-    const bool is_sink = (pos < kBnkvSinks);
-    const bool is_local = (!is_sink && pos >= n_tok - kBnkvLocal);
-    const int cslot = is_sink ? pos : (is_local ? bnkv_local_slot(pos) : -1);
+    const int cslot = bnkv_cache_probe(lb, hk, pos);
 
     float x[E], mu[E];
     if (cslot >= 0 && lb.cache_k && lb.cache_v) {
@@ -536,19 +617,304 @@ __global__ void bnkv_repack_q6_k(BnkvLayerBuf lb, int Hkv, int n_tok) {
         const uint8_t * q4 = is_v ? lb.v_q4 : lb.k_q4;
         const uint8_t * qh = is_v ? lb.v_qh : lb.k_qh;
         const half * sc = is_v ? lb.v_sc : lb.k_sc;
-        load_q6_deq_lane<E>(q4 + row * (D / 2), qh + row * (D / 4), __half2float(sc[row]), sm_lut6, x);
+        if (is_v) bnkv_e8_load_mode<E, kVMode>(q4 + row * (D / 2), qh + row * bnkv_e8_mode_qh_bytes(kVMode, D), __half2float(sc[row]), x);
+        else bnkv_e8_load_mode<E, kKMode>(q4 + row * (D / 2), qh + row * bnkv_e8_mode_qh_bytes(kKMode, D), __half2float(sc[row]), x);
     }
     bnkv_rht_inv<E>(x);
     load_f32_lane<E>((is_v ? lb.mu_v : lb.mu_k) + (int64_t) hk * D, mu);
 #pragma unroll
     for (int i = 0; i < E; ++i) x[i] -= mu[i];
+    const float * bwp = is_v ? lb.bw_v : lb.bw_k;
+    if (bwp) {
+        float bw[E];
+        load_f32_lane<E>(bwp + (int64_t) hk * D, bw);
+#pragma unroll
+        for (int i = 0; i < E; ++i) x[i] *= bw[i];
+    }
     bnkv_rht_fwd<E>(x);
-    bnkv_quant_pack_q6_warp<E>(x, (is_v ? lb.v_q4 : lb.k_q4) + row * (D / 2),
-                               (is_v ? lb.v_qh : lb.k_qh) + row * (D / 4), (is_v ? lb.v_sc : lb.k_sc) + row);
-    if (cslot >= 0 && lb.cache_k && lb.cache_v && lb.cache_tag) {
+    if (is_v)
+        bnkv_e8_pack_mode<E, kVMode>(x, lb.v_q4 + row * (D / 2), lb.v_qh + row * bnkv_e8_mode_qh_bytes(kVMode, D), lb.v_sc + row);
+    else
+        bnkv_e8_pack_mode<E, kKMode>(x, lb.k_q4 + row * (D / 2), lb.k_qh + row * bnkv_e8_mode_qh_bytes(kKMode, D), lb.k_sc + row);
+    if (cslot >= 0 && lb.cache_k && lb.cache_v) {
         const int64_t kv_row = (int64_t) cslot * Hkv + hk;
         store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + kv_row * D, x);
-        if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[(int64_t) hk * lb.cache_cap + cslot] = pos;
+    }
+}
+
+template <int E>
+__global__ void bnkv_copy_f32_to_f16_k(const float * __restrict__ src_k, const float * __restrict__ src_v,
+                                       half * __restrict__ dst_k, half * __restrict__ dst_v,
+                                       int n_tok, int Hkv, int64_t ldk, int64_t ldv) {
+    constexpr int D = 32 * E;
+    const int i = blockIdx.x;
+    if (i >= n_tok) return;
+    const int hk = blockIdx.y % Hkv;
+    const bool is_v = blockIdx.y >= Hkv;
+    const int64_t src_off = (int64_t) i * (is_v ? ldv : ldk) + (int64_t) hk * D;
+    const int64_t dst_off = ((int64_t) i * Hkv + hk) * D;
+    float x[E];
+    load_f32_lane<E>((is_v ? src_v : src_k) + src_off, x);
+    store_f16_lane<E>((is_v ? dst_v : dst_k) + dst_off, x);
+}
+
+// Deferred 64-step local-ring eviction -> 4-way Pure-VRAM Exact Salience Pool (strictly sequential per KV head, 0 races!)
+template <int E>
+__global__ void bnkv_promote_local_s7_k(BnkvLayerBuf lb, int T, int Hkv, const int * __restrict__ pos0_dev, int pos0_val) {
+    constexpr int D = 32 * E;
+    if (!lb.cache_k || !lb.cache_v || !lb.cache_tag || !lb.cache_stamp || lb.cache_cold_sets <= 0) return;
+    const int hk = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int pos0 = pos0_dev ? *pos0_dev : pos0_val;
+    const int64_t tbase = (int64_t) hk * lb.cache_cap;
+    const uint32_t kMinSal = 0x3b03126fu;  // 0.002f
+
+    for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t;
+        if (pos < kBnkvSinks + kBnkvLocal) continue;
+        const int lslot = bnkv_local_slot(pos);
+        int32_t victim = -1;
+        int32_t old_pos = -1;
+        uint32_t old_sal = 0u;
+        if (lane == 0) {
+            old_pos = lb.cache_tag[tbase + lslot];
+            old_sal = lb.cache_stamp[tbase + lslot];
+            if (old_pos >= kBnkvSinks && old_pos < pos && old_sal >= kMinSal) {
+                const int s0 = bnkv_cache_set_base(lb, old_pos);
+                int best_w = -1;
+                uint32_t min_s = 0xffffffffu;
+#pragma unroll
+                for (int w = 0; w < kBnkvCacheWays; ++w) {
+                    const int32_t tg = lb.cache_tag[tbase + s0 + w];
+                    if (tg == old_pos) {
+                        if (old_sal > lb.cache_stamp[tbase + s0 + w]) lb.cache_stamp[tbase + s0 + w] = old_sal;
+                        best_w = -2;
+                        break;
+                    }
+                    if (tg < 0) { best_w = w; min_s = 0u; break; }
+                    const uint32_t st = lb.cache_stamp[tbase + s0 + w];
+                    if (st < min_s) { min_s = st; best_w = w; }
+                }
+                if (best_w >= 0 && (min_s == 0u || old_sal > min_s)) victim = s0 + best_w;
+            }
+        }
+        victim = __shfl_sync(0xffffffffu, victim, 0);
+        if (victim >= 0) {
+            const int64_t src_row = (int64_t) lslot * Hkv + hk;
+            const int64_t dst_row = (int64_t) victim * Hkv + hk;
+            float tk[E], tv[E];
+            load_f16_lane<E>(lb.cache_k + src_row * D, tk);
+            load_f16_lane<E>(lb.cache_v + src_row * D, tv);
+            store_f16_lane<E>(lb.cache_k + dst_row * D, tk);
+            store_f16_lane<E>(lb.cache_v + dst_row * D, tv);
+            if (lane == 0) {
+                lb.cache_tag[tbase + victim] = old_pos;
+                lb.cache_stamp[tbase + victim] = old_sal;
+            }
+        }
+    }
+}
+
+// Step 1 of Causal Prefill Salience Pinning: score M strided chunk queries causally against 16 sinks + current chunk keys,
+// accumulating LONG-RANGE (distance >= kBnkvLocal = 64) attention mass into sal_scratch[hk * N + k].
+template <int E>
+__global__ void bnkv_prefill_salience_score_k(const float * __restrict__ q, const float * __restrict__ k,
+                                              BnkvLayerBuf lb, int N, int H, int Hkv, int pos0, int M,
+                                              float scale, bool sink_zero, float * __restrict__ sal_scratch,
+                                              int64_t ldq, int64_t ldk) {
+    constexpr int D = 32 * E;
+    constexpr int kW = 4;
+    __shared__ float sm_m[kW];
+    __shared__ float sm_l[kW];
+    __shared__ float sm_sinks[kBnkvSinks];
+
+    const int m_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    const int G = H / Hkv;
+    const int hk = h / G;
+    const int w = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const int span = max(1, N - kBnkvLocal);
+    const int t_q = min(N - 1, kBnkvLocal + ((m_idx + 1) * span) / M - 1);
+    const int lr_end = t_q - kBnkvLocal;
+    if (lr_end < 0) return;
+
+    float qv[E];
+    load_f32_lane<E>(q + (int64_t) t_q * ldq + (int64_t) h * D, qv);
+
+    float m_loc = sink_zero ? 0.f : -FLT_MAX;
+    if (pos0 > 0 && lb.cache_k) {
+        float muk[E], qrot[E];
+        load_f32_lane<E>(lb.mu_k + (int64_t) hk * D, muk);
+        float qmu = 0.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) { qmu += qv[i] * muk[i]; qrot[i] = qv[i]; }
+        qmu = bnkv_wsum(qmu) * scale;
+        if (lb.bw_k) {
+            float bk[E];
+            load_f32_lane<E>(lb.bw_k + (int64_t) hk * D, bk);
+#pragma unroll
+            for (int i = 0; i < E; ++i) qrot[i] *= __frcp_rn(bk[i]);
+        }
+        bnkv_rht_fwd<E>(qrot);
+        const int n_sinks = min(kBnkvSinks, pos0);
+        for (int sk = w; sk < n_sinks; sk += kW) {
+            float ek[E];
+            const int64_t kv_row = (int64_t) sk * Hkv + hk;
+            load_f16_lane<E>(lb.cache_k + kv_row * D, ek);
+            float dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < E; ++i) dot += qrot[i] * ek[i];
+            const float s = bnkv_wsum(dot) * scale + qmu;
+            if (lane == 0) sm_sinks[sk] = s;
+            m_loc = fmaxf(m_loc, s);
+        }
+    }
+
+    for (int ki = w; ki <= t_q; ki += kW) {
+        float kv[E];
+        load_f32_lane<E>(k + (int64_t) ki * ldk + (int64_t) hk * D, kv);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) dot += qv[i] * kv[i];
+        const float s = bnkv_wsum(dot) * scale;
+        m_loc = fmaxf(m_loc, s);
+    }
+    if (lane == 0) sm_m[w] = m_loc;
+    __syncthreads();
+    const float M_max = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+
+    float l_loc = (w == 0 && sink_zero) ? __expf(-M_max) : 0.f;
+    if (pos0 > 0 && lb.cache_k) {
+        const int n_sinks = min(kBnkvSinks, pos0);
+        for (int sk = w; sk < n_sinks; sk += kW) l_loc += __expf(sm_sinks[sk] - M_max);
+    }
+    for (int ki = w; ki <= t_q; ki += kW) {
+        float kv[E];
+        load_f32_lane<E>(k + (int64_t) ki * ldk + (int64_t) hk * D, kv);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) dot += qv[i] * kv[i];
+        const float s = bnkv_wsum(dot) * scale;
+        l_loc += __expf(s - M_max);
+    }
+    if (lane == 0) sm_l[w] = l_loc;
+    __syncthreads();
+    const float inv_L = 1.f / (sm_l[0] + sm_l[1] + sm_l[2] + sm_l[3] + 1e-12f);
+
+    // Accumulate ONLY long-range (distance >= 64) attention mass across all G query heads and M sampled queries!
+    const float thresh_s = M_max + logf(1e-4f / inv_L + 1e-12f);
+    float * dst_f = sal_scratch + (int64_t) hk * N;
+    for (int ki = w; ki <= lr_end; ki += kW) {
+        float kv[E];
+        load_f32_lane<E>(k + (int64_t) ki * ldk + (int64_t) hk * D, kv);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < E; ++i) dot += qv[i] * kv[i];
+        const float s = bnkv_wsum(dot) * scale;
+        if (lane == 0 && s > thresh_s) {
+            const float p = __expf(s - M_max) * inv_L;
+            if (p >= 1e-4f) atomicAdd(&dst_f[ki], p);
+        }
+    }
+}
+
+// Step 2 of Causal Prefill Salience Pinning: 1 warp per (set, hk), deterministic zero-atomic exact-pool insert!
+template <int E>
+__global__ void bnkv_prefill_salience_insert_k(const float * __restrict__ k, const float * __restrict__ v,
+                                               BnkvLayerBuf lb, int N, int Hkv, int pos0, int M, int G,
+                                               const float * __restrict__ sal_scratch, int64_t ldk, int64_t ldv) {
+    constexpr int D = 32 * E;
+    const int set = blockIdx.x;
+    const int hk = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (lb.cache_cold_sets <= 0 || !lb.cache_k || !lb.cache_v || !lb.cache_tag || !lb.cache_stamp) return;
+
+    const uint32_t kbits = 31u - (uint32_t) __clz((unsigned int) lb.cache_cold_sets);
+    const int s0 = kBnkvCacheBase + (set << 2);
+    const int64_t tbase = (int64_t) hk * lb.cache_cap;
+    const int beg_tok = max(kBnkvSinks, pos0);
+    const int end_tok = pos0 + max(0, N - kBnkvLocal);
+    if (beg_tok >= end_tok) return;
+
+    const uint32_t hi_min = (uint32_t) beg_tok >> (kbits + 2u);
+    const uint32_t hi_max = (uint32_t) (end_tok - 1) >> (kbits + 2u);
+    const float * sal_f = sal_scratch + (int64_t) hk * N;
+    const float span = (float) max(1, N - kBnkvLocal);
+
+    float muk[E], muv[E], bwk[E], bwv[E];
+    bool loaded_params = false;
+
+    for (uint32_t hi = hi_min; hi <= hi_max; ++hi) {
+        const uint32_t fold = hi ? ((hi * 2654435761u) >> (32u - kbits)) : 0u;
+        const uint32_t lo_set = (uint32_t) set ^ fold;
+        const uint32_t tok_base = (hi << (kbits + 2u)) | (lo_set << 2u);
+#pragma unroll
+        for (int off = 0; off < 4; ++off) {
+            const int tok = (int) (tok_base + (uint32_t) off);
+            if (tok < beg_tok || tok >= end_tok) continue;
+            const int ki = tok - pos0;
+            const float raw_sum = sal_f[ki];
+            if (raw_sum <= 0.f) continue;
+            // Normalize by number of sampled long-range queries after ki (unbiased across position & chunk!)
+            const float frac_seen = fmaxf(1.f / (float) M, (span - (float) ki) / span);
+            const float mean_sal = raw_sum / (frac_seen * (float) M * (float) G);
+            const uint32_t sal = __float_as_uint(mean_sal);
+            if (mean_sal < 1e-5f) continue;
+
+            int32_t win_w = -1;
+            if (lane == 0) {
+                uint32_t min_s = 0xffffffffu;
+#pragma unroll
+                for (int w = 0; w < kBnkvCacheWays; ++w) {
+                    const int32_t tg = lb.cache_tag[tbase + s0 + w];
+                    if (tg == tok) {
+                        if (sal > lb.cache_stamp[tbase + s0 + w]) lb.cache_stamp[tbase + s0 + w] = sal;
+                        win_w = -2;
+                        break;
+                    }
+                    if (tg < 0) { win_w = w; min_s = 0u; break; }
+                    const uint32_t st = lb.cache_stamp[tbase + s0 + w];
+                    if (st < min_s) { min_s = st; win_w = w; }
+                }
+                if (win_w >= 0 && min_s != 0u && sal <= min_s) win_w = -1;
+            }
+            win_w = __shfl_sync(0xffffffffu, win_w, 0);
+            if (win_w < 0) continue;
+
+            if (!loaded_params) {
+                load_f32_lane<E>(lb.mu_k + (int64_t) hk * D, muk);
+                load_f32_lane<E>(lb.mu_v + (int64_t) hk * D, muv);
+                if (lb.bw_k && lb.bw_v) {
+                    load_f32_lane<E>(lb.bw_k + (int64_t) hk * D, bwk);
+                    load_f32_lane<E>(lb.bw_v + (int64_t) hk * D, bwv);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < E; ++i) { bwk[i] = 1.f; bwv[i] = 1.f; }
+                }
+                loaded_params = true;
+            }
+
+            float ek[E], ev[E];
+            load_f32_lane<E>(k + (int64_t) ki * ldk + (int64_t) hk * D, ek);
+            load_f32_lane<E>(v + (int64_t) ki * ldv + (int64_t) hk * D, ev);
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                ek[i] = (ek[i] - muk[i]) * bwk[i];
+                ev[i] = (ev[i] - muv[i]) * bwv[i];
+            }
+            bnkv_rht_fwd<E>(ek);
+            bnkv_rht_fwd<E>(ev);
+            const int cslot = s0 + win_w;
+            const int64_t kv_row = (int64_t) cslot * Hkv + hk;
+            store_f16_lane<E>(lb.cache_k + kv_row * D, ek);
+            store_f16_lane<E>(lb.cache_v + kv_row * D, ev);
+            if (lane == 0) {
+                lb.cache_tag[tbase + cslot] = tok;
+                lb.cache_stamp[tbase + cslot] = sal;
+            }
+        }
     }
 }
 
@@ -559,11 +925,6 @@ __global__ void bnkv_dequant_to_f16_k(BnkvLayerBuf lb, int Hkv, int pos0, int n_
     constexpr int D = 32 * E;
     const int i = blockIdx.x;
     if (i >= n_tok) return;
-    __shared__ float sm_lut6[64];
-    const int lane = threadIdx.x & 31;
-    sm_lut6[lane] = kBnkvLm6Levels[lane];
-    sm_lut6[lane + 32] = kBnkvLm6Levels[lane + 32];
-    __syncwarp();
     const int hk = blockIdx.y % Hkv;
     const bool is_v = blockIdx.y >= Hkv;
     const int pos = pos0 + i;
@@ -574,11 +935,17 @@ __global__ void bnkv_dequant_to_f16_k(BnkvLayerBuf lb, int Hkv, int pos0, int n_
     if (cs >= 0 && lb.cache_k && lb.cache_v) {
         const int64_t kv_row = (int64_t) cs * Hkv + hk;
         load_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + kv_row * D, x);
-    } else if (lb.zero_host()) {
+    } else if (lb.is_e8_64()) {
         const uint8_t * q4 = is_v ? lb.v_q4 : lb.k_q4;
         const uint8_t * qh = is_v ? lb.v_qh : lb.k_qh;
         const half * sc = is_v ? lb.v_sc : lb.k_sc;
-        load_q6_deq_lane<E>(q4 + src_row * (D / 2), qh + src_row * (D / 4), __half2float(sc[src_row]), sm_lut6, x);
+        bnkv_e8_load_mode<E, 64>(q4 + src_row * (D / 2), qh + src_row * bnkv_e8_mode_qh_bytes(64, D), __half2float(sc[src_row]), x);
+    } else if (lb.is_e8_4532()) {
+        const uint8_t * q4 = is_v ? lb.v_q4 : lb.k_q4;
+        const uint8_t * qh = is_v ? lb.v_qh : lb.k_qh;
+        const half * sc = is_v ? lb.v_sc : lb.k_sc;
+        if (is_v) bnkv_e8_load_mode<E, 324>(q4 + src_row * (D / 2), qh + src_row * bnkv_e8_mode_qh_bytes(324, D), __half2float(sc[src_row]), x);
+        else bnkv_e8_load_mode<E, 45>(q4 + src_row * (D / 2), qh + src_row * bnkv_e8_mode_qh_bytes(45, D), __half2float(sc[src_row]), x);
     } else {
         const float my_lvl = bnkv_lm4_init_lane();
         const uint8_t * q4 = is_v ? lb.v_q4 : lb.k_q4;
@@ -586,6 +953,13 @@ __global__ void bnkv_dequant_to_f16_k(BnkvLayerBuf lb, int Hkv, int pos0, int n_
         load_q4_deq_lane<E>(q4 + src_row * (D / 2), __half2float(sc[src_row]), x, my_lvl);
     }
     bnkv_rht_inv<E>(x);
+    const float * bwp = is_v ? lb.bw_v : lb.bw_k;
+    if (bwp) {
+        float bw[E];
+        load_f32_lane<E>(bwp + (int64_t) hk * D, bw);
+#pragma unroll
+        for (int k = 0; k < E; ++k) x[k] *= __frcp_rn(bw[k]);
+    }
     load_f32_lane<E>((is_v ? lb.mu_v : lb.mu_k) + (int64_t) hk * D, mu);
 #pragma unroll
     for (int k = 0; k < E; ++k) x[k] += mu[k];
@@ -636,11 +1010,12 @@ __global__ void bnkv_repack_k(BnkvLayerBuf lb, int Hkv, int n_tok, bool prewarm)
     }
 }
 
-template <int E, bool IS_Q6>
+template <int E, int FMT>
 __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __restrict__ v, BnkvLayerBuf lb, int T,
                                 int Hkv, const int * __restrict__ pos0_dev, int pos0_val, int64_t ldk, int64_t ldv,
                                 bool prewarm) {
     constexpr int D = 32 * E;
+    constexpr bool IS_ZH = (FMT != BNKV_FMT_Q4_HOST);
     const int t = blockIdx.x;
     const int hk = blockIdx.y % Hkv;
     const bool is_v = blockIdx.y >= Hkv;
@@ -651,17 +1026,30 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
 
     float x[E], mu[E];
     load_f32_lane<E>((is_v ? v : k) + src_off, x);
-    if constexpr (!IS_Q6) {
+    if constexpr (!IS_ZH) {
         if (lb.host_k && lb.host_v) store_f16_lane<E>((is_v ? lb.host_v : lb.host_k) + dst_row * D, x);
     }
 
     load_f32_lane<E>((is_v ? lb.mu_v : lb.mu_k) + (int64_t) hk * D, mu);
 #pragma unroll
     for (int i = 0; i < E; ++i) x[i] -= mu[i];
+    if constexpr (IS_ZH) {
+        const float * bwp = is_v ? lb.bw_v : lb.bw_k;
+        if (bwp) {
+            float bw[E];
+            load_f32_lane<E>(bwp + (int64_t) hk * D, bw);
+#pragma unroll
+            for (int i = 0; i < E; ++i) x[i] *= bw[i];
+        }
+    }
     bnkv_rht_fwd<E>(x);
-    if constexpr (IS_Q6) {
-        bnkv_quant_pack_q6_warp<E>(x, (is_v ? lb.v_q4 : lb.k_q4) + dst_row * (D / 2),
-                                   (is_v ? lb.v_qh : lb.k_qh) + dst_row * (D / 4), (is_v ? lb.v_sc : lb.k_sc) + dst_row);
+    if constexpr (IS_ZH) {
+        constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+        constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
+        if (is_v)
+            bnkv_e8_pack_mode<E, kVMode>(x, lb.v_q4 + dst_row * (D / 2), lb.v_qh + dst_row * bnkv_e8_mode_qh_bytes(kVMode, D), lb.v_sc + dst_row);
+        else
+            bnkv_e8_pack_mode<E, kKMode>(x, lb.k_q4 + dst_row * (D / 2), lb.k_qh + dst_row * bnkv_e8_mode_qh_bytes(kKMode, D), lb.k_sc + dst_row);
     } else {
         bnkv_quant_pack_warp<E>(x, (is_v ? lb.v_q4 : lb.k_q4) + dst_row * (D / 2), (is_v ? lb.v_sc : lb.k_sc) + dst_row);
     }
@@ -673,7 +1061,7 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
             store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + kv_row * D, x);
             if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[tbase + pos] = pos;
         } else {
-            if constexpr (!IS_Q6) {
+            if constexpr (!IS_ZH) {
                 if (lb.cache_cold_sets > 0) {
                     const uint32_t k_bits = 31u - (uint32_t) __clz((unsigned int) lb.cache_cold_sets);
                     const int cold_cap = lb.cache_cold_sets * kBnkvCacheWays;
@@ -697,12 +1085,25 @@ __global__ void bnkv_store_kv_k(const float * __restrict__ k, const float * __re
                             if (lb.cache_tag[tbase + s0 + w] == pos) lb.cache_tag[tbase + s0 + w] = -1;
                     }
                 }
+            } else {
+                // Invalidate any stale entry for `pos` in the optional 4-way cold pool (e.g. after rollback/rewind)
+                if (!is_v && lb.cache_cold_sets > 0 && (threadIdx.x & 31) == 0) {
+                    const int s0 = bnkv_cache_set_base(lb, pos);
+#pragma unroll
+                    for (int w = 0; w < kBnkvCacheWays; ++w)
+                        if (lb.cache_tag[tbase + s0 + w] == pos) lb.cache_tag[tbase + s0 + w] = -1;
+                }
             }
             if (t >= T - kBnkvLocal) {
                 const int lslot = bnkv_local_slot(pos);
                 const int64_t kv_row = (int64_t) lslot * Hkv + hk;
                 store_f16_lane<E>((is_v ? lb.cache_v : lb.cache_k) + kv_row * D, x);
-                if (!is_v && (threadIdx.x & 31) == 0) lb.cache_tag[tbase + lslot] = pos;
+                if (!is_v && (threadIdx.x & 31) == 0) {
+                    lb.cache_tag[tbase + lslot] = pos;
+                    if constexpr (IS_ZH) {
+                        if (lb.cache_stamp) lb.cache_stamp[tbase + lslot] = 0u;
+                    }
+                }
             }
         }
     }
@@ -852,7 +1253,8 @@ bnkv_miss_delta_final_k(BnkvLayerBuf lb, BnkvScratch sc, const float * __restric
             float muv[E], O[E];
             load_f32_lane<E>(lb.mu_v + (int64_t) hk * D, muv);
             load_f32_lane<E>(sc.out_coarse + th * D, O);
-            bnkv_write_out_warp<E, Q_OUT>(O, muv, sc.global_ml[th * 2], sc.global_ml[th * 2 + 1], bias.sink_zero, gate,
+            bnkv_write_out_warp<E, Q_OUT>(O, muv, lb.bw_v ? (lb.bw_v + (int64_t) hk * D) : nullptr,
+                                          sc.global_ml[th * 2], sc.global_ml[th * 2 + 1], bias.sink_zero, gate,
                                           out, t, h, H, act, q_row0, bias.interleaved_gate, bias.ldg);
             if (!lb.zero_host() && h == 0 && t == 0 && lane == 0 && sc.step_ctr) atomicAdd(sc.step_ctr, 1u);
         }
@@ -980,7 +1382,8 @@ bnkv_miss_delta_final_k(BnkvLayerBuf lb, BnkvScratch sc, const float * __restric
         L_g = fmaxf(L_g - L_sub, 0.f) + L_add;
         float muv[E];
         load_f32_lane<E>(lb.mu_v + (int64_t) hk * D, muv);
-        bnkv_write_out_warp<E, Q_OUT>(O, muv, M_fin, L_g, bias.sink_zero, gate, out, t, h, H, act, q_row0,
+        bnkv_write_out_warp<E, Q_OUT>(O, muv, lb.bw_v ? (lb.bw_v + (int64_t) hk * D) : nullptr,
+                                      M_fin, L_g, bias.sink_zero, gate, out, t, h, H, act, q_row0,
                                       bias.interleaved_gate, bias.ldg);
         if (h == 0 && t == 0 && lane == 0) atomicAdd(sc.step_ctr, 1u);
     }
@@ -999,19 +1402,22 @@ __device__ __forceinline__ int bnkv_sparse_cell(int idx, const int32_t * sl, int
     return tail_start + (idx - n_sel_cells);
 }
 
-template <int G, bool IS_Q6>
+template <int G, int FMT>
 __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float * __restrict__ q, BnkvLayerBuf lb,
                                                                     BnkvScratch sc, const int32_t * __restrict__ sel,
                                                                     const int32_t * __restrict__ n_sel, int T, int H,
                                                                     int Hkv, int ratio, int top_blocks, bool has_tail,
                                                                     const int * __restrict__ pos0_dev, int pos0_val,
                                                                     float scale, int nsplit, BnkvBias bias) {
+    constexpr bool IS_ZH = (FMT != BNKV_FMT_Q4_HOST);
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     constexpr int kD = 256, kTile = 32, kKS = kD + 8;
     __shared__ __align__(16) half ks[kTile * kKS];       // 16,896 B (reused as float qrot[G][256] during fused prep)
     __shared__ __align__(16) half vs[kTile * kKS];       // 16,896 B
     __shared__ float ss[16][kTile + 1];                  //  2,112 B
     __shared__ __align__(16) half ps[16][kTile + 4];     //  1,152 B
-    __shared__ half2 sm_lut[256];                        //  1,024 B (reused as half sm_lut6[64] in IS_Q6!)
+    __shared__ half2 sm_lut[256];                        //  1,024 B (Q4_HOST only; unused in zero-host E8-DSO)
     __shared__ int ks_idx[2][kTile];                     //    256 B
     __shared__ int ks_cslot[2][kTile];                   //    256 B
     __shared__ float m_smem[16], l_smem[16], corr_smem[16], qmu_smem[16], q_up_smem[16], q_scale_smem[16];
@@ -1027,8 +1433,15 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
     const float sc2 = scale * kLog2e;
     float * qr_smem = (float *) ks;
     {
-        float muk[8];
+        float muk[8], ibwk[8];
         load_f32_lane<8>(lb.mu_k + (int64_t) hk * kD, muk);
+        if constexpr (IS_ZH) {
+            if (lb.bw_k) {
+                load_f32_lane<8>(lb.bw_k + (int64_t) hk * kD, ibwk);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ibwk[i] = __frcp_rn(ibwk[i]);
+            }
+        }
         for (int h_loc = warp; h_loc < G; h_loc += 8) {
             const int h_abs = hk * G + h_loc;
             const int64_t th = (int64_t) t * H + h_abs;
@@ -1038,6 +1451,12 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
 #pragma unroll
             for (int i = 0; i < 8; ++i) qmu += qv[i] * muk[i];
             qmu = bnkv_wsum(qmu) * scale;
+            if constexpr (IS_ZH) {
+                if (lb.bw_k) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) qv[i] *= ibwk[i];
+                }
+            }
             bnkv_rht_fwd<8>(qv);
             float amax = 0.f;
 #pragma unroll
@@ -1081,10 +1500,7 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
         return;
     }
 
-    half * sm_lut6 = (half *) sm_lut;
-    if constexpr (IS_Q6) {
-        if (tid < 64) sm_lut6[tid] = __float2half_rn(kBnkvLm6Levels[tid]);
-    } else {
+    if constexpr (!IS_ZH) {
         sm_lut[tid] = __floats2half2_rn(kBnkvLm4Levels[tid & 0xfu], kBnkvLm4Levels[(tid >> 4) & 0xfu]);
     }
     __syncthreads();
@@ -1149,9 +1565,9 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
                 uv = ((const uint4 *) (lb.cache_v + kv_row * kD))[c8];
             } else if (s >= 0) {
                 const int64_t row = (int64_t) s * Hkv + hk;
-                if constexpr (IS_Q6) {
-                    uk = bnkv_q6_deq8(lb.k_q4, lb.k_qh, row, kD, c8, lb.k_sc[row], sm_lut6);
-                    uv = bnkv_q6_deq8(lb.v_q4, lb.v_qh, row, kD, c8, lb.v_sc[row], sm_lut6);
+                if constexpr (IS_ZH) {
+                    uk = bnkv_e8_deq8_mode<kKMode>(lb.k_q4, lb.k_qh, row, kD, c8, lb.k_sc[row]);
+                    uv = bnkv_e8_deq8_mode<kVMode>(lb.v_q4, lb.v_qh, row, kD, c8, lb.v_sc[row]);
                 } else {
                     const uint32_t pk = ((const uint32_t *) (lb.k_q4 + row * 128))[c8];
                     const uint32_t pv = ((const uint32_t *) (lb.v_q4 + row * 128))[c8];
@@ -1228,7 +1644,7 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
             const float qf = q_scale_smem[sh_h];
             const float va = ka < nk ? (ss[sh_h][ka] * qf + qm) : -FLT_MAX;
             const float vb = kb_i < nk ? (ss[sh_h][kb_i] * qf + qm) : -FLT_MAX;
-            if constexpr (!IS_Q6) {
+            if constexpr (!IS_ZH) {
                 const int64_t sbase = ((int64_t) t * H + hk * 16 + sh_h) * kBnkvSparseScoreCap + k0;
                 if (ka < nk && k0 + ka < kBnkvSparseScoreCap) {
                     if (ks_cslot[cur][ka] < 0) sc.sp_scores[sbase + ka] = va * kLn2;
@@ -1252,9 +1668,25 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
             float ls = pa + pb;
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            const float l_new = l_smem[sh_h] * corr + ls;
+            if constexpr (IS_ZH) {
+                if (lb.cache_cold_sets > 0 && lb.cache_stamp && l_new > 0.f) {
+                    const float inv_l = 1.f / l_new;
+                    const int csa = (ka < nk) ? ks_cslot[cur][ka] : -1;
+                    if (csa >= kBnkvSinks && csa < kBnkvCacheBase) {
+                        const float p_loc = pa * inv_l;
+                        if (p_loc >= 0.002f) atomicMax(&lb.cache_stamp[(int64_t) hk * lb.cache_cap + csa], __float_as_uint(p_loc));
+                    }
+                    const int csb = (kb_i < nk) ? ks_cslot[cur][kb_i] : -1;
+                    if (csb >= kBnkvSinks && csb < kBnkvCacheBase) {
+                        const float p_loc = pb * inv_l;
+                        if (p_loc >= 0.002f) atomicMax(&lb.cache_stamp[(int64_t) hk * lb.cache_cap + csb], __float_as_uint(p_loc));
+                    }
+                }
+            }
             if (sl_k == 0) {
                 m_smem[sh_h] = mn;
-                l_smem[sh_h] = l_smem[sh_h] * corr + ls;
+                l_smem[sh_h] = l_new;
                 corr_smem[sh_h] = corr;
             }
         } else {
@@ -1262,7 +1694,7 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
             const float qm = qmu_smem[sh_h];
             const float qf = q_scale_smem[sh_h];
             const float va = lane < nk ? ((ss[sh_h][lane] + ss[8 + sh_h][lane]) * qf + qm) : -FLT_MAX;
-            if constexpr (!IS_Q6) {
+            if constexpr (!IS_ZH) {
                 if (lane < nk && k0 + lane < kBnkvSparseScoreCap) {
                     const int64_t sbase = ((int64_t) t * H + hk * 8 + sh_h) * kBnkvSparseScoreCap + k0;
                     if (ks_cslot[cur][lane] < 0) sc.sp_scores[sbase + lane] = va * kLn2;
@@ -1278,9 +1710,19 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
             const float pa = (lane < nk && mn != -FLT_MAX) ? exp2f(va - mn) : 0.f;
             ps[sh_h][lane] = __float2half_rn(pa);
             float ls = bnkv_wsum(pa);
+            const float l_new = l_smem[sh_h] * corr + ls;
+            if constexpr (IS_ZH) {
+                if (lb.cache_cold_sets > 0 && lb.cache_stamp && l_new > 0.f && lane < nk) {
+                    const int csa = ks_cslot[cur][lane];
+                    if (csa >= kBnkvSinks && csa < kBnkvCacheBase) {
+                        const float p_loc = pa / l_new;
+                        if (p_loc >= 0.002f) atomicMax(&lb.cache_stamp[(int64_t) hk * lb.cache_cap + csa], __float_as_uint(p_loc));
+                    }
+                }
+            }
             if (lane == 0) {
                 m_smem[sh_h] = mn;
-                l_smem[sh_h] = l_smem[sh_h] * corr + ls;
+                l_smem[sh_h] = l_new;
                 corr_smem[sh_h] = corr;
             }
         }
@@ -1407,12 +1849,15 @@ bnkv_sparse_collect_misses_k(BnkvScratch sc, const int32_t * __restrict__ sel, c
 }
 
 // Scalar sparse Pass 1 fallback (D=128 or G not in {8, 16})
-template <int E, int G_BLK, int H_SPLIT, bool IS_Q6>
+template <int E, int G_BLK, int H_SPLIT, int FMT>
 __global__ void __launch_bounds__(32 * G_BLK)
 bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc,
                            const int32_t * __restrict__ sel, const int32_t * __restrict__ n_sel, int T, int H,
                            int Hkv, int ratio, int top_blocks, bool has_tail, const int * __restrict__ pos0_dev,
                            int pos0_val, float scale, int nsplit, BnkvBias bias) {
+    constexpr bool IS_ZH = (FMT != BNKV_FMT_Q4_HOST);
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     constexpr int D = 32 * E;
     constexpr int kRowBytes = D / 2;
     constexpr int kThreads = 32 * G_BLK;
@@ -1425,11 +1870,6 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
     __shared__ __align__(16) half sm_ev[kBnkvTile * D];
     __shared__ float sm_ksc[kBnkvTile], sm_vsc[kBnkvTile];
     __shared__ int sm_cslot[kBnkvTile];
-    __shared__ half sm_lut6[64];
-    if constexpr (IS_Q6) {
-        for (int b = threadIdx.x; b < 64; b += kThreads) sm_lut6[b] = __float2half_rn(kBnkvLm6Levels[b]);
-        __syncthreads();
-    }
 
     const int t = blockIdx.x;
     const int hk = blockIdx.y / H_SPLIT;
@@ -1449,6 +1889,14 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
 #pragma unroll
     for (int i = 0; i < E; ++i) qmu += qv[i] * muk[i];
     qmu = bnkv_wsum(qmu) * scale;
+    if constexpr (IS_ZH) {
+        if (lb.bw_k) {
+            float bk[E];
+            load_f32_lane<E>(lb.bw_k + (int64_t) hk * D, bk);
+#pragma unroll
+            for (int i = 0; i < E; ++i) qv[i] *= __frcp_rn(bk[i]);
+        }
+    }
     bnkv_rht_fwd<E>(qv);
     if (split == 0) {
         if (lane == 0) sc.q_dot_mu[th] = qmu;
@@ -1500,14 +1948,14 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
                 const int64_t kv_row = (int64_t) cs * Hkv + hk;
                 ((uint4 *) (sm_ek + j * D))[v4] = ((const uint4 *) (lb.cache_k + kv_row * D))[v4];
                 ((uint4 *) (sm_ev + j * D))[v4] = ((const uint4 *) (lb.cache_v + kv_row * D))[v4];
-            } else if constexpr (IS_Q6) {
+            } else if constexpr (IS_ZH) {
                 const int key = bnkv_sparse_cell(k0 + j, sl, ns, ratio, tail_start, has_tail);
                 const int64_t row = (int64_t) key * Hkv + hk;
-                ((uint4 *) (sm_ek + j * D))[v4] = bnkv_q6_deq8(lb.k_q4, lb.k_qh, row, D, v4, lb.k_sc[row], sm_lut6);
-                ((uint4 *) (sm_ev + j * D))[v4] = bnkv_q6_deq8(lb.v_q4, lb.v_qh, row, D, v4, lb.v_sc[row], sm_lut6);
+                ((uint4 *) (sm_ek + j * D))[v4] = bnkv_e8_deq8_mode<kKMode>(lb.k_q4, lb.k_qh, row, D, v4, lb.k_sc[row]);
+                ((uint4 *) (sm_ev + j * D))[v4] = bnkv_e8_deq8_mode<kVMode>(lb.v_q4, lb.v_qh, row, D, v4, lb.v_sc[row]);
             }
         }
-        if constexpr (!IS_Q6) {
+        if constexpr (!IS_ZH) {
             for (int idx = threadIdx.x; idx < n_cur * kVecPerRow; idx += kThreads) {
                 const int j = idx / kVecPerRow, v4 = idx % kVecPerRow;
                 if (sm_cslot[j] < 0) {
@@ -1522,7 +1970,7 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
 
         for (int j = 0; j < n_cur; ++j) {
             const int cs = sm_cslot[j];
-            const bool use_f16 = IS_Q6 || (cs >= 0);
+            const bool use_f16 = IS_ZH || (cs >= 0);
             float s;
             if (use_f16) {
                 float ek[E];
@@ -1535,7 +1983,7 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
                 const float dot = bnkv_wsum(bnkv_dot_q4_lane<E>(sm_k + j * kRowBytes, qv, my_lvl));
                 s = dot * sm_ksc[j] * scale + qmu;
             }
-            if constexpr (!IS_Q6) {
+            if constexpr (!IS_ZH) {
                 if (lane == 0 && k0 + j < kBnkvSparseScoreCap)
                     sc.sp_scores[th * kBnkvSparseScoreCap + (k0 + j)] = (cs >= 0) ? -FLT_MAX : s;
             }
@@ -1571,17 +2019,20 @@ bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvSc
 // ================================================================================================
 
 // Dense TC Pass 1 (D=128, T > 1) with zero-branch fast path for all-miss tiles (sm_mm == 0xffffffffu)!
-template <int G_BLK, int H_SPLIT, bool HAS_BIAS, bool IS_Q6>
+template <int G_BLK, int H_SPLIT, bool HAS_BIAS, int FMT>
 __global__ void __launch_bounds__(32 * G_BLK, (G_BLK <= 3) ? 4 : ((G_BLK <= 4) ? 3 : ((G_BLK >= 16) ? 1 : 2)))
 bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc, int T, int H, int Hkv,
                    const int * __restrict__ pos0_dev, int pos0_val, float scale, int nsplit, BnkvBias bias) {
+    constexpr bool IS_ZH = (FMT != BNKV_FMT_Q4_HOST);
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     constexpr int kD = 128, kRows = 8, kKeys = 32, kKS = kD + 8;
     constexpr int kThreads = 32 * G_BLK;
 
     __shared__ __align__(16) half ks[kKeys * kKS];       // 8,704 B
     __shared__ __align__(16) half vs[kKeys * kKS];       // 8,704 B
     __shared__ __align__(16) half ps[G_BLK][kRows * kKeys];
-    __shared__ half2 sm_lut[256];                        // reused as half sm_lut6[64] in IS_Q6
+    __shared__ half2 sm_lut[256];                        // Q4_HOST only; unused in zero-host E8-DSO
     __shared__ int sm_cslot[kKeys];
     __shared__ uint32_t sm_mm;
     __shared__ float sm_qmu[G_BLK][kRows];
@@ -1596,15 +2047,22 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
     const int split = blockIdx.z;
 
     if (split == 0 && blockIdx.x == 0 && hsub == 0 && warp == 0 && lane == 0) {
-        if constexpr (!IS_Q6) sc.active_cnt[hk] = 0;
+        if constexpr (!IS_ZH) sc.active_cnt[hk] = 0;
         sc.miss_cnt[hk] = 0;
     }
 
     const int64_t ldq = bias.ldq ? bias.ldq : (int64_t) H * kD;
     const float sc2 = scale * kLog2e;
     {
-        float muk[4];
+        float muk[4], ibwk[4];
         load_f32_lane<4>(lb.mu_k + (int64_t) hk * kD, muk);
+        if constexpr (IS_ZH) {
+            if (lb.bw_k) {
+                load_f32_lane<4>(lb.bw_k + (int64_t) hk * kD, ibwk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ibwk[i] = __frcp_rn(ibwk[i]);
+            }
+        }
         const int n_rows = min(kRows, T - r0);
         for (int rr = 0; rr < n_rows; ++rr) {
             const int row = r0 + rr;
@@ -1615,6 +2073,12 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
 #pragma unroll
             for (int i = 0; i < 4; ++i) qmu += qv[i] * muk[i];
             qmu = bnkv_wsum(qmu) * scale;
+            if constexpr (IS_ZH) {
+                if (lb.bw_k) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) qv[i] *= ibwk[i];
+                }
+            }
             bnkv_rht_fwd<4>(qv);
             float amax = 0.f;
 #pragma unroll
@@ -1635,10 +2099,7 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
             store_f16_lane<4>(qdst, qv_up);
         }
     }
-    half * sm_lut6 = (half *) sm_lut;
-    if constexpr (IS_Q6) {
-        for (int b = threadIdx.x; b < 64; b += kThreads) sm_lut6[b] = __float2half_rn(kBnkvLm6Levels[b]);
-    } else {
+    if constexpr (!IS_ZH) {
         for (int b = threadIdx.x; b < 256; b += kThreads) {
             sm_lut[b] = __floats2half2_rn(kBnkvLm4Levels[b & 0xfu], kBnkvLm4Levels[(b >> 4) & 0xfu]);
         }
@@ -1714,7 +2175,7 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
             const uint32_t mm = __ballot_sync(0xffffffffu, (kk <= qpos_all) && (cs < 0));
             if (lane == 0) {
                 sm_mm = mm;
-                if constexpr (!IS_Q6) {
+                if constexpr (!IS_ZH) {
                     if (hsub == 0 && blockIdx.x == 0) sc.tile_miss_mask[(int64_t) hk * sc.max_tiles + tile] = mm;
                 }
             }
@@ -1727,9 +2188,9 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
                 const int key = idx >> 4, c8 = idx & 15;
                 const int64_t krow = (int64_t) (k0 + key) * Hkv + hk;
                 uint4 uk, uv;
-                if constexpr (IS_Q6) {
-                    uk = bnkv_q6_deq8(lb.k_q4, lb.k_qh, krow, kD, c8, lb.k_sc[krow], sm_lut6);
-                    uv = bnkv_q6_deq8(lb.v_q4, lb.v_qh, krow, kD, c8, lb.v_sc[krow], sm_lut6);
+                if constexpr (IS_ZH) {
+                    uk = bnkv_e8_deq8_mode<kKMode>(lb.k_q4, lb.k_qh, krow, kD, c8, lb.k_sc[krow]);
+                    uv = bnkv_e8_deq8_mode<kVMode>(lb.v_q4, lb.v_qh, krow, kD, c8, lb.v_sc[krow]);
                 } else {
                     const uint32_t pk = ((const uint32_t *) (lb.k_q4 + krow * 64))[c8];
                     const uint32_t pv = ((const uint32_t *) (lb.v_q4 + krow * 64))[c8];
@@ -1759,10 +2220,10 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
                     const int64_t kv_row = (int64_t) cs * Hkv + hk;
                     uk = ((const uint4 *) (lb.cache_k + kv_row * kD))[c8];
                     uv = ((const uint4 *) (lb.cache_v + kv_row * kD))[c8];
-                } else if constexpr (IS_Q6) {
+                } else if constexpr (IS_ZH) {
                     const int64_t krow = (int64_t) kk * Hkv + hk;
-                    uk = bnkv_q6_deq8(lb.k_q4, lb.k_qh, krow, kD, c8, lb.k_sc[krow], sm_lut6);
-                    uv = bnkv_q6_deq8(lb.v_q4, lb.v_qh, krow, kD, c8, lb.v_sc[krow], sm_lut6);
+                    uk = bnkv_e8_deq8_mode<kKMode>(lb.k_q4, lb.k_qh, krow, kD, c8, lb.k_sc[krow]);
+                    uv = bnkv_e8_deq8_mode<kVMode>(lb.v_q4, lb.v_qh, krow, kD, c8, lb.v_sc[krow]);
                 } else {
                     const int64_t krow = (int64_t) kk * Hkv + hk;
                     const uint32_t pk = ((const uint32_t *) (lb.k_q4 + krow * 64))[c8];
@@ -1879,7 +2340,7 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
             tmq1 = fmaxf(tmq1, __shfl_xor_sync(0xffffffff, tmq1, 2));
         }
 
-        if constexpr (!IS_Q6) {
+        if constexpr (!IS_ZH) {
             if (qp == 0 && (lane & 2) == 0) {
                 half * tbase_m = sc.tile_max + (int64_t) tile * T * H;
                 if (r0_ok) tbase_m[(int64_t) row0 * H + h] = (tmq0 == -FLT_MAX) ? __float2half_rn(-65504.f) : bnkv_f2h(tmq0 * kLn2 + 0.05f);
@@ -1915,12 +2376,27 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
                 for (int i = 0; i < 8; ++i) o[n][i] *= (i & 2) ? c1 : c0;
         }
         if (qp == 0) {
+            const bool track_loc = IS_ZH && (lb.cache_cold_sets > 0) && (lb.cache_stamp != nullptr) &&
+                                   (k0 + kKeys > qpos_all - kBnkvLocal);
+            const float il0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+            const float il1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
 #pragma unroll
             for (int st = 0; st < 4; ++st)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int rr = (i & 2) ? crow1 : crow0, key = st * 8 + (i & 4) + (lane & 2) + (i & 1);
+                    const bool r1 = (i & 2) != 0;
+                    const int rr = r1 ? crow1 : crow0, key = st * 8 + (i & 4) + (lane & 2) + (i & 1);
                     ps[warp][rr * kKeys + key] = __float2half_rn(s[st][i]);
+                    if constexpr (IS_ZH) {
+                        if (track_loc) {
+                            const int cs = sm_cslot[key];
+                            if (cs >= kBnkvSinks && cs < kBnkvCacheBase) {
+                                const float pl = s[st][i] * (r1 ? il1 : il0);
+                                if (pl >= 0.002f)
+                                    atomicMax(&lb.cache_stamp[(int64_t) hk * lb.cache_cap + cs], __float_as_uint(pl));
+                            }
+                        }
+                    }
                 }
         }
         __syncwarp();
@@ -1964,10 +2440,13 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
     }
 }
 
-template <int E, int G_BLK, int H_SPLIT, bool IS_Q6>
+template <int E, int G_BLK, int H_SPLIT, int FMT>
 __global__ void __launch_bounds__(32 * G_BLK)
 bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc, int T, int H, int Hkv,
                     const int * __restrict__ pos0_dev, int pos0_val, float scale, int nsplit, BnkvBias bias) {
+    constexpr bool IS_ZH = (FMT != BNKV_FMT_Q4_HOST);
+    constexpr int kKMode = (FMT == BNKV_FMT_E8_64) ? 64 : 45;
+    constexpr int kVMode = (FMT == BNKV_FMT_E8_64) ? 64 : 324;
     constexpr int D = 32 * E;
     constexpr int kRowBytes = D / 2;
     constexpr int kThreads = 32 * G_BLK;
@@ -1980,11 +2459,6 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
     __shared__ __align__(16) half sm_ev[kBnkvTile * D];
     __shared__ float sm_ksc[kBnkvTile], sm_vsc[kBnkvTile];
     __shared__ int sm_cslot[kBnkvTile];
-    __shared__ half sm_lut6[64];
-    if constexpr (IS_Q6) {
-        for (int b = threadIdx.x; b < 64; b += kThreads) sm_lut6[b] = __float2half_rn(kBnkvLm6Levels[b]);
-        __syncthreads();
-    }
 
     const int t = blockIdx.x;
     const int hk = blockIdx.y / H_SPLIT;
@@ -2004,12 +2478,20 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
 #pragma unroll
     for (int i = 0; i < E; ++i) qmu += qv[i] * muk[i];
     qmu = bnkv_wsum(qmu) * scale;
+    if constexpr (IS_ZH) {
+        if (lb.bw_k) {
+            float bk[E];
+            load_f32_lane<E>(lb.bw_k + (int64_t) hk * D, bk);
+#pragma unroll
+            for (int i = 0; i < E; ++i) qv[i] *= __frcp_rn(bk[i]);
+        }
+    }
     bnkv_rht_fwd<E>(qv);
     if (split == 0) {
         if (lane == 0) sc.q_dot_mu[th] = qmu;
         store_f32_lane<E>(sc.q_rot + th * D, qv);
         if (t == 0 && hsub == 0 && warp == 0 && lane == 0) {
-            if constexpr (!IS_Q6) sc.active_cnt[hk] = 0;
+            if constexpr (!IS_ZH) sc.active_cnt[hk] = 0;
             sc.miss_cnt[hk] = 0;
         }
     }
@@ -2045,7 +2527,7 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
             const int cs = (kk <= qpos_all) ? bnkv_cache_probe(lb, hk, kk) : -1;
             sm_cslot[lane] = cs;
             const uint32_t miss_mask = __ballot_sync(0xffffffffu, (kk <= qpos_all) && (cs < 0));
-            if constexpr (!IS_Q6) {
+            if constexpr (!IS_ZH) {
                 if (lane == 0 && hsub == 0 && t == 0)
                     sc.tile_miss_mask[(int64_t) hk * sc.max_tiles + tile] = miss_mask;
             }
@@ -2063,13 +2545,13 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
                 const int64_t kv_row = (int64_t) cs * Hkv + hk;
                 ((uint4 *) (sm_ek + j * D))[v4] = ((const uint4 *) (lb.cache_k + kv_row * D))[v4];
                 ((uint4 *) (sm_ev + j * D))[v4] = ((const uint4 *) (lb.cache_v + kv_row * D))[v4];
-            } else if constexpr (IS_Q6) {
+            } else if constexpr (IS_ZH) {
                 const int64_t row = (int64_t) (k0 + j) * Hkv + hk;
-                ((uint4 *) (sm_ek + j * D))[v4] = bnkv_q6_deq8(lb.k_q4, lb.k_qh, row, D, v4, lb.k_sc[row], sm_lut6);
-                ((uint4 *) (sm_ev + j * D))[v4] = bnkv_q6_deq8(lb.v_q4, lb.v_qh, row, D, v4, lb.v_sc[row], sm_lut6);
+                ((uint4 *) (sm_ek + j * D))[v4] = bnkv_e8_deq8_mode<kKMode>(lb.k_q4, lb.k_qh, row, D, v4, lb.k_sc[row]);
+                ((uint4 *) (sm_ev + j * D))[v4] = bnkv_e8_deq8_mode<kVMode>(lb.v_q4, lb.v_qh, row, D, v4, lb.v_sc[row]);
             }
         }
-        if constexpr (!IS_Q6) {
+        if constexpr (!IS_ZH) {
             for (int idx = threadIdx.x; idx < n_cur * kVecPerRow; idx += kThreads) {
                 const int j = idx / kVecPerRow, v4 = idx % kVecPerRow;
                 if (sm_cslot[j] < 0) {
@@ -2085,7 +2567,7 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
         const int n_t = min(n_cur, max(0, qpos + 1 - k0));
         for (int j = 0; j < n_t; ++j) {
             const int cs = sm_cslot[j];
-            const bool use_f16 = IS_Q6 || (cs >= 0);
+            const bool use_f16 = IS_ZH || (cs >= 0);
             float s;
             if (use_f16) {
                 float ek[E];
@@ -2120,8 +2602,15 @@ bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch s
                 bnkv_acc_q4_lane<E>(sm_v + j * kRowBytes, p * sm_vsc[j], acc, my_lvl);
             }
             m = mn;
+            if constexpr (IS_ZH) {
+                if (lane == 0 && lb.cache_cold_sets > 0 && lb.cache_stamp && cs >= kBnkvSinks && cs < kBnkvCacheBase && l > 0.f) {
+                    const float pl = p / l;
+                    if (pl >= 0.002f)
+                        atomicMax(&lb.cache_stamp[(int64_t) hk * lb.cache_cap + cs], __float_as_uint(pl));
+                }
+            }
         }
-        if constexpr (!IS_Q6) {
+        if constexpr (!IS_ZH) {
             if (lane == 0)
                 sc.tile_max[((int64_t) tile * T + t) * H + h] =
                     (tile_mq == -FLT_MAX) ? __float2half_rn(-65504.f) : bnkv_f2h(tile_mq + 0.05f);
@@ -2440,7 +2929,8 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
     }();
     const int G = H / Hkv;
 
-    const bool is_q6 = lb.zero_host();
+    const int fmt = lb.format;
+    const bool is_zh = lb.zero_host();
 
     auto run_g = [&](auto g_blk_c, auto h_split_c) {
         constexpr int GB = decltype(g_blk_c)::value;
@@ -2462,45 +2952,62 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
                 cudaGetDevice(&dev);
                 if (dev >= 0 && dev < 8 && !carve_set[dev]) {
                     const int carve = (GB <= 4) ? 100 : 50;
-                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, false, false>,
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_Q4_HOST>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, carve);
-                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, true, false>,
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_Q4_HOST>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, carve);
-                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, false, true>,
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_E8_64>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, carve);
-                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, true, true>,
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_E8_64>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, carve);
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_E8_4532>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, carve);
+                    cudaFuncSetAttribute(bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_E8_4532>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, carve);
                     carve_set[dev] = true;
                 }
-                if (is_q6) {
+                if (fmt == BNKV_FMT_E8_4532) {
                     if (bias.table)
-                        bnkv_pass1_tc128_k<GB, HS, true, true><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                        bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_E8_4532><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                             q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
                     else
-                        bnkv_pass1_tc128_k<GB, HS, false, true><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                        bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_E8_4532><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                            q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
+                } else if (fmt == BNKV_FMT_E8_64) {
+                    if (bias.table)
+                        bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_E8_64><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                            q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
+                    else
+                        bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_E8_64><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                             q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
                 } else {
                     if (bias.table)
-                        bnkv_pass1_tc128_k<GB, HS, true, false><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                        bnkv_pass1_tc128_k<GB, HS, true, BNKV_FMT_Q4_HOST><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                             q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
                     else
-                        bnkv_pass1_tc128_k<GB, HS, false, false><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                        bnkv_pass1_tc128_k<GB, HS, false, BNKV_FMT_Q4_HOST><<<dim3((T + 7) / 8, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                             q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
                 }
             } else {
-                if (is_q6)
-                    bnkv_pass1_scalar_k<E, GB, HS, true><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                if (fmt == BNKV_FMT_E8_4532)
+                    bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_4532><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                        q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
+                else if (fmt == BNKV_FMT_E8_64)
+                    bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_64><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                         q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
                 else
-                    bnkv_pass1_scalar_k<E, GB, HS, false><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                    bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                         q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
             }
         } else {
-            if (is_q6)
-                bnkv_pass1_scalar_k<E, GB, HS, true><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+            if (fmt == BNKV_FMT_E8_4532)
+                bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_4532><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                    q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
+            else if (fmt == BNKV_FMT_E8_64)
+                bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_64><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                     q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
             else
-                bnkv_pass1_scalar_k<E, GB, HS, false><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                bnkv_pass1_scalar_k<E, GB, HS, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                     q, lb, sc, T, H, Hkv, pos0_dev, pos0_val, scale, nsplit, bias);
         }
         if (prof) cudaEventRecord(ev[1], s);
@@ -2508,7 +3015,7 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
         bnkv_combine_wht_k<E><<<dim3(H, T), 128, 0, s>>>(sc, T, H, nsplit, bias.sink_zero);
         if (prof) cudaEventRecord(ev[2], s);
 
-        if (is_q6) {
+        if (is_zh) {
             if (prof) { cudaEventRecord(ev[3], s); cudaEventRecord(ev[4], s); cudaEventRecord(ev[5], s); }
         } else {
             bnkv_filter_tiles_k<<<dim3(80, Hkv), 256, 0, s>>>(sc, T, H, Hkv, pos0_dev, pos0_val, tau);
@@ -2578,7 +3085,8 @@ void launch_bnkv_sparse(const float * q, const BnkvLayerBuf & lb, const float * 
     const float tau = bnkv_tau();
     const int G = H / Hkv;
     const int max_sel_keys = std::min(kBnkvSparseScoreCap, top_blocks * ratio + (has_tail ? ratio : 0));
-    const bool is_q6 = lb.zero_host();
+    const int fmt = lb.format;
+    const bool is_zh = lb.zero_host();
 
     auto run_g = [&](auto g_blk_c, auto h_split_c) {
         constexpr int GB = decltype(g_blk_c)::value;
@@ -2602,22 +3110,29 @@ void launch_bnkv_sparse(const float * q, const BnkvLayerBuf & lb, const float * 
             int dev = 0;
             cudaGetDevice(&dev);
             if (dev >= 0 && dev < 8 && !carved[dev]) {
-                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_Q4_HOST>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_E8_64>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_E8_4532>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 carved[dev] = true;
             }
-            if (is_q6)
-                bnkv_sparse_pass1_tc256_k<kG, true><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
+            if (fmt == BNKV_FMT_E8_4532)
+                bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_E8_4532><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
+                    q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
+            else if (fmt == BNKV_FMT_E8_64)
+                bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_E8_64><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
                     q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
             else
-                bnkv_sparse_pass1_tc256_k<kG, false><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
+                bnkv_sparse_pass1_tc256_k<kG, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv, nsplit), 256, 0, s>>>(
                     q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
         } else {
-            if (is_q6)
-                bnkv_sparse_pass1_scalar_k<E, GB, HS, true><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+            if (fmt == BNKV_FMT_E8_4532)
+                bnkv_sparse_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_4532><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                    q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
+            else if (fmt == BNKV_FMT_E8_64)
+                bnkv_sparse_pass1_scalar_k<E, GB, HS, BNKV_FMT_E8_64><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                     q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
             else
-                bnkv_sparse_pass1_scalar_k<E, GB, HS, false><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
+                bnkv_sparse_pass1_scalar_k<E, GB, HS, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv * HS, nsplit), 32 * GB, 0, s>>>(
                     q, lb, sc, sel, n_sel, T, H, Hkv, ratio, top_blocks, has_tail, pos0_dev, pos0_val, scale, nsplit, bias);
         }
         if (prof) cudaEventRecord(ev[1], s);
@@ -2625,7 +3140,7 @@ void launch_bnkv_sparse(const float * q, const BnkvLayerBuf & lb, const float * 
         bnkv_combine_wht_k<E><<<dim3(H, T), 128, 0, s>>>(sc, T, H, nsplit, bias.sink_zero);
         if (prof) cudaEventRecord(ev[2], s);
 
-        if (is_q6) {
+        if (is_zh) {
             if (prof) { cudaEventRecord(ev[3], s); cudaEventRecord(ev[4], s); }
         } else {
             const int gx_c = std::max(1, (max_sel_keys + 255) / 256);
@@ -2670,6 +3185,11 @@ void launch_bnkv_sparse(const float * q, const BnkvLayerBuf & lb, const float * 
 void bnkv_layer_reset(BnkvLayerBuf & lb, int Hkv, int D, cudaStream_t s) {
     CUDA_CHECK(cudaMemsetAsync(lb.mu_k, 0, (size_t) Hkv * D * sizeof(float), s));
     CUDA_CHECK(cudaMemsetAsync(lb.mu_v, 0, (size_t) Hkv * D * sizeof(float), s));
+    if (lb.bw_k && lb.bw_v) {
+        const int n = Hkv * D;
+        bnkv_fill_ones_k<<<(n + 255) / 256, 256, 0, s>>>(lb.bw_k, n);
+        bnkv_fill_ones_k<<<(n + 255) / 256, 256, 0, s>>>(lb.bw_v, n);
+    }
     lb.mu_frozen = false;
     bnkv_cache_reset(lb, Hkv, s);
 }
@@ -2694,21 +3214,93 @@ static bool bnkv_prewarm_cold(int D) {
         return (e && e[0]) ? std::atoi(e) : -1;
     }();
     if (env >= 0) return env != 0;
-    // Dense attention (D=128) benefits from demand-only promotion so 98%+ of tokens stay 4x-faster WHT-4b in Pass 1;
-    // sparse attention (D=256) only touches <=2048 selected keys, so pre-warming cold slots avoids cold misses.
     return (D == 256);
+}
+
+void bnkv_freeze_from_f32(const float * q, const float * k, const float * v, const BnkvLayerBuf & lb,
+                          int H, int Hkv, int D, int beg, int end, cudaStream_t s,
+                          int64_t ldq, int64_t ldk, int64_t ldv, int n_rot) {
+    if (end <= beg) return;
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    if (ldk <= 0) ldk = (int64_t) Hkv * D;
+    if (ldv <= 0) ldv = (int64_t) Hkv * D;
+    static const int bw_mode = [] {
+        const char * e = std::getenv("BNK_BNKV_BW_MODE");
+        return (e && e[0]) ? std::atoi(e) : 3;  // 0=none, 1=K-only, 2=V-only, 3=both (RoPE-safe on K)
+    }();
+    BnkvLayerBuf lb_use = lb;
+    if ((bw_mode & 1) == 0) lb_use.bw_k = nullptr;
+    if ((bw_mode & 2) == 0) lb_use.bw_v = nullptr;
+    if (D == 128)
+        bnkv_freeze_from_f32_k<4><<<Hkv, 32, 0, s>>>(q, k, v, lb_use, H, Hkv, beg, end, ldq, ldk, ldv, n_rot);
+    else if (D == 256)
+        bnkv_freeze_from_f32_k<8><<<Hkv, 32, 0, s>>>(q, k, v, lb_use, H, Hkv, beg, end, ldq, ldk, ldv, n_rot);
+    else
+        throw std::runtime_error("bnkv_freeze_from_f32: unsupported head dim " + std::to_string(D));
+}
+
+void bnkv_prefill_pin_salient(const float * q, const float * k, const float * v, const BnkvLayerBuf & lb,
+                              int N, int H, int Hkv, int D, int pos0, float scale, bool sink_zero,
+                              float * sal_scratch, cudaStream_t s,
+                              int64_t ldq, int64_t ldk, int64_t ldv) {
+    if (N <= 0 || !lb.zero_host() || lb.cache_cold_sets <= 0 || !sal_scratch) return;
+    if (N > 8192) return;
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    if (ldk <= 0) ldk = (int64_t) Hkv * D;
+    if (ldv <= 0) ldv = (int64_t) Hkv * D;
+    const int M = std::min(64, std::max(1, N - kBnkvLocal));
+    const int G = H / Hkv;
+    if (N <= kBnkvLocal) return;
+    CUDA_CHECK(cudaMemsetAsync(sal_scratch, 0, (size_t) Hkv * N * sizeof(float), s));
+    if (D == 128) {
+        bnkv_prefill_salience_score_k<4><<<dim3(M, H), 128, 0, s>>>(
+            q, k, lb, N, H, Hkv, pos0, M, scale, sink_zero, sal_scratch, ldq, ldk);
+        bnkv_prefill_salience_insert_k<4><<<dim3(lb.cache_cold_sets, Hkv), 32, 0, s>>>(
+            k, v, lb, N, Hkv, pos0, M, G, sal_scratch, ldk, ldv);
+    } else if (D == 256) {
+        bnkv_prefill_salience_score_k<8><<<dim3(M, H), 128, 0, s>>>(
+            q, k, lb, N, H, Hkv, pos0, M, scale, sink_zero, sal_scratch, ldq, ldk);
+        bnkv_prefill_salience_insert_k<8><<<dim3(lb.cache_cold_sets, Hkv), 32, 0, s>>>(
+            k, v, lb, N, Hkv, pos0, M, G, sal_scratch, ldk, ldv);
+    } else {
+        throw std::runtime_error("bnkv_prefill_pin_salient: unsupported head dim " + std::to_string(D));
+    }
+}
+
+void bnkv_copy_f32_to_f16(const float * src_k, const float * src_v, half * dst_k, half * dst_v,
+                          int n_tok, int Hkv, int D, cudaStream_t s, int64_t ldk, int64_t ldv) {
+    if (n_tok <= 0) return;
+    if (ldk <= 0) ldk = (int64_t) Hkv * D;
+    if (ldv <= 0) ldv = (int64_t) Hkv * D;
+    if (D == 128)
+        bnkv_copy_f32_to_f16_k<4><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(src_k, src_v, dst_k, dst_v, n_tok, Hkv, ldk, ldv);
+    else if (D == 256)
+        bnkv_copy_f32_to_f16_k<8><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(src_k, src_v, dst_k, dst_v, n_tok, Hkv, ldk, ldv);
+    else
+        throw std::runtime_error("bnkv_copy_f32_to_f16: unsupported head dim " + std::to_string(D));
 }
 
 void bnkv_freeze_mean_and_repack(const BnkvLayerBuf & lb, int Hkv, int D, int mean_beg, int mean_end,
                                  int repack_end, cudaStream_t s) {
-    if (lb.zero_host()) {
-        // Pure-VRAM mean freeze + repack: preserves exact FP16 sinks [0..16) and local tail from cache_k/v (0 host RAM!)
+    if (lb.is_e8_4532()) {
         if (D == 128) {
-            bnkv_freeze_mean_q6_k<4><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
-            bnkv_repack_q6_k<4><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
+            bnkv_freeze_mean_e8_k<4, BNKV_FMT_E8_4532><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
+            bnkv_repack_e8_k<4, BNKV_FMT_E8_4532><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
         } else if (D == 256) {
-            bnkv_freeze_mean_q6_k<8><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
-            bnkv_repack_q6_k<8><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
+            bnkv_freeze_mean_e8_k<8, BNKV_FMT_E8_4532><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
+            bnkv_repack_e8_k<8, BNKV_FMT_E8_4532><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
+        } else {
+            throw std::runtime_error("bnkv: unsupported head dim " + std::to_string(D));
+        }
+        return;
+    }
+    if (lb.is_e8_64()) {
+        if (D == 128) {
+            bnkv_freeze_mean_e8_k<4, BNKV_FMT_E8_64><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
+            bnkv_repack_e8_k<4, BNKV_FMT_E8_64><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
+        } else if (D == 256) {
+            bnkv_freeze_mean_e8_k<8, BNKV_FMT_E8_64><<<Hkv * 2, 32, 0, s>>>(lb, Hkv, mean_beg, mean_end);
+            bnkv_repack_e8_k<8, BNKV_FMT_E8_64><<<dim3(repack_end, Hkv * 2), 32, 0, s>>>(lb, Hkv, repack_end);
         } else {
             throw std::runtime_error("bnkv: unsupported head dim " + std::to_string(D));
         }
@@ -2733,19 +3325,34 @@ void bnkv_store_kv(const float * k, const float * v, const BnkvLayerBuf & lb, in
     if (ldk <= 0) ldk = (int64_t) Hkv * D;
     if (ldv <= 0) ldv = (int64_t) Hkv * D;
     if (lb.zero_host()) {
-        if (D == 128)
-            bnkv_store_kv_k<4, true><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
-        else if (D == 256)
-            bnkv_store_kv_k<8, true><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
-        else
-            throw std::runtime_error("bnkv_store_kv: unsupported head dim " + std::to_string(D));
+        if (T <= kBnkvLocal && lb.cache_cold_sets > 0) {
+            if (D == 128)
+                bnkv_promote_local_s7_k<4><<<Hkv, 32, 0, s>>>(lb, T, Hkv, pos0_dev, pos0_val);
+            else if (D == 256)
+                bnkv_promote_local_s7_k<8><<<Hkv, 32, 0, s>>>(lb, T, Hkv, pos0_dev, pos0_val);
+        }
+        if (lb.is_e8_4532()) {
+            if (D == 128)
+                bnkv_store_kv_k<4, BNKV_FMT_E8_4532><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
+            else if (D == 256)
+                bnkv_store_kv_k<8, BNKV_FMT_E8_4532><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
+            else
+                throw std::runtime_error("bnkv_store_kv: unsupported head dim " + std::to_string(D));
+        } else {
+            if (D == 128)
+                bnkv_store_kv_k<4, BNKV_FMT_E8_64><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
+            else if (D == 256)
+                bnkv_store_kv_k<8, BNKV_FMT_E8_64><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, false);
+            else
+                throw std::runtime_error("bnkv_store_kv: unsupported head dim " + std::to_string(D));
+        }
         return;
     }
     const bool pw = bnkv_prewarm_cold(D);
     if (D == 128)
-        bnkv_store_kv_k<4, false><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, pw);
+        bnkv_store_kv_k<4, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, pw);
     else if (D == 256)
-        bnkv_store_kv_k<8, false><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, pw);
+        bnkv_store_kv_k<8, BNKV_FMT_Q4_HOST><<<dim3(T, Hkv * 2), 32, 0, s>>>(k, v, lb, T, Hkv, pos0_dev, pos0_val, ldk, ldv, pw);
     else
         throw std::runtime_error("bnkv_store_kv: unsupported head dim " + std::to_string(D));
 }
@@ -2753,6 +3360,32 @@ void bnkv_store_kv(const float * k, const float * v, const BnkvLayerBuf & lb, in
 void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int n_tok,
                          half * dst_k, half * dst_v, cudaStream_t s) {
     if (n_tok <= 0) return;
+    // Fast exact-copy split when current prefill chunk overlaps [pos0 .. pos0 + n_tok) in S7 zero-host mode:
+    if (lb.pf_k && lb.pf_v && lb.pf_n > 0) {
+        const int ov_beg = std::max(pos0, lb.pf_pos0);
+        const int ov_end = std::min(pos0 + n_tok, lb.pf_pos0 + lb.pf_n);
+        if (ov_beg < ov_end) {
+            if (ov_beg > pos0) {
+                const int pre_n = ov_beg - pos0;
+                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v);
+                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v);
+            }
+            const int ov_n = ov_end - ov_beg;
+            const int64_t ldk = lb.pf_ldk > 0 ? lb.pf_ldk : (int64_t) Hkv * D;
+            const int64_t ldv = lb.pf_ldv > 0 ? lb.pf_ldv : (int64_t) Hkv * D;
+            const size_t dst_off = (size_t) (ov_beg - pos0) * Hkv * D;
+            bnkv_copy_f32_to_f16(lb.pf_k + (int64_t) (ov_beg - lb.pf_pos0) * ldk,
+                                 lb.pf_v + (int64_t) (ov_beg - lb.pf_pos0) * ldv,
+                                 dst_k + dst_off, dst_v + dst_off, ov_n, Hkv, D, s, ldk, ldv);
+            if (ov_end < pos0 + n_tok) {
+                const int post_n = (pos0 + n_tok) - ov_end;
+                const size_t post_off = (size_t) (ov_end - pos0) * Hkv * D;
+                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off);
+                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off);
+            }
+            return;
+        }
+    }
     if (D == 128)
         bnkv_dequant_to_f16_k<4><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, n_tok, dst_k, dst_v);
     else if (D == 256)

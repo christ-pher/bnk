@@ -286,7 +286,7 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
             ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
                              (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
                              cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_,
-                             cur_->ckc_cache_tag[il].p, cur_->ckc_qh[il].p);
+                             cur_->ckc_cache_tag[il].p, cur_->ckc_qh[il].p, ds_bnkv_zh_mode(kv_mode()));
         else
             ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                         F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
@@ -332,9 +332,10 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                     from_row = (il == ks) ? std::min(p.bnkv_staged_rows, pos0 / ratio) : p.bnkv_staged_rows;
                 }
                 if (n_rows > from_row) {
-                    if (kv_bnkv6()) {
+                    if (kv_bnkv_zh()) {
                         ds_bnkv6_dequant_to_f16(cur_->ckc_q4[ks].p, cur_->ckc_qh[ks].p, cur_->ckc_sc[ks].p, from_row,
-                                                n_rows - from_row, p.bnkv_stage_ckc.p + (size_t) from_row * D, st_);
+                                                n_rows - from_row, p.bnkv_stage_ckc.p + (size_t) from_row * D, st_,
+                                                ds_bnkv_zh_mode(kv_mode()));
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(p.bnkv_stage_ckc.p + (size_t) from_row * D,
                                                    cur_->ckc_host[ks] + (size_t) from_row * D,
@@ -352,7 +353,7 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 ds_attention_bnkv(p.q, p.kwin, cur_->ckc_q4[ks].p, cur_->ckc_sc[ks].p, cur_->ckc_host_dev[ks],
                                   p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks),
                                   p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin,
-                                  DsBnkvCache{}, nullptr, 0, cur_->ckc_qh[ks].p);
+                                  DsBnkvCache{}, nullptr, 0, cur_->ckc_qh[ks].p, ds_bnkv_zh_mode(kv_mode()));
             }
         } else {
             ds_attention(p.q, p.kwin, cur_->ckc[ks].p,
@@ -392,7 +393,7 @@ void DsEngine::pf_kv_only(int il, int c_, int N) {
         ds_compress_bnkv(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm),
                          (const half *) L.idx_k.data, F(L.idx_k_norm), cur_->ckc_q4[il], cur_->ckc_sc[il],
                          cur_->ckc_host_dev[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_,
-                         cur_->ckc_cache_tag[il].p, cur_->ckc_qh[il].p);
+                         cur_->ckc_cache_tag[il].p, cur_->ckc_qh[il].p, ds_bnkv_zh_mode(kv_mode()));
     else
         ds_compress(p.ckv, ratio > 1 ? p.sc.p : nullptr, cur_->st_kv[il], cur_->st_sc[il], F(L.comp_norm), (const half *) L.idx_k.data,
                     F(L.idx_k_norm), cur_->ckc[il], cur_->ikc[il], N, ratio, D, ID, R, d_pos0, rope_comp_, c.eps, st_);
@@ -1089,11 +1090,12 @@ void DsEngine::help_sync(bool to_helper, int n) {
         if (!c.is_kv_src(il)) continue;
         const size_t rows = (size_t) n / c.ratio[il];
         if (kv_bnkv()) {
+            const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), D);
             copy(b.ckc_q4[il].p, a.ckc_q4[il].p, rows * (D / 2));
-            if (kv_bnkv6()) copy(b.ckc_qh[il].p, a.ckc_qh[il].p, rows * (D / 4));
+            if (kv_bnkv_zh()) copy(b.ckc_qh[il].p, a.ckc_qh[il].p, rows * qh_row_b);
             copy(b.ckc_sc[il].p, a.ckc_sc[il].p, rows * 2 * sizeof(half));
-            if (!kv_bnkv6() && rows) CUDA_CHECK(cudaMemcpyAsync(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half), cudaMemcpyDefault, st));
-            total += rows * (D / 2 + (kv_bnkv6() ? D / 4 : 0) + 4);
+            if (!kv_bnkv_zh() && rows) CUDA_CHECK(cudaMemcpyAsync(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half), cudaMemcpyDefault, st));
+            total += rows * (D / 2 + qh_row_b + 4);
         } else {
             copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
             total += rows * D * sizeof(half);

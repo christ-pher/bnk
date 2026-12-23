@@ -289,8 +289,8 @@ static void run_scale_bench() {
     d_cstamp.alloc((size_t) Hkv * kBnkvCacheCap);
     d_kq46.alloc((size_t) maxN * Hkv * (D / 2));
     d_vq46.alloc((size_t) maxN * Hkv * (D / 2));
-    d_kqh6.alloc((size_t) maxN * Hkv * (D / 4));
-    d_vqh6.alloc((size_t) maxN * Hkv * (D / 4));
+    d_kqh6.alloc((size_t) maxN * Hkv * bnkv_e8_mode_qh_bytes(64, D));
+    d_vqh6.alloc((size_t) maxN * Hkv * bnkv_e8_mode_qh_bytes(64, D));
     d_ksc6.alloc((size_t) maxN * Hkv);
     d_vsc6.alloc((size_t) maxN * Hkv);
     d_muk6.alloc((size_t) Hkv * D);
@@ -359,7 +359,7 @@ static void run_scale_bench() {
     lb6.cache_tag = d_ctag6.p; lb6.cache_stamp = d_cstamp6.p;
     lb6.cache_cap = kBnkvCacheZeroHostCap;
     lb6.cache_cold_sets = 0;
-    lb6.format = BNKV_FMT_Q6_ZERO_HOST;
+    lb6.format = BNKV_FMT_E8_64;
 
     BnkvScratch sc, sc6;
     bnkv_scratch_bind(sc, d_sc_buf.p, T, H, Hkv, D, maxN, false);
@@ -446,7 +446,7 @@ static void run_scale_bench() {
         }
         const double fp16_mb = (double) N * Hkv * 2 * D * 2 / (1024.0 * 1024.0);
         const double bnkv_mb = ((double) N * Hkv * (D + 4) + (double) kBnkvCacheCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
-        const double bnkv6_mb = ((double) N * Hkv * (D + D / 2 + 4) + (double) kBnkvCacheZeroHostCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
+        const double bnkv6_mb = ((double) N * Hkv * (D + 2 * bnkv_e8_mode_qh_bytes(64, D) + 4) + (double) kBnkvCacheZeroHostCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
         printf("%-10d | %7.1f MB | %7.1f MB | %7.1f MB | %9.1f | %9.1f | %9.1f | %7.2fx\n",
                N, fp16_mb, bnkv_mb, bnkv6_mb, fp16_us, bnkv_us, bnkv6_us, fp16_us / bnkv6_us);
     }
@@ -713,7 +713,7 @@ static bool test_single_pass_exact_cache() {
         cudaFreeHost(hk); cudaFreeHost(hv);
         if (!pass) return false;
 
-        // Also test Zero-Host WHT-6/6 (0 bytes host RAM, 80-slot exact sink+local cache, pure-VRAM freeze & dequant)!
+        // Also test High-Precision Zero-Host bnkv6 (BNKV_FMT_E8_64: E8-DSO K64(4)/V64(4), 35.03 dB, 0 B host RAM)!
         DevBuf<uint8_t> d_kq4_6, d_vq4_6, d_kqh_6, d_vqh_6, d_sc_6;
         DevBuf<half> d_ksc_6, d_vsc_6, d_ck_6, d_cv_6, d_deq_k, d_deq_v;
         DevBuf<float> d_muk_6, d_muv_6;
@@ -721,12 +721,12 @@ static bool test_single_pass_exact_cache() {
         DevBuf<uint32_t> d_cstamp_6;
         d_kq4_6.alloc((size_t) max_ctx * Hkv * (D / 2));
         d_vq4_6.alloc((size_t) max_ctx * Hkv * (D / 2));
-        d_kqh_6.alloc((size_t) max_ctx * Hkv * (D / 4));
-        d_vqh_6.alloc((size_t) max_ctx * Hkv * (D / 4));
+        d_kqh_6.alloc((size_t) max_ctx * Hkv * bnkv_e8_mode_qh_bytes(64, D));
+        d_vqh_6.alloc((size_t) max_ctx * Hkv * bnkv_e8_mode_qh_bytes(64, D));
         d_ksc_6.alloc((size_t) max_ctx * Hkv);
         d_vsc_6.alloc((size_t) max_ctx * Hkv);
-        d_muk_6.alloc((size_t) Hkv * D);
-        d_muv_6.alloc((size_t) Hkv * D);
+        d_muk_6.alloc((size_t) 2 * Hkv * D);
+        d_muv_6.alloc((size_t) 2 * Hkv * D);
         d_ck_6.alloc((size_t) kBnkvCacheZeroHostCap * Hkv * D);
         d_cv_6.alloc((size_t) kBnkvCacheZeroHostCap * Hkv * D);
         d_ctag_6.alloc((size_t) Hkv * kBnkvCacheZeroHostCap);
@@ -737,15 +737,18 @@ static bool test_single_pass_exact_cache() {
         lb6.k_qh = d_kqh_6.p; lb6.v_qh = d_vqh_6.p;
         lb6.k_sc = d_ksc_6.p; lb6.v_sc = d_vsc_6.p;
         lb6.mu_k = d_muk_6.p; lb6.mu_v = d_muv_6.p;
+        lb6.bw_k = d_muk_6.p + (size_t) Hkv * D;
+        lb6.bw_v = d_muv_6.p + (size_t) Hkv * D;
         lb6.cache_k = d_ck_6.p; lb6.cache_v = d_cv_6.p;
         lb6.cache_tag = d_ctag_6.p; lb6.cache_stamp = d_cstamp_6.p;
         lb6.cache_cap = kBnkvCacheZeroHostCap;
         lb6.cache_cold_sets = 0;
-        lb6.format = BNKV_FMT_Q6_ZERO_HOST;
+        lb6.format = BNKV_FMT_E8_64;
         bnkv_layer_reset(lb6, Hkv, D, nullptr);
 
+        bnkv_freeze_from_f32(nullptr, d_k.p, d_v.p, lb6, H, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, nullptr);
+        lb6.mu_frozen = true;
         bnkv_store_kv(d_k.p, d_v.p, lb6, n_pre, Hkv, D, nullptr, 0, nullptr);
-        bnkv_freeze_mean_and_repack(lb6, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, n_pre, nullptr);
         bnkv_store_kv(d_k.p + (size_t) n_pre * Hkv * D, d_v.p + (size_t) n_pre * Hkv * D, lb6, T, Hkv, D, nullptr, n_pre, nullptr);
 
         BnkvScratch sc6;
@@ -779,10 +782,83 @@ static bool test_single_pass_exact_cache() {
             deq_den += (double) fK[i] * fK[i] + (double) fV[i] * fV[i];
         }
         const double rel_deq = sqrt(deq_num / (deq_den + 1e-12));
-        const bool pass6 = (rel6 < 0.045 && rel_deq < 0.045);
-        printf("[TEST 3] Zero-Host 6b %s D=%d H=%d Hkv=%d: attn_rel=%.6f deq_f16_rel=%.6f %s\n",
+        const bool pass6 = (rel6 < 0.025 && rel_deq < 0.022);
+        printf("[TEST 3] Zero-Host bnkv6 (E8-64/64) %s D=%d H=%d Hkv=%d: attn_rel=%.6f deq_f16_rel=%.6f %s\n",
                cs.sparse ? "Sparse" : "Dense ", D, H, Hkv, rel6, rel_deq, pass6 ? "PASS" : "FAIL");
         if (!pass6) return false;
+
+        // Also test High-Compression Zero-Host bnkv5 (BNKV_FMT_E8_4532: E8-DSO K45(4)/V32(4), 2.84-2.89x, 0 B host RAM)!
+        const int s7_sets = 0;
+        const int s7_cap = kBnkvCacheBase + s7_sets * kBnkvCacheWays;
+        DevBuf<uint8_t> d_kq4_7, d_vq4_7, d_kqh_7, d_vqh_7, d_sc_7;
+        DevBuf<half> d_ksc_7, d_vsc_7, d_ck_7, d_cv_7;
+        DevBuf<float> d_muk_7, d_muv_7;
+        DevBuf<int32_t> d_ctag_7;
+        DevBuf<uint32_t> d_cstamp_7;
+        d_kq4_7.alloc((size_t) max_ctx * Hkv * (D / 2));
+        d_vq4_7.alloc((size_t) max_ctx * Hkv * (D / 2));
+        d_kqh_7.alloc((size_t) max_ctx * Hkv * bnkv_e8_mode_qh_bytes(45, D));
+        d_vqh_7.alloc((size_t) max_ctx * Hkv * bnkv_e8_mode_qh_bytes(324, D));
+        d_ksc_7.alloc((size_t) max_ctx * Hkv);
+        d_vsc_7.alloc((size_t) max_ctx * Hkv);
+        d_muk_7.alloc((size_t) 2 * Hkv * D);
+        d_muv_7.alloc((size_t) 2 * Hkv * D);
+        d_ck_7.alloc((size_t) s7_cap * Hkv * D);
+        d_cv_7.alloc((size_t) s7_cap * Hkv * D);
+        d_ctag_7.alloc((size_t) Hkv * s7_cap);
+        d_cstamp_7.alloc((size_t) Hkv * s7_cap);
+
+        BnkvLayerBuf lb7;
+        lb7.k_q4 = d_kq4_7.p; lb7.v_q4 = d_vq4_7.p;
+        lb7.k_qh = d_kqh_7.p; lb7.v_qh = d_vqh_7.p;
+        lb7.k_sc = d_ksc_7.p; lb7.v_sc = d_vsc_7.p;
+        lb7.mu_k = d_muk_7.p; lb7.mu_v = d_muv_7.p;
+        lb7.bw_k = d_muk_7.p + (size_t) Hkv * D;
+        lb7.bw_v = d_muv_7.p + (size_t) Hkv * D;
+        lb7.cache_k = d_ck_7.p; lb7.cache_v = d_cv_7.p;
+        lb7.cache_tag = d_ctag_7.p; lb7.cache_stamp = d_cstamp_7.p;
+        lb7.cache_cap = s7_cap;
+        lb7.cache_cold_sets = s7_sets;
+        lb7.format = BNKV_FMT_E8_4532;
+        bnkv_layer_reset(lb7, Hkv, D, nullptr);
+
+        BnkvScratch sc7;
+        d_sc_7.alloc(bnkv_scratch_bytes(T, H, Hkv, D, max_ctx, true));
+        CUDA_CHECK(cudaMemset(d_sc_7.p, 0, d_sc_7.n));
+        bnkv_scratch_bind(sc7, d_sc_7.p, T, H, Hkv, D, max_ctx, true);
+
+        // Exact chunk-0 FP32 calibration + store + causal salience pinning!
+        bnkv_freeze_from_f32(nullptr, d_k.p, d_v.p, lb7, H, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, nullptr);
+        lb7.mu_frozen = true;
+        bnkv_store_kv(d_k.p, d_v.p, lb7, n_pre, Hkv, D, nullptr, 0, nullptr);
+        bnkv_store_kv(d_k.p + (size_t) n_pre * Hkv * D, d_v.p + (size_t) n_pre * Hkv * D, lb7, T, Hkv, D, nullptr, n_pre, nullptr);
+
+        if (cs.sparse)
+            bnkv_sparse_decode(d_q.p, lb7, nullptr, d_sel.p, d_nsel.p, d_o.p, T, H, Hkv, D, 1, top_k, false,
+                               nullptr, n_pre, scale, sc7, nullptr);
+        else
+            bnkv_attn_decode(d_q.p, lb7, nullptr, d_o.p, T, H, Hkv, D, nullptr, n_pre, scale, sc7, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> got7(fQ.size());
+        CUDA_CHECK(cudaMemcpy(got7.data(), d_o.p, got7.size() * 4, cudaMemcpyDeviceToHost));
+        const double rel7 = eval_rel(got7, fQ, fK, fV, T, H, Hkv, D, n_pre, cs.sparse ? &h_sel : nullptr, top_k);
+
+        bnkv_dequant_to_f16(lb7, Hkv, D, 0, n_pre + T, d_deq_k.p, d_deq_v.p, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_dk.data(), d_deq_k.p, h_dk.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_dv.data(), d_deq_v.p, h_dv.size() * 2, cudaMemcpyDeviceToHost));
+        double deq7_num = 0, deq7_den = 0;
+        for (size_t i = 0; i < fK.size(); ++i) {
+            const double dk = __half2float(h_dk[i]) - fK[i];
+            const double dv = __half2float(h_dv[i]) - fV[i];
+            deq7_num += dk * dk + dv * dv;
+            deq7_den += (double) fK[i] * fK[i] + (double) fV[i] * fV[i];
+        }
+        const double rel7_deq = sqrt(deq7_num / (deq7_den + 1e-12));
+        const bool pass7 = (rel7 < 0.040 && rel7_deq < 0.035);
+        printf("[TEST 4] Zero-Host bnkv5 (E8-45/32) %s D=%d H=%d Hkv=%d: attn_rel=%.6f deq_f16_rel=%.6f %s\n",
+               cs.sparse ? "Sparse" : "Dense ", D, H, Hkv, rel7, rel7_deq, pass7 ? "PASS" : "FAIL");
+        if (!pass7) return false;
     }
     return true;
 }

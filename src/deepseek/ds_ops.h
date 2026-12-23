@@ -82,14 +82,18 @@ struct DsBnkvCache {
     float * part_ml = nullptr;    // [kDsBnkvMaxSplits][kMaxWindow][H][2] split-KV partial (m, l)
     float * s_hist = nullptr;     // [kMaxWindow][H][512] L2-resident exact FP32 coarse logits
 };
+inline int ds_bnkv_zh_mode(int kv_m) { return kv_m == 5 ? 1 : kv_m == 6 ? 2 : 0; }
+inline size_t ds_bnkv_qh_row_bytes(int kv_m, int D) {
+    return kv_m == 5 ? ((size_t) 9 * D / 32) : kv_m == 6 ? ((size_t) 7 * D / 32) : 0;
+}
 void ds_bnkv_cache_reset(const DsBnkvCache & cache, cudaStream_t s);
 void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q4, const half * ckc_sc,
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
                        cudaStream_t s, int origin = -1, DsBnkvCache cache = {}, ActQ8 * q_out = nullptr, int q_row0 = 0,
-                       const uint8_t * ckc_qh = nullptr);
+                       const uint8_t * ckc_qh = nullptr, int zh_mode = 0);
 void ds_bnkv6_dequant_to_f16(const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, int from_row,
-                             int n_rows, half * dst_f16, cudaStream_t s);
+                             int n_rows, half * dst_f16, cudaStream_t s, int zh_mode = 1);
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
                         const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo = 0);
 // after a prompt chunk: positions [p_from, p_to) of the linear window buffer (row p - origin) into the ring
@@ -108,7 +112,8 @@ void ds_compress(const float * kv, const float * score, const float * st_kv, con
 void ds_compress_bnkv(const float * kv, const float * score, const float * st_kv, const float * st_sc, const float * w,
                       const half * idx_k, const float * idx_k_w, uint8_t * ckc_q4, half * ckc_sc, half * host_ckc,
                       half * ikc, int T, int ratio, int D, int ID, int n_rot, const int * pos0, const float * inv_freq,
-                      float eps, cudaStream_t s, int32_t * cache_tag = nullptr, uint8_t * ckc_qh = nullptr);
+                      float eps, cudaStream_t s, int32_t * cache_tag = nullptr, uint8_t * ckc_qh = nullptr,
+                      int zh_mode = 0);
 // after a commit of c rows: the state takes row c - 1 when (pos0 + c) % ratio != 0
 void ds_compress_commit(const float * kv, const float * score, float * st_kv, float * st_sc, int c, int ratio, int D,
                         const int * pos0, cudaStream_t s);

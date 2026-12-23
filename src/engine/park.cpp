@@ -48,19 +48,20 @@ template <typename F> void Engine::each_ctx_of(Seq & q, int cells, F && f) {
         if (use_bnkv) {
             if (!q.bnkv[il].k_q4) continue;
             const size_t q4_b = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-            const size_t qh_b = (size_t) cells * c.n_head_kv * (c.head_dim / 4);
+            const size_t kqh_b = (size_t) cells * bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
+            const size_t vqh_b = (size_t) cells * bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t sc_b = (size_t) cells * c.n_head_kv * sizeof(half);
             const size_t hb = (size_t) cells * c.n_head_kv * c.head_dim * sizeof(half);
-            const size_t mub = (size_t) c.n_head_kv * c.head_dim * sizeof(float);
+            const size_t mub = (size_t) (kv_bnkv_zh() ? 2 : 1) * c.n_head_kv * c.head_dim * sizeof(float);
             f((void *) q.bnkv[il].k_q4, q4_b);
             f((void *) q.bnkv[il].v_q4, q4_b);
-            if (kv_bnkv6()) {
-                f((void *) q.bnkv[il].k_qh, qh_b);
-                f((void *) q.bnkv[il].v_qh, qh_b);
+            if (kv_bnkv_zh()) {
+                f((void *) q.bnkv[il].k_qh, kqh_b);
+                f((void *) q.bnkv[il].v_qh, vqh_b);
             }
             f((void *) q.bnkv[il].k_sc, sc_b);
             f((void *) q.bnkv[il].v_sc, sc_b);
-            if (!kv_bnkv6()) {
+            if (!kv_bnkv_zh()) {
                 f((void *) q.bnkv_host_k[il], hb);
                 f((void *) q.bnkv_host_v[il], hb);
             }

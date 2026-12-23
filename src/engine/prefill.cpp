@@ -382,13 +382,22 @@ void Engine::pf_attn(int il, int N) {
         BnkvLayerBuf & lb = cur_->bnkv[si_];
         attn_prep_bnkv(p.qfull, p.k, F(L.q_norm), F(L.k_norm), p.q, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
                        c.rms_eps, st_, mr);
+        if (lb.zero_host() && !lb.mu_frozen && pos0 == 0 && N >= kBnkvMeanWarmup) {
+            bnkv_freeze_from_f32(p.q, p.k, p.v, lb, H, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, st_, 0, 0, 0, c.n_rot);
+            lb.mu_frozen = true;
+        }
         bnkv_store_kv(p.k, p.v, lb, N, Hkv, D, nullptr, pos0, st_);
         if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
             bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
             lb.mu_frozen = true;
         }
+        if (lb.zero_host() && lb.mu_frozen && N >= 64) {
+            bnkv_prefill_pin_salient(p.q, p.k, p.v, lb, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), false,
+                                     bnkv_sc_.sal_scratch, st_);
+        }
+        if (lb.zero_host()) { lb.pf_k = p.k; lb.pf_v = p.v; lb.pf_pos0 = pos0; lb.pf_n = N; lb.pf_ldk = 0; lb.pf_ldv = 0; }
         if (bnkv_single_stage) {
-            if (kv_bnkv6()) {
+            if (kv_bnkv_zh()) {
                 bnkv_dequant_to_f16(lb, Hkv, D, 0, n_tot, p.bnkv_stage_k.p, p.bnkv_stage_v.p, st_);
             } else {
                 const size_t bytes = (size_t) n_tot * Hkv * D * sizeof(half);
@@ -474,6 +483,7 @@ void Engine::pf_attn(int il, int N) {
             attention_prefill(p.q, kc_pf, vc_pf, p.qfull, p.ao, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_);
         }
     }
+    if (kv_bnkv()) { cur_->bnkv[si_].pf_k = nullptr; cur_->bnkv[si_].pf_v = nullptr; cur_->bnkv[si_].pf_n = 0; }
     gemm_.run(L.wo, p.ao, H * D, N, p.out, E);
 }
 

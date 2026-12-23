@@ -332,9 +332,9 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
     attn_scratch_.alloc(std::max(attention_scratch_floats(W, c.n_head, c.head_dim, opt.max_ctx),
                                  attention_decode_tc_scratch_floats(W, c.n_head, c.head_dim)));
     if (kv_bnkv()) {
-        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv6()));
+        bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv_zh()));
         CUDA_CHECK(cudaMemset(bnkv_sc_buf_.p, 0, bnkv_sc_buf_.n));
-        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv6());
+        bnkv_scratch_bind(bnkv_sc_, bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, opt.max_ctx, kv_bnkv_zh());
     }
     sg_.alloc(W * FF); su_.alloc(W * FF);
     if (model_.lora_width) lora_t_.alloc((size_t) W * model_.lora_width);
@@ -383,9 +383,10 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
     size_t state_bytes = 0, kv_cell_bytes = 0;
     for (int il = l0_; il < l1_; ++il) {
         if (c.is_attn(il)) {
-            kv_cell_bytes += kv_bnkv6() ? (size_t) c.n_head_kv * (c.head_dim + c.head_dim / 2 + 4)
-                           : kv_bnkv()  ? (size_t) c.n_head_kv * (c.head_dim + 4)
-                                        : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            kv_cell_bytes += kv_bnkv()
+                ? ((size_t) c.n_head_kv * (c.head_dim + 4) + bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                   bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
+                : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
         } else {
             for (int l = 0; l < (first() && last_ ? 1 : kLanes); ++l) {
                 gdn_co_[l][il].alloc((size_t) W * C);
@@ -487,21 +488,22 @@ void DenseEngine::alloc_seq(Seq & q) {
         if (c.is_attn(il)) {
             if (kv_bnkv()) {
                 const int Hkv = c.n_head_kv, D = c.head_dim;
-                const bool zh = kv_bnkv6();
-                const int cache_cap = zh ? kBnkvCacheZeroHostCap : kBnkvCacheCap;
+                const bool zh = kv_bnkv_zh();
+                const int cache_cap = bnkv_mode_cache_cap(kv_mode());
                 const size_t q4_b = (size_t) opt_.max_ctx * Hkv * (D / 2);
-                const size_t qh_b = (size_t) opt_.max_ctx * Hkv * (D / 4);
+                const size_t kqh_b = (size_t) opt_.max_ctx * bnkv_mode_kqh_row_bytes(kv_mode(), Hkv, D);
+                const size_t vqh_b = (size_t) opt_.max_ctx * bnkv_mode_vqh_row_bytes(kv_mode(), Hkv, D);
                 const size_t sc_b = (size_t) opt_.max_ctx * Hkv * sizeof(half);
                 q.kv_k[il].reserve(q4_b, &budget_, "bnkv K4");
                 q.kv_v[il].reserve(q4_b, &budget_, "bnkv V4");
                 if (zh) {
-                    q.kv_k_qh[il].reserve(qh_b, &budget_, "bnkv Kqh");
-                    q.kv_v_qh[il].reserve(qh_b, &budget_, "bnkv Vqh");
+                    q.kv_k_qh[il].reserve(kqh_b, &budget_, "bnkv Kqh");
+                    q.kv_v_qh[il].reserve(vqh_b, &budget_, "bnkv Vqh");
                 }
                 q.kv_k_sc[il].reserve(sc_b, &budget_, "bnkv Ksc");
                 q.kv_v_sc[il].reserve(sc_b, &budget_, "bnkv Vsc");
-                q.bnkv_mu_k[il].alloc((size_t) Hkv * D);
-                q.bnkv_mu_v[il].alloc((size_t) Hkv * D);
+                q.bnkv_mu_k[il].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
+                q.bnkv_mu_v[il].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
                 q.bnkv_cache_k[il].alloc((size_t) Hkv * cache_cap * D);
                 q.bnkv_cache_v[il].alloc((size_t) Hkv * cache_cap * D);
                 q.bnkv_cache_tag[il].alloc((size_t) Hkv * cache_cap);
@@ -522,13 +524,15 @@ void DenseEngine::alloc_seq(Seq & q) {
                 lb.host_v = q.bnkv_host_v[il];
                 lb.mu_k = q.bnkv_mu_k[il].p;
                 lb.mu_v = q.bnkv_mu_v[il].p;
+                lb.bw_k = zh ? (q.bnkv_mu_k[il].p + (size_t) Hkv * D) : nullptr;
+                lb.bw_v = zh ? (q.bnkv_mu_v[il].p + (size_t) Hkv * D) : nullptr;
                 lb.cache_k = q.bnkv_cache_k[il].p;
                 lb.cache_v = q.bnkv_cache_v[il].p;
                 lb.cache_tag = q.bnkv_cache_tag[il].p;
                 lb.cache_stamp = q.bnkv_cache_stamp[il].p;
                 lb.cache_cap = cache_cap;
-                lb.cache_cold_sets = zh ? 0 : kBnkvCacheColdSets;
-                lb.format = zh ? BNKV_FMT_Q6_ZERO_HOST : BNKV_FMT_Q4_HOST;
+                lb.cache_cold_sets = bnkv_mode_cold_sets(kv_mode());
+                lb.format = bnkv_mode_format(kv_mode());
                 lb.mu_frozen = false;
                 bnkv_layer_reset(lb, Hkv, D, st_);
             } else {
@@ -597,15 +601,16 @@ void DenseEngine::map_ctx(int cells) {
         if (!cur_->kv_k[il].reserved()) continue;
         if (kv_bnkv()) {
             const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-            const size_t qh = (size_t) cells * c.n_head_kv * (c.head_dim / 4);
+            const size_t kqh = (size_t) cells * bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
+            const size_t vqh = (size_t) cells * bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
             if (grow) {
                 cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
-                if (kv_bnkv6()) { cur_->kv_k_qh[il].ensure(qh); cur_->kv_v_qh[il].ensure(qh); }
+                if (kv_bnkv_zh()) { cur_->kv_k_qh[il].ensure(kqh); cur_->kv_v_qh[il].ensure(vqh); }
                 cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
             } else {
                 cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
-                if (kv_bnkv6()) { cur_->kv_k_qh[il].shrink_to(qh); cur_->kv_v_qh[il].shrink_to(qh); }
+                if (kv_bnkv_zh()) { cur_->kv_k_qh[il].shrink_to(kqh); cur_->kv_v_qh[il].shrink_to(vqh); }
                 cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
             }
         } else {
