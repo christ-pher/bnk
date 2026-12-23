@@ -330,6 +330,10 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                         ss->kv_v_sc[b].reserve(kv_sc_max_bytes, &s.budget, "Chonk bnkv Vs");
                         ss->bnkv_mu_k[b].alloc((size_t) c.head_dim);
                         ss->bnkv_mu_v[b].alloc((size_t) c.head_dim);
+                        ss->bnkv_cache_k[b].alloc((size_t) kBnkvCacheCap * c.head_dim);
+                        ss->bnkv_cache_v[b].alloc((size_t) kBnkvCacheCap * c.head_dim);
+                        ss->bnkv_cache_tag[b].alloc((size_t) kBnkvCacheCap);
+                        ss->bnkv_cache_stamp[b].alloc((size_t) kBnkvCacheCap);
                         const size_t host_bytes = (size_t) opt.max_ctx * c.head_dim * sizeof(half);
                         CUDA_CHECK(cudaHostAlloc((void **) &ss->bnkv_host_k[b], host_bytes,
                                                  cudaHostAllocMapped | cudaHostAllocPortable));
@@ -347,6 +351,11 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                         lb.mu_v = ss->bnkv_mu_v[b].p;
                         lb.host_k = dev_hk;
                         lb.host_v = dev_hv;
+                        lb.cache_k = ss->bnkv_cache_k[b].p;
+                        lb.cache_v = ss->bnkv_cache_v[b].p;
+                        lb.cache_tag = ss->bnkv_cache_tag[b].p;
+                        lb.cache_stamp = ss->bnkv_cache_stamp[b].p;
+                        bnkv_layer_reset(lb, 1, c.head_dim, s.st);
                     }
                     if (B.idx_wq.valid()) ss->ikc[b].reserve(ik_max_bytes, &s.budget, "Chonk IK");
                 }
@@ -628,58 +637,6 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
             fprintf(stderr, "bnk: nemochonk offload: warm-started expert cache from %s\n", opt.counts_out.c_str());
     }
 
-    // 5b. Hardware-adaptive bnkv exact cache & dual-mode direct FP16 sizing (after weights/scratch/MTP/vision!)
-    if (kv_bnkv()) {
-        size_t min_avail = (size_t) -1;
-        int max_attn = 0;
-        const int env_res_mib = env_int("BNK_CHONK_RESERVE_MIB", 0);
-        for (int i = 0; i < n; ++i) {
-            Stage & s = *stages_[i];
-            DeviceScope ds(s.dev);
-            size_t fr = 0, tot = 0;
-            cudaMemGetInfo(&fr, &tot);
-            int n_attn = 0;
-            for (const auto & B : s.W.blocks) if (B.mixer == '*') ++n_attn;
-            max_attn = std::max(max_attn, n_attn);
-            const size_t full_kv = (size_t) n_slots * (size_t) n_attn * (size_t) opt.max_ctx *
-                                   ((size_t) c.head_dim + 4 + (size_t) c.idx_dim * 2);
-            const size_t res = env_res_mib > 0 ? ((size_t) env_res_mib << 20)
-                                               : (size_t) ((i == 0 && images_) ? (900ULL << 20) : (350ULL << 20));
-            const size_t floor_b = full_kv + res + (256ULL << 20);
-            const size_t spare = fr > floor_b ? (fr - floor_b) : 0;
-            min_avail = std::min(min_avail, spare / 2);
-        }
-        bnkv_plan_ = bnkv_plan_cache(opt.max_ctx, std::max(1, max_attn), n_slots, 1, c.head_dim, min_avail);
-        for (int i = 0; i < n; ++i) {
-            Stage & s = *stages_[i];
-            DeviceScope ds(s.dev);
-            for (int sl_idx = 0; sl_idx < n_slots; ++sl_idx) {
-                SlotState & ss = *s.slots[sl_idx];
-                for (size_t b = 0; b < s.W.blocks.size(); ++b) {
-                    if (s.W.blocks[b].mixer != '*') continue;
-                    ss.bnkv_cache_k[b].alloc((size_t) bnkv_plan_.cache_cap * c.head_dim);
-                    ss.bnkv_cache_v[b].alloc((size_t) bnkv_plan_.cache_cap * c.head_dim);
-                    ss.bnkv_cache_tag[b].alloc((size_t) bnkv_plan_.cache_cap);
-                    ss.bnkv_cache_stamp[b].alloc((size_t) bnkv_plan_.cache_cap);
-                    BnkvLayerBuf & lb = ss.bnkv[b];
-                    lb.cache_k = ss.bnkv_cache_k[b].p;
-                    lb.cache_v = ss.bnkv_cache_v[b].p;
-                    lb.cache_tag = ss.bnkv_cache_tag[b].p;
-                    lb.cache_stamp = ss.bnkv_cache_stamp[b].p;
-                    lb.cache_cold_sets = bnkv_plan_.cache_cold_sets;
-                    lb.cache_cap = bnkv_plan_.cache_cap;
-                    lb.direct_cap = bnkv_plan_.direct_cap;
-                    bnkv_layer_reset(lb, 1, c.head_dim, s.st);
-                }
-            }
-        }
-        if (opt.verbose) {
-            fprintf(stderr, "bnk: nemochonk: bnkv adaptive cache %dK/slot (direct FP16 <= %dK, %.0f MiB/GPU)\n",
-                    (bnkv_plan_.cache_cold_sets * kBnkvCacheWays) / 1024, bnkv_plan_.direct_cap / 1024,
-                    (double) max_attn * n_slots * bnkv_plan_.vram_per_layer / (1024.0 * 1024.0));
-        }
-    }
-
     // 6. Initialize per-slot conversation records & sync elastic VRAM budgets on every stage
     convs_.clear();
     {
@@ -756,75 +713,19 @@ void ChonkEngine::evict_idle_for_stage(size_t si, int keep_slot, size_t need) {
     }
 }
 
-void ChonkEngine::destroy_slot_graphs(ConvSlot & cs) {
-    if (stages_.empty()) return;
-    {
-        DeviceScope ds0(stages_.front()->dev);
-        for (int t = 0; t <= kChonkWin; ++t)
-            for (int d = 0; d < 2; ++d) {
-                for (int l = 0; l < 2; ++l)
-                    if (cs.spec_graphs[l][t][d]) { cudaGraphExecDestroy(cs.spec_graphs[l][t][d]); cs.spec_graphs[l][t][d] = nullptr; }
-                for (int c = 0; c < 2; ++c) {
-                    if (cs.graphs[t][d][c]) { cudaGraphExecDestroy(cs.graphs[t][d][c]); cs.graphs[t][d][c] = nullptr; }
-                    for (int l = 0; l < 2; ++l)
-                        if (cs.s0_graphs[l][t][d][c]) { cudaGraphExecDestroy(cs.s0_graphs[l][t][d][c]); cs.s0_graphs[l][t][d][c] = nullptr; }
-                }
-            }
-    }
-    if (stages_.size() > 1) {
-        DeviceScope dsl(stages_.back()->dev);
-        for (int l = 0; l < 2; ++l)
-            for (int t = 0; t <= kChonkWin; ++t)
-                for (int d = 0; d < 2; ++d)
-                    for (int c = 0; c < 2; ++c)
-                        if (cs.s1_graphs[l][t][d][c]) { cudaGraphExecDestroy(cs.s1_graphs[l][t][d][c]); cs.s1_graphs[l][t][d][c] = nullptr; }
-    }
-}
-
-void ChonkEngine::spill_bnkv_slot(int slot, int s0_n, int s1_n) {
-    ConvSlot & cs = *convs_.at(slot);
-    if (!kv_bnkv() || !cs.bnkv_direct_active) return;
-    const int n_max = std::max(std::max(s0_n, s1_n), cs.ctx_mapped);
-    cs.bnkv_direct_active = false;
-    const int old_mapped = cs.ctx_mapped;
-    cs.ctx_mapped = 0;
-    ensure_ctx(slot, std::max(n_max, old_mapped));
-    for (size_t si = 0; si < stages_.size(); ++si) {
-        auto & sp = stages_[si];
-        const int n_ex = (si == 0 || s1_n < 0) ? s0_n : s1_n;
-        DeviceScope ds(sp->dev);
-        SlotState & sl = *sp->slots[slot];
-        for (size_t b = 0; b < sp->W.blocks.size(); ++b) {
-            if (sp->W.blocks[b].mixer != '*') continue;
-            bnkv_spill_direct_to_compressed(sl.bnkv[b], n_ex, 1, cfg_.head_dim, sp->st);
-            sl.bnkv_mean_frozen[b] = sl.bnkv[b].mu_frozen ? 1 : 0;
-        }
-    }
-    for (auto & sp : stages_) {
-        DeviceScope ds(sp->dev);
-        CUDA_CHECK(cudaStreamSynchronize(sp->st));
-    }
-    destroy_slot_graphs(cs);
-}
-
-void ChonkEngine::ensure_ctx(int slot, int cells, int exact_cells) {
+void ChonkEngine::ensure_ctx(int slot, int cells) {
     ConvSlot & cs = *convs_.at(slot);
     const int need = std::min(opt_.max_ctx, std::max(0, cells));
-    const int exact_need = std::min(opt_.max_ctx, std::max(0, exact_cells >= 0 ? exact_cells : cells));
-    if (kv_bnkv() && cs.bnkv_direct_active && exact_need > bnkv_plan_.direct_cap) {
-        spill_bnkv_slot(slot, (int) cs.history.size());
-    }
     if (need <= cs.ctx_mapped) return;
     // Grow in chunks of at least 4096 tokens (~20-25 MiB/GPU) to avoid frequent cuMemMap calls during decode
     const int target = std::min(opt_.max_ctx, std::max(need, (need + 4095) / 4096 * 4096));
     const bool use_bnkv = kv_bnkv();
-    const bool map_kv_body = !(use_bnkv && cs.bnkv_direct_active);
     const size_t kv_bytes = use_bnkv ? ((size_t) target * (size_t) (cfg_.head_dim / 2))
                                      : chonk_cache_bytes(target, cfg_.head_dim);
     const size_t kv_sc_bytes = use_bnkv ? ((size_t) target * sizeof(half)) : 0;
     const size_t ik_bytes = chonk_cache_bytes(target, cfg_.idx_dim);
-    const size_t kv_rnd = map_kv_body ? vmem_round(kv_bytes) : 0;
-    const size_t kv_sc_rnd = (map_kv_body && use_bnkv) ? vmem_round(kv_sc_bytes) : 0;
+    const size_t kv_rnd = vmem_round(kv_bytes);
+    const size_t kv_sc_rnd = use_bnkv ? vmem_round(kv_sc_bytes) : 0;
     const size_t ik_rnd = vmem_round(ik_bytes);
     for (size_t si = 0; si < stages_.size(); ++si) {
         Stage & s = *stages_[si];
@@ -832,13 +733,11 @@ void ChonkEngine::ensure_ctx(int slot, int cells, int exact_cells) {
         size_t stage_need = 0;
         for (size_t b = 0; b < s.W.blocks.size(); ++b) {
             if (s.W.blocks[b].mixer != '*') continue;
-            if (map_kv_body) {
-                if (kv_rnd > sl.kc[b].mapped()) stage_need += kv_rnd - sl.kc[b].mapped();
-                if (kv_rnd > sl.vc[b].mapped()) stage_need += kv_rnd - sl.vc[b].mapped();
-                if (use_bnkv) {
-                    if (kv_sc_rnd > sl.kv_k_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_k_sc[b].mapped();
-                    if (kv_sc_rnd > sl.kv_v_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_v_sc[b].mapped();
-                }
+            if (kv_rnd > sl.kc[b].mapped()) stage_need += kv_rnd - sl.kc[b].mapped();
+            if (kv_rnd > sl.vc[b].mapped()) stage_need += kv_rnd - sl.vc[b].mapped();
+            if (use_bnkv) {
+                if (kv_sc_rnd > sl.kv_k_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_k_sc[b].mapped();
+                if (kv_sc_rnd > sl.kv_v_sc[b].mapped()) stage_need += kv_sc_rnd - sl.kv_v_sc[b].mapped();
             }
             if (s.W.blocks[b].idx_wq.valid() && ik_rnd > sl.ikc[b].mapped()) stage_need += ik_rnd - sl.ikc[b].mapped();
         }
@@ -850,13 +749,11 @@ void ChonkEngine::ensure_ctx(int slot, int cells, int exact_cells) {
         SlotState & sl = *sp->slots[slot];
         for (size_t b = 0; b < sp->W.blocks.size(); ++b) {
             if (sp->W.blocks[b].mixer != '*') continue;
-            if (map_kv_body) {
-                sl.kc[b].ensure(kv_bytes);
-                sl.vc[b].ensure(kv_bytes);
-                if (use_bnkv) {
-                    sl.kv_k_sc[b].ensure(kv_sc_bytes);
-                    sl.kv_v_sc[b].ensure(kv_sc_bytes);
-                }
+            sl.kc[b].ensure(kv_bytes);
+            sl.vc[b].ensure(kv_bytes);
+            if (use_bnkv) {
+                sl.kv_k_sc[b].ensure(kv_sc_bytes);
+                sl.kv_v_sc[b].ensure(kv_sc_bytes);
             }
             if (sp->W.blocks[b].idx_wq.valid()) sl.ikc[b].ensure(ik_bytes);
         }
@@ -893,7 +790,7 @@ void ChonkEngine::release_ctx(int slot, int cells) {
 
 void ChonkEngine::freeze_bnkv_means(int slot, int s0_pos, int s1_pos) {
     const int min_pos = (s1_pos >= 0) ? std::min(s0_pos, s1_pos) : s0_pos;
-    if (!kv_bnkv() || convs_.at(slot)->bnkv_direct_active || min_pos < kBnkvMeanWarmup) return;
+    if (!kv_bnkv() || min_pos < kBnkvMeanWarmup) return;
     for (size_t si = 0; si < stages_.size(); ++si) {
         auto & sp = stages_[si];
         const int repack_end = (si == 0 || s1_pos < 0) ? s0_pos : s1_pos;
@@ -925,11 +822,6 @@ void ChonkEngine::reset() {
     cs.spec_T = 0;
     cs.spec_lane = -1;
     for (auto & k : cs.ckpts) { k.pos = -1; k.mtp_cell = -1; }
-    const bool want_direct = kv_bnkv() && (bnkv_plan_.direct_cap > 0);
-    if (cs.bnkv_direct_active != want_direct) {
-        cs.bnkv_direct_active = want_direct;
-        destroy_slot_graphs(cs);
-    }
     for (auto & sp : stages_) {
         DeviceScope ds(sp->dev);
         SlotState & sl = *sp->slots[cur_slot_];
@@ -1028,9 +920,9 @@ int ChonkEngine::rollback(int max_pos) {
                 CUDA_CHECK(cudaMemcpyAsync(d->p, k.data.data() + off, d->n * 4, cudaMemcpyHostToDevice, sp->st));
                 off += d->n;
             }
-        if (kv_bnkv() && !cs.bnkv_direct_active) {
+        if (kv_bnkv()) {
             for (size_t b = 0; b < sp->W.blocks.size(); ++b)
-                if (sp->W.blocks[b].mixer == '*') bnkv_cache_invalidate_from(sl.bnkv[b], 1, k.pos, sp->st);
+                if (sp->W.blocks[b].mixer == '*') bnkv_cache_reset(sl.bnkv[b], 1, sp->st);
         }
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
@@ -1167,7 +1059,6 @@ uint64_t ChonkEngine::park_slot(int slot, uint64_t keep_id, bool move_ckpts) {
     ConvSlot & cs = *convs_.at(slot);
     const int n = (int) cs.history.size();
     if (n <= 0 || opt_.park_gib <= 0) return 0;
-    if (kv_bnkv() && cs.bnkv_direct_active) spill_bnkv_slot(slot, n);
     const double t0 = now_ms();
     // One entry per conversation: supersede any older parked prefix of this history
     for (size_t i = parked_.size(); i-- > 0;) {
@@ -1270,11 +1161,6 @@ void ChonkEngine::restore_parked(uint64_t id) {
     if (idx == parked_.size()) throw std::runtime_error("nemochonk restore: parked conversation not found");
     const int n = (int) parked_[idx].history.size();
     restoring_id_ = id;
-    if (kv_bnkv() && convs_[cur_slot_]->bnkv_direct_active) {
-        convs_[cur_slot_]->bnkv_direct_active = false;
-        convs_[cur_slot_]->ctx_mapped = 0;
-        destroy_slot_graphs(*convs_[cur_slot_]);
-    }
     try {
         ensure_ctx(cur_slot_, n + kChonkWin);
     } catch (...) {
@@ -1304,8 +1190,6 @@ void ChonkEngine::restore_parked(uint64_t id) {
             const int frz = (n >= kBnkvMeanWarmup) ? 1 : 0;
             for (size_t b = 0; b < s.W.blocks.size(); ++b) {
                 if (s.W.blocks[b].mixer != '*') continue;
-                sl.bnkv[b].direct_active = false;
-                sl.bnkv[b].mu_frozen = (frz != 0);
                 bnkv_cache_reset(sl.bnkv[b], 1, s.st);
                 sl.bnkv_mean_frozen[b] = frz;
             }
@@ -1347,11 +1231,6 @@ void ChonkEngine::fork_parked(uint64_t id, int pos) {
         return parked_.size();
     };
     restoring_id_ = id;
-    if (kv_bnkv() && convs_[cur_slot_]->bnkv_direct_active) {
-        convs_[cur_slot_]->bnkv_direct_active = false;
-        convs_[cur_slot_]->ctx_mapped = 0;
-        destroy_slot_graphs(*convs_[cur_slot_]);
-    }
     try {
         ensure_ctx(cur_slot_, pos + kChonkWin);
     } catch (...) {
@@ -1389,8 +1268,6 @@ void ChonkEngine::fork_parked(uint64_t id, int pos) {
             const int frz = (n_full >= kBnkvMeanWarmup) ? 1 : 0;
             for (size_t b = 0; b < s.W.blocks.size(); ++b) {
                 if (s.W.blocks[b].mixer != '*') continue;
-                sl.bnkv[b].direct_active = false;
-                sl.bnkv[b].mu_frozen = (frz != 0);
                 bnkv_cache_reset(sl.bnkv[b], 1, s.st);
                 sl.bnkv_mean_frozen[b] = frz;
             }
@@ -1427,12 +1304,6 @@ void ChonkEngine::fork_slot(int src, int pos) {
     for (const auto & k : qs.ckpts)
         if (k.pos == pos) { c = &k; break; }
     if (!c) throw std::runtime_error("nemochonk fork: slot " + std::to_string(src) + " has no snapshot at " + std::to_string(pos));
-    if (kv_bnkv() && convs_[src]->bnkv_direct_active) spill_bnkv_slot(src, (int) convs_[src]->history.size());
-    if (kv_bnkv() && convs_[cur_slot_]->bnkv_direct_active) {
-        convs_[cur_slot_]->bnkv_direct_active = false;
-        convs_[cur_slot_]->ctx_mapped = 0;
-        destroy_slot_graphs(*convs_[cur_slot_]);
-    }
     protect_slot_ = src;
     bool ok = true;
     try {
@@ -1477,8 +1348,6 @@ void ChonkEngine::fork_slot(int src, int pos) {
             SlotState & src_sl = *s.slots[src];
             for (size_t b = 0; b < s.W.blocks.size(); ++b) {
                 if (s.W.blocks[b].mixer != '*') continue;
-                dst_sl.bnkv[b].direct_active = false;
-                dst_sl.bnkv[b].mu_frozen = src_sl.bnkv[b].mu_frozen;
                 bnkv_cache_reset(dst_sl.bnkv[b], 1, s.st);
                 dst_sl.bnkv_mean_frozen[b] = src_sl.bnkv_mean_frozen[b];
             }
@@ -1932,12 +1801,8 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
         const int tail_w = 2 * D + (has_idx ? ID : 0);
         const int W_all = QD + tail_w;
         const bool use_bnkv = kv_bnkv();
-        const bool bnkv_direct = use_bnkv && sl.bnkv[lb].direct_active;
-        const bool bnkv_comp = use_bnkv && !bnkv_direct;
-        half * kc = bnkv_direct ? sl.bnkv[lb].direct_k(1, D)
-                                : (bnkv_comp ? sl.bnkv[lb].host_k : sl.kc[lb].as<half>());
-        half * vc = bnkv_direct ? sl.bnkv[lb].direct_v(1, D)
-                                : (bnkv_comp ? sl.bnkv[lb].host_v : sl.vc[lb].as<half>());
+        half * kc = use_bnkv ? sl.bnkv[lb].host_k : sl.kc[lb].as<half>();
+        half * vc = use_bnkv ? sl.bnkv[lb].host_v : sl.vc[lb].as<half>();
         half * ikc = has_idx ? sl.ikc[lb].as<half>() : nullptr;
         if (dec) {
             GemvSplit sp;
@@ -1945,7 +1810,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
             sp.y2 = s.proj.p;
             sp.ldy2 = tail_w;
             mm_q(s, B.qkv, s.act, T, s.q, QD, sp);
-            if (bnkv_comp) {
+            if (use_bnkv) {
                 if (ikc)
                     chonk_mqa_kv_ik_store(s.proj.p, tail_w, nullptr, nullptr, ikc, B.idx_k_norm, B.idx_k_norm_b,
                                           c.idx_eps, d_pos_p, pos0, T, D, ID, st);
@@ -1956,7 +1821,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
             }
         } else {
             s.gemm.run_h(B.qkv, s.gemm.xbuf(), E, T, s.proj, W_all);
-            if (bnkv_comp) {
+            if (use_bnkv) {
                 if (ikc)
                     chonk_mqa_kv_ik_store(s.proj.p + QD, W_all, nullptr, nullptr, ikc, B.idx_k_norm, B.idx_k_norm_b,
                                           c.idx_eps, d_pos_p, pos0, T, D, ID, st);
@@ -1966,7 +1831,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                                       d_pos_p, pos0, T, D, ID, st);
             }
         }
-        if (bnkv_comp && !graph_mode && !sl.bnkv_mean_frozen[lb] && pos0 + T >= kBnkvMeanWarmup) {
+        if (use_bnkv && !graph_mode && !sl.bnkv_mean_frozen[lb] && pos0 + T >= kBnkvMeanWarmup) {
             bnkv_freeze_mean_and_repack(sl.bnkv[lb], 1, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + T, st);
             sl.bnkv_mean_frozen[lb] = 1;
         }
@@ -1986,16 +1851,9 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                 const int sp_n = T == 1 ? 64 : (T <= 4 ? 32 : kDsaSplits);
                 chonk_dsa_select(s.iq, s.iw, wscale, ikc, T, IH, ID, pos0, K, s.iscore, opt_.max_ctx,
                                  s.isel, s.icnt, st, graph_mode ? d_pos_p : nullptr, opt_.max_ctx, s.dsa_topk_scratch.p);
-                if (bnkv_comp) {
-                    if (!fp16_only) {
-                        s.act.T = T; s.act.cols = s.act.cols_pad = QD;
-                        bnkv_sparse_decode(s.q, sl.bnkv[lb], nullptr, s.isel, s.icnt, nullptr, T, c.n_head, 1, D, 1, K,
-                                           false, d_pos_p, pos0, scale, s.bnkv_sc, st, BnkvBias{}, &s.act, 0);
-                        ao_quantized = true;
-                    } else {
-                        bnkv_sparse_decode(s.q, sl.bnkv[lb], nullptr, s.isel, s.icnt, s.ao, T, c.n_head, 1, D, 1, K,
-                                           false, d_pos_p, pos0, scale, s.bnkv_sc, st);
-                    }
+                if (use_bnkv) {
+                    bnkv_sparse_decode(s.q, sl.bnkv[lb], nullptr, s.isel, s.icnt, s.ao, T, c.n_head, 1, D, 1, K, false,
+                                       d_pos_p, pos0, scale, s.bnkv_sc, st);
                 } else {
                     if (fp16_only) { s.act.T = T; s.act.cols = s.act.cols_pad = QD; s.act.h = s.acth.p; }
                     chonk_sparse_attn(s.q, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
@@ -2012,7 +1870,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                                         ikc, n, IH, ID, pos0 + r0, K, s.iscore, active_ld, s.gemm.xbuf(),
                                         s.hbuf.p, (int) s.hbuf.n, s.isel.p + (size_t) r0 * K, s.icnt.p + r0, st);
                 }
-                if (bnkv_comp) {
+                if (use_bnkv) {
                     chonk_sparse_attn_staged(s.proj, sl.bnkv_host_k[lb], sl.bnkv_host_v[lb], s.bnkv_pf_k, s.bnkv_pf_v,
                                              s.isel, s.icnt, s.bnkv_pf_sel, s.bnkv_pf_cnt, s.bnkv_pf_acc, K, pos0 + T, T,
                                              c.n_head, D, scale, nullptr, st, W_all, s.gemm.xbuf());
@@ -2022,12 +1880,12 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                 }
             }
         } else {
-            if (dec && bnkv_comp) {
+            if (dec && use_bnkv) {
                 bnkv_attn_decode(s.q, sl.bnkv[lb], nullptr, s.ao, T, c.n_head, 1, D, d_pos_p, pos0, scale, s.bnkv_sc, st);
             } else {
                 const half * kc_use = kc;
                 const half * vc_use = vc;
-                if (!dec && bnkv_comp && pos0 + T <= kChonkBnkvStageToks) {
+                if (!dec && use_bnkv && pos0 + T <= kChonkBnkvStageToks) {
                     const size_t bytes = (size_t) (pos0 + T) * D * sizeof(half);
                     CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_k.p, sl.bnkv_host_k[lb], bytes, cudaMemcpyHostToDevice, st));
                     CUDA_CHECK(cudaMemcpyAsync(s.bnkv_pf_v.p, sl.bnkv_host_v[lb], bytes, cudaMemcpyHostToDevice, st));
@@ -2313,14 +2171,10 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
         for (size_t wi = 0; wi < spans.size(); ++wi) {
             const WinSpan & w = spans[wi];
             SlotState & sl = *s.slots[w.slot];
-            const bool bnkv_direct = use_bnkv && sl.bnkv[lb].direct_active;
-            const bool bnkv_comp = use_bnkv && !bnkv_direct;
-            half * kc = bnkv_direct ? sl.bnkv[lb].direct_k(1, D)
-                                    : (bnkv_comp ? sl.bnkv[lb].host_k : sl.kc[lb].as<half>());
-            half * vc = bnkv_direct ? sl.bnkv[lb].direct_v(1, D)
-                                    : (bnkv_comp ? sl.bnkv[lb].host_v : sl.vc[lb].as<half>());
+            half * kc = use_bnkv ? sl.bnkv[lb].host_k : sl.kc[lb].as<half>();
+            half * vc = use_bnkv ? sl.bnkv[lb].host_v : sl.vc[lb].as<half>();
             half * ikc = has_idx ? sl.ikc[lb].as<half>() : nullptr;
-            if (bnkv_comp) {
+            if (use_bnkv) {
                 if (ikc)
                     chonk_mqa_kv_ik_store(s.proj.p + (size_t) w.r0 * tail_w, tail_w, nullptr, nullptr, ikc,
                                           B.idx_k_norm, B.idx_k_norm_b, c.idx_eps, nullptr, w.pos0, w.T, D, ID, st);
@@ -2342,7 +2196,7 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
                 mm_f32(s, B.idx_wts, s.h.p + (size_t) w.r0 * E, E, w.T, s.iw, IH);
                 chonk_dsa_select(s.iq, s.iw, wscale, ikc, w.T, IH, ID, w.pos0, c.idx_topk, s.iscore, opt_.max_ctx,
                                  s.isel, s.icnt, st, nullptr, opt_.max_ctx, s.dsa_topk_scratch.p);
-                if (bnkv_comp) {
+                if (use_bnkv) {
                     bnkv_sparse_decode(s.q.p + (size_t) w.r0 * QD, sl.bnkv[lb], nullptr, s.isel, s.icnt,
                                        s.ao.p + (size_t) w.r0 * QD, w.T, c.n_head, 1, D, 1, c.idx_topk, false, nullptr,
                                        w.pos0, scale, s.bnkv_sc, st);
@@ -2352,7 +2206,7 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
                                       scale, s.ao.p + (size_t) w.r0 * QD, s.sp_scratch, sp_n, st, QD, nullptr);
                 }
             } else {
-                if (bnkv_comp) {
+                if (use_bnkv) {
                     bnkv_attn_decode(s.q.p + (size_t) w.r0 * QD, sl.bnkv[lb], nullptr, s.ao.p + (size_t) w.r0 * QD,
                                      w.T, c.n_head, 1, D, s.d_pos_batch.p + wi, w.pos0, scale, s.bnkv_sc, st);
                 } else {
@@ -2662,7 +2516,7 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
     const int pos0 = (int) cs.history.size();
     if (T < 1 || T > chunk_) throw std::runtime_error("nemochonk: window out of range");
     if (pos0 + T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-    ensure_ctx(slot, pos0 + T + kChonkWin, pos0 + T);
+    ensure_ctx(slot, pos0 + T + kChonkWin);
     bool imgs = false;
     for (int t = 0; t < T; ++t) {
         imgs |= is_image_id(tokens[t]);
@@ -2743,7 +2597,7 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     const int base_pos = (int) cs_slot.history.size();
     const size_t total = tokens.size();
     if (base_pos + (int) total > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-    ensure_ctx(slot, base_pos + (int) total + kChonkWin, base_pos + (int) total);
+    ensure_ctx(slot, base_pos + (int) total + kChonkWin);
 
     if (images()) {
         DeviceScope d0(stages_[0]->dev);
@@ -2908,7 +2762,7 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
         if (cs.pending_T) throw std::runtime_error("nemochonk: forward_batch with a verify window pending");
         const int pos0 = (int) cs.history.size();
         if (pos0 + w.T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-        ensure_ctx(w.slot, pos0 + w.T + kChonkWin, pos0 + w.T);
+        ensure_ctx(w.slot, pos0 + w.T + kChonkWin);
         for (int t = 0; t < w.T; ++t) h_tok_[0][T_tot + t] = is_image_id(w.tokens[t]) ? 0 : w.tokens[t];
         cs.row0 = T_tot;
         spans.push_back(WinSpan{w.slot, T_tot, w.T, pos0, w.commit_all, pos0 + w.T > cfg_.idx_topk});
@@ -2962,7 +2816,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         if (cs.pending_T) throw std::runtime_error("nemochonk: forward_pipe first with verify pending");
         const int pos0 = (int) cs.history.size();
         if (pos0 + w.T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
-        ensure_ctx(w.slot, pos0 + w.T + kChonkWin, pos0 + w.T);
+        ensure_ctx(w.slot, pos0 + w.T + kChonkWin);
         for (int t = 0; t < w.T; ++t) h_tok_[first_lane][T0 + t] = is_image_id(w.tokens[t]) ? 0 : w.tokens[t];
         cs.pipe_pos0 = pos0;
         sp0.push_back(WinSpan{w.slot, T0, w.T, pos0, w.commit_all, pos0 + w.T > cfg_.idx_topk});
@@ -3219,10 +3073,7 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     const int P = stage0_done ? ((int) cs.history.size() - T) : (int) cs.history.size();
     if (P + T > opt_.max_ctx) throw std::runtime_error("nemochonk lookahead: context full");
     // Reserve elastic KV/IK ahead of Stage 1 launch so concurrent GPU 0 speculation never touches VMM while GPU 1 runs
-    const int la_need = std::min(opt_.max_ctx, P + T + 2 * kChonkWin);
-    if (kv_bnkv() && cs.bnkv_direct_active && la_need > bnkv_plan_.direct_cap)
-        spill_bnkv_slot(win.slot, (int) cs.history.size(), P);
-    ensure_ctx(win.slot, la_need);
+    ensure_ctx(win.slot, std::min(opt_.max_ctx, P + T + 2 * kChonkWin));
     if (graphs_on_) freeze_bnkv_means(win.slot, (int) cs.history.size(), P);
 
     const bool dsa_active = P + T > cfg_.idx_topk;

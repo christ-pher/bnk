@@ -1,7 +1,8 @@
 // Standalone verification suite for bnkv:
 //   1. RHT-128 & RHT-256 exact self-inverse orthogonality
-//   2. End-to-end Dual-Regime Exact Attention accuracy on 32K context with planted needles (both D=128 & D=256)
-//   3. CUDA Graph capture & replay verification + latency benchmark
+//   2. End-to-end Single-Pass Exact-Cache dense accuracy on 32K context (D=128 & D=256), warm + cold-miss + refill
+//   3. End-to-end Single-Pass Exact-Cache sparse accuracy on 32K context (G=8 QSA & G=16 DSA), warm + cold-miss + refill
+//   4. CUDA Graph capture & replay verification + latency benchmark
 #include "bnkv.h"
 #include "bnkv.cuh"
 
@@ -112,7 +113,6 @@ static bool test_attention(int D, int H, int Hkv, int N, int T) {
     bnkv::Scratch sc;
     bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, N);
 
-    // Synthesize realistic non-zero-mean K/V + planted high-affinity needles across the 32K context
     uint32_t rng = 42u + (uint32_t) D;
     auto randf = [&]() { rng = rng * 1664525u + 1013904223u; return ((float) (rng >> 8) / 16777216.f) * 2.f - 1.f; };
     std::vector<float> mean_k(D), mean_v(D), hq((size_t) T * H * D);
@@ -128,7 +128,6 @@ static bool test_attention(int D, int H, int Hkv, int N, int T) {
             }
         }
     }
-    // Plant 32 sharp needles across the context (including deep middle at p = N/2)
     for (int j = 0; j < 32; ++j) {
         const int p = 500 + j * ((N - 1000) / 32);
         const int h_tgt = j % H;
@@ -159,25 +158,32 @@ static bool test_attention(int D, int H, int Hkv, int N, int T) {
     cudaGraphDestroy(g);
     cudaStreamDestroy(cap_st);
 
-    CHECK(cudaGraphLaunch(exec, nullptr));
     if (D == 128) ref_fp16_k<4><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_oref, T, H, Hkv, pos0, scale);
     else ref_fp16_k<8><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_oref, T, H, Hkv, pos0, scale);
-    CHECK(cudaDeviceSynchronize());
-
     std::vector<float> ho((size_t) T * H * D), hr((size_t) T * H * D);
-    CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(hr.data(), d_oref, hr.size() * 4, cudaMemcpyDeviceToHost));
-    double num = 0, den = 0, dot = 0, an = 0, bn = 0;
-    for (size_t i = 0; i < ho.size(); ++i) {
-        const double a = ho[i], b = hr[i];
-        num += (a - b) * (a - b); den += b * b;
-        dot += a * b; an += a * a; bn += b * b;
-    }
-    const double rl2 = sqrt(num / (den + 1e-12));
-    const double cos = dot / (sqrt(an * bn) + 1e-12);
-    const double ratio = (double) (4 * D) / (double) (D + 4);
 
-    // Time steady-state graph launch
+    auto eval_step = [&](double & rl2, double & cos_out) {
+        CHECK(cudaGraphLaunch(exec, nullptr));
+        CHECK(cudaDeviceSynchronize());
+        CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
+        double num = 0, den = 0, dot = 0, an = 0, bn = 0;
+        for (size_t i = 0; i < ho.size(); ++i) {
+            const double a = ho[i], b = hr[i];
+            num += (a - b) * (a - b); den += b * b;
+            dot += a * b; an += a * a; bn += b * b;
+        }
+        rl2 = sqrt(num / (den + 1e-12));
+        cos_out = dot / (sqrt(an * bn) + 1e-12);
+    };
+
+    // Cold step (cache wiped) -> promotes needles -> warm refill step!
+    bnkv::cache_reset(lb, Hkv);
+    double rl2_cold = 0, cos_cold = 0, rl2_warm = 0, cos_warm = 0;
+    eval_step(rl2_cold, cos_cold);
+    eval_step(rl2_warm, cos_warm);
+
+    const double ratio = (double) (4 * D) / (double) (D + 4);
     cudaEvent_t e0, e1;
     CHECK(cudaEventCreate(&e0)); CHECK(cudaEventCreate(&e1));
     for (int i = 0; i < 5; ++i) CHECK(cudaGraphLaunch(exec, nullptr));
@@ -188,9 +194,9 @@ static bool test_attention(int D, int H, int Hkv, int N, int T) {
     float ms = 0.f;
     CHECK(cudaEventElapsedTime(&ms, e0, e1));
 
-    const bool ok = (rl2 < 0.003 && cos > 0.99999);
-    printf("[bnkv D=%d H=%d/%d N=%d T=%d] VRAM=%.2fx smaller | rel L2=%.6f | cos=%.6f | time=%.1f us | %s\n",
-           D, H, Hkv, N, T, ratio, rl2, cos, (ms / 30.f) * 1000.f, ok ? "PASS" : "FAIL");
+    const bool ok = (rl2_cold < 0.005 && rl2_warm < 0.003 && cos_warm > 0.99999);
+    printf("[bnkv dense D=%d H=%d/%d N=%d T=%d] VRAM=%.2fx | cold L2=%.6f | warm L2=%.6f | cos=%.6f | time=%.1f us | %s\n",
+           D, H, Hkv, N, T, ratio, rl2_cold, rl2_warm, cos_warm, (ms / 30.f) * 1000.f, ok ? "PASS" : "FAIL");
 
     cudaGraphExecDestroy(exec);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
@@ -323,26 +329,34 @@ static bool test_sparse(int D, int H, int Hkv, int N, int T, int ratio, int top_
     bnkv::layer_reset(lb, Hkv, D);
     bnkv::freeze_mean_and_repack(lb, Hkv, D, bnkv::kSinks, bnkv::kMeanWarmup, N);
 
-    bnkv::sparse_decode(d_q, lb, nullptr, d_sel, d_nsel, d_o, T, H, Hkv, D, ratio, top_blocks, has_tail, d_pos, 0,
-                        scale, sc, 1e-3f);
     ref_sparse_fp16_k<8><<<dim3(H, T), 32>>>(d_q, d_ref_k, d_ref_v, d_sel, d_nsel, d_oref, T, H, Hkv, ratio, top_blocks,
                                              has_tail, pos0, scale);
-    CHECK(cudaDeviceSynchronize());
-
     std::vector<float> ho((size_t) T * H * D), hr((size_t) T * H * D);
-    CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(hr.data(), d_oref, hr.size() * 4, cudaMemcpyDeviceToHost));
-    double num = 0, den = 0, dot = 0, an = 0, bn = 0;
-    for (size_t i = 0; i < ho.size(); ++i) {
-        const double a = ho[i], b = hr[i];
-        num += (a - b) * (a - b); den += b * b;
-        dot += a * b; an += a * a; bn += b * b;
-    }
-    const double rl2 = sqrt(num / (den + 1e-12));
-    const double cos = dot / (sqrt(an * bn) + 1e-12);
-    const bool ok = (rl2 < 0.003 && cos > 0.99999);
-    printf("[bnkv sparse D=%d H=%d/%d ratio=%d blocks=%d tail=%d T=%d] rel L2=%.6f | cos=%.6f | %s\n",
-           D, H, Hkv, ratio, top_blocks, has_tail ? 1 : 0, T, rl2, cos, ok ? "PASS" : "FAIL");
+
+    auto eval_step = [&](double & rl2, double & cos_out) {
+        bnkv::sparse_decode(d_q, lb, nullptr, d_sel, d_nsel, d_o, T, H, Hkv, D, ratio, top_blocks, has_tail, d_pos, 0,
+                            scale, sc, 1e-3f);
+        CHECK(cudaDeviceSynchronize());
+        CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
+        double num = 0, den = 0, dot = 0, an = 0, bn = 0;
+        for (size_t i = 0; i < ho.size(); ++i) {
+            const double a = ho[i], b = hr[i];
+            num += (a - b) * (a - b); den += b * b;
+            dot += a * b; an += a * a; bn += b * b;
+        }
+        rl2 = sqrt(num / (den + 1e-12));
+        cos_out = dot / (sqrt(an * bn) + 1e-12);
+    };
+
+    bnkv::cache_reset(lb, Hkv);
+    double rl2_cold = 0, cos_cold = 0, rl2_warm = 0, cos_warm = 0;
+    eval_step(rl2_cold, cos_cold);
+    eval_step(rl2_warm, cos_warm);
+
+    const bool ok = (rl2_cold < 0.005 && rl2_warm < 0.003 && cos_warm > 0.99999);
+    printf("[bnkv sparse D=%d H=%d/%d ratio=%d blocks=%d tail=%d T=%d] cold L2=%.6f | warm L2=%.6f | cos=%.6f | %s\n",
+           D, H, Hkv, ratio, top_blocks, has_tail ? 1 : 0, T, rl2_cold, rl2_warm, cos_warm, ok ? "PASS" : "FAIL");
 
     cudaFree(lb.k_q4); cudaFree(lb.v_q4); cudaFree(lb.k_sc); cudaFree(lb.v_sc);
     cudaFree(lb.mu_k); cudaFree(lb.mu_v); cudaFree(lb.cache_k); cudaFree(lb.cache_v);
@@ -353,122 +367,12 @@ static bool test_sparse(int D, int H, int Hkv, int N, int T, int ratio, int top_
     return ok;
 }
 
-static bool test_dual_mode_spillover(int D, int H, int Hkv) {
-    const int max_ctx = 4096;
-    const int n_pre = 1024;
-    const int T = 5;
-    const float scale = 1.f / sqrtf((float) D);
-    const bnkv::CachePlan plan = bnkv::plan_cache(max_ctx, 4, 1, Hkv, D, 256ULL << 20);
-    const int cold_sets = bnkv::kCacheColdSets;
-    const int cache_cap = bnkv::kCacheBase + cold_sets * bnkv::kCacheWays;
-    const int direct_cap = cold_sets * bnkv::kCacheWays;
-
-    bnkv::LayerBuf lb;
-    CHECK(cudaMalloc(&lb.k_q4, (size_t) max_ctx * Hkv * (D / 2)));
-    CHECK(cudaMalloc(&lb.v_q4, (size_t) max_ctx * Hkv * (D / 2)));
-    CHECK(cudaMalloc(&lb.k_sc, (size_t) max_ctx * Hkv * sizeof(half)));
-    CHECK(cudaMalloc(&lb.v_sc, (size_t) max_ctx * Hkv * sizeof(half)));
-    CHECK(cudaMalloc(&lb.mu_k, (size_t) Hkv * D * sizeof(float)));
-    CHECK(cudaMalloc(&lb.mu_v, (size_t) Hkv * D * sizeof(float)));
-    CHECK(cudaMalloc(&lb.cache_k, (size_t) cache_cap * Hkv * D * sizeof(half)));
-    CHECK(cudaMalloc(&lb.cache_v, (size_t) cache_cap * Hkv * D * sizeof(half)));
-    CHECK(cudaMalloc(&lb.cache_tag, (size_t) Hkv * cache_cap * sizeof(int32_t)));
-    CHECK(cudaMalloc(&lb.cache_stamp, (size_t) Hkv * cache_cap * sizeof(uint32_t)));
-    CHECK(cudaHostAlloc(&lb.host_k, (size_t) max_ctx * Hkv * D * sizeof(half),
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-    CHECK(cudaHostAlloc(&lb.host_v, (size_t) max_ctx * Hkv * D * sizeof(half),
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-    lb.cache_cold_sets = cold_sets;
-    lb.cache_cap = cache_cap;
-    lb.direct_cap = direct_cap;
-    bnkv::layer_reset(lb, Hkv, D);
-    if (!lb.direct_active) return false;
-
-    uint32_t rng = 99u + (uint32_t) D;
-    auto randf = [&]() { rng = rng * 1664525u + 1013904223u; return ((float) (rng >> 8) / 16777216.f) * 2.f - 1.f; };
-    std::vector<half> hK((size_t) (n_pre + T) * Hkv * D), hV((size_t) (n_pre + T) * Hkv * D);
-    for (size_t i = 0; i < hK.size(); ++i) {
-        hK[i] = __float2half(randf() + 0.35f);
-        hV[i] = __float2half(randf() - 0.25f);
-    }
-    CHECK(cudaMemcpy(lb.direct_k(Hkv, D), hK.data(), (size_t) n_pre * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(lb.direct_v(Hkv, D), hV.data(), (size_t) n_pre * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
-
-    bnkv::spill_direct_to_compressed(lb, n_pre, Hkv, D);
-    CHECK(cudaDeviceSynchronize());
-    if (lb.direct_active || !lb.mu_frozen) return false;
-    for (size_t i = 0; i < (size_t) n_pre * Hkv * D; ++i) {
-        if (*(uint16_t *) &lb.host_k[i] != *(uint16_t *) &hK[i] ||
-            *(uint16_t *) &lb.host_v[i] != *(uint16_t *) &hV[i])
-            return false;
-    }
-
-    std::vector<float> fK_new((size_t) T * Hkv * D), fV_new((size_t) T * Hkv * D), hq((size_t) T * H * D);
-    for (size_t i = 0; i < fK_new.size(); ++i) {
-        fK_new[i] = __half2float(hK[(size_t) n_pre * Hkv * D + i]);
-        fV_new[i] = __half2float(hV[(size_t) n_pre * Hkv * D + i]);
-    }
-    for (size_t i = 0; i < hq.size(); ++i) hq[i] = randf() * 1.1f;
-
-    float * d_knew, * d_vnew, * d_q, * d_o, * d_oref;
-    half * d_rk, * d_rv;
-    void * sc_buf;
-    CHECK(cudaMalloc(&d_knew, fK_new.size() * 4));
-    CHECK(cudaMalloc(&d_vnew, fV_new.size() * 4));
-    CHECK(cudaMalloc(&d_q, hq.size() * 4));
-    CHECK(cudaMalloc(&d_o, hq.size() * 4));
-    CHECK(cudaMalloc(&d_oref, hq.size() * 4));
-    CHECK(cudaMalloc(&d_rk, hK.size() * sizeof(half)));
-    CHECK(cudaMalloc(&d_rv, hV.size() * sizeof(half)));
-    CHECK(cudaMemcpy(d_knew, fK_new.data(), fK_new.size() * 4, cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_vnew, fV_new.data(), fV_new.size() * 4, cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_rk, hK.data(), hK.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_rv, hV.data(), hV.size() * sizeof(half), cudaMemcpyHostToDevice));
-
-    bnkv::store_kv(d_knew, d_vnew, lb, T, Hkv, D, nullptr, n_pre);
-    const size_t sc_b = bnkv::scratch_bytes(T, H, Hkv, D, max_ctx);
-    CHECK(cudaMalloc(&sc_buf, sc_b));
-    CHECK(cudaMemset(sc_buf, 0, sc_b));
-    bnkv::Scratch sc;
-    bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, max_ctx);
-
-    bnkv::attn_decode(d_q, lb, nullptr, d_o, T, H, Hkv, D, nullptr, n_pre, scale, sc, 1e-3f);
-    if (D == 128) ref_fp16_k<4><<<dim3(H, T), 32>>>(d_q, d_rk, d_rv, d_oref, T, H, Hkv, n_pre, scale);
-    else ref_fp16_k<8><<<dim3(H, T), 32>>>(d_q, d_rk, d_rv, d_oref, T, H, Hkv, n_pre, scale);
-    CHECK(cudaDeviceSynchronize());
-
-    std::vector<float> ho(hq.size()), hr(hq.size());
-    CHECK(cudaMemcpy(ho.data(), d_o, ho.size() * 4, cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(hr.data(), d_oref, hr.size() * 4, cudaMemcpyDeviceToHost));
-    double num = 0, den = 0;
-    for (size_t i = 0; i < ho.size(); ++i) {
-        const double d = (double) ho[i] - (double) hr[i];
-        num += d * d; den += (double) hr[i] * (double) hr[i];
-    }
-    const double rl2 = sqrt(num / (den + 1e-12));
-    const bool ok = rl2 < 0.005;
-    printf("[bnkv dual-mode spill D=%d H=%d/%d plan=%dK/%dK] rel L2=%.6f | %s\n",
-           D, H, Hkv, (plan.cache_cold_sets * bnkv::kCacheWays) / 1024, plan.direct_cap / 1024,
-           rl2, ok ? "PASS" : "FAIL");
-
-    cudaFree(lb.k_q4); cudaFree(lb.v_q4); cudaFree(lb.k_sc); cudaFree(lb.v_sc);
-    cudaFree(lb.mu_k); cudaFree(lb.mu_v); cudaFree(lb.cache_k); cudaFree(lb.cache_v);
-    cudaFree(lb.cache_tag); cudaFree(lb.cache_stamp);
-    cudaFreeHost(lb.host_k); cudaFreeHost(lb.host_v);
-    cudaFree(d_knew); cudaFree(d_vnew); cudaFree(d_q); cudaFree(d_o); cudaFree(d_oref);
-    cudaFree(d_rk); cudaFree(d_rv); cudaFree(sc_buf);
-    return ok;
-}
-
 int main() {
     bool ok = true;
     ok &= test_rht();
-    ok &= test_dual_mode_spillover(128, 12, 4);
-    ok &= test_dual_mode_spillover(256, 16, 2);
     ok &= test_attention(128, 16, 1, 32768, 5);
-    ok &= test_attention(256, 16, 2, 32768, 1);
-    ok &= test_sparse(256, 16, 2, 32768, 5, 16, 128, true);
+    ok &= test_attention(256, 16, 2, 32768, 5);
+    ok &= test_sparse(256, 16, 2, 32768, 5, 4, 512, true);
     ok &= test_sparse(256, 16, 1, 32768, 5, 1, 2048, false);
     return ok ? 0 : 1;
 }

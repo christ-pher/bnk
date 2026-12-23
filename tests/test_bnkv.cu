@@ -199,9 +199,9 @@ static bool test_real_muse_dump(const std::string & base) {
         ref_fp16_attn_k<4><<<H, 32, 0, st>>>(d_q.p, d_ref_k_full.p, d_ref_v_full.p, d_o_ref.p, H, Hkv, cur_pos + 1, scale);
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        int32_t nref = 0;
-        CUDA_CHECK(cudaMemcpy(&nref, sc.ref_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        if (s == 0 || s == steps - 1) printf("  step %d: ref_cnt=%d\n", s, nref);
+        int32_t nact = 0;
+        CUDA_CHECK(cudaMemcpy(&nact, sc.active_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (s == 0 || s == steps - 1) printf("  step %d: active_tiles=%d\n", s, nact);
         CUDA_CHECK(cudaMemcpy(ho_bnkv.data(), d_o_bnkv.p, H * D * 4, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(ho_ref.data(), d_o_ref.p, H * D * 4, cudaMemcpyDeviceToHost));
 
@@ -216,7 +216,7 @@ static bool test_real_muse_dump(const std::string & base) {
         }
         sum_l2 += sqrt(num / (den + 1e-12));
         sum_cos += dot / (sqrt(an * bn) + 1e-12);
-        sum_ref += nref;
+        sum_ref += nact;
     }
 
     // Time steady-state CUDA Graph launch at 16K!
@@ -400,12 +400,12 @@ static void run_scale_bench() {
             bnkv_attn_decode(d_q.p, lb, nullptr, d_o.p, T, H, Hkv, D, d_pos.p, 0, scale, sc, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
         }
-        int32_t nref = 0;
-        CUDA_CHECK(cudaMemcpy(&nref, sc.ref_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        int32_t nact = 0;
+        CUDA_CHECK(cudaMemcpy(&nact, sc.active_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
         const double fp16_mb = (double) N * Hkv * 2 * D * 2 / (1024.0 * 1024.0);
         const double bnkv_mb = ((double) N * Hkv * (D + 4) + (double) kBnkvCacheCap * (2 * D * 2 + 8)) / (1024.0 * 1024.0);
         printf("%-10d | %8.1f MB | %8.1f MB | %10.1f | %10.1f | %7.2fx | %9d\n",
-               N, fp16_mb, bnkv_mb, fp16_us, bnkv_us, fp16_us / bnkv_us, nref);
+               N, fp16_mb, bnkv_mb, fp16_us, bnkv_us, fp16_us / bnkv_us, nact);
     }
 
     cudaEventDestroy(e0);
@@ -496,8 +496,8 @@ static bool test_real_inkling_dump(const std::string & base) {
                 num += d * d; den += (double) b[i] * b[i]; mx = fmax(mx, fabs(d));
             }
             int32_t rc[4] = {};
-            CUDA_CHECK(cudaMemcpy(rc, sc.ref_cnt, 16, cudaMemcpyDeviceToHost));
-            printf("[INKLING pos=%5d T=%d] rel L2 = %.6f | max abs = %.6f | ref_cnt = [%d,%d,%d,%d]\n",
+            CUDA_CHECK(cudaMemcpy(rc, sc.active_cnt, 16, cudaMemcpyDeviceToHost));
+            printf("[INKLING pos=%5d T=%d] rel L2 = %.6f | max abs = %.6f | act_tiles = [%d,%d,%d,%d]\n",
                    test_pos, T, sqrt(num / (den + 1e-12)), mx, rc[0], rc[1], rc[2], rc[3]);
             if (test_pos == 20 && sqrt(num / (den + 1e-12)) > 0.005) {
                 for (int t = 0; t < T; ++t) {
@@ -519,22 +519,62 @@ static bool test_real_inkling_dump(const std::string & base) {
     return true;
 }
 
-static bool test_dual_mode_spillover() {
-    for (int D : {128, 256}) {
-        const int Hkv = (D == 128) ? 4 : 2;
-        const int H = (D == 128) ? 12 : 16;
-        const int max_ctx = 4096;
-        const int n_pre = 1024;
-        const int T = 5;
-        const BnkvCachePlan plan = bnkv_plan_cache(max_ctx, 4, 1, Hkv, D, 256ULL << 20);
-        const int cold_sets = 2048;   // 8K slots for fast unit test
-        const int cache_cap = kBnkvCacheBase + cold_sets * kBnkvCacheWays;
-        const int direct_cap = cold_sets * kBnkvCacheWays;
+static bool test_single_pass_exact_cache() {
+    auto eval_rel = [&](const std::vector<float> & got, const std::vector<float> & fQ,
+                        const std::vector<float> & fK, const std::vector<float> & fV,
+                        int T, int H, int Hkv, int D, int n_pre, const std::vector<int32_t> * sel_opt, int top_k) {
+        double num = 0, den = 0;
+        const int G = H / Hkv;
+        const float scale = 1.f / sqrtf((float) D);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h) {
+                const int hk_i = h / G;
+                const int n_k = sel_opt ? top_k : (n_pre + t + 1);
+                std::vector<float> s(n_k);
+                float mx = -1e30f;
+                for (int i = 0; i < n_k; ++i) {
+                    const int p = sel_opt ? (*sel_opt)[(size_t) t * top_k + i] : i;
+                    float d = 0.f;
+                    const float * kp = fK.data() + ((size_t) p * Hkv + hk_i) * D;
+                    const float * qp = fQ.data() + ((size_t) t * H + h) * D;
+                    for (int j = 0; j < D; ++j) d += qp[j] * kp[j];
+                    s[i] = d * scale;
+                    mx = fmaxf(mx, s[i]);
+                }
+                double l = 0.0;
+                std::vector<double> o(D, 0.0);
+                for (int i = 0; i < n_k; ++i) {
+                    const int p = sel_opt ? (*sel_opt)[(size_t) t * top_k + i] : i;
+                    double w = exp((double) (s[i] - mx));
+                    l += w;
+                    const float * vp = fV.data() + ((size_t) p * Hkv + hk_i) * D;
+                    for (int j = 0; j < D; ++j) o[j] += w * (double) vp[j];
+                }
+                for (int j = 0; j < D; ++j) {
+                    double ref = o[j] / l;
+                    double g = got[((size_t) t * H + h) * D + j];
+                    num += (g - ref) * (g - ref);
+                    den += ref * ref;
+                }
+            }
+        }
+        return sqrt(num / (den + 1e-12));
+    };
 
+    struct Case { int D, H, Hkv; bool sparse; };
+    const Case cases[] = {
+        {128, 12, 4, false},   // Inkling dense TC128
+        {256, 16, 2, false},   // Qwen4 dense scalar
+        {256, 16, 1, true},    // NemoChonk DSA sparse G=16
+        {256, 16, 2, true},    // Qwen4 QSA sparse G=8
+    };
+    for (const Case & cs : cases) {
+        const int D = cs.D, H = cs.H, Hkv = cs.Hkv;
+        const int max_ctx = 4096, n_pre = 1024, T = 5, top_k = 512;
         DevBuf<uint8_t> d_kq4, d_vq4, d_sc;
         DevBuf<half> d_ksc, d_vsc, d_ck, d_cv;
-        DevBuf<float> d_muk, d_muv, d_q, d_o_ref, d_o_bnkv, d_k_new, d_v_new;
-        DevBuf<int32_t> d_ctag;
+        DevBuf<float> d_muk, d_muv, d_q, d_o, d_k, d_v;
+        DevBuf<int32_t> d_ctag, d_sel, d_nsel;
         DevBuf<uint32_t> d_cstamp;
         d_kq4.alloc((size_t) max_ctx * Hkv * (D / 2));
         d_vq4.alloc((size_t) max_ctx * Hkv * (D / 2));
@@ -542,10 +582,10 @@ static bool test_dual_mode_spillover() {
         d_vsc.alloc((size_t) max_ctx * Hkv);
         d_muk.alloc((size_t) Hkv * D);
         d_muv.alloc((size_t) Hkv * D);
-        d_ck.alloc((size_t) cache_cap * Hkv * D);
-        d_cv.alloc((size_t) cache_cap * Hkv * D);
-        d_ctag.alloc((size_t) Hkv * cache_cap);
-        d_cstamp.alloc((size_t) Hkv * cache_cap);
+        d_ck.alloc((size_t) kBnkvCacheCap * Hkv * D);
+        d_cv.alloc((size_t) kBnkvCacheCap * Hkv * D);
+        d_ctag.alloc((size_t) Hkv * kBnkvCacheCap);
+        d_cstamp.alloc((size_t) Hkv * kBnkvCacheCap);
         half * hk = nullptr, * hv = nullptr;
         CUDA_CHECK(cudaHostAlloc((void **) &hk, (size_t) max_ctx * Hkv * D * sizeof(half),
                                  cudaHostAllocMapped | cudaHostAllocPortable));
@@ -559,101 +599,76 @@ static bool test_dual_mode_spillover() {
         lb.mu_k = d_muk.p; lb.mu_v = d_muv.p;
         lb.cache_k = d_ck.p; lb.cache_v = d_cv.p;
         lb.cache_tag = d_ctag.p; lb.cache_stamp = d_cstamp.p;
-        lb.cache_cold_sets = cold_sets;
-        lb.cache_cap = cache_cap;
-        lb.direct_cap = direct_cap;
         bnkv_layer_reset(lb, Hkv, D, nullptr);
-        if (!lb.direct_active) { fprintf(stderr, "[TEST SPILL] direct_active not initialized!\n"); return false; }
 
-        // Populate [0..n_pre) directly into lb.direct_k / lb.direct_v (simulating Regime A native FP16!)
-        std::mt19937 rng(42 + D);
+        std::mt19937 rng(42 + D + Hkv * 17 + (cs.sparse ? 100 : 0));
         std::normal_distribution<float> nd(0.f, 1.f);
-        std::vector<half> hK((size_t) (n_pre + T) * Hkv * D), hV((size_t) (n_pre + T) * Hkv * D);
-        for (size_t i = 0; i < hK.size(); ++i) {
-            hK[i] = __float2half(nd(rng) + 0.3f);
-            hV[i] = __float2half(nd(rng) - 0.2f);
-        }
-        CUDA_CHECK(cudaMemcpy(lb.direct_k(Hkv, D), hK.data(), (size_t) n_pre * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(lb.direct_v(Hkv, D), hV.data(), (size_t) n_pre * Hkv * D * sizeof(half), cudaMemcpyHostToDevice));
-
-        // Spill Regime A -> Regime B!
-        bnkv_spill_direct_to_compressed(lb, n_pre, Hkv, D, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        if (lb.direct_active || !lb.mu_frozen) {
-            fprintf(stderr, "[TEST SPILL D=%d] bad post-spill state (direct=%d frozen=%d)\n", D, (int) lb.direct_active, (int) lb.mu_frozen);
-            return false;
-        }
-        // Verify host_k/v bit-exact match!
-        for (size_t i = 0; i < (size_t) n_pre * Hkv * D; ++i) {
-            if (*(uint16_t *) &hk[i] != *(uint16_t *) &hK[i] || *(uint16_t *) &hv[i] != *(uint16_t *) &hV[i]) {
-                fprintf(stderr, "[TEST SPILL D=%d] host mirror mismatch at %zu!\n", D, i);
-                return false;
-            }
-        }
-
-        // Now append T new tokens in Regime B via bnkv_store_kv and run bnkv_attn_decode vs exact FP16 reference!
-        std::vector<float> fK_new((size_t) T * Hkv * D), fV_new((size_t) T * Hkv * D), fQ((size_t) T * H * D);
-        for (size_t i = 0; i < fK_new.size(); ++i) {
-            fK_new[i] = __half2float(hK[(size_t) n_pre * Hkv * D + i]);
-            fV_new[i] = __half2float(hV[(size_t) n_pre * Hkv * D + i]);
+        std::vector<float> fK((size_t) (n_pre + T) * Hkv * D), fV((size_t) (n_pre + T) * Hkv * D), fQ((size_t) T * H * D);
+        for (size_t i = 0; i < fK.size(); ++i) { fK[i] = nd(rng) + 0.3f; fV[i] = nd(rng) - 0.2f; }
+        // Make a few sharp needle tokens so p_i >> tau!
+        for (int p : {0, 3, 211, 617, 901}) {
+            for (int hki = 0; hki < Hkv; ++hki)
+                for (int d = 0; d < D; ++d) fK[((size_t) p * Hkv + hki) * D + d] *= 3.5f;
         }
         for (size_t i = 0; i < fQ.size(); ++i) fQ[i] = nd(rng) * 0.5f;
-        d_k_new.alloc(fK_new.size()); d_v_new.alloc(fV_new.size()); d_q.alloc(fQ.size());
-        d_o_bnkv.alloc(fQ.size());
-        CUDA_CHECK(cudaMemcpy(d_k_new.p, fK_new.data(), fK_new.size() * 4, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_v_new.p, fV_new.data(), fV_new.size() * 4, cudaMemcpyHostToDevice));
+        // Align Q with needle token 617 for sharp retrieval
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < H; ++h)
+                for (int d = 0; d < D; ++d)
+                    fQ[((size_t) t * H + h) * D + d] += 0.4f * fK[((size_t) 617 * Hkv + (h / (H / Hkv))) * D + d];
+
+        d_k.alloc(fK.size()); d_v.alloc(fV.size()); d_q.alloc(fQ.size()); d_o.alloc(fQ.size());
+        CUDA_CHECK(cudaMemcpy(d_k.p, fK.data(), fK.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v.p, fV.data(), fV.size() * 4, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_q.p, fQ.data(), fQ.size() * 4, cudaMemcpyHostToDevice));
-        bnkv_store_kv(d_k_new.p, d_v_new.p, lb, T, Hkv, D, nullptr, n_pre, nullptr);
+
+        bnkv_store_kv(d_k.p, d_v.p, lb, n_pre, Hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, n_pre, nullptr);
+        bnkv_store_kv(d_k.p + (size_t) n_pre * Hkv * D, d_v.p + (size_t) n_pre * Hkv * D, lb, T, Hkv, D, nullptr, n_pre, nullptr);
 
         BnkvScratch sc;
         d_sc.alloc(bnkv_scratch_bytes(T, H, Hkv, D, max_ctx));
         CUDA_CHECK(cudaMemset(d_sc.p, 0, d_sc.n));
         bnkv_scratch_bind(sc, d_sc.p, T, H, Hkv, D, max_ctx);
         const float scale = 1.f / sqrtf((float) D);
-        bnkv_attn_decode(d_q.p, lb, nullptr, d_o_bnkv.p, T, H, Hkv, D, nullptr, n_pre, scale, sc, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
 
-        std::vector<float> o_got(fQ.size());
-        CUDA_CHECK(cudaMemcpy(o_got.data(), d_o_bnkv.p, o_got.size() * 4, cudaMemcpyDeviceToHost));
-        // Compute exact FP32 CPU reference over [0..n_pre+t]
-        double num = 0, den = 0;
-        const int G = H / Hkv;
-        for (int t = 0; t < T; ++t) {
-            for (int h = 0; h < H; ++h) {
-                const int hk_i = h / G;
-                const int n_k = n_pre + t + 1;
-                std::vector<float> s(n_k);
-                float mx = -1e30f;
-                for (int p = 0; p < n_k; ++p) {
-                    float d = 0.f;
-                    const half * kp = hK.data() + ((size_t) p * Hkv + hk_i) * D;
-                    const float * qp = fQ.data() + ((size_t) t * H + h) * D;
-                    for (int j = 0; j < D; ++j) d += qp[j] * __half2float(kp[j]);
-                    s[p] = d * scale;
-                    mx = fmaxf(mx, s[p]);
-                }
-                double l = 0.0;
-                std::vector<double> o(D, 0.0);
-                for (int p = 0; p < n_k; ++p) {
-                    double w = exp((double) (s[p] - mx));
-                    l += w;
-                    const half * vp = hV.data() + ((size_t) p * Hkv + hk_i) * D;
-                    for (int j = 0; j < D; ++j) o[j] += w * (double) __half2float(vp[j]);
-                }
-                for (int j = 0; j < D; ++j) {
-                    double ref = o[j] / l;
-                    double got = o_got[((size_t) t * H + h) * D + j];
-                    num += (got - ref) * (got - ref);
-                    den += ref * ref;
-                }
-            }
+        std::vector<int32_t> h_sel, h_nsel;
+        if (cs.sparse) {
+            h_sel.resize((size_t) T * top_k);
+            h_nsel.assign(T, top_k);
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < top_k; ++i)
+                    h_sel[(size_t) t * top_k + i] = (i == 0) ? 0 : (i == 1 ? 617 : (i * 2) % (n_pre + t + 1));
+            d_sel.alloc(h_sel.size()); d_nsel.alloc(h_nsel.size());
+            CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), h_sel.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_nsel.p, h_nsel.data(), h_nsel.size() * 4, cudaMemcpyHostToDevice));
         }
-        const double rel = sqrt(num / (den + 1e-12));
-        printf("[TEST 2] Dual-Mode Spillover D=%d Hkv=%d (plan=%dK/%dK) rel L2 = %.6f %s\n",
-               D, Hkv, (plan.cache_cold_sets * kBnkvCacheWays) / 1024, plan.direct_cap / 1024,
-               rel, rel < 0.02 ? "PASS" : "FAIL");
+
+        auto run_once = [&]() {
+            if (cs.sparse)
+                bnkv_sparse_decode(d_q.p, lb, nullptr, d_sel.p, d_nsel.p, d_o.p, T, H, Hkv, D, 1, top_k, false,
+                                   nullptr, n_pre, scale, sc, nullptr);
+            else
+                bnkv_attn_decode(d_q.p, lb, nullptr, d_o.p, T, H, Hkv, D, nullptr, n_pre, scale, sc, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got(fQ.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_o.p, got.size() * 4, cudaMemcpyDeviceToHost));
+            return eval_rel(got, fQ, fK, fV, T, H, Hkv, D, n_pre, cs.sparse ? &h_sel : nullptr, top_k);
+        };
+
+        const double rel_warm = run_once();
+        // Now wipe cache completely to force 100% cold-miss inline refinement + cache refill!
+        bnkv_cache_reset(lb, Hkv, nullptr);
+        const double rel_cold = run_once();
+        // Run again right after cold refill (now heavy needles are cached exact hits in Pass 1!)
+        const double rel_refilled = run_once();
+
+        const double warm_lim = (D == 128 && !cs.sparse) ? 0.015 : 0.005;
+        const bool pass = (rel_warm < warm_lim && rel_cold < 0.015 && rel_refilled < 0.005);
+        printf("[TEST 2] Single-Pass %s D=%d H=%d Hkv=%d: warm=%.6f cold=%.6f refill=%.6f %s\n",
+               cs.sparse ? "Sparse" : "Dense ", D, H, Hkv, rel_warm, rel_cold, rel_refilled, pass ? "PASS" : "FAIL");
         cudaFreeHost(hk); cudaFreeHost(hv);
-        if (rel >= 0.02) return false;
+        if (!pass) return false;
     }
     return true;
 }
@@ -661,7 +676,7 @@ static bool test_dual_mode_spillover() {
 int main(int argc, char ** argv) {
     bool ok = true;
     ok &= test_wht_orthogonality();
-    ok &= test_dual_mode_spillover();
+    ok &= test_single_pass_exact_cache();
     if (argc > 1 && std::string(argv[1]) == "--scale") {
         run_scale_bench();
         return ok ? 0 : 1;

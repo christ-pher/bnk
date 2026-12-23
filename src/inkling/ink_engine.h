@@ -133,8 +133,7 @@ private:
     cudaEvent_t ev_head_ = nullptr, ev_fork_ = nullptr, ev_join_ = nullptr;
     DevBuf<float> head_part_;              // rank 1: its vocabulary rows' logits [kInkWin][vocab_n]
     std::vector<InkEngine *> ranks() { return rank1_ ? std::vector<InkEngine *>{this, rank1_.get()} : std::vector<InkEngine *>{this}; }
-    void load_rank(const std::string & path, const EngineOptions & opt, int dev, int tp_n, int tp_rank,
-                   const BnkvCachePlan * shared_plan = nullptr);
+    void load_rank(const std::string & path, const EngineOptions & opt, int dev, int tp_n, int tp_rank);
     void send(int point, int v, const float * buf, int T);
     void recv(int point, int v, float * buf, int T);
     // the visit in three phases around the exchanges (layer() runs them back to back on one GPU)
@@ -188,10 +187,7 @@ private:
     void free_visits_host(std::vector<Visit> & vs);
     DevBuf<uint8_t> bnkv_sc_buf_;
     BnkvScratch bnkv_sc_;
-    BnkvCachePlan bnkv_plan_;
     DevBuf<half> pf_stage_k_, pf_stage_v_;
-    void destroy_slot_graphs(int slot);
-    void spill_bnkv_visits(int slot, std::vector<Visit> & vs, int n_existing);
     // a forward's segments: each conversation's rows [r0, r0 + T) at its own positions, with its visits (caches, conv
     // states): one segment, or two when a batched round runs two slots' windows in one forward (row-wise work is
     // shared; only the convs, the KV stores and the attention run per segment)

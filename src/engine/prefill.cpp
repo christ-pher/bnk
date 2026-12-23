@@ -358,11 +358,10 @@ void Engine::pf_attn(int il, int N) {
     auto & p = pf_;
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
     const int n_tot = pos0 + N;
-    const bool bnkv_comp = kv_bnkv() && !cur_->bnkv_direct_active;
-    const bool bnkv_single_stage = bnkv_comp && n_tot <= kQsaBnkvStageToks;
-    const bool bnkv_tiled_stage = bnkv_comp && n_tot > kQsaBnkvStageToks;
-    const half * kc_pf = bnkv_single_stage ? p.bnkv_stage_k.p : (bnkv_comp ? cur_->bnkv[si_].host_k : cur_->kc[si_].p);
-    const half * vc_pf = bnkv_single_stage ? p.bnkv_stage_v.p : (bnkv_comp ? cur_->bnkv[si_].host_v : cur_->vc[si_].p);
+    const bool bnkv_single_stage = kv_bnkv() && n_tot <= kQsaBnkvStageToks;
+    const bool bnkv_tiled_stage = kv_bnkv() && n_tot > kQsaBnkvStageToks;
+    const half * kc_pf = bnkv_single_stage ? p.bnkv_stage_k.p : (kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p);
+    const half * vc_pf = bnkv_single_stage ? p.bnkv_stage_v.p : (kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p);
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
         if (bnkv_tiled_stage)
@@ -379,7 +378,7 @@ void Engine::pf_attn(int il, int N) {
     gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
     gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
     const MRope mr = mrope_of(cur_);
-    if (bnkv_comp) {
+    if (kv_bnkv()) {
         BnkvLayerBuf & lb = cur_->bnkv[si_];
         attn_prep_bnkv(p.qfull, p.k, F(L.q_norm), F(L.k_norm), p.q, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
                        c.rms_eps, st_, mr);

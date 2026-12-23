@@ -569,34 +569,9 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     }
     // vision: M-RoPE positions per slot (the model's rotary sections say how pairs split over time / row / column)
     mrope_ = !opt.mmproj.empty() && c.rope_sec[0] > 0;
-    const int n_slots = std::max(1, opt.slots);
-    if (kv_bnkv()) {
-        size_t fr = 0, tot = 0;
-        CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
-        int n_attn = 0;
-        for (int s : states_) if (c.is_attn(phys_[s])) ++n_attn;
-        size_t exp_bytes = 0;
-        if (store_) {
-            for (int il = l0_; il < l1_; ++il) exp_bytes += store_->blob_bytes(il) * (size_t) c.n_expert;
-        }
-        const size_t full_kv = (size_t) n_slots * (size_t) opt.max_ctx * kv_cell_bytes;
-        const size_t mtp_est = (last_ && !opt.mtp.empty())
-                                   ? ((size_t) n_slots * (size_t) opt.max_ctx * (size_t) c.n_head_kv * (size_t) c.head_dim * 4ULL + (512ULL << 20))
-                                   : 0ULL;
-        const size_t res = (size_t) (opt.vram_reserve_gib * 1073741824.0) + (512ULL << 20);
-        const size_t floor_b = exp_bytes + full_kv + mtp_est + res;
-        const size_t spare = fr > floor_b ? (fr - floor_b) : 0;
-        bnkv_plan_ = bnkv_plan_cache(opt.max_ctx, std::max(1, n_attn), n_slots, c.n_head_kv, c.head_dim, spare / 2);
-        if (opt.verbose) {
-            fprintf(stderr, "bnk: %sbnkv adaptive cache %dK/slot (direct FP16 <= %dK, %.0f MiB on GPU %d)\n",
-                    first() && last_ ? "" : ("layers " + std::to_string(l0_) + "-" + std::to_string(l1_ - 1) + ": ").c_str(),
-                    (bnkv_plan_.cache_cold_sets * kBnkvCacheWays) / 1024, bnkv_plan_.direct_cap / 1024,
-                    (double) n_attn * n_slots * bnkv_plan_.vram_per_layer / (1024.0 * 1024.0), dev_);
-        }
-    }
     // the conversation slots: address space for every one, VRAM for the KV only as a conversation uses it
     seqs_.clear();
-    for (int i = 0; i < n_slots; ++i) {
+    for (int i = 0; i < std::max(1, opt.slots); ++i) {
         seqs_.push_back(std::make_unique<Seq>());
         alloc_seq(*seqs_.back());
     }
@@ -762,10 +737,10 @@ void Engine::alloc_seq(Seq & q) {
                 q.kv_v_sc[s].reserve(sc_b, &budget_, "bnkv Vsc");
                 q.bnkv_mu_k[s].alloc((size_t) Hkv * D);
                 q.bnkv_mu_v[s].alloc((size_t) Hkv * D);
-                q.bnkv_cache_k[s].alloc((size_t) Hkv * bnkv_plan_.cache_cap * D);
-                q.bnkv_cache_v[s].alloc((size_t) Hkv * bnkv_plan_.cache_cap * D);
-                q.bnkv_cache_tag[s].alloc((size_t) Hkv * bnkv_plan_.cache_cap);
-                q.bnkv_cache_stamp[s].alloc((size_t) Hkv * bnkv_plan_.cache_cap);
+                q.bnkv_cache_k[s].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_v[s].alloc((size_t) Hkv * kBnkvCacheCap * D);
+                q.bnkv_cache_tag[s].alloc((size_t) Hkv * kBnkvCacheCap);
+                q.bnkv_cache_stamp[s].alloc((size_t) Hkv * kBnkvCacheCap);
                 const size_t hb = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
                 CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[s], hb, cudaHostAllocMapped | cudaHostAllocPortable));
                 CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[s], hb, cudaHostAllocMapped | cudaHostAllocPortable));
@@ -782,14 +757,8 @@ void Engine::alloc_seq(Seq & q) {
                 lb.cache_v = q.bnkv_cache_v[s].p;
                 lb.cache_tag = q.bnkv_cache_tag[s].p;
                 lb.cache_stamp = q.bnkv_cache_stamp[s].p;
-                lb.cache_cold_sets = bnkv_plan_.cache_cold_sets;
-                lb.cache_cap = bnkv_plan_.cache_cap;
-                lb.direct_cap = bnkv_plan_.direct_cap;
+                lb.mu_frozen = false;
                 bnkv_layer_reset(lb, Hkv, D, st_);
-                // View direct_k/v so Regime A (pos <= direct_cap) runs native 1-kernel FP16 attention!
-                q.kc[s].view(lb.direct_k(Hkv, D), (size_t) bnkv_plan_.direct_cap * Hkv * D);
-                q.vc[s].view(lb.direct_v(Hkv, D), (size_t) bnkv_plan_.direct_cap * Hkv * D);
-                q.bnkv_direct_active = (bnkv_plan_.direct_cap > 0);
             } else {
                 // address space for the whole context; VRAM is mapped as the conversation grows (ensure_ctx)
                 const size_t kv = (size_t) opt_.max_ctx * c.n_head_kv * kv_row_halves(c.head_dim);
@@ -855,35 +824,12 @@ void Engine::select_here(int slot) {
 }
 
 // KV cells [0, cells) backed by VRAM, in steps of kCtxStep cells; the expert cache gives the bytes up.
-void Engine::ensure_ctx(int cells, int exact_cells) {
-    for (Engine * s = this; s; s = s->next_.get()) s->ensure_ctx_here(cells, exact_cells);
+void Engine::ensure_ctx(int cells) {
+    for (Engine * s = this; s; s = s->next_.get()) s->ensure_ctx_here(cells);
 }
 
-void Engine::spill_bnkv_here(Seq & q, int n_existing) {
-    if (!kv_bnkv() || !q.bnkv_direct_active) return;
+void Engine::ensure_ctx_here(int cells) {
     DeviceScope ds(dev_);
-    Seq * prev = cur_;
-    cur_ = &q;
-    const int old_mapped = q.ctx_mapped;
-    q.bnkv_direct_active = false;
-    q.ctx_mapped = 0;
-    const int map_n = std::min(opt_.max_ctx, (std::max(n_existing, old_mapped) + kCtxStep - 1) / kCtxStep * kCtxStep);
-    map_ctx(std::max(map_n, std::min(opt_.max_ctx, kCtxBaseline)));
-    const Config & c = model_.cfg;
-    for (int s : states_) {
-        if (!c.is_attn(phys_[s]) || !q.bnkv[s].k_q4) continue;
-        bnkv_spill_direct_to_compressed(q.bnkv[s], n_existing, c.n_head_kv, c.head_dim, st_);
-    }
-    CUDA_CHECK(cudaStreamSynchronize(st_));
-    cur_ = prev;
-}
-
-void Engine::ensure_ctx_here(int cells, int exact_cells) {
-    DeviceScope ds(dev_);
-    const int exact_need = std::min(opt_.max_ctx, std::max(0, exact_cells >= 0 ? exact_cells : cells));
-    if (kv_bnkv() && cur_->bnkv_direct_active && exact_need > bnkv_plan_.direct_cap) {
-        spill_bnkv_here(*cur_, (int) cur_->history.size());
-    }
     cells = std::min(opt_.max_ctx, (cells + kCtxStep - 1) / kCtxStep * kCtxStep);
     if (cells <= cur_->ctx_mapped) return;
     map_ctx(cells);
@@ -892,7 +838,6 @@ void Engine::ensure_ctx_here(int cells, int exact_cells) {
 void Engine::map_ctx(int cells) {
     const Config & c = model_.cfg;
     const bool grow = cells > cur_->ctx_mapped;
-    const bool map_kv_body = !(kv_bnkv() && cur_->bnkv_direct_active);
     if (grow) {
         // one reclaim for everything below (each buffer asking on its own would shrink the cache ~50 times)
         size_t need = 0;
@@ -900,19 +845,17 @@ void Engine::map_ctx(int cells) {
             if (b.reserved()) need += vmem_round(std::min(bytes, b.reserved())) - std::min(vmem_round(std::min(bytes, b.reserved())), b.mapped());
         };
         for (int il = 0; il < n_state_; ++il) {   // (il: a state slot)
-            if (map_kv_body) {
-                if (kv_bnkv()) {
-                    const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-                    const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
-                    add(cur_->kv_k[il], q4);
-                    add(cur_->kv_v[il], q4);
-                    add(cur_->kv_k_sc[il], sc);
-                    add(cur_->kv_v_sc[il], sc);
-                } else {
-                    const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
-                    add(cur_->kv_k[il], kv);
-                    add(cur_->kv_v[il], kv);
-                }
+            if (kv_bnkv()) {
+                const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
+                const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
+                add(cur_->kv_k[il], q4);
+                add(cur_->kv_v[il], q4);
+                add(cur_->kv_k_sc[il], sc);
+                add(cur_->kv_v_sc[il], sc);
+            } else {
+                const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+                add(cur_->kv_k[il], kv);
+                add(cur_->kv_v[il], kv);
             }
             if (cur_->kv_raw[il].reserved()) {
                 add(cur_->kv_raw[il], (size_t) cells * c.idx_dim * sizeof(half));
@@ -925,26 +868,24 @@ void Engine::map_ctx(int cells) {
     }
     for (int il = 0; il < n_state_; ++il) {   // (il: a state slot)
         if (!cur_->kv_k[il].reserved()) continue;
-        if (map_kv_body) {
-            if (kv_bnkv()) {
-                const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
-                const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
-                if (grow) {
-                    cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
-                    cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
-                } else {
-                    cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
-                    cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
-                }
+        if (kv_bnkv()) {
+            const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
+            const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
+            if (grow) {
+                cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
+                cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
             } else {
-                const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
-                if (grow) {
-                    cur_->kv_k[il].ensure(kv);
-                    cur_->kv_v[il].ensure(kv);
-                } else {
-                    cur_->kv_k[il].shrink_to(kv);
-                    cur_->kv_v[il].shrink_to(kv);
-                }
+                cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
+                cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
+            }
+        } else {
+            const size_t kv = (size_t) cells * c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            if (grow) {
+                cur_->kv_k[il].ensure(kv);
+                cur_->kv_v[il].ensure(kv);
+            } else {
+                cur_->kv_k[il].shrink_to(kv);
+                cur_->kv_v[il].shrink_to(kv);
             }
         }
         if (cur_->kv_raw[il].reserved()) {
@@ -1066,11 +1007,10 @@ int Engine::rollback_here(int max_pos) {
         CUDA_CHECK(cudaMemcpyAsync(d, best->host + off, n * 4, cudaMemcpyHostToDevice, st_));
         off += n;
     });
-    if (kv_bnkv() && !cur_->bnkv_direct_active) {
+    if (kv_bnkv()) {
         const Config & c = model_.cfg;
         for (int s : states_)
-            if (c.is_attn(phys_[s]) && cur_->bnkv[s].k_q4)
-                bnkv_cache_invalidate_from(cur_->bnkv[s], c.n_head_kv, best->pos, st_);
+            if (c.is_attn(phys_[s]) && cur_->bnkv[s].k_q4) bnkv_cache_reset(cur_->bnkv[s], c.n_head_kv, st_);
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history.resize(best->pos);
@@ -1254,12 +1194,12 @@ void Engine::reset_here() {
     cur_->spec_lane = -1;
     for (auto & k : cur_->ckpts) k.pos = -1;
     cur_->mtp_cell = -1;
-    if (kv_bnkv()) cur_->bnkv_direct_active = (bnkv_plan_.direct_cap > 0);
     for (int s : states_) {
         if (!c.is_attn(phys_[s])) {
             CUDA_CHECK(cudaMemsetAsync(cur_->conv_buf[s].p, 0, cur_->conv_buf[s].n * 4, st_));
             CUDA_CHECK(cudaMemsetAsync(cur_->ssm_state[s].p, 0, cur_->ssm_state[s].n * 4, st_));
         } else if (kv_bnkv()) {
+            cur_->bnkv[s].mu_frozen = false;
             bnkv_layer_reset(cur_->bnkv[s], c.n_head_kv, c.head_dim, st_);
         }
     }
@@ -1773,21 +1713,13 @@ void Engine::attn(int il, int T) {
         gemv_mq(L.wv, mixact_, mixed_, E, T, v_, Hkv * D, st_);
     }
     if (qsa && wins_.size() > 1) join(0);
-    bool all_bnkv_comp = kv_bnkv();
-    for (const Win & w : wins_) if (w.q->bnkv_direct_active) all_bnkv_comp = false;
-    const bool bnkv_fuse_wo = all_bnkv_comp && !is_float_format(L.wo.type);
-    if (bnkv_fuse_wo) {
-        act_.T = T;
-        act_.cols = H * D;
-        act_.cols_pad = (H * D + 31) & ~31;
-    }
     for (size_t wi = 0; wi < wins_.size(); ++wi) {
         const Win & w = wins_[wi];
         const int * pos0 = &d_par_[wi].pos0;
         const size_t r = (size_t) w.r0;
         float * qw = q_.p + r * H * D, * qf = qfull_.p + r * H * D * 2, * ao = attn_o_.p + r * H * D;
         const MRope mr = mrope_of(w.q);
-        if (kv_bnkv() && !w.q->bnkv_direct_active) {
+        if (kv_bnkv()) {
             const BnkvLayerBuf & lb = w.q->bnkv[si_];
             attn_prep_bnkv(qf, k_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.T, H, Hkv, D, c.n_rot, c.rope_base,
                            pos0, c.rms_eps, st_, mr);
@@ -1802,13 +1734,12 @@ void Engine::attn(int il, int T) {
                     qsa_pool(w.q->kraw[si_], F(L.idx_k_norm), w.q->pooled[si_], w.T, qsh_, pos0, st_, mr);
                     qsa_select(iqw, w.q->pooled[si_], qsa_scores_, max_blocks_, qsa_sel_, qsa_nsel_, w.T, qsh_, pos0, 0, st_);
                 }
-                bnkv_sparse_decode(qw, lb, qf, qsa_sel_, qsa_nsel_, bnkv_fuse_wo ? nullptr : ao, w.T, H, Hkv, D,
-                                   qsh_.ratio, qsh_.top_blocks, true, pos0, 0, 1.f / sqrtf((float) D), bnkv_sc_, st_,
-                                   BnkvBias{nullptr, 0, false, 0, true}, bnkv_fuse_wo ? &act_ : nullptr, w.r0);
+                bnkv_sparse_decode(qw, lb, qf, qsa_sel_, qsa_nsel_, ao, w.T, H, Hkv, D, qsh_.ratio, qsh_.top_blocks,
+                                   true, pos0, 0, 1.f / sqrtf((float) D), bnkv_sc_, st_,
+                                   BnkvBias{nullptr, 0, false, 0, true});
             } else {
-                bnkv_attn_decode(qw, lb, qf, bnkv_fuse_wo ? nullptr : ao, w.T, H, Hkv, D, pos0, 0,
-                                 1.f / sqrtf((float) D), bnkv_sc_, st_, bnkv_fuse_wo ? &act_ : nullptr, w.r0,
-                                 BnkvBias{nullptr, 0, false, 0, true});
+                bnkv_attn_decode(qw, lb, qf, ao, w.T, H, Hkv, D, pos0, 0, 1.f / sqrtf((float) D), bnkv_sc_, st_,
+                                 nullptr, 0, BnkvBias{nullptr, 0, false, 0, true});
             }
         } else {
             attn_prep(qf, k_.p + r * Hkv * D, v_.p + r * Hkv * D, F(L.q_norm), F(L.k_norm), qw, w.q->kc[si_], w.q->vc[si_],
@@ -1836,8 +1767,7 @@ void Engine::attn(int il, int T) {
             }
         }
     }
-    if (bnkv_fuse_wo) gemv(L.wo, &act_, nullptr, H * D, T, out_, E, false, st_);
-    else gemv_auto(L.wo, attn_o_, H * D, T, out_, E, false, act_, st_);
+    gemv_auto(L.wo, attn_o_, H * D, T, out_, E, false, act_, st_);
 }
 
 // Measurement only (BNK_PREDICT_STATS, eager mode): how well would layer il+1's router, run on layer il's MoE
@@ -2159,8 +2089,8 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
         use(q);
         if (!q->used) { q->used = true; reset_here(); }
         if (pos() + b.T > opt_.max_ctx) { use(keep); throw std::runtime_error("context full"); }
-        ensure_ctx_here(pos() + b.T + kMaxWindow, pos() + b.T);
-        if (kv_bnkv() && !q->bnkv_direct_active && pos() >= kBnkvMeanWarmup) {
+        ensure_ctx_here(pos() + b.T + kMaxWindow);
+        if (kv_bnkv() && pos() >= kBnkvMeanWarmup) {
             const Config & c = model_.cfg;
             for (int s : states_) {
                 if (!c.is_attn(phys_[s]) || q->bnkv[s].mu_frozen) continue;
@@ -2183,7 +2113,7 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
             h_ablit_scales_[r0 + j] = q->ablit_alpha;
         }
         h_par_[wins_.size() - 1] = WinParams{wins_.back().pos0, b.T, seq_, 0};
-        key.insert(key.end(), {b.slot, b.T, (b.commit_all ? 1 : 0) | (q->bnkv_direct_active ? 2 : 0)});
+        key.insert(key.end(), {b.slot, b.T, b.commit_all ? 1 : 0});
     }
     key.push_back(lane);
     key.push_back(spec ? 1 : 0);
@@ -2462,7 +2392,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     static const bool pf_timing = getenv("BNK_PF_TIMING") != nullptr;   // a line per read: setup, read, give-back
     const double pt0 = now_ms();
     double pt_lay = pt0;
-    ensure_ctx(pos() + (int) tokens.size() + kMaxWindow, pos() + (int) tokens.size());
+    ensure_ctx(pos() + (int) tokens.size() + kMaxWindow);
     const double pt_ctx = now_ms();
     // the chunk layout for this read, borrowing VRAM from the expert cache meanwhile: a short turn keeps the
     // small layout and stage; longer reads get bigger chunks and a stage that holds a whole layer's outside experts.
