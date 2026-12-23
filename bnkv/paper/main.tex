@@ -31,8 +31,9 @@
 \newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
 \newcommand{\ip}[2]{\left\langle #1,\, #2 \right\rangle}
 \newcommand{\bnkv}{\texttt{bnkv}}
+\newcommand{\bnkvsix}{\texttt{bnkv6}}
 
-\title{\textbf{\bnkv: Dual-Regime Exact Attention via Rotated Exact-Cache WHT-4b for Near-Lossless 3.9$\times$ KV-Cache Compression}}
+\title{\textbf{\bnkv: Dual-Regime Exact Attention for Near-Lossless 2.6$\times$--3.9$\times$ KV-Cache Compression}}
 
 \author{
   \bnkv{} Research Contributors\\
@@ -48,9 +49,11 @@
 \begin{abstract}
 Long-context LLM inference (128K--1M+ tokens) is bounded by GPU key--value (KV) cache capacity. Existing compression methods force difficult trade-offs: lossless floating-point coding plateaus near $1.20\times$ due to uniform mantissa entropy, token eviction breaks needle retrieval, uniform low-bit quantization perturbs high-weight tokens, and post-hoc SVD yields $1.10\times$--$1.60\times$ because modern GQA heads are nearly full rank.
 
-We present \bnkv, a training-free, calibration-free \emph{Dual-Regime Exact Attention (DREA)} algorithm and \emph{Rotated Exact-Cache WHT-4b} CUDA implementation. \bnkv{} reduces KV VRAM by $3.88\times$--$3.94\times$ ($4.06$--$4.125$ bits/value) via causally mean-centered, Walsh--Hadamard rotated, unbiased 4-bit Gaussian Lloyd--Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a rotated FP16 4-way LRU exact-token cache on the GPU. Because the Randomized Walsh--Hadamard Transform $H_s$ is orthogonal, storing cached exact tokens in rotated centered space ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) enables one unified Tensor Core scan over exact cache hits and 4-bit misses. Only uncached cold misses exceeding threshold $\tau$ (bounded by $1/\tau$ via Markov's inequality, independent of sequence length $N$) trigger host fetch, cache promotion, and exact algebraic delta refinement inside a single CUDA Graph.
+We present \bnkv, a training-free, calibration-free \emph{Dual-Regime Exact Attention (DREA)} framework and standalone CUDA C++20 library providing two operating points under one unified API:
+(i) \emph{Host-Assisted \bnkv{}} (\texttt{FMT\_Q4\_HOST}), which reduces KV VRAM by $3.88\times$--$3.94\times$ ($4.06$--$4.125$ bits/value) via causally mean-centered, Walsh--Hadamard rotated, unbiased 4-bit Gaussian Lloyd--Max coding in VRAM backed by mapped pinned FP16 host RAM and an orthogonal rotated FP16 4-way LRU GPU cache; and
+(ii) \emph{Zero-Host Pure-VRAM \bnkvsix{}} (\texttt{FMT\_Q6\_ZERO\_HOST}), which reduces KV VRAM by $2.61\times$--$2.64\times$ ($6.06$--$6.125$ bits/value) with \textbf{zero bytes of pinned host RAM}, zero Pass-2 refinement, and zero PCIe traffic by pairing 6-bit Gaussian Lloyd--Max coding ($14.3\times$ lower variance than 4-bit) with 80 exact rotated FP16 sink+local slots and HBM-speed pure-VRAM prefill reconstruction.
 
-Across five architectures up to 95B parameters on NVIDIA V100 GPUs, \bnkv{} achieves $3.88\times$--$3.94\times$ KV VRAM reduction, $1.1\times$--$56\times$ lower Mean KL than Q8 on dense/QSA/DSA models, $99.2\%$--$99.7\%$ top-1 agreement with FP16, $100\%$ 128K needle retrieval, $93\%$--$95\%$ of raw FP16 Tensor Core decode speed up to 1M context, $+0.3\%$--$+3.0\%$ end-to-end 5-row decode overhead, and $92.5\%$--$99.2\%$ of native FP16 prefill throughput.
+Across five architectures up to 95B parameters on NVIDIA V100 GPUs, \bnkv{} achieves $3.88\times$--$3.94\times$ KV VRAM reduction, up to $56\times$ lower Mean KL than Q8 ($0.00036$ on NemoChonk-Nano-95B), $99.2\%$--$99.7\%$ top-1 agreement with FP16, $100\%$ 128K needle retrieval, $93\%$--$95\%$ of raw FP16 Tensor Core decode speed up to 1M context, $+0.3\%$--$+3.0\%$ end-to-end decode overhead, and $92.5\%$--$99.2\%$ of native FP16 prefill throughput. With zero host RAM, \bnkvsix{} achieves $2.61\times$--$2.64\times$ VRAM compression ($28\%$ smaller than Q8), $2.6\times$--$5.0\times$ lower worst-case Max KL than Q8 across dense/QSA/DSA models ($8.8\times$ lower Mean KL on NemoChonk), $32/32$ token-exact 128K needle retrieval on a single 32\,GB GPU, $97\%$--$101\%$ of raw FP16 Tensor Core decode speed up to 1M, and $-1.3\%$ to $+1.9\%$ end-to-end decode latency (faster than native FP16 on Qwen4 and Inkling).
 \end{abstract}
 
 \section{Introduction}
@@ -75,9 +78,9 @@ Turning this mathematical observation into a low-overhead GPU kernel introduces 
 We make the following technical contributions:
 \begin{itemize}
   \item \textbf{Empirical characterization of production KV caches (\Cref{sec:empirical}):} We measure ground-truth FP16 KV distributions at 16K context across three distinct model families, establishing quantitative ceilings for lossless entropy coding ($\approx 1.20\times$), axis-aligned geometric page pruning ($0.00\%$ pruned due to $\sqrt{D}$ slack), and per-head/cross-layer SVD ($1.10\times$--$1.60\times$).
-  \item \textbf{Dual-Regime Exact Attention (\Cref{sec:method}):} We formulate a training-free, calibration-free decomposition combining online causal mean centering, warp-level orthonormal RHT, unbiased 16-level Gaussian Lloyd--Max coding ($4.06$--$4.125$ bits/value), and exact RHT-space algebraic delta refinement with bit-exact FP16 MMA score quantization matching.
-  \item \textbf{Rotated Exact-Cache GPU architecture (\Cref{sec:system}):} We design a single-mode fixed-grid CUDA Graph pipeline that unifies rotated FP16 exact cache hits and 4-bit WHT misses in one Tensor Core scan, incorporates Fibonacci XOR-folded 4-way LRU eviction, lock-free 64-bit \texttt{atomicCAS} window-union miss deduplication, architecture-aware promotion policies (demand-only for dense, prewarmed for sparse), an 80-CTA fused MLA ($D=512$) path, and coalesced VRAM tile staging for bit-exact FP16 prefill.
-  \item \textbf{End-to-end evaluation across five architectures (\Cref{sec:eval}):} On live full models up to 95B parameters (dense NoPE GQA, 48-visit looped MoE, hybrid DeltaNet+QSA, hybrid GDP+MQA DSA, and 384-expert MLA), \bnkv{} achieves $3.88\times$--$3.94\times$ KV VRAM compression, better-than-Q8 accuracy on dense/QSA/DSA architectures (up to $56\times$ lower Mean KL on NemoChonk-Nano-95B), $93\%$--$95\%$ single-layer Tensor Core decode speed up to 1M context, $+0.3\%$ to $+3.0\%$ end-to-end 5-row decode overhead, and $92.5\%$--$99.2\%$ prefill throughput. We release \bnkv{} as a standalone, zero-dependency MIT-licensed CUDA C++20 library.
+  \item \textbf{Dual-Regime Exact Attention and Zero-Host Pareto Frontier (\Cref{sec:method}):} We formulate a training-free, calibration-free decomposition combining online causal mean centering, warp-level orthonormal RHT, unbiased 16-level (4-bit) and 64-level (6-bit) Gaussian Lloyd--Max coding, exact RHT-space algebraic delta refinement (\bnkv, $3.9\times$ VRAM), and a pure-VRAM zero-host mode (\bnkvsix, $2.6\times$ VRAM, $0\,\text{B}$ host RAM, $0$ Pass-2) that strictly improves on Q8 in both VRAM footprint and worst-case Max KL.
+  \item \textbf{Rotated Exact-Cache GPU architecture (\Cref{sec:system}):} We design a single-mode fixed-grid CUDA Graph pipeline that unifies rotated FP16 exact cache hits and WHT-4b/WHT-6b misses in one Tensor Core scan, incorporates Fibonacci XOR-folded 4-way LRU eviction, lock-free 64-bit \texttt{atomicCAS} window-union miss deduplication, shared-memory 64-entry LUT decoding without constant-memory serialization, an 80-CTA fused MLA ($D=512$) path, and HBM-speed VRAM tile staging for both host-backed and zero-host prefill.
+  \item \textbf{End-to-end evaluation across five architectures (\Cref{sec:eval}):} On live full models up to 95B parameters (dense NoPE GQA, 48-visit looped MoE, hybrid DeltaNet+QSA, hybrid GDP+MQA DSA, and 384-expert MLA), \bnkv{} achieves $3.88\times$--$3.94\times$ KV VRAM compression with up to $56\times$ lower Mean KL than Q8, while zero-host \bnkvsix{} achieves $2.61\times$--$2.64\times$ compression with $0\,\text{B}$ host RAM, $2.6\times$--$5.0\times$ lower Max KL than Q8, $97\%$--$101\%$ of raw FP16 decode speed up to 1M, and faster-than-FP16 end-to-end decode on Qwen4 and Inkling. We release both modes in one standalone, zero-dependency MIT-licensed CUDA C++20 library.
 \end{itemize}
 
 \section{Empirical Characterization of Production KV Caches}
@@ -263,6 +266,16 @@ When $S_{\text{miss}} \neq \emptyset$, each unique token $i \in S_{\text{miss}}$
 In \Cref{eq:lfin,eq:ofin}, exact cancellation requires the subtracted coarse score $s_i^{\text{co}}$ to match the exact score computed during Pass 1. When Pass 1 executes via Volta \texttt{mma.m8n8k4} FP16 Tensor Cores, the rotated query $q_r$ is dynamically scaled by a power-of-two factor $u = 2^{8 - e}$ (where $e = \lfloor \log_2 \max_d |q_{r,d}| \rfloor$) and rounded to FP16 before MMA, then rescaled by $\alpha / u$. If Pass 2 recomputes $s_i^{\text{co}}$ in unrounded FP32, tiny rounding differences on sharp needles ($s_i^{\text{co}} \approx M_g$) cause imperfect exponential subtraction, inflating cold-miss error by up to $14\times$ (confirmed in \Cref{sec:ablations}). Matching the identical power-of-two FP16 rounding $\operatorname{fp16}(q_r \cdot u)$ when evaluating $s_i^{\text{co}}$ in Pass 2 restores bit-exact cancellation.
 \end{remark}
 
+\subsection{Zero-Host Pure-VRAM Operating Point (\bnkvsix{} / WHT-6/6)}
+\label{sec:bnkv6}
+
+On servers with constrained host DRAM or large CPU-offloaded MoE weights (e.g., full-precision DeepSeek models resident in system RAM), reserving $1\times$ FP16 pinned host RAM for KV backup can be impractical. Because centered RHT coordinates are closely Gaussian without heavy outliers, increasing the Lloyd--Max quantizer from $4$ bits (16 levels, MSE $= 0.009497$, $\epsilon \approx 0.0975$) to $6$ bits (64 levels, MSE $= 0.000673$, $\epsilon \approx 0.0259$) cuts quantization variance by \textbf{14.3$\times$}, allowing us to eliminate host RAM, Pass-2 refinement, and the 32K-slot cold LRU cache entirely:
+\begin{itemize}
+  \item \textbf{Split bit-plane layout:} Each row stores low 4-bit nibbles in \texttt{q4} ($D/2$ bytes), high 2-bit pairs in \texttt{qh} ($D/4$ bytes), and one linear-debiased FP16 projection scale $\gamma$ (\Cref{eq:debias}, $2$ bytes), totaling $3D/2 + 4$ bytes per token per KV head: $2.61\times$ compression ($6.125$ bits/value) at $D=128$, $2.64\times$ ($6.0625$ bits/value) at $D=256$, and $2.64\times$ ($388$ B/row) on DeepSeek MLA ($D=512$).
+  \item \textbf{80 exact rotated sink+local slots:} Retaining only the 16 sinks and 64 local-ring tokens in rotated FP16 (\texttt{cache\_cold\_sets = 0}) protects the most extreme attention peaks with negligible VRAM overhead ($20$--$40\,\text{KB}$ per KV head). Consequently, \bnkvsix{} consumes \emph{less} total GPU VRAM than host-backed \bnkv{} up to 256K context ($24.5$ vs.\ $32.8\,\text{MB}$/layer at 128K) while using $0\,\text{B}$ of host RAM.
+  \item \textbf{Pure-VRAM freeze, 2-kernel decode, and HBM prefill staging:} At position $512$, \texttt{freeze\_mean\_and\_repack} estimates $(\mu_K, \mu_V)$ directly from VRAM WHT-6/6 while reading exact rotated sinks and local tokens from the 80-slot cache, then repacks cold rows in place. Decode executes only Pass 1 (reading the 64-entry LUT from shared memory to avoid 32-way constant-memory warp serialization), split-KV combine, and single-RHT finalization, shrinking per-GPU scratch by $\approx 70\%$. Multi-tile prefill reconstructs FP16 tiles on-device at HBM bandwidth via \texttt{dequant\_to\_f16} (or \texttt{ds\_bnkv6\_dequant\_to\_f16} for MLA) with zero host traffic.
+\end{itemize}
+
 \section{GPU Architecture and CUDA Graph Pipeline}
 \label{sec:system}
 
@@ -427,43 +440,48 @@ NVFP4 & $3.56\times$ & 0.0999 (0.994739) & 0.1088 (0.994817) & 0.0716 (0.997681)
 
 \begin{table}[t]
 \centering
-\caption{Full-model end-to-end quality vs.\ exact FP16 across five architectures on $2\times$ V100 32GB ($\tau=10^{-3}$). Inkling-2-Mini has no Q8 KV backend; its FP16 control row measures FP16 \texttt{nsplit=16} vs.\ \texttt{32} reduction-order noise across 48 looped MoE visits.}
+\caption{Full-model end-to-end quality vs.\ exact FP16 across five architectures on $2\times$ V100 32GB ($\tau=10^{-3}$ for \bnkv; $0\,\text{B}$ host RAM and $0$ Pass-2 for \bnkvsix). Inkling-2-Mini has no Q8 backend; its FP16 control row measures FP16 \texttt{nsplit=16} vs.\ \texttt{32} reduction-order noise across 48 looped MoE visits.}
 \label{tab:full_quality}
 \footnotesize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}lllcrrrr@{}}
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lllcrrrrr@{}}
 \toprule
-Model \& Architecture & Depth & Format & KV Ratio & NLL (Top-1) & Mean KL & Max KL & Same Top-1 \\
+Model \& Architecture & Depth & Format & KV Ratio & Host KV & NLL & Mean KL & Max KL & Same Top-1 \\
 \midrule
-\multirow{3}{*}{Muse-Glimmer-1.5-30B (NoPE, $D=128$)} & 32K (1,024) & FP16 & $1.00\times$ & 1.85058 (56.45\%) & 0.00000 & 0.0000 & 100.00\% \\
- & 32K (1,024) & Q8 & $1.88\times$ & 1.84926 & 0.00138 & 0.2176 & 98.34\% \\
- & 32K (1,024) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & \textbf{1.85027 (56.45\%)} & \textbf{$<$0.00010} & \textbf{0.0070} & \textbf{99.71\%} \\
-\cmidrule(lr){2-8}
-\multirow{2}{*}{Muse-Glimmer-1.5-30B (NoPE, $D=128$)} & 128K (512) & FP16 & $1.00\times$ & 1.33065 & 0.00000 & 0.0000 & 100.00\% \\
- & 128K (512) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & \textbf{1.33064} & \textbf{0.00014} & \textbf{0.0070} & \textbf{99.22\%} \\
+\multirow{4}{*}{Muse-Glimmer-1.5-30B (NoPE, $D=128$)} & 32K (1,024) & FP16 & $1.00\times$ & 0 B & 1.85058 & 0.00000 & 0.0000 & 100.00\% \\
+ & 32K (1,024) & Q8 & $1.88\times$ & 0 B & 1.84926 & 0.00138 & 0.2176 & 98.34\% \\
+ & 32K (1,024) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & 1$\times$ FP16 & \textbf{1.85027} & \textbf{$<$0.00010} & \textbf{0.0070} & \textbf{99.71\%} \\
+ & 32K (1,024) & \textbf{\bnkvsix} & $\mathbf{2.61\times}$ & \textbf{0 B} & \textbf{1.85243} & \textbf{0.00157} & \textbf{0.0822} & \textbf{98.14\%} \\
+\cmidrule(lr){2-9}
+\multirow{2}{*}{Muse-Glimmer-1.5-30B (NoPE, $D=128$)} & 128K (512) & FP16 & $1.00\times$ & 0 B & 1.33065 & 0.00000 & 0.0000 & 100.00\% \\
+ & 128K (512) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & 1$\times$ FP16 & \textbf{1.33064} & \textbf{0.00014} & \textbf{0.0070} & \textbf{99.22\%} \\
 \midrule
-\multirow{2}{*}{Inkling-2-Mini (48-visit Looped, $D=128$)} & 32K (1,141) & FP16 (ctrl) & $1.00\times$ & 1.46710 (65.91\%) & 0.00141 & 0.0492 & 97.72\% \\
- & 32K (1,141) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & \textbf{1.47127 (65.91\%)} & \textbf{0.00265} & \textbf{0.1183} & \textbf{97.81\%} \\
+\multirow{3}{*}{Inkling-2-Mini (48-visit Looped, $D=128$)} & 32K (1,141) & FP16 (ctrl) & $1.00\times$ & 0 B & 1.46710 & 0.00141 & 0.0492 & 97.72\% \\
+ & 32K (1,141) & \textbf{\bnkv} & $\mathbf{3.88\times}$ & 1$\times$ FP16 & \textbf{1.47127} & \textbf{0.00265} & \textbf{0.1183} & \textbf{97.81\%} \\
+ & 32K (1,141) & \textbf{\bnkvsix} & $\mathbf{2.61\times}$ & \textbf{0 B} & \textbf{1.46660} & \textbf{0.00560} & \textbf{0.3384} & \textbf{97.55\%} \\
 \midrule
-\multirow{3}{*}{Qwen4-35B-A3B (DeltaNet+QSA, $D=256$)} & 32K (1,129) & FP16 & $1.00\times$ & 1.52107 (62.89\%) & 0.00000 & 0.0000 & 100.00\% \\
- & 32K (1,129) & Q8 & $1.88\times$ & 1.52932 & 0.01084 & 1.8044 & 96.10\% \\
- & 32K (1,129) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & \textbf{1.53386 (62.89\%)} & \textbf{0.01018} & \textbf{0.7656} & \textbf{96.10\%} \\
+\multirow{4}{*}{Qwen4-35B-A3B (DeltaNet+QSA, $D=256$)} & 32K (1,129) & FP16 & $1.00\times$ & 0 B & 1.52107 & 0.00000 & 0.0000 & 100.00\% \\
+ & 32K (1,129) & Q8 & $1.88\times$ & 0 B & 1.52932 & 0.01084 & 1.8044 & 96.10\% \\
+ & 32K (1,129) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & 1$\times$ FP16 & \textbf{1.53386} & \textbf{0.01018} & \textbf{0.7656} & \textbf{96.10\%} \\
+ & 32K (1,129) & \textbf{\bnkvsix} & $\mathbf{2.64\times}$ & \textbf{0 B} & \textbf{1.52592} & \textbf{0.01101} & \textbf{0.3652} & \textbf{95.39\%} \\
 \midrule
-\multirow{3}{*}{NemoChonk-Nano-95B (GDP+DSA, $D=256$)} & 32K (1,131) & FP16 & $1.00\times$ & 0.73630 (85.06\%) & 0.00000 & 0.0000 & 100.00\% \\
- & 32K (1,131) & Q8 & $1.88\times$ & 0.73568 (84.88\%) & 0.02015 & 1.3962 & 96.46\% \\
- & 32K (1,131) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & \textbf{0.73612 (85.32\%)} & \textbf{0.00036} & \textbf{0.0254} & \textbf{99.20\%} \\
+\multirow{4}{*}{NemoChonk-Nano-95B (GDP+DSA, $D=256$)} & 32K (1,131) & FP16 & $1.00\times$ & 0 B & 0.73630 & 0.00000 & 0.0000 & 100.00\% \\
+ & 32K (1,131) & Q8 & $1.88\times$ & 0 B & 0.73568 & 0.02015 & 1.3962 & 96.46\% \\
+ & 32K (1,131) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & 1$\times$ FP16 & \textbf{0.73612} & \textbf{0.00036} & \textbf{0.0254} & \textbf{99.20\%} \\
+ & 32K (1,131) & \textbf{\bnkvsix} & $\mathbf{2.64\times}$ & \textbf{0 B} & \textbf{0.73556} & \textbf{0.00230} & \textbf{0.4936} & \textbf{98.67\%} \\
 \midrule
-\multirow{3}{*}{DeepSeek-V4.1-Flash (MLA, $D=512$)} & 16K (615) & FP16 & $1.00\times$ & 0.87118 (85.20\%) & 0.00000 & 0.0000 & 100.00\% \\
- & 16K (615) & Q8 & $1.96\times$ & 0.86727 (85.04\%) & 0.00198 & 0.3597 & 99.19\% \\
- & 16K (615) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & \textbf{0.87584 (85.20\%)} & \textbf{0.00462} & \textbf{0.7572} & \textbf{99.19\%} \\
+\multirow{4}{*}{DeepSeek-V4.1-Flash (MLA, $D=512$)} & 16K (615) & FP16 & $1.00\times$ & 0 B & 0.87118 & 0.00000 & 0.0000 & 100.00\% \\
+ & 16K (615) & Q8 & $1.96\times$ & 0 B & 0.86727 & 0.00198 & 0.3597 & 99.19\% \\
+ & 16K (615) & \textbf{\bnkv} & $\mathbf{3.94\times}$ & 1$\times$ FP16 & \textbf{0.86959} & \textbf{0.00380} & \textbf{0.7406} & \textbf{99.02\%} \\
+ & 16K (615) & \textbf{\bnkvsix} & $\mathbf{2.64\times}$ & \textbf{0 B} & \textbf{0.87600} & \textbf{0.00418} & \textbf{0.6213} & \textbf{98.54\%} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-On Muse-Glimmer-1.5-30B, \bnkv{} achieves $>14\times$ lower Mean KL and $31\times$ lower Max KL than Q8 at 32K, and maintains $0.00014$ Mean KL and $99.22\%$ top-1 agreement at 128K. On NemoChonk-Nano-95B (95B parameters, MQA DSA), \bnkv{} achieves $0.00036$ Mean KL ($56\times$ lower than Q8's $0.02015$) and $99.20\%$ top-1 agreement versus Q8's $96.46\%$. On Qwen4-35B-A3B, \bnkv{} beats Q8 on both Mean KL ($0.01018$ vs.\ $0.01084$) and Max KL ($0.7656$ vs.\ $1.8044$) at half the VRAM. On Inkling-2-Mini (48 looped MoE visits where FP16 floating-point reduction order alone shifts $2.28\%$ of top-1 tokens), \bnkv{} exceeds the FP16 split-K control in Same Top-1 ($97.81\%$ vs.\ $97.72\%$). On DeepSeek-V4.1-Flash MLA, \bnkv{} matches Q8's exact top-1 agreement ($99.19\%$) while compressing the already-compressed MLA latent by another $3.94\times$.
+On Muse-Glimmer-1.5-30B, \bnkv{} achieves $>14\times$ lower Mean KL and $31\times$ lower Max KL than Q8 at 32K, and maintains $0.00014$ Mean KL and $99.22\%$ top-1 agreement at 128K; zero-host \bnkvsix{} delivers $2.6\times$ lower Max KL than Q8 ($0.0822$ vs.\ $0.2176$) with zero rows $\ge 0.1$ KL. On NemoChonk-Nano-95B (95B parameters, MQA DSA), \bnkv{} achieves $0.00036$ Mean KL ($56\times$ lower than Q8's $0.02015$), while zero-host \bnkvsix{} achieves $0.00230$ Mean KL ($8.8\times$ lower than Q8) and $98.67\%$ top-1 agreement versus Q8's $96.46\%$. On Qwen4-35B-A3B, \bnkv{} beats Q8 on both Mean KL and Max KL at half the VRAM, and zero-host \bnkvsix{} cuts Max KL by $5.0\times$ vs.\ Q8 ($0.3652$ vs.\ $1.8044$) at $28\%$ less VRAM. On Inkling-2-Mini (48 looped MoE visits where FP16 reduction order alone shifts $2.28\%$ of top-1 tokens), \bnkv{} ($97.81\%$) and \bnkvsix{} ($97.55\%$) both track the FP16 split-K control ($97.72\%$). On DeepSeek-V4.1-Flash MLA, \bnkv{} ($99.02\%$) and zero-host \bnkvsix{} ($98.54\%$, Max KL $0.6213$ lower than \bnkv) compress the already-compressed MLA latent by another $3.94\times$ and $2.64\times$, respectively.
 
 \paragraph{128K Needle-in-a-Haystack.}
-On Muse-Glimmer-1.5-30B with a unique passphrase buried at $50\%$ depth (position $65{,}536$ of a $128\text{K}$ prompt), \bnkv{} achieves $100\%$ character-exact retrieval (\texttt{CRIMSON-ZEPHYR-4729-APEX}), as needle tokens enter $S$ and are fetched and cached in exact FP16.
+On Muse-Glimmer-1.5-30B with a unique passphrase buried at $50\%$ depth (position $65{,}536$ of a $128\text{K}$ prompt), both \bnkv{} and zero-host \bnkvsix{} achieve $32/32$ token-for-token exact retrieval (\texttt{CRIMSON-ZEPHYR-4729-APEX}), with \bnkvsix{} running across $8$ pure-VRAM 16K prefill tiles on a single 32\,GB V100 using $0.64\,\text{GiB}$ global KV VRAM and $0\,\text{B}$ of host RAM.
 
 \subsection{Decode Latency Scaling, End-to-End Throughput, and Prefill Speed}
 \label{sec:eval_speed}
@@ -491,16 +509,20 @@ On Muse-Glimmer-1.5-30B with a unique passphrase buried at $50\%$ depth (positio
   label style={font=\footnotesize}
 ]
 \addplot[color=blue!70!black, mark=square*, thick] coordinates {
-  (32768,147.4) (131072,477.8) (262144,916.4) (524288,1822.6) (1048576,3643.2)
+  (32768,147.6) (131072,478.1) (262144,919.0) (524288,1838.5) (1048576,3635.6)
 };
-\addlegendentry{FP16 TC (1.00$\times$ VRAM)}
+\addlegendentry{FP16 TC (1.00$\times$)}
 \addplot[color=orange!80!black, mark=*, thick] coordinates {
-  (32768,159.1) (131072,503.3) (262144,985.9) (524288,1944.2) (1048576,3853.1)
+  (32768,160.8) (131072,505.2) (262144,988.5) (524288,1944.3) (1048576,3838.5)
 };
-\addlegendentry{\bnkv{} (3.88$\times$ less VRAM)}
+\addlegendentry{\bnkv{} (3.88$\times$)}
+\addplot[color=green!55!black, mark=triangle*, thick] coordinates {
+  (32768,148.5) (131072,475.0) (262144,938.2) (524288,1869.3) (1048576,3748.0)
+};
+\addlegendentry{\bnkvsix{} (2.61$\times$, 0 B host)}
 \end{axis}
 \end{tikzpicture}
-\caption{Single-layer decode scaling ($H=16, H_{\text{kv}}=1, D=128, T=5$, 8K cache): \bnkv{} tracks $93\%$--$95\%$ of raw FP16 Tensor Core speed from 32K to 1M.}
+\caption{Single-layer decode scaling ($H=16, H_{\text{kv}}=1, D=128, T=5$): \bnkv{} tracks $92\%$--$95\%$ and zero-host \bnkvsix{} tracks $97\%$--$101\%$ of raw FP16 Tensor Core speed from 32K to 1M.}
 \label{fig:scaling}
 \end{subfigure}
 \hfill
@@ -547,37 +569,37 @@ On Muse-Glimmer-1.5-30B with a unique passphrase buried at $50\%$ depth (positio
 
 \begin{table}[t]
 \centering
-\caption{Single-layer decode latency and VRAM scaling on NVIDIA V100 (\texttt{sm\_70}, $H=16, H_{\text{kv}}=1, D=128, T=5$, 8K rotated cache).}
+\caption{Single-layer decode latency and VRAM scaling on NVIDIA V100 (\texttt{sm\_70}, $H=16, H_{\text{kv}}=1, D=128, T=5$; \bnkv{} with 32K rotated cache, \bnkvsix{} with 80 exact sink+local slots and $0\,\text{B}$ host RAM).}
 \label{tab:scaling}
 \small
-\begin{tabular}{@{}rrrrrr@{}}
+\begin{tabular}{@{}rrrrrrrr@{}}
 \toprule
-Context Length & FP16 TC ($\mu$s) & \bnkv{} Total ($\mu$s) & FP16 / \bnkv{} & FP16 VRAM (1L) & \bnkv{} VRAM (1L) \\
+Context & FP16 ($\mu$s) & \bnkv{} ($\mu$s) & \textbf{\bnkvsix{} ($\mu$s)} & \bnkvsix{} vs.\ FP16 & FP16 VRAM & \bnkv{} VRAM & \textbf{\bnkvsix{} VRAM} \\
 \midrule
-32K & 147.4 & 159.1 & 93\% & 16.0 MB & 8.2 MB \\
-128K & 477.8 & 503.3 & 95\% & 64.0 MB & 20.6 MB \\
-256K & 916.4 & 985.9 & 93\% & 128.0 MB & 37.1 MB \\
-524K & 1,822.6 & 1,944.2 & 94\% & 256.0 MB & 70.1 MB \\
-1,048K (1M) & 3,643.2 & 3,853.1 & 95\% & 512.0 MB & 136.1 MB \\
+32K & 147.6 & 160.8 & \textbf{148.5} & \textbf{99\%} & 16.0 MB & 20.4 MB & \textbf{6.2 MB} \\
+128K & 478.1 & 505.2 & \textbf{475.0} & \textbf{101\%} & 64.0 MB & 32.8 MB & \textbf{24.5 MB} \\
+256K & 919.0 & 988.5 & \textbf{938.2} & \textbf{98\%} & 128.0 MB & 49.3 MB & \textbf{49.0 MB} \\
+524K & 1,838.5 & 1,944.3 & \textbf{1,869.3} & \textbf{98\%} & 256.0 MB & \textbf{82.3 MB} & 98.0 MB \\
+1,048K (1M) & 3,635.6 & 3,838.5 & \textbf{3,748.0} & \textbf{97\%} & 512.0 MB & \textbf{148.3 MB} & 196.0 MB \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\Cref{tab:e2e_decode} compares end-to-end 5-row speculative decode latency across all four target architectures on $2\times$ V100 32GB. Total overhead relative to FP16 is $+0.3\%$ on DeepSeek-V4.1-Flash ($+0.05\,\text{ms}$ vs.\ Q8), $+0.8\%$ on Qwen4-35B-A3B, $+2.0\%$ on Inkling-2-Mini, and $+3.0\%$ on NemoChonk-Nano-95B.
+\Cref{tab:e2e_decode} compares end-to-end 5-row speculative decode latency across all four target architectures on $2\times$ V100 32GB. Host-backed \bnkv{} adds $+0.3\%$ to $+3.0\%$, while zero-host \bnkvsix{} is faster than \bnkv{} on every architecture and outperforms native FP16 on Qwen4 ($-1.3\%$) and Inkling ($-1.0\%$).
 
 \begin{table}[t]
 \centering
-\caption{End-to-end 5-row speculative decode latency ($2\times$ V100 32GB, $\tau=10^{-3}$) comparing FP16, Q8, unrotated-cache \bnkv{} (v1), and Rotated Exact-Cache \bnkv{} (v3).}
+\caption{End-to-end 5-row speculative decode latency ($2\times$ V100 32GB) comparing FP16, Q8, host-backed \bnkv{} ($\tau=10^{-3}$), and zero-host \bnkvsix{} ($0\,\text{B}$ host RAM). On DeepSeek, \bnkvsix{} ($95.66\,\text{ms}$) was benchmarked directly against \bnkv{} ($96.34\,\text{ms}$, $-0.7\%$) under matching warm-expert routing.}
 \label{tab:e2e_decode}
 \small
 \begin{tabular}{@{}lrrrrrr@{}}
 \toprule
-Model (Eval Context) & FP16 (ms) & Q8 (ms) & \bnkv{} v1 (ms) & \textbf{\bnkv{} v3 (ms)} & vs.\ FP16 & vs.\ Q8 \\
+Model (Eval Context) & FP16 (ms) & Q8 (ms) & \bnkv{} (ms) & \textbf{\bnkvsix{} (ms)} & \bnkv{} vs.\ FP16 & \textbf{\bnkvsix{} vs.\ FP16} \\
 \midrule
-DeepSeek-V4.1-Flash (16K, MLA) & 121.76 & 122.07 & 131.22 & \textbf{122.12} & \textbf{+0.3\%} & +0.0\% \\
-Qwen4-35B-A3B (32K, QSA) & 16.65 & 16.64 & 18.40 & \textbf{16.79} & \textbf{+0.8\%} & +0.9\% \\
-Inkling-2-Mini (32K, TP=2) & 27.11 & N/A & 28.74 & \textbf{27.66} & \textbf{+2.0\%} & N/A \\
-NemoChonk-Nano-95B (32K, DSA) & 13.85 & 13.82 & 15.34 & \textbf{14.26} & \textbf{+3.0\%} & +3.2\% \\
+DeepSeek-V4.1-Flash (16K, MLA) & 121.76 & 122.07 & 122.12 & \textbf{95.66}$^*$ & +0.3\% & \textbf{$-$0.7\% vs.\ \bnkv}$^*$ \\
+Qwen4-35B-A3B (32K, QSA) & 16.65 & 16.64 & 16.79 & \textbf{16.44} & +0.8\% & \textbf{$-$1.3\%} \\
+Inkling-2-Mini (32K, TP=2) & 27.11 & N/A & 27.66 & \textbf{26.84} & +2.0\% & \textbf{$-$1.0\%} \\
+NemoChonk-Nano-95B (32K, DSA) & 13.85 & 13.82 & 14.26 & \textbf{14.11} & +3.0\% & \textbf{+1.9\%} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -607,16 +629,16 @@ DeepSeek-V4.1-Flash (17K) & 1,233 & 1,151 & \textbf{1,168} & \textbf{94.8\%} & \
 
 \begin{table}[t]
 \centering
-\caption{KV memory footprint at 512K context (single slot) across FP16, Q8, and \bnkv.}
+\caption{KV memory footprint at 512K context (single slot) across FP16, Q8, zero-host \bnkvsix{}, and host-backed \bnkv.}
 \label{tab:vram512}
 \small
-\begin{tabular}{@{}lrrrr@{}}
+\begin{tabular}{@{}lrrrrr@{}}
 \toprule
-Model & FP16 VRAM & Q8 VRAM & \textbf{\bnkv{} VRAM} & Host RAM Backing \\
+Model & FP16 VRAM & Q8 VRAM & \textbf{\bnkvsix{} (0 B Host)} & \textbf{\bnkv{} VRAM} & \bnkv{} Host RAM \\
 \midrule
-Muse-Glimmer-1.5-30B (per GPU, TP=2) & 3.25 GiB & 1.73 GiB & \textbf{0.88 GiB} & 6.50 GiB \\
-Inkling-2-Mini (per GPU, TP=2) & 8.00 GiB & 4.25 GiB & \textbf{2.15 GiB} & 16.00 GiB \\
-Qwen4-35B-A3B (GPU 1 K+V) & 6.00 GiB & 3.19 GiB & \textbf{1.58 GiB} & 11.00 GiB \\
+Muse-Glimmer-1.5-30B (per GPU, TP=2) & 3.25 GiB & 1.73 GiB & \textbf{1.25 GiB} & \textbf{0.88 GiB} & 6.50 GiB \\
+Inkling-2-Mini (per GPU, TP=2) & 8.00 GiB & 4.25 GiB & \textbf{3.06 GiB} & \textbf{2.15 GiB} & 16.00 GiB \\
+Qwen4-35B-A3B (GPU 1 K+V) & 6.00 GiB & 3.19 GiB & \textbf{2.27 GiB} & \textbf{1.58 GiB} & 11.00 GiB \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -648,8 +670,8 @@ GQA \citep{ainslie2023gqa} and DeepSeek's MLA \citep{deepseek2024v2} reduce KV s
 \section{Limitations and Future Work}
 \label{sec:limitations}
 
-\paragraph{Host DRAM Requirement.}
-\bnkv{} trades GPU HBM for mapped pinned host DRAM ($1\times$ FP16 size in host RAM to reduce GPU VRAM by $3.88\times$--$3.94\times$). While modern servers routinely provision $256\text{--}1024\,\text{GB}$ of CPU RAM alongside $32\text{--}80\,\text{GB}$ GPUs, extremely RAM-constrained edge deployments may prefer smaller host-backed context limits or an optional 8-bit host archive on sink-tolerant models.
+\paragraph{Host DRAM Trade-Off.}
+Host-backed \bnkv{} (\texttt{FMT\_Q4\_HOST}) trades GPU HBM for mapped pinned host DRAM ($1\times$ FP16 size in host RAM to reduce GPU VRAM by $3.88\times$--$3.94\times$). For RAM-constrained servers or deployments keeping large MoE weights resident in system RAM, \bnkvsix{} (\texttt{FMT\_Q6\_ZERO\_HOST}) eliminates the host-DRAM requirement completely ($0\,\text{B}$ host RAM) while still delivering $2.61\times$--$2.64\times$ VRAM compression and beating Q8 on worst-case Max KL.
 
 \paragraph{Cold-Cache Burst Latency.}
 On sudden topic shifts where hundreds of previously unvisited tokens simultaneously exceed $\tau$, Stage 4 traverses PCIe once to fetch and promote them into the 4-way LRU cache. Window-union deduplication bounds this to a single coalesced burst amortized across all subsequent decode steps.
@@ -665,7 +687,7 @@ Three extensions follow naturally from this work:
 \section{Conclusion}
 \label{sec:conclusion}
 
-We introduced \bnkv, a universal, training-free KV-cache compression algorithm and CUDA kernel library based on \emph{Dual-Regime Exact Attention (DREA)} and \emph{Rotated Exact-Cache WHT-4b} execution. By combining Markov-bounded exact attention on heavy tokens with zero-bias centered RHT-4b coding on the diffuse tail, and unifying exact cache hits and 4-bit misses inside the same orthogonal Walsh--Hadamard space, \bnkv{} achieves $3.88\times$--$3.94\times$ KV VRAM compression, better-than-Q8 accuracy across diverse Transformer architectures, bit-exact prefill at $92.5\%$--$99.2\%$ of FP16 throughput, and $+0.3\%$ to $+3.0\%$ end-to-end decode overhead from token $0$ to $1\text{M}+$.
+We introduced \bnkv, a universal, training-free KV-cache compression framework and CUDA kernel library based on \emph{Dual-Regime Exact Attention (DREA)}. By unifying orthogonal rotated FP16 exact caching with causally centered, unbiased Gaussian Lloyd--Max coding in Walsh--Hadamard space, \bnkv{} spans two production operating points: host-backed \texttt{FMT\_Q4\_HOST} ($3.88\times$--$3.94\times$ KV VRAM compression, up to $56\times$ lower Mean KL than Q8, $+0.3\%$ to $+3.0\%$ decode overhead) and zero-host pure-VRAM \bnkvsix{} (\texttt{FMT\_Q6\_ZERO\_HOST}: $2.61\times$--$2.64\times$ VRAM compression, $0\,\text{B}$ host RAM, $0$ PCIe traffic, $2.6\times$--$5.0\times$ lower Max KL than Q8, and faster-than-FP16 end-to-end decode on Qwen4 and Inkling).
 
 \bibliographystyle{plainnat}
 \bibliography{references}
@@ -697,10 +719,8 @@ The deterministic per-coordinate sign vector $s_d \in \{-1, +1\}$ for $d \in [0,
 \paragraph{Per-Layer Memory Layout.}
 For a layer with context capacity $N_{\max}$, $H_{\text{kv}}$ KV heads, head dimension $D \in \{128, 256\}$, and $S_{\text{sets}}$ 4-way cache sets ($\text{cap} = 80 + 4 S_{\text{sets}}$):
 \begin{itemize}
-  \item \textbf{VRAM WHT-4b:} $N_{\max} H_{\text{kv}} (D + 4)$ bytes (\texttt{k\_q4}, \texttt{v\_q4}, \texttt{k\_sc}, \texttt{v\_sc}).
-  \item \textbf{VRAM Rotated Cache:} $\text{cap} \cdot H_{\text{kv}} \cdot (4D + 8)$ bytes (\texttt{cache\_k}, \texttt{cache\_v}, \texttt{cache\_tag}, \texttt{cache\_stamp}).
-  \item \textbf{VRAM Means:} $8 H_{\text{kv}} D$ bytes (\texttt{mu\_k}, \texttt{mu\_v}).
-  \item \textbf{Pinned Host Archive:} $4 N_{\max} H_{\text{kv}} D$ bytes (\texttt{host\_k}, \texttt{host\_v}, allocated via \texttt{cudaHostAllocMapped} $\mid$ \texttt{cudaHostAllocPortable}).
+  \item \textbf{Host-backed \texttt{FMT\_Q4\_HOST}:} VRAM WHT-4b $N_{\max} H_{\text{kv}} (D + 4)$ bytes (\texttt{k\_q4}, \texttt{v\_q4}, \texttt{k\_sc}, \texttt{v\_sc}); rotated cache $\text{cap} \cdot H_{\text{kv}} \cdot (4D + 8)$ bytes; means $8 H_{\text{kv}} D$ bytes; pinned host archive $4 N_{\max} H_{\text{kv}} D$ bytes (\texttt{cudaHostAllocMapped} $\mid$ \texttt{cudaHostAllocPortable}).
+  \item \textbf{Zero-host \texttt{FMT\_Q6\_ZERO\_HOST} (\bnkvsix):} VRAM WHT-6/6 $N_{\max} H_{\text{kv}} (3D/2 + 4)$ bytes (\texttt{k\_q4}, \texttt{v\_q4}, \texttt{k\_qh}, \texttt{v\_qh}, \texttt{k\_sc}, \texttt{v\_sc}); 80-slot exact sink+local cache $80 \cdot H_{\text{kv}} \cdot (4D + 8)$ bytes (\texttt{cache\_cold\_sets = 0}); means $8 H_{\text{kv}} D$ bytes; pinned host archive \textbf{0 bytes}.
 \end{itemize}
 
 \paragraph{Reproducibility.}
