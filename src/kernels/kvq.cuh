@@ -25,21 +25,22 @@ enum KvMode : int {
     KV_Q8 = 1,
     KV_FP8 = 2,
     KV_NVFP4 = 3,
-    KV_BNKV = 4,
-    KV_BNKV6 = 5,
-    KV_BNKV5 = 6,
-    KV_BNKV_ULTRA = 7,
-    KV_BNKV_ULTRA3 = 8
+    KV_BNKV = 4,    // PR-DREA (default): WHT-4/4 + 16K Q8ResC cache + 3x smaller E8-32(4) host residual
+    KV_BNKV6 = 5,   // Zero-host E8-DSO 6+4 (2.51-2.55x VRAM, 0 RAM)
+    KV_BNKV5 = 6,   // Zero-host E8-DSO 45/32 (2.84-2.89x VRAM, 0 RAM)
+    KV_BNKV3 = 7,   // PR-DREA K4/V3: 4.41-4.49x VRAM + 16K Q8ResC cache + 3x smaller E8-32(4) host residual
+    KV_BNKO = 8     // Original DREA (bnko): WHT-4/4 + 32K FP16 cache + 1x FP16 host RAM
 };
 
 __host__ __device__ inline bool kv_is_bnkv(int mode) {
-    return mode == KV_BNKV || mode == KV_BNKV6 || mode == KV_BNKV5 || mode == KV_BNKV_ULTRA || mode == KV_BNKV_ULTRA3;
+    return mode == KV_BNKV || mode == KV_BNKV6 || mode == KV_BNKV5 || mode == KV_BNKV3 || mode == KV_BNKO;
 }
 __host__ __device__ inline bool kv_is_bnkv6(int mode) { return mode == KV_BNKV6; }
 __host__ __device__ inline bool kv_is_bnkv5(int mode) { return mode == KV_BNKV5; }
 __host__ __device__ inline bool kv_is_bnkv_zh(int mode) { return mode == KV_BNKV6 || mode == KV_BNKV5; }
-__host__ __device__ inline bool kv_is_bnkv_ultra(int mode) { return mode == KV_BNKV_ULTRA || mode == KV_BNKV_ULTRA3; }
-__host__ __device__ inline bool kv_is_bnkv_ultra3(int mode) { return mode == KV_BNKV_ULTRA3; }
+__host__ __device__ inline bool kv_is_bnkv_ultra(int mode) { return mode == KV_BNKV || mode == KV_BNKV3; }
+__host__ __device__ inline bool kv_is_bnkv_ultra3(int mode) { return mode == KV_BNKV3; }
+__host__ __device__ inline bool kv_is_bnko(int mode) { return mode == KV_BNKO; }
 
 __host__ __device__ constexpr int64_t kv_row_halves_of(int mode, int D) {
     return mode == KV_Q8 ? D / 2 + D / 32 : mode == KV_FP8 ? D / 2 : mode == KV_NVFP4 ? D / 4 + D / 32 : D;

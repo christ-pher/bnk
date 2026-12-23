@@ -12,16 +12,18 @@ namespace bnk {
 // Universal bnkv KV-cache compression & attention configuration for one attention layer.
 // Architecture-agnostic: supports D = 128 or D = 256, any GQA ratio G = H / Hkv, causal decode T = 1..16.
 //
-// Three production modes:
-//   1. BNKV_FMT_Q4_HOST (--kv-type bnkv):
-//      Dual-Regime Exact Attention (WHT-4/4 + 4-way rotated FP16 LRU cache + pinned FP16 host archive).
-//      VRAM: D + 4 B/tok/KV-head (3.88x at D=128, 3.94x at D=256) + 1x pinned host RAM.
-//   2. BNKV_FMT_E8_64 (--kv-type bnkv6):
+// Production modes:
+//   1. BNKV_FMT_ULTRA_44 (--kv-type bnkv):
+//      Progressive Residual DREA (PR-DREA): WHT-4/4 + 16K Q8ResC LRU cache + Rotated E8-32(4) Host Residual.
+//      VRAM: 3.88-3.94x base + 4x smaller cache; Host RAM: 3.0x smaller than FP16; higher precision than bnko.
+//   2. BNKV_FMT_ULTRA_43 (--kv-type bnkv3):
+//      PR-DREA Compact K4/V3: 4.41-4.49x VRAM base + 4x smaller cache + 3.0x smaller Host RAM.
+//   3. BNKV_FMT_Q4_HOST (--kv-type bnko):
+//      Original DREA: WHT-4/4 + 32K FP16 LRU cache + 1x FP16 pinned host archive.
+//   4. BNKV_FMT_E8_64 (--kv-type bnkv6):
 //      High-Precision Zero-Host E8-DSO 6+4 (symmetric K64(4)/V64(4), 35.03 dB SNR on K & V, 0 B host RAM, 0 Pass 2).
-//      VRAM: D + 9*D/16 + 4 B/tok/KV-head (2.51x at D=128, 2.55x at D=256) + 80 exact sink/local slots.
-//   3. BNKV_FMT_E8_4532 (--kv-type bnkv5):
+//   5. BNKV_FMT_E8_4532 (--kv-type bnkv5):
 //      High-Compression Zero-Host E8-DSO 45/32 (K45(4) 31.95 dB / V32(4) 28.98 dB, 0 B host RAM, 0 Pass 2).
-//      VRAM: D + 3*D/8 + 4 B/tok/KV-head (2.84x at D=128, 2.89x at D=256) + 80 exact sink/local slots.
 
 constexpr int kBnkvSinks = 16;          // First 16 tokens pinned in exact rotated FP16
 constexpr int kBnkvLocal = 64;          // Last 64 tokens pinned in exact rotated FP16 local ring
@@ -113,15 +115,15 @@ struct BnkvLayerBuf {
 inline size_t bnkv_align256_h(size_t n) { return (n + 255) & ~size_t(255); }
 
 inline int bnkv_mode_format(int kv_m) {
-    return kv_m == 8 ? BNKV_FMT_ULTRA_43
-         : kv_m == 7 ? BNKV_FMT_ULTRA_44
+    return kv_m == 4 ? BNKV_FMT_ULTRA_44
+         : kv_m == 7 ? BNKV_FMT_ULTRA_43
          : kv_m == 6 ? BNKV_FMT_E8_4532
          : kv_m == 5 ? BNKV_FMT_E8_64
-                     : BNKV_FMT_Q4_HOST;
+                     : BNKV_FMT_Q4_HOST;   // kv_m == 8 (bnko)
 }
 inline int bnkv_mode_cold_sets(int kv_m) {
     return (kv_m == 5 || kv_m == 6) ? bnkv_zh_cold_sets()
-         : (kv_m == 7 || kv_m == 8) ? bnkv_ultra_cold_sets()
+         : (kv_m == 4 || kv_m == 7) ? bnkv_ultra_cold_sets()
                                     : kBnkvCacheColdSets;
 }
 inline int bnkv_mode_cache_cap(int kv_m) {
@@ -137,7 +139,7 @@ inline size_t bnkv_mode_k_row_bytes(int kv_m, int Hkv, int D) {
     return (size_t) Hkv * (D / 2);
 }
 inline size_t bnkv_mode_v_row_bytes(int kv_m, int Hkv, int D) {
-    return (kv_m == 8) ? ((size_t) Hkv * ((3 * D) / 8)) : ((size_t) Hkv * (D / 2));
+    return (kv_m == 7) ? ((size_t) Hkv * ((3 * D) / 8)) : ((size_t) Hkv * (D / 2));
 }
 
 inline size_t bnkv_mode_kqh_row_bytes(int kv_m, int Hkv, int D) {
@@ -151,10 +153,10 @@ inline size_t bnkv_mode_vqh_row_bytes(int kv_m, int Hkv, int D) {
                      : 0;
 }
 
-// Per-plane (K or V) pinned host RAM bytes for one layer (0 for zero-host, 3.0x smaller for ULTRA_*!).
+// Per-plane (K or V) pinned host RAM bytes for one layer (0 for zero-host, 3.0x smaller for bnkv/bnkv3!).
 inline size_t bnkv_mode_host_bytes(int kv_m, int max_ctx, int Hkv, int D) {
     if (kv_m == 5 || kv_m == 6) return 0;
-    if (kv_m == 7 || kv_m == 8) {
+    if (kv_m == 4 || kv_m == 7) {
         const size_t rows = (size_t) max_ctx * Hkv;
         return bnkv_align256_h(rows * (D / 2)) + bnkv_align256_h(rows * bnkv_e8_mode_qh_bytes(324, D))
              + bnkv_align256_h(rows * sizeof(half));
@@ -162,9 +164,9 @@ inline size_t bnkv_mode_host_bytes(int kv_m, int max_ctx, int Hkv, int D) {
     return (size_t) max_ctx * Hkv * D * sizeof(half);
 }
 
-// Per-plane (K or V) VRAM cache buffer size in `half` elements (half the size per cold slot for ULTRA_*!).
+// Per-plane (K or V) VRAM cache buffer size in `half` elements (half the size per cold slot for bnkv/bnkv3!).
 inline size_t bnkv_mode_cache_halves(int kv_m, int Hkv, int D) {
-    if (kv_m == 7 || kv_m == 8) {
+    if (kv_m == 4 || kv_m == 7) {
         const size_t cold_cap = (size_t) bnkv_mode_cold_sets(kv_m) * kBnkvCacheWays;
         const size_t bytes = bnkv_align256_h((size_t) kBnkvCacheBase * Hkv * D * sizeof(half))
                            + bnkv_align256_h(cold_cap * Hkv * D * sizeof(int8_t))
@@ -174,7 +176,7 @@ inline size_t bnkv_mode_cache_halves(int kv_m, int Hkv, int D) {
     return (size_t) Hkv * bnkv_mode_cache_cap(kv_m) * D;
 }
 
-// Bind packed host residual slab & compact Q8ResC cache pointers onto `lb` (no-op for Q4_HOST / zero-host).
+// Bind packed host residual slab & compact Q8ResC cache pointers onto `lb` (no-op for bnko / zero-host).
 inline void bnkv_bind_ultra_ptrs(BnkvLayerBuf & lb, int kv_m, int max_ctx, int Hkv, int D,
                                  half * cache_k_slab, half * cache_v_slab,
                                  half * host_k_slab, half * host_v_slab) {
@@ -187,7 +189,7 @@ inline void bnkv_bind_ultra_ptrs(BnkvLayerBuf & lb, int kv_m, int max_ctx, int H
     lb.host_rk_q4 = lb.host_rv_q4 = nullptr;
     lb.host_rk_qh = lb.host_rv_qh = nullptr;
     lb.host_rk_sc = lb.host_rv_sc = nullptr;
-    if (kv_m != 7 && kv_m != 8) return;
+    if (kv_m != 4 && kv_m != 7) return;
 
     const size_t cold_cap = (size_t) lb.cache_cold_sets * kBnkvCacheWays;
     const size_t sl_bytes = bnkv_align256_h((size_t) kBnkvCacheBase * Hkv * D * sizeof(half));

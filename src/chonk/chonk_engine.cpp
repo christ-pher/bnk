@@ -697,11 +697,11 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
         fprintf(stderr, "bnk: nemochonk: %d slot%s x %d context (elastic %s), prompt chunks of %d, graphs %s%s\n",
                 n_slots, n_slots == 1 ? "" : "s", opt.max_ctx,
-                kv_bnkv_ultra3() ? "bnkvu3 K/V (PR-DREA K4/V3 + Q8ResC + 3x E8-res RAM)"
-                                 : kv_bnkv_ultra() ? "bnkvu K/V (PR-DREA WHT-4/4 + Q8ResC + 3x E8-res RAM)"
+                kv_bnkv_ultra3() ? "bnkv3 K/V (PR-DREA K4/V3 + Q8ResC + 3x E8-res RAM)"
+                                 : kv_bnkv_ultra() ? "bnkv K/V (PR-DREA WHT-4/4 + Q8ResC + 3x E8-res RAM)"
                                                    : kv_bnkv5() ? "bnkv5 K/V (zero-host E8-DSO 45/32 VRAM)"
                                                                 : kv_bnkv6() ? "bnkv6 K/V (zero-host E8-DSO 6+4 VRAM)"
-                                                                             : kv_bnkv() ? "bnkv K/V (WHT-4b + exact FP16 refinement)"
+                                                                             : kv_bnkv() ? "bnko K/V (original WHT-4b + FP16 host)"
                                                                                          : (chonk_q8() ? "Q8 K/V/IK, dense K/V prefix FP16" : "FP16 K/V"),
                 chunk_, graphs_on_ ? "on" : "off",
                 offload_ ? ", hybrid MXFP4 offload" : "");

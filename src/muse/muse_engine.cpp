@@ -168,7 +168,7 @@ void MuseEngine::load_rank(const std::string & path, const EngineOptions & opt, 
     opt_ = opt;
     const int kvm = opt.kv_mode_eff();
     if (kvm != 0 && kvm != 1 && (kvm < 4 || kvm > 8))
-        throw std::runtime_error("muse: KV cache supports fp16, q8 (--kv8), bnkv, bnkv6, bnkv5, bnkvu, or bnkvu3 (--kv-type bnkv|bnkv6|bnkv5|bnkvu|bnkvu3)");
+        throw std::runtime_error("muse: KV cache supports fp16, q8 (--kv8), bnkv, bnkv3, bnko, bnkv6, or bnkv5 (--kv-type bnkv|bnkv3|bnko|bnkv6|bnkv5)");
     kv_set_mode(kvm);
 
     CUDA_CHECK(cudaSetDevice(dev_));
