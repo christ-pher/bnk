@@ -32,6 +32,7 @@ constexpr int kBnkvSplitsMax = 80;      // Max split-KV partitions in Pass 1 (80
 constexpr int kBnkvSparseScoreCap = 2560; // Max sparse keys saved per (t, h) for fused single-pass miss check
 constexpr int kBnkvDedupCap = 8192;       // Power-of-2 lock-free window-union miss dedup table per KV head
 constexpr int kBnkvCacheColdSets = 8192;  // 8192 x 4-way = 32,768 cold exact-token slots per KV head (Q4_HOST)
+constexpr int kBnkvUltraColdSets = 4096;  // 4096 x 4-way = 16,384 compact Q8ResC cold slots per KV head (ULTRA: 4x less cache VRAM than Q4_HOST)
 constexpr int kBnkvCacheWays = 4;
 constexpr int kBnkvCacheBase = kBnkvSinks + kBnkvLocal;  // 80 dedicated sink + local slots
 constexpr int kBnkvCacheZeroHostCap = kBnkvCacheBase;    // Zero-host modes default to 80 exact sink+local slots
@@ -41,14 +42,19 @@ enum BnkvFormat : int {
     BNKV_FMT_Q4_HOST = 0,   // Dual-Regime Exact Attention: WHT-4/4 + 4-way LRU cache + pinned FP16 host archive (3.88-3.94x)
     BNKV_FMT_E8_64 = 1,     // High-Precision Zero-Host: E8-DSO K64(4)/V64(4) + RoPE-safe DiagBW + 80 sink/local slots (2.51-2.55x, 0 RAM)
     BNKV_FMT_E8_4532 = 2,   // High-Compression Zero-Host: E8-DSO K45(4)/V32(4) + RoPE-safe DiagBW + 80 sink/local slots (2.84-2.89x, 0 RAM)
+    BNKV_FMT_ULTRA_44 = 3,  // PR-DREA Ultra: WHT-4/4 + Compact Q8ResC LRU cache + Rotated E8-32(4) Host Residual (3.9x VRAM, 3.0x less RAM!)
+    BNKV_FMT_ULTRA_43 = 4,  // PR-DREA Ultra-3: K4/V3 + Compact Q8ResC LRU cache + Rotated E8-32(4) Host Residual (4.45x VRAM, 3.0x less RAM!)
 };
 
-// Runtime refinement threshold tau (p_coarse > tau on a cache miss triggers exact FP16 refinement in Q4_HOST mode).
-// Default 1e-3 (much tighter KL than Q8). Override with BNK_BNKV_TAU.
-float bnkv_tau();
+// Runtime refinement threshold tau (p_coarse > tau on a cache miss triggers refinement).
+// Default 1e-3 for Q4_HOST, 3e-4 for ULTRA_*. Override with BNK_BNKV_TAU.
+float bnkv_tau(int format = BNKV_FMT_Q4_HOST);
 
 // Optional pure-VRAM 4-way salience pool sets for zero-host modes (default 0; override with BNK_BNKV_ZH_SETS or BNK_BNKV_S7_SETS).
 int bnkv_zh_cold_sets();
+
+// Compact Q8ResC cold cache sets for ULTRA modes (default 2048 = 8K slots; override with BNK_BNKV_ULTRA_SETS).
+int bnkv_ultra_cold_sets();
 
 // Per-layer persistent bnkv state (pointers owned by engine Seq / ElasticBuf).
 struct BnkvLayerBuf {
@@ -58,24 +64,37 @@ struct BnkvLayerBuf {
     uint8_t * v_qh = nullptr;     // [max_ctx][Hkv][9*D/32] (E8_64) or [5*D/32] (E8_4532); nullptr for Q4_HOST
     half * k_sc = nullptr;        // [max_ctx][Hkv] in VRAM
     half * v_sc = nullptr;        // [max_ctx][Hkv] in VRAM
-    half * host_k = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (nullptr in zero-host modes)
-    half * host_v = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (nullptr in zero-host modes)
+    half * host_k = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (Q4_HOST) or packed residual slab (ULTRA)
+    half * host_v = nullptr;      // [max_ctx][Hkv][D] in pinned mapped host RAM (Q4_HOST) or packed residual slab (ULTRA)
+    // ULTRA_* Rotated E8-32(4) Residual pointers (sub-sliced inside host_k / host_v slab -> 3.0x LESS Host RAM!):
+    uint8_t * host_rk_q4 = nullptr;
+    uint8_t * host_rv_q4 = nullptr;
+    uint8_t * host_rk_qh = nullptr;
+    uint8_t * host_rv_qh = nullptr;
+    half * host_rk_sc = nullptr;
+    half * host_rv_sc = nullptr;
     float * mu_k = nullptr;       // [Hkv][D] in VRAM (exact FP32 mean, 0 before warmup)
     float * mu_v = nullptr;       // [Hkv][D] in VRAM (exact FP32 mean, 0 before warmup)
     float * bw_k = nullptr;       // [Hkv][D] in VRAM (RoPE-safe DiagBW scaling for zero-host; nullptr => 1.0)
     float * bw_v = nullptr;       // [Hkv][D] in VRAM (DiagBW scaling for zero-host; nullptr => 1.0)
-    // VRAM Rotated Exact-Token Cache in token-major [cache_cap][Hkv][D] layout:
-    // holds H(bw * (k - mu_K)) and H(bw * (v - mu_V)) in FP16 so Pass 1 executes cache hits and quantized misses in one space!
-    half * cache_k = nullptr;     // [cache_cap][Hkv][D] in VRAM
-    half * cache_v = nullptr;     // [cache_cap][Hkv][D] in VRAM
+    // VRAM Rotated Exact-Token Cache in token-major layout:
+    //   Q4_HOST / E8_*: cache_k, cache_v hold all [cache_cap][Hkv][D] FP16 slots.
+    //   ULTRA_*       : cache_k, cache_v hold [kBnkvCacheBase=80][Hkv][D] exact FP16 sink+local slots;
+    //                   cold 4-way LRU slots [0..cold_cap) live in compact Q8ResC (sub-sliced in cache_k/cache_v slab!).
+    half * cache_k = nullptr;     // [cache_cap][Hkv][D] (or [80][Hkv][D] for ULTRA) in VRAM
+    half * cache_v = nullptr;     // [cache_cap][Hkv][D] (or [80][Hkv][D] for ULTRA) in VRAM
+    int8_t * cache_rk = nullptr;  // [cold_cap][Hkv][D] int8 residual in VRAM (ULTRA only)
+    int8_t * cache_rv = nullptr;  // [cold_cap][Hkv][D] int8 residual in VRAM (ULTRA only)
+    half * cache_rk_sc = nullptr; // [cold_cap][Hkv] half residual scale in VRAM (ULTRA only)
+    half * cache_rv_sc = nullptr; // [cold_cap][Hkv] half residual scale in VRAM (ULTRA only)
     int32_t * cache_tag = nullptr;    // [Hkv][cache_cap] in VRAM (-1 = empty)
-    uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM (LRU stamp in Q4_HOST, float-as-uint salience in zero-host)
+    uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM (LRU stamp in Q4_HOST/ULTRA, salience in zero-host)
     int cache_cold_sets = kBnkvCacheColdSets;
     int cache_cap = kBnkvCacheCap;
     int format = BNKV_FMT_Q4_HOST;
     bool mu_frozen = false;
 
-    // Transient exact FP32 current-chunk pointers (set during zero-host prefill staging, cleared after):
+    // Transient exact FP32 current-chunk pointers (set during zero-host / ultra prefill staging, cleared after):
     const float * pf_k = nullptr;
     const float * pf_v = nullptr;
     int pf_pos0 = 0;
@@ -83,16 +102,27 @@ struct BnkvLayerBuf {
     int64_t pf_ldk = 0;
     int64_t pf_ldv = 0;
 
-    __host__ __device__ bool zero_host() const { return format != BNKV_FMT_Q4_HOST; }
+    __host__ __device__ bool zero_host() const { return format == BNKV_FMT_E8_64 || format == BNKV_FMT_E8_4532; }
     __host__ __device__ bool is_e8_64() const { return format == BNKV_FMT_E8_64; }
     __host__ __device__ bool is_e8_4532() const { return format == BNKV_FMT_E8_4532; }
+    __host__ __device__ bool is_ultra() const { return format == BNKV_FMT_ULTRA_44 || format == BNKV_FMT_ULTRA_43; }
+    __host__ __device__ bool is_v3() const { return format == BNKV_FMT_ULTRA_43; }
+    __host__ __device__ bool needs_dequant_prefill() const { return zero_host() || is_ultra(); }
 };
 
+inline size_t bnkv_align256_h(size_t n) { return (n + 255) & ~size_t(255); }
+
 inline int bnkv_mode_format(int kv_m) {
-    return kv_m == 6 ? BNKV_FMT_E8_4532 : kv_m == 5 ? BNKV_FMT_E8_64 : BNKV_FMT_Q4_HOST;
+    return kv_m == 8 ? BNKV_FMT_ULTRA_43
+         : kv_m == 7 ? BNKV_FMT_ULTRA_44
+         : kv_m == 6 ? BNKV_FMT_E8_4532
+         : kv_m == 5 ? BNKV_FMT_E8_64
+                     : BNKV_FMT_Q4_HOST;
 }
 inline int bnkv_mode_cold_sets(int kv_m) {
-    return (kv_m == 5 || kv_m == 6) ? bnkv_zh_cold_sets() : kBnkvCacheColdSets;
+    return (kv_m == 5 || kv_m == 6) ? bnkv_zh_cold_sets()
+         : (kv_m == 7 || kv_m == 8) ? bnkv_ultra_cold_sets()
+                                    : kBnkvCacheColdSets;
 }
 inline int bnkv_mode_cache_cap(int kv_m) {
     return kBnkvCacheBase + bnkv_mode_cold_sets(kv_m) * kBnkvCacheWays;
@@ -100,6 +130,14 @@ inline int bnkv_mode_cache_cap(int kv_m) {
 
 __host__ __device__ inline int bnkv_e8_mode_qh_bytes(int mode, int D) {
     return (mode == 64) ? (9 * D / 32) : (mode == 45) ? (7 * D / 32) : (5 * D / 32);
+}
+
+inline size_t bnkv_mode_k_row_bytes(int kv_m, int Hkv, int D) {
+    (void) kv_m;
+    return (size_t) Hkv * (D / 2);
+}
+inline size_t bnkv_mode_v_row_bytes(int kv_m, int Hkv, int D) {
+    return (kv_m == 8) ? ((size_t) Hkv * ((3 * D) / 8)) : ((size_t) Hkv * (D / 2));
 }
 
 inline size_t bnkv_mode_kqh_row_bytes(int kv_m, int Hkv, int D) {
@@ -111,6 +149,74 @@ inline size_t bnkv_mode_vqh_row_bytes(int kv_m, int Hkv, int D) {
     return kv_m == 5 ? ((size_t) Hkv * bnkv_e8_mode_qh_bytes(64, D))
          : kv_m == 6 ? ((size_t) Hkv * bnkv_e8_mode_qh_bytes(324, D))
                      : 0;
+}
+
+// Per-plane (K or V) pinned host RAM bytes for one layer (0 for zero-host, 3.0x smaller for ULTRA_*!).
+inline size_t bnkv_mode_host_bytes(int kv_m, int max_ctx, int Hkv, int D) {
+    if (kv_m == 5 || kv_m == 6) return 0;
+    if (kv_m == 7 || kv_m == 8) {
+        const size_t rows = (size_t) max_ctx * Hkv;
+        return bnkv_align256_h(rows * (D / 2)) + bnkv_align256_h(rows * bnkv_e8_mode_qh_bytes(324, D))
+             + bnkv_align256_h(rows * sizeof(half));
+    }
+    return (size_t) max_ctx * Hkv * D * sizeof(half);
+}
+
+// Per-plane (K or V) VRAM cache buffer size in `half` elements (half the size per cold slot for ULTRA_*!).
+inline size_t bnkv_mode_cache_halves(int kv_m, int Hkv, int D) {
+    if (kv_m == 7 || kv_m == 8) {
+        const size_t cold_cap = (size_t) bnkv_mode_cold_sets(kv_m) * kBnkvCacheWays;
+        const size_t bytes = bnkv_align256_h((size_t) kBnkvCacheBase * Hkv * D * sizeof(half))
+                           + bnkv_align256_h(cold_cap * Hkv * D * sizeof(int8_t))
+                           + bnkv_align256_h(cold_cap * Hkv * sizeof(half));
+        return (bytes + sizeof(half) - 1) / sizeof(half);
+    }
+    return (size_t) Hkv * bnkv_mode_cache_cap(kv_m) * D;
+}
+
+// Bind packed host residual slab & compact Q8ResC cache pointers onto `lb` (no-op for Q4_HOST / zero-host).
+inline void bnkv_bind_ultra_ptrs(BnkvLayerBuf & lb, int kv_m, int max_ctx, int Hkv, int D,
+                                 half * cache_k_slab, half * cache_v_slab,
+                                 half * host_k_slab, half * host_v_slab) {
+    lb.cache_k = cache_k_slab;
+    lb.cache_v = cache_v_slab;
+    lb.host_k = host_k_slab;
+    lb.host_v = host_v_slab;
+    lb.cache_rk = lb.cache_rv = nullptr;
+    lb.cache_rk_sc = lb.cache_rv_sc = nullptr;
+    lb.host_rk_q4 = lb.host_rv_q4 = nullptr;
+    lb.host_rk_qh = lb.host_rv_qh = nullptr;
+    lb.host_rk_sc = lb.host_rv_sc = nullptr;
+    if (kv_m != 7 && kv_m != 8) return;
+
+    const size_t cold_cap = (size_t) lb.cache_cold_sets * kBnkvCacheWays;
+    const size_t sl_bytes = bnkv_align256_h((size_t) kBnkvCacheBase * Hkv * D * sizeof(half));
+    const size_t i8_bytes = bnkv_align256_h(cold_cap * Hkv * D * sizeof(int8_t));
+    if (cache_k_slab) {
+        uint8_t * ck = (uint8_t *) cache_k_slab;
+        lb.cache_rk = (int8_t *) (ck + sl_bytes);
+        lb.cache_rk_sc = (half *) (ck + sl_bytes + i8_bytes);
+    }
+    if (cache_v_slab) {
+        uint8_t * cv = (uint8_t *) cache_v_slab;
+        lb.cache_rv = (int8_t *) (cv + sl_bytes);
+        lb.cache_rv_sc = (half *) (cv + sl_bytes + i8_bytes);
+    }
+    const size_t rows = (size_t) max_ctx * Hkv;
+    const size_t q4_b = bnkv_align256_h(rows * (D / 2));
+    const size_t qh_b = bnkv_align256_h(rows * bnkv_e8_mode_qh_bytes(324, D));
+    if (host_k_slab) {
+        uint8_t * hk = (uint8_t *) host_k_slab;
+        lb.host_rk_q4 = hk;
+        lb.host_rk_qh = hk + q4_b;
+        lb.host_rk_sc = (half *) (hk + q4_b + qh_b);
+    }
+    if (host_v_slab) {
+        uint8_t * hv = (uint8_t *) host_v_slab;
+        lb.host_rv_q4 = hv;
+        lb.host_rv_qh = hv + q4_b;
+        lb.host_rv_sc = (half *) (hv + q4_b + qh_b);
+    }
 }
 
 // Shared per-engine scratch buffers for bnkv decode (allocated once per engine).

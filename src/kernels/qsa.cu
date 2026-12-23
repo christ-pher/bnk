@@ -1547,7 +1547,7 @@ void qsa_attention_prefill_staged(const float * q, const half * host_k, const ha
                                   const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh, int pos0,
                                   int n_tot, float scale, cudaStream_t s, const BnkvLayerBuf * zh_lb) {
     if (t1 <= t0 || n_tot <= 0) return;
-    const bool use_zh = zh_lb && zh_lb->zero_host();
+    const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
     if (sh.D != QA_D || sh.H / sh.Hkv > 16) {
         if (use_zh) {
             fprintf(stderr, "qsa_attention_prefill_staged: unsupported zero-host shape D=%d G=%d\n", sh.D, sh.H / sh.Hkv);

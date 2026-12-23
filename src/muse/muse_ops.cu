@@ -1417,7 +1417,7 @@ void muse_attn_prefill_staged(const float * q, const half * host_k, const half *
                               const BnkvLayerBuf * zh_lb) {
     const int tot = pos0 + N;
     const int G = H / Hkv;
-    const bool use_zh = zh_lb && zh_lb->zero_host();
+    const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
     for (int k0 = 0; k0 < tot; k0 += kMusePfStageToks) {
         const int kn = std::min(kMusePfStageToks, tot - k0);
         if (use_zh) {

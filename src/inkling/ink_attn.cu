@@ -685,7 +685,7 @@ void ink_attention_prefill_staged(const float * q, const float * R, const float 
     const int n_tot = pos0 + T;
     const size_t row_bytes = (size_t) KVH * kD * sizeof(half);
     const Pos0 p0{pos0, nullptr};
-    const bool use_zh = zh_lb && zh_lb->zero_host();
+    const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
     bool first = true;
     for (int k_off = 0; k_off < n_tot; k_off += kInkStageTokens) {
         const int k_cnt = std::min(kInkStageTokens, n_tot - k_off);

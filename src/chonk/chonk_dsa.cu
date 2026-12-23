@@ -1707,7 +1707,7 @@ void chonk_sparse_attn_staged(const float * q, const half * host_k, const half *
                               float * acc_part, int Ksel, int n_tot, int T, int H, int D, float scale, float * out,
                               cudaStream_t s, int64_t ldq, half * out_h, const BnkvLayerBuf * zh_lb) {
     if (T <= 0 || n_tot <= 0) return;
-    const bool use_zh = zh_lb && zh_lb->zero_host();
+    const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
     if (D != kD || H != 16) {
         if (use_zh) throw std::runtime_error("chonk_sparse_attn_staged: zero-host requires D=256, H=16");
         chonk_sparse_attn(q, host_k, host_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);

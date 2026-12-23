@@ -142,12 +142,15 @@ void InkEngine::alloc_visits(std::vector<Visit> & vs) {
         if (!c.swa[ip] && kv_bnkv()) {
             const bool zh = kv_bnkv_zh();
             const int cache_cap = bnkv_mode_cache_cap(kv_mode());
-            const size_t q4_bytes = (size_t) opt_.max_ctx * Hkv * (D / 2);
+            const size_t cache_h = bnkv_mode_cache_halves(kv_mode(), Hkv, D);
+            const size_t host_bytes = bnkv_mode_host_bytes(kv_mode(), opt_.max_ctx, Hkv, D);
+            const size_t kq_bytes = (size_t) opt_.max_ctx * bnkv_mode_k_row_bytes(kv_mode(), Hkv, D);
+            const size_t vq_bytes = (size_t) opt_.max_ctx * bnkv_mode_v_row_bytes(kv_mode(), Hkv, D);
             const size_t kqh_bytes = zh ? ((size_t) opt_.max_ctx * bnkv_mode_kqh_row_bytes(kv_mode(), Hkv, D)) : 0;
             const size_t vqh_bytes = zh ? ((size_t) opt_.max_ctx * bnkv_mode_vqh_row_bytes(kv_mode(), Hkv, D)) : 0;
             const size_t sc_elems = (size_t) opt_.max_ctx * Hkv;
-            V.bnkv_kq4.alloc(q4_bytes);
-            V.bnkv_vq4.alloc(q4_bytes);
+            V.bnkv_kq4.alloc(kq_bytes);
+            V.bnkv_vq4.alloc(vq_bytes);
             if (zh) {
                 V.bnkv_kqh.alloc(kqh_bytes);
                 V.bnkv_vqh.alloc(vqh_bytes);
@@ -156,12 +159,11 @@ void InkEngine::alloc_visits(std::vector<Visit> & vs) {
             V.bnkv_vsc.alloc(sc_elems);
             V.bnkv_mu_k.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
             V.bnkv_mu_v.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
-            V.bnkv_cache_k.alloc((size_t) Hkv * cache_cap * D);
-            V.bnkv_cache_v.alloc((size_t) Hkv * cache_cap * D);
+            V.bnkv_cache_k.alloc(cache_h);
+            V.bnkv_cache_v.alloc(cache_h);
             V.bnkv_cache_tag.alloc((size_t) Hkv * cache_cap);
             V.bnkv_cache_stamp.alloc((size_t) Hkv * cache_cap);
-            if (!zh) {
-                const size_t host_bytes = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
+            if (host_bytes > 0) {
                 CUDA_CHECK(cudaHostAlloc((void **) &V.bnkv_host_k, host_bytes,
                                          cudaHostAllocMapped | cudaHostAllocPortable));
                 CUDA_CHECK(cudaHostAlloc((void **) &V.bnkv_host_v, host_bytes,
@@ -173,23 +175,21 @@ void InkEngine::alloc_visits(std::vector<Visit> & vs) {
             V.bnkv.v_qh = zh ? V.bnkv_vqh.p : nullptr;
             V.bnkv.k_sc = V.bnkv_ksc.p;
             V.bnkv.v_sc = V.bnkv_vsc.p;
-            V.bnkv.host_k = V.bnkv_host_k;
-            V.bnkv.host_v = V.bnkv_host_v;
             V.bnkv.mu_k = V.bnkv_mu_k.p;
             V.bnkv.mu_v = V.bnkv_mu_v.p;
             V.bnkv.bw_k = zh ? (V.bnkv_mu_k.p + (size_t) Hkv * D) : nullptr;
             V.bnkv.bw_v = zh ? (V.bnkv_mu_v.p + (size_t) Hkv * D) : nullptr;
-            V.bnkv.cache_k = V.bnkv_cache_k.p;
-            V.bnkv.cache_v = V.bnkv_cache_v.p;
             V.bnkv.cache_tag = V.bnkv_cache_tag.p;
             V.bnkv.cache_stamp = V.bnkv_cache_stamp.p;
             V.bnkv.cache_cap = cache_cap;
             V.bnkv.cache_cold_sets = bnkv_mode_cold_sets(kv_mode());
             V.bnkv.format = bnkv_mode_format(kv_mode());
+            bnkv_bind_ultra_ptrs(V.bnkv, kv_mode(), opt_.max_ctx, Hkv, D, V.bnkv_cache_k.p, V.bnkv_cache_v.p,
+                                 V.bnkv_host_k, V.bnkv_host_v);
             V.bnkv.mu_frozen = false;
             bnkv_layer_reset(V.bnkv, Hkv, D, st_);
-            kv_bytes_ += 2 * (q4_bytes + sc_elems * sizeof(half)) + kqh_bytes + vqh_bytes
-                       + (size_t) Hkv * cache_cap * (2 * D * sizeof(half) + 8);
+            kv_bytes_ += kq_bytes + vq_bytes + 2 * sc_elems * sizeof(half) + kqh_bytes + vqh_bytes
+                       + 2 * cache_h * sizeof(half) + (size_t) Hkv * cache_cap * 8;
         } else {
             V.K.alloc((size_t) V.ring * c.kv_dim());
             V.V.alloc((size_t) V.ring * c.kv_dim());
@@ -717,7 +717,7 @@ void InkEngine::visit_a(int v, int ip, int T, int pos0, const InkLoop * loop, bo
                                  1.f / sqrtf((float) D), bnkv_sc_, st_, nullptr, 0,
                                  BnkvBias{attn_scratch_.p, c.extent(ip), true, S});
             } else {
-                if (V.bnkv.zero_host() && !V.bnkv.mu_frozen && p0 == 0 && Ts >= kBnkvMeanWarmup) {
+                if (V.bnkv.needs_dequant_prefill() && !V.bnkv.mu_frozen && p0 == 0 && Ts >= kBnkvMeanWarmup) {
                     bnkv_freeze_from_f32(q + r0 * S, kc_.p + r0 * KVD, vc_.p + r0 * KVD, V.bnkv, H, KVH, D,
                                          kBnkvSinks, kBnkvMeanWarmup, st_, S, KVD, KVD);
                     V.bnkv.mu_frozen = true;
@@ -731,7 +731,7 @@ void InkEngine::visit_a(int v, int ip, int T, int pos0, const InkLoop * loop, bo
                     bnkv_prefill_pin_salient(q + r0 * S, kc_.p + r0 * KVD, vc_.p + r0 * KVD, V.bnkv, Ts, H, KVH, D,
                                              p0, 1.f / sqrtf((float) D), true, bnkv_sc_.sal_scratch, st_, S, KVD, KVD);
                 }
-                if (V.bnkv.zero_host()) {
+                if (V.bnkv.needs_dequant_prefill()) {
                     V.bnkv.pf_k = kc_.p + r0 * KVD; V.bnkv.pf_v = vc_.p + r0 * KVD;
                     V.bnkv.pf_pos0 = p0; V.bnkv.pf_n = Ts; V.bnkv.pf_ldk = KVD; V.bnkv.pf_ldv = KVD;
                 }

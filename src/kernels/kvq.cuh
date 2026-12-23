@@ -20,12 +20,26 @@
 
 namespace bnk {
 
-enum KvMode : int { KV_F16 = 0, KV_Q8 = 1, KV_FP8 = 2, KV_NVFP4 = 3, KV_BNKV = 4, KV_BNKV6 = 5, KV_BNKV5 = 6 };
+enum KvMode : int {
+    KV_F16 = 0,
+    KV_Q8 = 1,
+    KV_FP8 = 2,
+    KV_NVFP4 = 3,
+    KV_BNKV = 4,
+    KV_BNKV6 = 5,
+    KV_BNKV5 = 6,
+    KV_BNKV_ULTRA = 7,
+    KV_BNKV_ULTRA3 = 8
+};
 
-__host__ __device__ inline bool kv_is_bnkv(int mode) { return mode == KV_BNKV || mode == KV_BNKV6 || mode == KV_BNKV5; }
+__host__ __device__ inline bool kv_is_bnkv(int mode) {
+    return mode == KV_BNKV || mode == KV_BNKV6 || mode == KV_BNKV5 || mode == KV_BNKV_ULTRA || mode == KV_BNKV_ULTRA3;
+}
 __host__ __device__ inline bool kv_is_bnkv6(int mode) { return mode == KV_BNKV6; }
 __host__ __device__ inline bool kv_is_bnkv5(int mode) { return mode == KV_BNKV5; }
 __host__ __device__ inline bool kv_is_bnkv_zh(int mode) { return mode == KV_BNKV6 || mode == KV_BNKV5; }
+__host__ __device__ inline bool kv_is_bnkv_ultra(int mode) { return mode == KV_BNKV_ULTRA || mode == KV_BNKV_ULTRA3; }
+__host__ __device__ inline bool kv_is_bnkv_ultra3(int mode) { return mode == KV_BNKV_ULTRA3; }
 
 __host__ __device__ constexpr int64_t kv_row_halves_of(int mode, int D) {
     return mode == KV_Q8 ? D / 2 + D / 32 : mode == KV_FP8 ? D / 2 : mode == KV_NVFP4 ? D / 4 + D / 32 : D;

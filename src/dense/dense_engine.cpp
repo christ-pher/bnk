@@ -384,7 +384,9 @@ void DenseEngine::load_stage(const std::string & path, const EngineOptions & opt
     for (int il = l0_; il < l1_; ++il) {
         if (c.is_attn(il)) {
             kv_cell_bytes += kv_bnkv()
-                ? ((size_t) c.n_head_kv * (c.head_dim + 4) + bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                ? (bnkv_mode_k_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                   bnkv_mode_v_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) + (size_t) c.n_head_kv * 4 +
+                   bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
                    bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
                 : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
         } else {
@@ -490,12 +492,15 @@ void DenseEngine::alloc_seq(Seq & q) {
                 const int Hkv = c.n_head_kv, D = c.head_dim;
                 const bool zh = kv_bnkv_zh();
                 const int cache_cap = bnkv_mode_cache_cap(kv_mode());
-                const size_t q4_b = (size_t) opt_.max_ctx * Hkv * (D / 2);
+                const size_t cache_h = bnkv_mode_cache_halves(kv_mode(), Hkv, D);
+                const size_t hb = bnkv_mode_host_bytes(kv_mode(), opt_.max_ctx, Hkv, D);
+                const size_t kq_b = (size_t) opt_.max_ctx * bnkv_mode_k_row_bytes(kv_mode(), Hkv, D);
+                const size_t vq_b = (size_t) opt_.max_ctx * bnkv_mode_v_row_bytes(kv_mode(), Hkv, D);
                 const size_t kqh_b = (size_t) opt_.max_ctx * bnkv_mode_kqh_row_bytes(kv_mode(), Hkv, D);
                 const size_t vqh_b = (size_t) opt_.max_ctx * bnkv_mode_vqh_row_bytes(kv_mode(), Hkv, D);
                 const size_t sc_b = (size_t) opt_.max_ctx * Hkv * sizeof(half);
-                q.kv_k[il].reserve(q4_b, &budget_, "bnkv K4");
-                q.kv_v[il].reserve(q4_b, &budget_, "bnkv V4");
+                q.kv_k[il].reserve(kq_b, &budget_, "bnkv K4");
+                q.kv_v[il].reserve(vq_b, &budget_, "bnkv V4");
                 if (zh) {
                     q.kv_k_qh[il].reserve(kqh_b, &budget_, "bnkv Kqh");
                     q.kv_v_qh[il].reserve(vqh_b, &budget_, "bnkv Vqh");
@@ -504,12 +509,11 @@ void DenseEngine::alloc_seq(Seq & q) {
                 q.kv_v_sc[il].reserve(sc_b, &budget_, "bnkv Vsc");
                 q.bnkv_mu_k[il].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
                 q.bnkv_mu_v[il].alloc((size_t) (zh ? 2 : 1) * Hkv * D);
-                q.bnkv_cache_k[il].alloc((size_t) Hkv * cache_cap * D);
-                q.bnkv_cache_v[il].alloc((size_t) Hkv * cache_cap * D);
+                q.bnkv_cache_k[il].alloc(cache_h);
+                q.bnkv_cache_v[il].alloc(cache_h);
                 q.bnkv_cache_tag[il].alloc((size_t) Hkv * cache_cap);
                 q.bnkv_cache_stamp[il].alloc((size_t) Hkv * cache_cap);
-                if (!zh) {
-                    const size_t hb = (size_t) opt_.max_ctx * Hkv * D * sizeof(half);
+                if (hb > 0) {
                     CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_k[il], hb, cudaHostAllocMapped | cudaHostAllocPortable));
                     CUDA_CHECK(cudaHostAlloc((void **) &q.bnkv_host_v[il], hb, cudaHostAllocMapped | cudaHostAllocPortable));
                 }
@@ -520,19 +524,17 @@ void DenseEngine::alloc_seq(Seq & q) {
                 lb.v_qh = zh ? q.kv_v_qh[il].as<uint8_t>() : nullptr;
                 lb.k_sc = q.kv_k_sc[il].as<half>();
                 lb.v_sc = q.kv_v_sc[il].as<half>();
-                lb.host_k = q.bnkv_host_k[il];
-                lb.host_v = q.bnkv_host_v[il];
                 lb.mu_k = q.bnkv_mu_k[il].p;
                 lb.mu_v = q.bnkv_mu_v[il].p;
                 lb.bw_k = zh ? (q.bnkv_mu_k[il].p + (size_t) Hkv * D) : nullptr;
                 lb.bw_v = zh ? (q.bnkv_mu_v[il].p + (size_t) Hkv * D) : nullptr;
-                lb.cache_k = q.bnkv_cache_k[il].p;
-                lb.cache_v = q.bnkv_cache_v[il].p;
                 lb.cache_tag = q.bnkv_cache_tag[il].p;
                 lb.cache_stamp = q.bnkv_cache_stamp[il].p;
                 lb.cache_cap = cache_cap;
                 lb.cache_cold_sets = bnkv_mode_cold_sets(kv_mode());
                 lb.format = bnkv_mode_format(kv_mode());
+                bnkv_bind_ultra_ptrs(lb, kv_mode(), opt_.max_ctx, Hkv, D, q.bnkv_cache_k[il].p, q.bnkv_cache_v[il].p,
+                                     q.bnkv_host_k[il], q.bnkv_host_v[il]);
                 lb.mu_frozen = false;
                 bnkv_layer_reset(lb, Hkv, D, st_);
             } else {
@@ -600,16 +602,17 @@ void DenseEngine::map_ctx(int cells) {
     for (int il = 0; il < c.n_layer; ++il) {
         if (!cur_->kv_k[il].reserved()) continue;
         if (kv_bnkv()) {
-            const size_t q4 = (size_t) cells * c.n_head_kv * (c.head_dim / 2);
+            const size_t kq = (size_t) cells * bnkv_mode_k_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
+            const size_t vq = (size_t) cells * bnkv_mode_v_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t kqh = (size_t) cells * bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t vqh = (size_t) cells * bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim);
             const size_t sc = (size_t) cells * c.n_head_kv * sizeof(half);
             if (grow) {
-                cur_->kv_k[il].ensure(q4); cur_->kv_v[il].ensure(q4);
+                cur_->kv_k[il].ensure(kq); cur_->kv_v[il].ensure(vq);
                 if (kv_bnkv_zh()) { cur_->kv_k_qh[il].ensure(kqh); cur_->kv_v_qh[il].ensure(vqh); }
                 cur_->kv_k_sc[il].ensure(sc); cur_->kv_v_sc[il].ensure(sc);
             } else {
-                cur_->kv_k[il].shrink_to(q4); cur_->kv_v[il].shrink_to(q4);
+                cur_->kv_k[il].shrink_to(kq); cur_->kv_v[il].shrink_to(vq);
                 if (kv_bnkv_zh()) { cur_->kv_k_qh[il].shrink_to(kqh); cur_->kv_v_qh[il].shrink_to(vqh); }
                 cur_->kv_k_sc[il].shrink_to(sc); cur_->kv_v_sc[il].shrink_to(sc);
             }

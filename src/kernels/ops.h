@@ -73,12 +73,14 @@ void kv_set_mode(int mode);
 int kv_mode();
 inline void kv_set_q8(bool on) { kv_set_mode(on ? 1 : 0); }
 inline bool kv_q8() { return kv_mode() == 1; }
-inline bool kv_bnkv() { return kv_mode() == 4 || kv_mode() == 5 || kv_mode() == 6; }
+inline bool kv_bnkv() { return kv_mode() == 4 || kv_mode() == 5 || kv_mode() == 6 || kv_mode() == 7 || kv_mode() == 8; }
 inline bool kv_bnkv6() { return kv_mode() == 5; }
 inline bool kv_bnkv5() { return kv_mode() == 6; }
 inline bool kv_bnkv_zh() { return kv_mode() == 5 || kv_mode() == 6; }
+inline bool kv_bnkv_ultra() { return kv_mode() == 7 || kv_mode() == 8; }
+inline bool kv_bnkv_ultra3() { return kv_mode() == 8; }
 const char * kv_mode_name(int mode);
-int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 / bnkv / bnkv6 / bnkv5 (also 0..6); -1 for anything else
+int kv_mode_parse(const char * s);   // f16 / q8 / fp8 / nvfp4 / bnkv / bnkv6 / bnkv5 / bnkvu / bnkvu3 (also 0..8); -1 for anything else
 inline int64_t kv_row_halves(int D) {
     const int m = kv_mode();
     return m == 1 ? D / 2 + D / 32 : m == 2 ? D / 2 : m == 3 ? D / 4 + D / 32 : D;
