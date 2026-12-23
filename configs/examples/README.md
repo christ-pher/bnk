@@ -17,11 +17,6 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 | `nano-bnkv` | Mistral-5-Nano-MXFP4-Q8_0-BNKV-512Kx2 | bnkv KV, 2 slots x 512K (2x FP16) |
 | `qwen4-bnkv-768k` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-768Kx2 | bnkv KV, 2 slots x 768K (2x FP16) |
 | `qwen4-bnkv` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-1M | bnkv KV, 1 slot x 1M (native max) |
-| `ds-xs-bnkv6` | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-BNKV6-1Mx2 | bnkv6 zero-host MLA KV + V100 preset, 2 slots x 1M (0 B host RAM) |
-| `inkling-bnkv6` | Inkling-2-Mini-UD-Q8_K_XL-BNKV6-768Kx2 | bnkv6 zero-host KV, 2 slots x 768K (0 B host RAM) |
-| `nano-bnkv6` | Mistral-5-Nano-MXFP4-Q8_0-BNKV6-384Kx2 | bnkv6 zero-host KV, 2 slots x 384K (0 B host RAM) |
-| `qwen4-bnkv6-512k` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV6-512Kx2 | bnkv6 zero-host KV, 2 slots x 512K (0 B host RAM) |
-| `qwen4-bnkv6` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV6-1M | bnkv6 zero-host KV, 1 slot x 1M (0 B host RAM) |
 
 Every Qwen4 layout holds at most 786,432 tokens in all (its KV pool on two 32 GB cards); the default, `qwen4`, is
 one slot of 786,432.
