@@ -1,0 +1,44 @@
+{
+  "notes": "Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B-Preview) with zero-host pure-VRAM bnkv6 KV cache (BNK_KV_TYPE=bnkv6): 2 slots x 393,216 (786K total elastic context, 0 bytes pinned host RAM, 8.8x lower Mean KL than Q8). Uses BNK_CHONK_CHUNK=1024 alongside built-in depth-3 MTP and the Pixtral vision encoder on 2x V100 32GB.",
+  "variant": "2 slots x 393,216 (bnkv6 zero-host)",
+  "aliases": [
+    "nano-bnkv6",
+    "nemochonk-bnkv6",
+    "mistral5-nano-bnkv6"
+  ],
+  "counts_from": "Mistral-5-Nano-MXFP4-Q8_0",
+  "source": {
+    "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
+    "path": "~/.cache/bnk/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf",
+    "convert": "tools/convert_nemochonk.py (docs/NEMOCHONK.md)",
+    "mmproj_from": "Mistral-5-Nano-MXFP4-Q8_0"
+  },
+  "chat_template_file": "templates/nemochonk.jinja",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.005
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Mistral-5-Nano",
+    "--max-tokens",
+    "32768",
+    "--slots",
+    "2",
+    "--ctx",
+    "393216"
+  ],
+  "engine_env": {
+    "BNK_KV_TYPE": "bnkv6",
+    "BNK_CHONK_CHUNK": "1024"
+  },
+  "mtp": "builtin",
+  "speculation": {
+    "draft": 4,
+    "draft_min_p": 0.5
+  }
+}

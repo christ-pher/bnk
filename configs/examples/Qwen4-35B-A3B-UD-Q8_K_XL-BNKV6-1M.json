@@ -1,0 +1,38 @@
+{
+  "notes": "Qwen4-35B-A3B UD-Q8_K_XL with zero-host pure-VRAM bnkv6 KV cache (BNK_KV_TYPE=bnkv6): 1 slot x 1,048,576 (full native 1M context, 0 bytes pinned host RAM, faster than FP16 decode, 5x lower Max KL than Q8). All experts resident, MTP drafter and vision encoder active. Shares routing counts with Qwen4-35B-A3B-UD-Q8_K_XL-768K.",
+  "variant": "1 slot x 1,048,576 (bnkv6 zero-host)",
+  "aliases": [
+    "qwen4-bnkv6",
+    "qwen4-bnkv6-1m"
+  ],
+  "counts_from": "Qwen4-35B-A3B-UD-Q8_K_XL-768K",
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "1",
+    "--ctx",
+    "1048576"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none",
+    "BNK_KV_TYPE": "bnkv6"
+  }
+}
