@@ -114,13 +114,19 @@ On NemoChonk and DeepSeek, VRAM-staged `bnkv` prefill runs faster than Q8 becaus
 
 Because Pass 1 evaluates cached exact tokens directly in rotated FP16 space alongside 4-bit misses, steady-state Pass-2 overhead drops to near zero even at 32K context (improving 32K single-layer throughput from 62% to 93% of raw FP16 Tensor Core attention while holding 94% to 95% all the way to 1M context).
 
-### KV VRAM at 512K Context (Single Slot)
+### KV Memory Scaling: 128K to 1M Context (Single Slot, Total Across GPUs)
 
-| Model | FP16 VRAM | Q8 VRAM | bnkv VRAM | Host RAM Backing |
-|---|---:|---:|---:|---:|
-| Muse-Glimmer-1.5-30B (per GPU, TP=2) | 3.25 GiB | 1.73 GiB | **0.88 GiB** | 6.50 GiB |
-| Inkling-2-Mini (per GPU, TP=2) | 8.00 GiB | 4.25 GiB | **2.15 GiB** | 16.00 GiB |
-| Qwen4-35B-A3B (GPU 1 K+V) | 6.00 GiB | 3.19 GiB | **1.58 GiB** | 11.00 GiB |
+Full per-model tables (128K, 256K, 512K, 768K, and 1M with both 32K and 8K rotated LRU cache sizes) are in [MEMORY_SCALING.md](MEMORY_SCALING.md). Summary at 512K and 1M (including the rotated exact cache in GPU VRAM):
+
+| Model | Context | FP16 VRAM (No `bnkv`) | Q8 VRAM | `bnkv` GPU VRAM (32K / 8K cache) | `bnkv` Host RAM |
+|---|---:|---:|---:|---:|---:|
+| DeepSeek-V4.1-Flash (MLA `D=512`) | 512K / 1M | 1.25 / 2.50 GiB | 0.64 / 1.28 GiB | **0.36 / 0.67 GiB** *(8K cache)* | 1.25 / 2.50 GiB |
+| NemoChonk-Nano-95B (8 DSA, `D=256`) | 512K / 1M | 4.00 / 8.00 GiB | 2.12 / 4.25 GiB | **1.27 / 2.28 GiB** *(1.08 / 2.09)* | 4.00 / 8.00 GiB |
+| Muse-Glimmer-1.5-30B (13 NoPE, `D=128`) | 512K / 1M | 6.50 / 13.00 GiB | 3.45 / 6.91 GiB | **2.09 / 3.77 GiB** *(1.78 / 3.46)* | 6.50 / 13.00 GiB |
+| Qwen4-35B-A3B (10 QSA, `D=256`)* | 512K / 1M | 10.00 / 20.00 GiB | 5.31 / 10.62 GiB | **3.17 / 5.71 GiB** *(2.70 / 5.24)* | 10.00 / 20.00 GiB |
+| Inkling-2-Mini (8 NoPE, `D=128`) | 512K / 1M | 16.00 / 32.00 GiB | 8.50 / 17.00 GiB | **5.14 / 9.27 GiB** *(4.38 / 8.51)* | 16.00 / 32.00 GiB |
+
+*\*Qwen4 main model (10 QSA layers); add +10% when the 1-layer MTP drafter is enabled (`22.00 GiB` host RAM at 1M). DeepSeek MLA table shows compressed latent KV; separate 128-dim FP16 indexer keys add `0.31 / 0.63 GiB` in both modes.*
 
 ## Method Overview
 

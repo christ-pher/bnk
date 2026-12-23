@@ -165,13 +165,17 @@ DeltaFin : 80-SM parallel 4-warp cold-miss delta + single inverse RHT + L_keys *
 | Qwen4-35B-A3B (34K, multi-tile) | 6,275 | N/A | 5,807 | 92.5% |
 | DeepSeek-V4.1-Flash (17K) | 1,233 | 1,151 | 1,168 | 94.8% |
 
-### 4.6 VRAM Scaling (512K Context, Single Slot)
+### 4.6 KV Memory Scaling: 512K and 1M Context (Single Slot, Total Across GPUs)
 
-| Model | FP16 VRAM | Q8 VRAM | bnkv VRAM | Host RAM Backing |
-|---|---:|---:|---:|---:|
-| Muse-Glimmer-1.5-30B (per GPU, TP=2) | 3.25 GiB | 1.73 GiB | 0.88 GiB | 6.50 GiB |
-| Inkling-2-Mini (per GPU, TP=2) | 8.00 GiB | 4.25 GiB | 2.15 GiB | 16.00 GiB |
-| Qwen4-35B-A3B (GPU 1 K+V) | 6.00 GiB | 3.19 GiB | 1.58 GiB | 11.00 GiB |
+Total KV footprint including the rotated FP16 exact-token cache (full 128K to 1M tables are in [MEMORY_SCALING.md](MEMORY_SCALING.md)):
+
+| Model | Context | FP16 VRAM | Q8 VRAM | bnkv GPU VRAM (32K / 8K cache) | Host RAM Backing |
+|---|---:|---:|---:|---:|---:|
+| DeepSeek-V4.1-Flash (MLA `D=512`) | 512K / 1M | 1.25 / 2.50 GiB | 0.64 / 1.28 GiB | **0.36 / 0.67 GiB** *(8K cache)* | 1.25 / 2.50 GiB |
+| NemoChonk-Nano-95B (8 DSA, `D=256`) | 512K / 1M | 4.00 / 8.00 GiB | 2.12 / 4.25 GiB | **1.27 / 2.28 GiB** *(1.08 / 2.09)* | 4.00 / 8.00 GiB |
+| Muse-Glimmer-1.5-30B (13 NoPE, `D=128`) | 512K / 1M | 6.50 / 13.00 GiB | 3.45 / 6.91 GiB | **2.09 / 3.77 GiB** *(1.78 / 3.46)* | 6.50 / 13.00 GiB |
+| Qwen4-35B-A3B (10 QSA, `D=256`) | 512K / 1M | 10.00 / 20.00 GiB | 5.31 / 10.62 GiB | **3.17 / 5.71 GiB** *(2.70 / 5.24)* | 10.00 / 20.00 GiB |
+| Inkling-2-Mini (8 NoPE, `D=128`) | 512K / 1M | 16.00 / 32.00 GiB | 8.50 / 17.00 GiB | **5.14 / 9.27 GiB** *(4.38 / 8.51)* | 16.00 / 32.00 GiB |
 
 ---
 
