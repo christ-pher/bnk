@@ -68,10 +68,10 @@ Direct quantization violates the zero-bias assumption due to (a) nonzero channel
    Folding linear debiasing into $\gamma$ removes shrinkage bias at zero extra bit cost (`D/2 + 2` bytes per row: 3.88x compression at `D=128`, 3.94x at `D=256`).
 
 ### 2.3 Exact Algebraic Delta Refinement
-Let $(M_g, L_g, O_g)$ be the unnormalized Pass-1 coarse softmax state over all $N$ tokens (with Pass-0 exact sinks and local tokens folded in). For the window-union refined set $S$ (fetched once per decode or verify window from the GPU exact-token cache or mapped pinned host RAM on misses), let $M_{\text{new}} = \max(M_g, \max_{i \in S} s_i^{\text{exact}})$. After rescaling $(L_g, O_g)$ by $e^{M_g - M_{\text{new}}}$:
-$$L_{\text{final}} = \max\!\left(L_g - \sum_{i \in S} e^{s_i^{\text{coarse}} - M_{\text{new}}},\; 0\right) + \sum_{i \in S} e^{s_i^{\text{exact}} - M_{\text{new}}}$$
-$$O_{\text{final}} = \frac{1}{L_{\text{final}}}\left[O_g - H_s^{-1}\!\left(\sum_{i \in S} e^{s_i^{\text{coarse}} - M_{\text{new}}} \hat{v}_{i,\text{rht}}\right) - L_{\text{sub}} \mu_V + \sum_{i \in S} e^{s_i^{\text{exact}} - M_{\text{new}}} v_i^{\text{exact}}\right]$$
-Each refined token's coarse contribution is cancelled and replaced with its exact FP16 value, requiring only one inverse RHT on the subtracted accumulator.
+Let $(M_g, L_g, O_g^{\text{wht}})$ be the unnormalized Pass-1 softmax state in RHT space over all $N$ tokens (where cached exact tokens, including sinks, the local window, and 4-way LRU hits, are already evaluated in exact rotated FP16). For the window-union cold-miss set $S_{\text{miss}} = \{i \notin \text{cache} : p_i^{\text{coarse}} > \tau\}$ (fetched once per decode or verify window from mapped pinned host RAM and promoted into the 4-way LRU cache), let $M_{\text{new}} = \max(M_g, \max_{i \in S_{\text{miss}}} s_i^{\text{exact}})$. After rescaling $(L_g, O_g^{\text{wht}})$ by $e^{M_g - M_{\text{new}}}$:
+$$L_{\text{final}} = \max\!\left(L_g - \sum_{i \in S_{\text{miss}}} e^{s_i^{\text{coarse}} - M_{\text{new}}},\; 0\right) + \sum_{i \in S_{\text{miss}}} e^{s_i^{\text{exact}} - M_{\text{new}}}$$
+$$O_{\text{final}} = \frac{1}{L_{\text{final}}}\left[H_s^{-1}\!\left(O_g^{\text{wht}} - \sum_{i \in S_{\text{miss}}} e^{s_i^{\text{coarse}} - M_{\text{new}}} \hat{v}_{i,\text{rht}} + \sum_{i \in S_{\text{miss}}} e^{s_i^{\text{exact}} - M_{\text{new}}} v_{i,\text{rht}}^{\text{exact}}\right) + L_{\text{keys}} \mu_V\right]$$
+Each cold missed token's 4-bit contribution is cancelled and replaced with its exact rotated FP16 value entirely in RHT space, requiring only a single inverse RHT at the very end. When $S_{\text{miss}} = \emptyset$ (all heavy tokens already hit the VRAM cache), Pass 2 skips refinement completely.
 
 ---
 
@@ -121,16 +121,16 @@ DeltaFin : 80-SM parallel 4-warp cold-miss delta + single inverse RHT + L_keys *
 | Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | FP16 | 1.00x | 1.33065 | 0.00000 | 0.0000 | 100.00% |
 | Muse-Glimmer-1.5-30B (Global NoPE, D=128) | 128K (512 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.33064** | **0.00014** | **0.0070** | **99.22%** |
 | Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | FP16 (`nsplit=32` / `16`) | 1.00x | 1.46710 (65.91%) | 0.00141 (ctrl) | 0.0492 | 97.72% (ctrl) |
-| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.46825 (66.35%)** | **0.00315** | **0.0980** | **98.07%** |
+| Inkling-2-Mini (48-visit Looped MoE, D=128) | 32K (1,141 toks) | **bnkv (`tau=1e-3`)** | **3.88x** | **1.47127 (65.91%)** | **0.00265** | **0.1183** | **97.81%** |
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | FP16 | 1.00x | 1.52107 (62.89%) | 0.00000 | 0.0000 | 100.00% |
 | Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | Q8 (`--kv8`) | 1.88x | 1.52932 | 0.01084 | 1.8044 | 96.10% |
-| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.52580 (62.98%)** | **0.00629** | **0.3901** | **97.17%** |
+| Qwen4-35B-A3B (DeltaNet + QSA, D=256) | 32K (1,129 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **1.53386 (62.89%)** | **0.01018** | **0.7656** | **96.10%** |
 | NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | FP16 | 1.00x | 0.73630 (85.06%) | 0.00000 | 0.0000 | 100.00% |
 | NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | Q8 (`--kv8`) | 1.88x | 0.73568 (84.88%) | 0.02015 | 1.3962 | 96.46% |
-| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73535 (85.50%)** | **0.00158** | **0.5363** | **99.03%** |
+| NemoChonk-Nano-95B (GDP + MQA DSA, D=256) | 32K (1,131 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.73612 (85.32%)** | **0.00036** | **0.0254** | **99.20%** |
 | DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | FP16 | 1.00x | 0.87118 (85.20%) | 0.00000 | 0.0000 | 100.00% |
 | DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | Q8 (`--kv8`) | 1.96x | 0.86727 (85.04%) | 0.00198 | 0.3597 | 99.19% |
-| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87584 (85.20%)** | **0.00315** | **0.7572** | **99.02%** |
+| DeepSeek-V4.1-Flash (384-Exp MLA, D=512) | 16K (615 toks) | **bnkv (`tau=1e-3`)** | **3.94x** | **0.87584 (85.20%)** | **0.00462** | **0.7572** | **99.19%** |
 
 ### 4.3 Decode Kernel Latency Scaling up to 1M Context (V100 `sm_70`, `H=16, Hkv=1, D=128, T=5`, 8K Cache)
 
@@ -177,6 +177,6 @@ DeltaFin : 80-SM parallel 4-warp cold-miss delta + single inverse RHT + L_keys *
 
 ## 5. Future Work
 
-- **Ampere/Hopper Tensor Core path:** Adding `mma.m16n8k16` (`sm_80+`) and WGMMA (`sm_90`) specializations for Pass 0, Pass 1, and Pass 1c alongside the existing `sm_70` `mma.m8n8k4` and portable warp paths.
+- **Ampere/Hopper Tensor Core path:** Adding `mma.m16n8k16` (`sm_80+`) and WGMMA (`sm_90`) specializations for Pass 1 and the dense miss collector alongside the existing `sm_70` `mma.m8n8k4` and portable warp paths.
 - **Paged block-table addressing:** Supporting non-contiguous paged KV block tables directly inside `LayerBuf` for drop-in use with PagedAttention / FlashInfer serving runtimes.
 - **Asymmetric `K4b / V2b` profile (5.12x VRAM compression):** Our KV analysis shows that quantizing `V` to 2-bit while keeping `K` at 4-bit matches Q8 accuracy (rel L2 0.0054 to 0.0070, cos 0.99995 to 0.99998) at 5.12x VRAM reduction (2.7x smaller than Q8).
