@@ -1,6 +1,6 @@
 # bnkv
 
-Single-Pass Exact-Cache WHT-4b Attention for ~3.9x KV-cache compression with near-zero accuracy loss.
+Dual-Regime Exact Attention (DREA) via Rotated Exact-Cache WHT-4b for ~3.9x KV-cache compression with near-zero accuracy loss.
 
 `bnkv` is a standalone, zero-dependency CUDA C++20 library that reduces KV-cache VRAM by 3.88x to 3.94x relative to FP16 (about 2x smaller than Q8) while matching or beating Q8 accuracy across dense, GQA, MQA, partial-RoPE, looped MoE, block-sparse, and MLA models. It runs a single unified code path from token 0 to 1M+ with no mode switching, no training, no calibration data, and no changes to model weights.
 
@@ -133,7 +133,7 @@ Attention quantization error behaves differently across two token regimes:
    independent of sequence length $N$.
 2. **Diffuse cold tail ($p_i \le \tau$):** All tokens in VRAM are causally mean-centered ($\mu_K, \mu_V$ frozen online from tokens `[16..512)`), rotated with a warp-level Randomized Walsh-Hadamard Transform (RHT), and quantized to 4-bit Gaussian Lloyd-Max with one optimal linear FP16 scale per vector (`D/2 + 2` bytes per row: 3.88x at `D=128`, 3.94x at `D=256`).
 
-**Single-Pass Rotated Exact Cache:** Because RHT $H_s$ is strictly orthogonal ($H_s^T H_s = I$), storing the GPU exact-token cache in rotated centered FP16 ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) puts exact cache hits (sinks, local window, and 4-way LRU hot tokens) and 4-bit cold misses into the exact same vector space. Pass 1 reads exact FP16 directly on cache hits and 4-bit WHT-4b on misses in one unified Tensor Core pass (eliminating any separate cache-scan pass and removing all cache hits from refinement). Only uncached cold misses exceeding $\tau$ trigger UVA host fetch, 4-way LRU cache promotion, and an 80-SM parallel delta update inside the same CUDA Graph, with no host synchronization.
+**Rotated Exact-Cache Execution:** Because RHT $H_s$ is strictly orthogonal ($H_s^T H_s = I$), storing the GPU exact-token cache in rotated centered FP16 ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) puts exact cache hits (sinks, local window, and 4-way LRU hot tokens) and 4-bit cold misses into the exact same vector space. Pass 1 reads exact FP16 directly on cache hits and 4-bit WHT-4b on misses in one unified Tensor Core scan (eliminating any separate cache-scan pass and removing all cache hits from refinement). Only uncached cold misses exceeding $\tau$ trigger UVA host fetch, 4-way LRU cache promotion, and an 80-SM parallel algebraic delta update inside the same CUDA Graph, with no host synchronization.
 
 ## Build and Test
 

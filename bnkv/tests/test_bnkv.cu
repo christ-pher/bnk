@@ -1,7 +1,7 @@
-// Standalone verification suite for bnkv:
+// Standalone verification suite for bnkv (Dual-Regime Exact Attention / Rotated Exact-Cache WHT-4b):
 //   1. RHT-128 & RHT-256 exact self-inverse orthogonality
-//   2. End-to-end Single-Pass Exact-Cache dense accuracy on 32K context (D=128 & D=256), warm + cold-miss + refill
-//   3. End-to-end Single-Pass Exact-Cache sparse accuracy on 32K context (G=8 QSA & G=16 DSA), warm + cold-miss + refill
+//   2. End-to-end Rotated Exact-Cache dense accuracy on 32K context (D=128 & D=256), warm + cold-miss + refill
+//   3. End-to-end Rotated Exact-Cache sparse accuracy on 32K context (G=8 QSA & G=16 DSA), warm + cold-miss + refill
 //   4. CUDA Graph capture & replay verification + latency benchmark
 #include "bnkv.h"
 #include "bnkv.cuh"

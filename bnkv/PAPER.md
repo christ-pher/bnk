@@ -1,4 +1,4 @@
-# bnkv: Single-Pass Exact-Cache WHT-4b Attention for Near-Lossless 3.9x KV-Cache Compression
+# bnkv: Dual-Regime Exact Attention (DREA) via Rotated Exact-Cache WHT-4b for Near-Lossless 3.9x KV-Cache Compression
 
 Authors: bnk contributors
 Date: December 2026
@@ -8,7 +8,7 @@ Implementation: Standalone CUDA C++20 library (`include/bnkv.h`, `include/bnkv.c
 
 Long-context LLM inference (128K to 1M+ tokens) is memory-capacity bound by the KV cache. Existing compression methods carry clear limitations: lossless floating-point coding tops out around 1.2x due to near-uniform mantissa entropy; token eviction (H2O, SnapKV, StreamingLLM) degrades exact needle retrieval; uniform 2-to-4-bit quantization (NVFP4, KIVI, plain WHT) introduces KL drift by perturbing high-weight tokens; and post-hoc low-rank projection gives small savings because modern GQA heads are nearly full rank.
 
-We describe `bnkv`, a training-free, calibration-free Single-Pass Exact-Cache WHT-4b Attention algorithm and CUDA kernel implementation. `bnkv` reduces KV VRAM by 3.88x to 3.94x (4.06 to 4.125 bits/value) using causally mean-centered, Walsh-Hadamard rotated, unbiased 4-bit Gaussian Lloyd-Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a rotated FP16 4-way LRU GPU exact-token cache. Because the Randomized Walsh-Hadamard Transform $H_s$ is strictly orthogonal, storing cached exact tokens in rotated centered space ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) allows Pass 1 to evaluate exact cache hits (sinks, local window, and promoted hot tokens) alongside 4-bit cold misses in one unified Tensor Core pass. Only uncached cold misses exceeding $\tau$ (bounded by $|S| \le 1/\tau$ by Markov's inequality) trigger UVA host fetch, 4-way LRU cache promotion, and an exact algebraic delta update inside a single CUDA Graph.
+We describe `bnkv`, a training-free, calibration-free **Dual-Regime Exact Attention (DREA)** algorithm and **Rotated Exact-Cache WHT-4b** CUDA kernel implementation. `bnkv` reduces KV VRAM by 3.88x to 3.94x (4.06 to 4.125 bits/value) using causally mean-centered, Walsh-Hadamard rotated, unbiased 4-bit Gaussian Lloyd-Max coding in VRAM, backed by exact FP16 storage in mapped pinned host RAM and a rotated FP16 4-way LRU GPU exact-token cache. Because the Randomized Walsh-Hadamard Transform $H_s$ is strictly orthogonal, storing cached exact tokens in rotated centered space ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) allows Pass 1 to evaluate exact cache hits (sinks, local window, and promoted hot tokens) alongside 4-bit cold misses in one unified Tensor Core scan. Only uncached cold misses exceeding $\tau$ (bounded by $|S| \le 1/\tau$ by Markov's inequality) trigger UVA host fetch, 4-way LRU cache promotion, and an exact algebraic delta update inside a single CUDA Graph.
 
 Evaluated live across five model architectures (dense Muse-Glimmer-1.5-30B, looped MoE Inkling-2-Mini, hybrid sparse Qwen4-35B-A3B, hybrid MQA-DSA NemoChonk-Nano-95B, and 384-expert MLA DeepSeek-V4.1-Flash) with one unified single-mode pipeline from token 0 to 1M+, `bnkv` achieves 3.88x to 3.94x KV VRAM reduction, 1.1x to 56x lower Mean KL than Q8 (`q8_0`) on dense/QSA/DSA architectures (including 0.00036 Mean KL on NemoChonk-Nano-95B, 56x lower than Q8), 99.2% to 99.7% top-1 agreement with FP16 on standard/MLA/DSA models (exceeding the FP16 split-K noise floor on 48-visit looped MoE Inkling-2 at default `tau=1e-3`), 100% 128K needle retrieval, 93% to 95% of raw FP16 Tensor Core single-layer decode speed across 32K to 1M context, +0.3% to +3.0% end-to-end 5-row decode overhead across our four target architectures (+0.3% on DeepSeek-V4.1-Flash, +0.8% on Qwen4-35B-A3B, +2.0% on Inkling-2-Mini, +3.0% on NemoChonk-Nano-95B), and 92.5% to 99.2% of native FP16 prefill throughput via coalesced VRAM tile staging.
 
@@ -38,7 +38,7 @@ Modern GQA KV heads have little linear redundancy:
 
 ---
 
-## 2. Two-Regime Decomposition and Single-Pass Exact-Cache Attention
+## 2. Dual-Regime Exact Attention (DREA) and Rotated Exact-Cache Execution
 
 ### 2.1 Regime Decomposition
 Partition the attention sum $O = \sum_{i=1}^N p_i v_i$ into two disjoint sets controlled by a probability threshold $\tau > 0$:

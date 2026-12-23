@@ -7,8 +7,8 @@
 
 namespace bnkv {
 
-// bnkv: Single-Pass Exact-Cache WHT-4b Attention for ~3.9x KV-cache compression with near-zero accuracy loss.
-// Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and MLA models.
+// bnkv: Dual-Regime Exact Attention (DREA) via Rotated Exact-Cache WHT-4b for ~3.9x KV-cache compression
+// with near-zero accuracy loss. Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and MLA models.
 //
 // No training, calibration datasets, or model-weight changes required.
 // Supports D = 128 and D = 256, GQA ratios G = H / Hkv in {1, 2, 3, 4, 8, 16}, causal decode T = 1..16.
