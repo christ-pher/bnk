@@ -1,6 +1,6 @@
 # bnkv
 
-Single-Pass Exact-Cache WHT-4b Attention for 3.9x KV-cache compression with near-zero accuracy loss.
+Single-Pass Exact-Cache WHT-4b Attention for ~3.9x KV-cache compression with near-zero accuracy loss.
 
 `bnkv` is a standalone, zero-dependency CUDA C++20 library that reduces KV-cache VRAM by 3.88x to 3.94x relative to FP16 (about 2x smaller than Q8) while matching or beating Q8 accuracy across dense, GQA, MQA, partial-RoPE, looped MoE, block-sparse, and MLA models. It runs a single unified code path from token 0 to 1M+ with no mode switching, no training, no calibration data, and no changes to model weights.
 
@@ -14,13 +14,14 @@ All measurements below were collected on 2x NVIDIA Tesla V100 32GB (`sm_70`) wit
 |---|---:|---:|---:|
 | KV VRAM Compression | 1.00x | 1.88x - 1.96x | **3.88x - 3.94x** |
 | Effective Bits / Value | 16.0 | 8.125 - 8.50 | **4.06 - 4.125** |
-| Prefill Throughput (vs FP16) | 100.0% | 83.4% - 99.2% | **94.8% - 99.2%** |
-| End-to-End Decode Overhead (vs FP16) | 0.0% | -0.1% to +4.1% | **+0.3% to +3.0%** |
+| Prefill Throughput (vs FP16) | 100.0% | 83.4% - 99.2% | **92.5% - 99.2%** |
+| End-to-End Decode Overhead (vs FP16) | 0.0% | -0.2% to +0.3% | **+0.3% to +3.0%** |
 | Single-Layer Decode at 32K Context | 147.4 us | N/A | **159.1 us (93% of FP16)** |
 | Single-Layer Decode at 1M Context | 3.64 ms (512 MB) | N/A | **3.85 ms (136 MB, 95% of FP16)** |
 | Mean KL vs FP16 (Muse 32K) | 0.00000 | 0.00138 | **<0.00010** (>14x lower than Q8) |
 | Mean KL vs FP16 (NemoChonk 32K) | 0.00000 | 0.02015 | **0.00036** (56x lower than Q8) |
 | Mean KL vs FP16 (Inkling 32K) | 0.00000 | N/A | **0.00265** (97.81% Same Top-1) |
+| Mean KL vs FP16 (DeepSeek 16K) | 0.00000 | 0.00198 | **0.00462** (99.19% Same Top-1) |
 | Mean KL vs FP16 (Qwen4 32K) | 0.00000 | 0.01084 | **0.01018** (lower than Q8) |
 
 ```text
@@ -29,7 +30,7 @@ KV VRAM Compression at Long Context (higher is better)
   Q8     [###############                 ]  1.88x
   bnkv   [################################]  3.94x
 
-End-to-End 5-Row Decode Overhead vs FP16 (lower is better)
+End-to-End 5-Row Decode Overhead vs FP16 (0% to 10% scale, lower is better)
   DeepSeek 16K   [#                               ] +0.3%  (122.12 vs 121.76 ms; Q8: 122.07 ms)
   Qwen4 32K      [###                             ] +0.8%  (16.79 vs 16.65 ms; Q8: 16.64 ms)
   Inkling 32K    [######                          ] +2.0%  (27.66 vs 27.11 ms)
@@ -132,7 +133,7 @@ Attention quantization error behaves differently across two token regimes:
    independent of sequence length $N$.
 2. **Diffuse cold tail ($p_i \le \tau$):** All tokens in VRAM are causally mean-centered ($\mu_K, \mu_V$ frozen online from tokens `[16..512)`), rotated with a warp-level Randomized Walsh-Hadamard Transform (RHT), and quantized to 4-bit Gaussian Lloyd-Max with one optimal linear FP16 scale per vector (`D/2 + 2` bytes per row: 3.88x at `D=128`, 3.94x at `D=256`).
 
-**Single-Pass Rotated Exact Cache:** Because RHT $H_s$ is strictly orthogonal ($H_s^T H_s = I$), storing the GPU exact-token cache in rotated centered FP16 ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) puts exact cache hits (sinks, local window, and 4-way LRU hot tokens) and 4-bit cold misses into the exact same vector space. Pass 1 reads exact FP16 directly on cache hits and 4-bit WHT-4b on misses in one unified Tensor Core pass (eliminating Pass 0 and removing all cache hits from Pass 2). Only uncached cold misses exceeding $\tau$ trigger UVA host fetch, 4-way LRU cache promotion, and an 80-SM parallel delta update inside the same CUDA Graph, with no host synchronization.
+**Single-Pass Rotated Exact Cache:** Because RHT $H_s$ is strictly orthogonal ($H_s^T H_s = I$), storing the GPU exact-token cache in rotated centered FP16 ($H_s(k_i - \mu_K)$, $H_s(v_i - \mu_V)$) puts exact cache hits (sinks, local window, and 4-way LRU hot tokens) and 4-bit cold misses into the exact same vector space. Pass 1 reads exact FP16 directly on cache hits and 4-bit WHT-4b on misses in one unified Tensor Core pass (eliminating any separate cache-scan pass and removing all cache hits from refinement). Only uncached cold misses exceeding $\tau$ trigger UVA host fetch, 4-way LRU cache promotion, and an 80-SM parallel delta update inside the same CUDA Graph, with no host synchronization.
 
 ## Build and Test
 
@@ -153,7 +154,7 @@ On `sm_70` (Volta), `bnkv` dispatches `mma.m8n8k4` Tensor Core kernels for `D=12
    - Host RAM: `host_k`, `host_v` (`[max_ctx, Hkv, D]` `half`) allocated with `cudaHostAllocMapped | cudaHostAllocPortable`.
 2. **Allocate one `bnkv::Scratch` per GPU** using `bnkv::scratch_bytes()` and `bnkv::scratch_bind()`.
 3. **KV writes (prefill and decode):** Call `bnkv::store_kv(k, v, lb, T, Hkv, D, pos0_dev, pos0_val, stream, ldk, ldv)` after QK-norm/RoPE (optional row strides `ldk`/`ldv` accept fused QKV buffers directly). `store_kv` writes raw FP16 to `host_k`/`host_v`, computes $H_s(x - \mu)$ once, updates the rotated VRAM cache, and packs WHT-4b. Call `bnkv::cache_invalidate_from(lb, Hkv, keep_pos, stream)` on prefix rewind or `bnkv::cache_reset` on full restore. Once `pos >= 512`, call `bnkv::freeze_mean_and_repack(lb, Hkv, D, 16, 512, pos, stream)` once per sequence.
-4. **Prefill attention:** Stage raw FP16 `host_k`/`host_v` through a reusable 16 to 64 MB VRAM tile (single coalesced H2D copy when `pos + T <= tile_cap`, or tiled online softmax above `tile_cap`) into standard FlashAttention or sparse prefill kernels. Do not pass UVA-mapped `host_k`/`host_v` directly into sparse prefill kernels: random PCIe gathers drop throughput 3x to 7x once context exceeds GPU L2, whereas coalesced VRAM staging holds 94.8% to 99.2% of native FP16 prefill speed.
+4. **Prefill attention:** Stage raw FP16 `host_k`/`host_v` through a reusable 16 to 64 MB VRAM tile (single coalesced H2D copy when `pos + T <= tile_cap`, or tiled online softmax above `tile_cap`) into standard FlashAttention or sparse prefill kernels. Do not pass UVA-mapped `host_k`/`host_v` directly into sparse prefill kernels: random PCIe gathers drop throughput 3x to 7x once context exceeds GPU L2, whereas coalesced VRAM staging holds 92.5% to 99.2% of native FP16 prefill speed.
 5. **Decode and speculative verify attention:**
    - Dense attention: `bnkv::attn_decode(q, lb, gate, out, T, H, Hkv, D, pos0_dev, pos0_val, scale, sc, tau, stream, bias)`. Optional relative logit bias, virtual zero sink, strided `Q`/gate, and interleaved `q|gate` layouts are configured through `bnkv::Bias`.
    - Sparse-selection attention (block-sparse or top-k sparse): `bnkv::sparse_decode(...)`.
