@@ -6,7 +6,7 @@ Dual-Regime Exact Attention (DREA) via Rotated Exact-Cache WHT-4b for ~3.9x KV-c
 
 Originally developed for [bnk](https://github.com/christ-pher/bnk) on NVIDIA Volta (`sm_70`) GPUs and extracted here as a self-contained static library (`libbnkv.a`) for integration into custom or open-source inference engines (vLLM, llama.cpp, SGLang, TensorRT-LLM).
 
-## How It Works (Plain English)
+## How It Works
 
 In long conversations, an LLM only pays strong attention to a tiny handful of tokens at any given step (the opening tokens, the most recent words, and whichever specific earlier facts matter right now), while the other 99%+ of tokens each get a tiny sliver of attention weight. `bnkv` keeps a compact, nearly 4x-smaller 4-bit copy of the entire conversation in GPU VRAM alongside a small GPU hot cache of exact full-precision (FP16) entries for the important tokens, backed by an exact FP16 copy in regular system RAM. On every generated token, the GPU scans the full context in one pass: important tokens already in the GPU hot cache are read at exact precision, and background tokens are read in 4-bit (where small unbiased rounding errors average out across thousands of low-weight tokens). Whenever the model suddenly focuses on an older token that is not yet in the GPU hot cache, `bnkv` fetches just that token from system RAM, corrects the result in place, and caches it on the GPU for future steps. The result is nearly 4x smaller GPU KV memory with FP16-level accuracy and minimal speed overhead.
 
