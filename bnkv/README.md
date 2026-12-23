@@ -124,7 +124,7 @@ Because Pass 1 evaluates cached exact tokens directly in rotated FP16 space alon
 
 ## Method Overview
 
-See [PAPER.md](PAPER.md) for the full analysis, empirical findings, and kernel details.
+See [PAPER.md](PAPER.md) (or the arXiv-ready LaTeX preprint draft in [paper/main.tex](paper/main.tex) and [paper/ARXIV_CHECKLIST.md](paper/ARXIV_CHECKLIST.md)) for the full analysis, mathematical proofs, and kernel details.
 
 Attention quantization error behaves differently across two token regimes:
 
