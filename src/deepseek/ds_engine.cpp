@@ -1360,13 +1360,24 @@ MoeLayerDesc DsEngine::host_desc(int il) const {
     hd.slot_of = cache_.desc(il).slot_of;
     hd.base = store_->dev_base() + store_->layer_offset(il);
     hd.blob = store_->blob_bytes(il);
-    hd.gate_bytes = L.gate_bytes;
-    hd.up_bytes = L.up_bytes;
     hd.gate_type = L.gate_type;
     hd.down_type = L.down_type;
-    hd.grow = ggml_row_size((ggml_type) L.gate_type, c.n_embd);
-    hd.drow = ggml_row_size((ggml_type) L.down_type, c.n_ff);
-    hd.rlay = 0;
+    if (store_->is_rlay(il)) {
+        const RLayout & gl = store_->gate_layout(il), & dl = store_->down_layout(il);
+        hd.gate_bytes = store_->gate_bytes(il);
+        hd.up_bytes = store_->up_bytes(il);
+        hd.grow = gl.row_bytes;
+        hd.drow = dl.row_bytes;
+        hd.rlay = 1;
+        const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e}, d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
+        for (int i = 0; i < 5; ++i) { hd.go[i] = g5[i]; hd.dof[i] = d5[i]; }
+    } else {
+        hd.gate_bytes = L.gate_bytes;
+        hd.up_bytes = L.up_bytes;
+        hd.grow = ggml_row_size((ggml_type) L.gate_type, c.n_embd);
+        hd.drow = ggml_row_size((ggml_type) L.down_type, c.n_ff);
+        hd.rlay = 0;
+    }
     hd.slot_lo = HostShare{}.slot0;
     hd.slot_hi = HostShare{}.slot0 + (1 << 20);
     return hd;

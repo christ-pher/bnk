@@ -660,7 +660,7 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     // the blocks of each set contiguous
     const MoeLayerDesc d = cache_.desc(il);
     MoeLayerDesc ds = d;
-    {
+    if (!store_->is_rlay(il)) {
         const LayerWeights & Lw = model_.ev.layers[il];
         ds.rlay = 0;
         ds.blob = blob;
@@ -670,6 +670,19 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         ds.drow = ggml_row_size((ggml_type) Lw.down_type, Fx);
         ds.gate_type = Lw.gate_type;   // (a prompt-only layer's own descriptor holds no types: this cache has no slots there)
         ds.down_type = Lw.down_type;
+    } else {
+        const LayerWeights & Lw = model_.ev.layers[il];
+        const RLayout & gl = store_->gate_layout(il), & dl = store_->down_layout(il);
+        ds.rlay = 1;
+        ds.blob = blob;
+        ds.gate_bytes = store_->gate_bytes(il);
+        ds.up_bytes = store_->up_bytes(il);
+        ds.grow = gl.row_bytes;
+        ds.drow = dl.row_bytes;
+        ds.gate_type = Lw.gate_type;
+        ds.down_type = Lw.down_type;
+        const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e}, d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
+        for (int i = 0; i < 5; ++i) { ds.go[i] = g5[i]; ds.dof[i] = d5[i]; }
     }
     TcItem * h_it = (TcItem *) p.h_items;
     TcBlock * h_bl = (TcBlock *) (h_it + NE);

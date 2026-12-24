@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/model.h"
+#include "kernels/rfmt.h"
 
 namespace bnk {
 
@@ -36,6 +37,13 @@ public:
     bool pinned() const { return pinned_; }
     uint8_t * base() const { return base_; }
     size_t layer_offset(int il) const { return layer_off_[il]; }
+    // Separated / R-layout per layer (e.g. Q8_0 stored directly in RLayout for aligned AVX2 SIMD + zero-repack DMA)
+    bool is_rlay(int il) const { return (size_t) il < rlay_.size() && rlay_[il] != 0; }
+    const RLayout & gate_layout(int il) const { return gl_[il]; }
+    const RLayout & down_layout(int il) const { return dl_[il]; }
+    size_t gate_bytes(int il) const { return gate_bytes_[il]; }
+    size_t up_bytes(int il) const { return up_bytes_[il]; }
+    size_t down_bytes(int il) const { return down_bytes_[il]; }
     // the exchange's bookkeeping (one thread at a time, never while the pool or a prefill reads the layer)
     int take_blob(int il);                 // a free blob number of layer il, -1 when none
     uint8_t * blob_mut(int il, int b) { return base_ + layer_off_[il] + (size_t) b * blob_[il]; }
@@ -57,6 +65,9 @@ private:
     int n_kept_ = 0;
     bool pinned_ = false;
     std::vector<size_t> layer_off_, blob_;
+    std::vector<uint8_t> rlay_;
+    std::vector<RLayout> gl_, dl_;
+    std::vector<size_t> gate_bytes_, up_bytes_, down_bytes_;
     std::vector<std::vector<int>> index_;
     std::vector<std::vector<int>> free_;   // per layer: blob numbers no expert owns
     int n_expert_ = 0;
@@ -139,11 +150,18 @@ private:
     std::unique_ptr<SpinPool> pool_;
     // scratch
     std::vector<uint8_t> xq_;      // per used token: x quantized for the gate/up vec_dot type
+    std::vector<int8_t> xq_sep_;   // separated Q8_0 activations: contiguous int8 quants [nu * E]
+    std::vector<float> xd_sep_;    // separated Q8_0 activations: pre-converted fp32 scales [nu * (E/32)]
     std::vector<int> tok_slot_;    // token -> its row of xq_ (-1: no task)
     std::vector<float> gu_;        // per task: [2*n_ff]
     std::vector<uint8_t> hq_;      // per task: h quantized for the down product
+    std::vector<int8_t> hq_sep_;   // separated Q8_0 hidden activations [nt * F]
+    std::vector<float> hd_sep_;    // separated Q8_0 hidden scales [nt * (F/32)]
     std::unique_ptr<std::atomic<int>[]> rows_done_;
     std::vector<std::vector<int>> groups_;   // tasks of the same expert
+    std::vector<int> exp_grp_;               // expert -> group index (-1 when absent), O(1) grouping
+    std::vector<int> g_off_;                 // contiguous group-local slot offset for each group
+    std::vector<int> task_slot_;             // task index -> contiguous group-local slot
     int chunks_per_thread_ = 1;
     bool chunks_env_ = false;
     int rows_done_n_ = 0;

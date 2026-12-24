@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #endif
 
+#include "cpu/mdot.h"
 #include "ggml.h"
 #include "kernels/rfmt_impl.h"
 
@@ -32,20 +33,6 @@ inline float relu2c_host(float x, float c) {
     if (x <= 0.f) return 0.f;
     const float v = c * std::tanh(x / c);
     return v * v;
-}
-
-inline void quantize_block32(const float * x, int8_t * q, float * d) {
-    float amax = 0.f;
-    for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
-    const float dd = amax / 127.f;
-    const float id = dd > 0.f ? 1.f / dd : 0.f;
-    for (int j = 0; j < 32; ++j) {
-        int v = (int) std::lrintf(x[j] * id);
-        if (v > 127) v = 127;
-        else if (v < -127) v = -127;
-        q[j] = (int8_t) v;
-    }
-    *d = dd;
 }
 
 #ifdef __AVX2__
@@ -241,7 +228,7 @@ void ChonkCpuPool::compute(const ChonkHostStore & store, int block_idx, const st
         const float * xr = lat_x + (size_t) t * L;
         int8_t * qr = xq_.data() + (size_t) t * L;
         float * dr = xd_.data() + (size_t) t * nsb_L;
-        for (int sb = 0; sb < nsb_L; ++sb) quantize_block32(xr + sb * 32, qr + sb * 32, dr + sb);
+        quantize_sep_q8_0(xr, L, qr, dr);
     }
 
     // Group tasks by expert ID so multi-token verify windows share weight decode across tokens
@@ -310,8 +297,8 @@ void ChonkCpuPool::compute(const ChonkHostStore & store, int block_idx, const st
                 }
                 for (int i = 0; i < m; ++i) {
                     const int slot = G.p0 + off + i;
-                    quantize_block32(tmp[i], hq_.data() + (size_t) slot * F + r0,
-                                     hd_.data() + (size_t) slot * nsb_F + b_out);
+                    quantize_sep_q8_0(tmp[i], 32, hq_.data() + (size_t) slot * F + r0,
+                                      hd_.data() + (size_t) slot * nsb_F + b_out);
                 }
             }
         }

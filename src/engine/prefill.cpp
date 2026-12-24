@@ -624,10 +624,11 @@ void Engine::pf_moe(int il, int N) {
                 dev_, il, pf_pos0_ >= 0 ? pf_pos0_ : pos() - N, N, blob, cpu_tasks.size(), transfers.c_str());
     }
 
-    // the experts on the GPU. Resident experts are R-layout cache slots; staged ones the host store's ggml blobs.
+    // the experts on the GPU. Resident experts are R-layout cache slots; staged ones match the host store
+    // (already R-layout when store_->is_rlay(il) is true, enabling coalesced loads + L1 prefetch in moe_tc_k).
     const MoeLayerDesc d = cache_.desc(il);
     MoeLayerDesc ds = d;   // the stage's view
-    {
+    if (!store_->is_rlay(il)) {
         const LayerWeights & Lw = model_.layers[il];
         ds.rlay = 0;
         ds.blob = blob;

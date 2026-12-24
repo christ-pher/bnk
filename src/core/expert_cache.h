@@ -150,6 +150,7 @@ private:
     uint8_t * swap_stage_ = nullptr;  // adaptive swaps: one stage per in-flight swap
     uint8_t ** swap_ptrs_ = nullptr;
     int swap_n_ = 0;
+    bool all_rlay_ = false;      // every owned layer is already in R-layout inside st_ (zero-repack direct DMA)
     bool empty_slots_ = false;   // grow_async left slots to fill
     size_t grow_impl(size_t avail, cudaStream_t s, bool async);
     size_t slot_add(int l, size_t n) const;

@@ -10,6 +10,7 @@
 #include "core/util.h"
 #include "ggml.h"
 #include "kernels/rfmt.h"
+#include "kernels/rfmt_impl.h"
 
 namespace bnk {
 
@@ -138,31 +139,57 @@ std::vector<uint32_t> load_counts(const std::string & path, int n_layer, int n_e
     return c;
 }
 
-// DMA the ggml blobs of (slot, expert) pairs into the stage and repack them into their R slots, in batches.
+// DMA the blobs of (slot, expert) pairs into their R slots. Layers already stored in R-layout in the host store
+// copy directly into the destination VRAM slot with zero staging buffer and zero GPU repack kernel; ggml blobs
+// stage and repack in batches.
 void ExpertCache::fill(int il, const std::vector<int> & slots, const std::vector<int> & experts, cudaStream_t s) {
     const LayerWeights & L = m_->layers[il];
     const Config & c = m_->cfg;
     const size_t bb = st_->blob_bytes(il);
-    if (bb > stage_bytes_) throw std::runtime_error("expert cache: a blob larger than the stage");
-    const size_t grb = ggml_row_size((ggml_type) L.gate_type, c.n_embd), drb = ggml_row_size((ggml_type) L.down_type, c.n_ff_exp);
+    const bool direct_rlay = st_->is_rlay(il);
     std::vector<uint8_t *> dst(slots.size());
     for (size_t i = 0; i < slots.size(); ++i) dst[i] = layer_base_[il] + (size_t) slots[i] * sb_[il];
+    // Fast path: host store already holds R-layout blobs -> direct PCIe DMA straight into cache slots
+    std::vector<size_t> staged_idx;
+    if (direct_rlay) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (const uint8_t * src = st_->blob(il, experts[i])) {
+                CUDA_CHECK(cudaMemcpyAsync(dst[i], src, sb_[il], cudaMemcpyHostToDevice, s));
+            } else {
+                staged_idx.push_back(i);
+            }
+        }
+        if (staged_idx.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            return;
+        }
+    } else {
+        staged_idx.resize(slots.size());
+        std::iota(staged_idx.begin(), staged_idx.end(), 0);
+    }
+    if (bb > stage_bytes_ || !stage_) throw std::runtime_error("expert cache: a blob larger than the stage");
+    const size_t grb = ggml_row_size((ggml_type) L.gate_type, c.n_embd), drb = ggml_row_size((ggml_type) L.down_type, c.n_ff_exp);
     // VRAM-only experts are read from the mapping, which is MADV_RANDOM (4 KiB faults, no readahead: DeepSeek's cold
     // start spent ~400 s here): read their file ranges into the page cache in bulk first
     if (fast_read()) {
         std::vector<std::pair<const void *, size_t>> ranges;
-        for (int e : experts)
+        for (size_t idx : staged_idx) {
+            const int e = experts[idx];
             if (!st_->blob(il, e)) {
                 ranges.push_back({L.gate_src + (size_t) e * L.gate_bytes, L.gate_bytes});
                 ranges.push_back({L.up_src + (size_t) e * L.up_bytes, L.up_bytes});
                 ranges.push_back({L.down_src + (size_t) e * L.down_bytes, L.down_bytes});
             }
+        }
         if (!ranges.empty()) prefetch_mapped(ranges, 8);
     }
-    for (size_t i0 = 0; i0 < dst.size(); i0 += stage_n_) {
-        const int n = (int) std::min<size_t>(stage_n_, dst.size() - i0);
+    std::vector<uint8_t *> batch_dst(stage_n_);
+    for (size_t i0 = 0; i0 < staged_idx.size(); i0 += stage_n_) {
+        const int n = (int) std::min<size_t>(stage_n_, staged_idx.size() - i0);
         for (int j = 0; j < n; ++j) {
-            const int e = experts[i0 + j];
+            const size_t idx = staged_idx[i0 + j];
+            const int e = experts[idx];
+            batch_dst[j] = dst[idx];
             uint8_t * sg = stage_ + (size_t) j * bb;
             if (const uint8_t * src = st_->blob(il, e)) {
                 CUDA_CHECK(cudaMemcpyAsync(sg, src, bb, cudaMemcpyHostToDevice, s));
@@ -173,7 +200,7 @@ void ExpertCache::fill(int il, const std::vector<int> & slots, const std::vector
                                            cudaMemcpyHostToDevice, s));
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(dst_ptrs_, dst.data() + i0, n * sizeof(uint8_t *), cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(dst_ptrs_, batch_dst.data(), n * sizeof(uint8_t *), cudaMemcpyHostToDevice, s));
         moe_repack_blobs(stage_, bb, dst_ptrs_, n, c.n_ff_exp, c.n_embd, L.gate_type, grb, L.down_type, drb, s);
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
@@ -253,15 +280,17 @@ void ExpertCache::adapt_init(int max_swaps) {
     if (copy_) return;
     const size_t NN = (size_t) n_layer_ * n_expert_;
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    // the staging for swaps in flight is allocated outside the VRAM budget: with little free memory take
-    // fewer of them rather than fail (64 did not fit next to three conversations' context)
+    // the staging for swaps in flight is allocated outside the VRAM budget: skipped completely when every owned
+    // layer is already stored in R-layout inside st_ (zero-repack direct DMA into the cache slot)
     swap_n_ = std::max(max_swaps, 1);
-    while (cudaMalloc(&swap_stage_, stage_bytes_ * swap_n_) != cudaSuccess) {
-        cudaGetLastError();
-        if (swap_n_ == 1) throw std::runtime_error("expert cache: no VRAM for swap staging");
-        swap_n_ = std::max(1, swap_n_ / 2);
+    if (!all_rlay_) {
+        while (cudaMalloc(&swap_stage_, stage_bytes_ * swap_n_) != cudaSuccess) {
+            cudaGetLastError();
+            if (swap_n_ == 1) throw std::runtime_error("expert cache: no VRAM for swap staging");
+            swap_n_ = std::max(1, swap_n_ / 2);
+        }
+        CUDA_CHECK(cudaMalloc(&swap_ptrs_, sizeof(uint8_t *) * swap_n_));
     }
-    CUDA_CHECK(cudaMalloc(&swap_ptrs_, sizeof(uint8_t *) * swap_n_));
     for (int i = swap_n_ - 1; i >= 0; --i) stage_free_.push_back(i);
     last_counts_.assign(NN, 0);
     score_.assign(NN, 0.f);
@@ -335,16 +364,20 @@ int ExpertCache::adapt(const uint32_t * counts_dev, cudaStream_t s, int max_swap
         CUDA_CHECK(cudaStreamWaitEvent(copy_, unmapped, 0));
         cudaEventDestroy(unmapped);
         {
-            const Config & cf = m_->cfg;
-            const LayerWeights & L = m_->layers[c.il];
-            const size_t bb = st_->blob_bytes(c.il);
-            uint8_t * stg = swap_stage_ + (size_t) started * stage_bytes_;
-            CUDA_CHECK(cudaMemcpyAsync(stg, st_->blob(c.il, c.in), bb, cudaMemcpyHostToDevice, copy_));
             uint8_t * dst = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
-            CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + started, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
-            moe_repack_blobs(stg, bb, swap_ptrs_ + started, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
-                             ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
-                             ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+            if (st_->is_rlay(c.il)) {
+                CUDA_CHECK(cudaMemcpyAsync(dst, st_->blob(c.il, c.in), sb_[c.il], cudaMemcpyHostToDevice, copy_));
+            } else {
+                const Config & cf = m_->cfg;
+                const LayerWeights & L = m_->layers[c.il];
+                const size_t bb = st_->blob_bytes(c.il);
+                uint8_t * stg = swap_stage_ + (size_t) started * stage_bytes_;
+                CUDA_CHECK(cudaMemcpyAsync(stg, st_->blob(c.il, c.in), bb, cudaMemcpyHostToDevice, copy_));
+                CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + started, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
+                moe_repack_blobs(stg, bb, swap_ptrs_ + started, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
+                                 ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
+                                 ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+            }
         }
         Pending p{c.il, c.slot, c.in, old < 0, nullptr};
         CUDA_CHECK(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
@@ -374,9 +407,27 @@ void ExpertCache::copier_main() {
         }
         const LayerWeights & L = m_->layers[x->il];
         uint8_t * dst = xstore_->blob_mut(x->il, x->blob);
-        memcpy(dst, L.gate_src + (size_t) x->out * L.gate_bytes, L.gate_bytes);
-        memcpy(dst + L.gate_bytes, L.up_src + (size_t) x->out * L.up_bytes, L.up_bytes);
-        memcpy(dst + L.gate_bytes + L.up_bytes, L.down_src + (size_t) x->out * L.down_bytes, L.down_bytes);
+        if (xstore_->is_rlay(x->il)) {
+            const Config & cf = m_->cfg;
+            const RLayout & gl = xstore_->gate_layout(x->il);
+            const RLayout & dl = xstore_->down_layout(x->il);
+            const size_t grb = L.gate_bytes / (size_t) cf.n_ff_exp, drb = L.down_bytes / (size_t) cf.n_embd;
+            const uint8_t * gs = L.gate_src + (size_t) x->out * L.gate_bytes;
+            const uint8_t * us = L.up_src + (size_t) x->out * L.up_bytes;
+            const uint8_t * ds = L.down_src + (size_t) x->out * L.down_bytes;
+            uint8_t * ud = dst + xstore_->gate_bytes(x->il);
+            uint8_t * dd = ud + xstore_->up_bytes(x->il);
+            for (int r = 0; r < cf.n_ff_exp; ++r) {
+                rfmt_repack_row(gl, gs + (size_t) r * grb, dst + (size_t) r * gl.row_bytes);
+                rfmt_repack_row(gl, us + (size_t) r * grb, ud + (size_t) r * gl.row_bytes);
+            }
+            for (int r = 0; r < cf.n_embd; ++r)
+                rfmt_repack_row(dl, ds + (size_t) r * drb, dd + (size_t) r * dl.row_bytes);
+        } else {
+            memcpy(dst, L.gate_src + (size_t) x->out * L.gate_bytes, L.gate_bytes);
+            memcpy(dst + L.gate_bytes, L.up_src + (size_t) x->out * L.up_bytes, L.up_bytes);
+            memcpy(dst + L.gate_bytes + L.up_bytes, L.down_src + (size_t) x->out * L.down_bytes, L.down_bytes);
+        }
         x->host_done.store(1, std::memory_order_release);
     }
 }
@@ -419,18 +470,22 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         cudaEventDestroy(unmapped);
         x.stage = stage_free_.back();
         stage_free_.pop_back();
-        const Config & cf = m_->cfg;
-        const LayerWeights & L = m_->layers[x.il];
-        const size_t bb = store.blob_bytes(x.il);
-        uint8_t * stg = swap_stage_ + (size_t) x.stage * stage_bytes_;
         const uint8_t * src = store.blob(x.il, x.in);
         if (!src) throw std::runtime_error("expert cache: the incoming expert has no host copy");
-        CUDA_CHECK(cudaMemcpyAsync(stg, src, bb, cudaMemcpyHostToDevice, copy_));
         uint8_t * dst = layer_base_[x.il] + (size_t) x.slot * sb_[x.il];
-        CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + x.stage, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
-        moe_repack_blobs(stg, bb, swap_ptrs_ + x.stage, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
-                         ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
-                         ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+        if (store.is_rlay(x.il)) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, sb_[x.il], cudaMemcpyHostToDevice, copy_));
+        } else {
+            const Config & cf = m_->cfg;
+            const LayerWeights & L = m_->layers[x.il];
+            const size_t bb = store.blob_bytes(x.il);
+            uint8_t * stg = swap_stage_ + (size_t) x.stage * stage_bytes_;
+            CUDA_CHECK(cudaMemcpyAsync(stg, src, bb, cudaMemcpyHostToDevice, copy_));
+            CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + x.stage, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
+            moe_repack_blobs(stg, bb, swap_ptrs_ + x.stage, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
+                             ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
+                             ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+        }
         CUDA_CHECK(cudaEventCreateWithFlags(&x.done, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventRecord(x.done, copy_));
         slot_expert_[x.il][x.slot] = x.in;
@@ -585,11 +640,22 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
     layer_base_.assign(n_layer_, nullptr);
     resident_l_.assign(n_layer_, 0);
     slot_of_host_.assign((size_t) n_layer_ * n_expert_, -1);
-    // staging for ggml blobs on their way into R slots
+    // staging for ggml blobs on their way into R slots (skipped when every owned layer is already R-layout in RAM)
     stage_n_ = 64;
     stage_bytes_ = std::max(st.max_blob_bytes(), cs_ ? cs_->max_blob_bytes() : (size_t) 0);   // a cold band's blobs may be larger (Q8_0)
-    CUDA_CHECK(cudaMalloc(&stage_, stage_bytes_ * stage_n_));
-    CUDA_CHECK(cudaMalloc(&dst_ptrs_, sizeof(uint8_t *) * stage_n_));
+    all_rlay_ = true;
+    bool need_stage = (cs_ != nullptr);
+    for (int l = l0_; l < l1_; ++l) {
+        if (!st.is_rlay(l)) { all_rlay_ = false; need_stage = true; }
+        else {
+            for (int e : slot_expert_[l])
+                if (!st.blob(l, e)) { need_stage = true; break; }
+        }
+    }
+    if (need_stage) {
+        CUDA_CHECK(cudaMalloc(&stage_, stage_bytes_ * stage_n_));
+        CUDA_CHECK(cudaMalloc(&dst_ptrs_, sizeof(uint8_t *) * stage_n_));
+    }
     resident_ = 0;
     if (cs_) {   // the cold regions: mapped whole, filled from the cold store, numbered after the hot slots
         for (int l = l0_; l < l1_; ++l) {
@@ -867,15 +933,19 @@ int ExpertCache::fill_empty(cudaStream_t s, int max_fills) {
     int started = 0;
     for (const C & c : cands) {
         if (started >= max_fills || started >= swap_n_) break;
-        const LayerWeights & L = m_->layers[c.il];
-        const size_t bb = st_->blob_bytes(c.il);
-        uint8_t * stg = swap_stage_ + (size_t) started * stage_bytes_;
-        CUDA_CHECK(cudaMemcpyAsync(stg, st_->blob(c.il, c.e), bb, cudaMemcpyHostToDevice, copy_));
         uint8_t * dst = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
-        CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + started, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
-        moe_repack_blobs(stg, bb, swap_ptrs_ + started, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
-                         ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
-                         ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+        if (st_->is_rlay(c.il)) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, st_->blob(c.il, c.e), sb_[c.il], cudaMemcpyHostToDevice, copy_));
+        } else {
+            const LayerWeights & L = m_->layers[c.il];
+            const size_t bb = st_->blob_bytes(c.il);
+            uint8_t * stg = swap_stage_ + (size_t) started * stage_bytes_;
+            CUDA_CHECK(cudaMemcpyAsync(stg, st_->blob(c.il, c.e), bb, cudaMemcpyHostToDevice, copy_));
+            CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + started, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
+            moe_repack_blobs(stg, bb, swap_ptrs_ + started, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
+                             ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
+                             ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+        }
         Pending p{c.il, c.slot, c.e, true, nullptr};
         CUDA_CHECK(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventRecord(p.done, copy_));

@@ -20,6 +20,7 @@ GPT4O_RE = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{
             r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 PIPELINES = {
     "qwen35": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE, "ignore_merges": False},
+    "qwen4": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE, "ignore_merges": False},
     "inkling2": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": True},
     "gpt-4o": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": False},
 }

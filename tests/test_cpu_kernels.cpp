@@ -58,6 +58,8 @@ int main(int argc, char ** argv) {
 
 // multi-token kernels vs ggml vec_dot, on real expert rows of each supported format
 #include "cpu/mdot.h"
+#include "kernels/rfmt.h"
+#include "kernels/rfmt_impl.h"
 int test_mdot(const char * path) {
     GgufModel g;
     g.open(path);
@@ -73,29 +75,47 @@ int test_mdot(const char * path) {
         const auto * tr = ggml_get_type_traits_cpu(t.type);
         const auto * ty = ggml_get_type_traits_cpu(tr->vec_dot_type);
         const size_t yrb = ggml_row_size(tr->vec_dot_type, n), rb = t.row_bytes();
-        double maxd = 0;
+        double maxd = 0, maxd_sep = 0;
+        const bool is_q8 = (t.type == GGML_TYPE_Q8_0);
+        const RLayout rl = is_q8 ? r_layout(F_Q8_0, n) : RLayout{};
+        std::vector<uint8_t> rrow(is_q8 ? rl.row_bytes : 1);
         for (int T = 1; T <= 7; ++T) {
             std::vector<std::vector<uint8_t>> yq(T, std::vector<uint8_t>(yrb));
             std::vector<const void *> yp(T);
+            std::vector<std::vector<int8_t>> sq(T, std::vector<int8_t>(n));
+            std::vector<std::vector<float>> sd(T, std::vector<float>(n / 32));
+            std::vector<const int8_t *> sqp(T);
+            std::vector<const float *> sdp(T);
             std::vector<float> x(n);
             for (int k = 0; k < T; ++k) {
                 for (auto & v : x) v = nd(rng);
                 ty->from_float(x.data(), yq[k].data(), n);
                 yp[k] = yq[k].data();
+                if (is_q8) {
+                    quantize_sep_q8_0(x.data(), n, sq[k].data(), sd[k].data());
+                    sqp[k] = sq[k].data();
+                    sdp[k] = sd[k].data();
+                }
             }
             for (int r = 0; r < 32; ++r) {
                 const uint8_t * row = t.data + (size_t) (r * 97 % t.nrows()) * rb;
-                float out[8];
+                float out[8], outs[8];
                 mdot(t.type, n, row, yp.data(), T, out);
+                if (is_q8) {
+                    rfmt_repack_row(rl, row, rrow.data());
+                    mdot_sep_q8_0(n, rrow.data(), rl.off_b, sqp.data(), sdp.data(), T, outs);
+                }
                 for (int k = 0; k < T; ++k) {
                     float ref;
                     tr->vec_dot(n, &ref, 0, row, 0, yp[k], 0, 1);
                     maxd = std::max(maxd, (double) fabsf(out[k] - ref) / (fabsf(ref) + 1e-3));
+                    if (is_q8) maxd_sep = std::max(maxd_sep, (double) fabsf(outs[k] - ref) / (fabsf(ref) + 1.0));
                 }
             }
         }
-        const bool ok = maxd < 1e-4;
-        printf("mdot %-8s %-36s max rel diff vs ggml %.2e %s\n", ggml_type_name(t.type), t.name.c_str(), maxd, ok ? "OK" : "FAIL");
+        const bool ok = maxd < 1e-4 && (!is_q8 || maxd_sep < 5e-3);
+        printf("mdot %-8s %-36s max rel diff vs ggml %.2e%s %s\n", ggml_type_name(t.type), t.name.c_str(), maxd,
+               is_q8 ? (std::string(" (sep_q8 ") + std::to_string(maxd_sep) + ")").c_str() : "", ok ? "OK" : "FAIL");
         fails += !ok;
     }
     return fails;
@@ -126,12 +146,31 @@ void bench_mdot(const char * path) {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 20 / rows * 1000;
         };
         float out[4], acc = 0;
-        printf("%-8s n=%d ns/row (ggml per token / mdot):", ggml_type_name(t.type), n);
-        for (int T = 1; T <= 4; ++T) {
-            const double gt = time([&] { for (int r = 0; r < rows; ++r) for (int k = 0; k < T; ++k) { tr->vec_dot(n, out, 0, t.data + r * rb, 0, yp[k], 0, 1); acc += out[0]; } });
-            const double mt = time([&] { for (int r = 0; r < rows; ++r) { mdot(t.type, n, t.data + r * rb, yp.data(), T, out); acc += out[0]; } });
-            printf("  T%d %.0f / %.0f", T, gt, mt);
+        if (t.type == GGML_TYPE_Q8_0) {
+            const RLayout rl = r_layout(F_Q8_0, n);
+            std::vector<uint8_t> rbuf((size_t) rows * rl.row_bytes);
+            r_repack(rl, t.data, rb, rows, rbuf.data());
+            std::vector<std::vector<int8_t>> sq(4, std::vector<int8_t>(n));
+            std::vector<std::vector<float>> sd(4, std::vector<float>(n / 32));
+            std::vector<const int8_t *> sqp(4);
+            std::vector<const float *> sdp(4);
+            for (int k = 0; k < 4; ++k) { quantize_sep_q8_0(x.data(), n, sq[k].data(), sd[k].data()); sqp[k] = sq[k].data(); sdp[k] = sd[k].data(); }
+            printf("%-8s n=%d ns/row (ggml / mdot / sep_q8):", ggml_type_name(t.type), n);
+            for (int T = 1; T <= 4; ++T) {
+                const double gt = time([&] { for (int r = 0; r < rows; ++r) for (int k = 0; k < T; ++k) { tr->vec_dot(n, out, 0, t.data + r * rb, 0, yp[k], 0, 1); acc += out[0]; } });
+                const double mt = time([&] { for (int r = 0; r < rows; ++r) { mdot(t.type, n, t.data + r * rb, yp.data(), T, out); acc += out[0]; } });
+                const double st = time([&] { for (int r = 0; r < rows; ++r) { mdot_sep_q8_0(n, rbuf.data() + (size_t) r * rl.row_bytes, rl.off_b, sqp.data(), sdp.data(), T, out); acc += out[0]; } });
+                printf("  T%d %.0f / %.0f / %.0f (%.2fx)", T, gt, mt, st, mt / st);
+            }
+            printf(" (%g)\n", acc * 0);
+        } else {
+            printf("%-8s n=%d ns/row (ggml per token / mdot):", ggml_type_name(t.type), n);
+            for (int T = 1; T <= 4; ++T) {
+                const double gt = time([&] { for (int r = 0; r < rows; ++r) for (int k = 0; k < T; ++k) { tr->vec_dot(n, out, 0, t.data + r * rb, 0, yp[k], 0, 1); acc += out[0]; } });
+                const double mt = time([&] { for (int r = 0; r < rows; ++r) { mdot(t.type, n, t.data + r * rb, yp.data(), T, out); acc += out[0]; } });
+                printf("  T%d %.0f / %.0f", T, gt, mt);
+            }
+            printf(" (%g)\n", acc * 0);
         }
-        printf(" (%g)\n", acc * 0);
     }
 }

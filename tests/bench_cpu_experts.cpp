@@ -84,7 +84,8 @@ int main(int argc, char ** argv) {
         for (auto & v : xs) v = nd(rng);
         std::mt19937 r3(11);
         for (int rep = 0; rep < 3; ++rep) {
-            for (int il : {2, 20, 40}) {
+            for (int il : {2, 20, 38}) {
+                if (il >= c.n_layer) continue;
                 std::vector<ExpertTask> tasks;
                 for (int t = 0; t < N; ++t) {
                     std::vector<int> picked;

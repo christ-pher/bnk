@@ -44,7 +44,7 @@ int main(int argc, char ** argv) {
     const int E = (int) gt.ne[0], F = (int) gt.ne[1];
     const size_t g_rb = ggml_row_size(gt.type, E), d_rb = ggml_row_size(dt.type, F);
     const size_t gsz = g_rb * F, dsz = d_rb * E, src_blob = 2 * gsz + dsz;
-    const bool raw = gt.type == GGML_TYPE_MXFP4 || dt.type == GGML_TYPE_MXFP4;
+    const bool raw = (gt.type == GGML_TYPE_MXFP4 || dt.type == GGML_TYPE_MXFP4) || (getenv("BNK_BENCH_RAW") && atoi(getenv("BNK_BENCH_RAW")) != 0);
     const RLayout gl = raw ? RLayout{} : r_layout((int) gt.type, E);
     const RLayout dl = raw ? RLayout{} : r_layout((int) dt.type, F);
     const size_t blob = raw ? src_blob : ((size_t) 2 * F * gl.row_bytes + (size_t) E * dl.row_bytes + 63) / 64 * 64;
@@ -145,7 +145,7 @@ int main(int argc, char ** argv) {
                fl_d / td / 1e9, tg + td, (fl_g + fl_d) / (tg + td) / 1e9);
     };
     std::vector<float> gemv_pairs;
-    if (raw) {
+    if (gt.type == GGML_TYPE_MXFP4 || dt.type == GGML_TYPE_MXFP4) {
         DevBuf<float> x, gu, down, scale_x, scale_h;
         DevBuf<int8_t> quant_x, quant_h;
         DevBuf<half> half_x, half_h;

@@ -70,6 +70,15 @@ BNK_HD static inline void rfmt_repack_row(const RLayout & L, const uint8_t * s, 
         if (used < L.row_bytes) memset(d + used, 0, L.row_bytes - used);
         return;
     }
+    if (L.fmt == F_Q8_0) {
+        for (int sb = 0; sb < n; ++sb) {
+            memcpy(A + 32 * sb, s + 34 * sb + 2, 32);
+            memcpy(B + 2 * sb, s + 34 * sb, 2);
+        }
+        const size_t used = L.off_b + (size_t) 2 * n;
+        if (used < L.row_bytes) memset(d + used, 0, L.row_bytes - used);
+        return;
+    }
     memset(d, 0, L.row_bytes);
     switch (L.fmt) {
         case F_Q4_K:

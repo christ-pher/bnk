@@ -16,8 +16,8 @@
 #include "core/util.h"
 #include "cpu/kernels.h"
 #include "cpu/mdot.h"
-#include "core/util.h"
 #include "ggml-cpu.h"
+#include "kernels/rfmt_impl.h"
 
 namespace bnk {
 
@@ -102,11 +102,30 @@ void ExpertStore::layout(const Model & m) {
     const Config & c = m.cfg;
     layer_off_.resize(c.n_layer);
     blob_.resize(c.n_layer);
+    rlay_.assign(c.n_layer, 0);
+    gl_.assign(c.n_layer, RLayout{});
+    dl_.assign(c.n_layer, RLayout{});
+    gate_bytes_.resize(c.n_layer);
+    up_bytes_.resize(c.n_layer);
+    down_bytes_.resize(c.n_layer);
     total_ = 0;
     max_blob_ = 0;
+    const bool use_sep = sep_q8_enabled();
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerWeights & L = m.layers[il];
-        blob_[il] = (L.gate_bytes + L.up_bytes + L.down_bytes + 63) / 64 * 64;
+        if (use_sep && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0) {
+            rlay_[il] = 1;
+            gl_[il] = r_layout(F_Q8_0, c.n_embd);
+            dl_[il] = r_layout(F_Q8_0, c.n_ff_exp);
+            gate_bytes_[il] = (size_t) c.n_ff_exp * gl_[il].row_bytes;
+            up_bytes_[il] = (size_t) c.n_ff_exp * gl_[il].row_bytes;
+            down_bytes_[il] = (size_t) c.n_embd * dl_[il].row_bytes;
+        } else {
+            gate_bytes_[il] = L.gate_bytes;
+            up_bytes_[il] = L.up_bytes;
+            down_bytes_[il] = L.down_bytes;
+        }
+        blob_[il] = (gate_bytes_[il] + up_bytes_[il] + down_bytes_[il] + 63) / 64 * 64;
         layer_off_[il] = total_;
         total_ += blob_[il] * c.n_expert;
         max_blob_ = std::max(max_blob_, blob_[il]);
@@ -133,15 +152,35 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     const Config & c = m.cfg;
     layer_off_.resize(c.n_layer);
     blob_.resize(c.n_layer);
+    rlay_.assign(c.n_layer, 0);
+    gl_.assign(c.n_layer, RLayout{});
+    dl_.assign(c.n_layer, RLayout{});
+    gate_bytes_.resize(c.n_layer);
+    up_bytes_.resize(c.n_layer);
+    down_bytes_.resize(c.n_layer);
     total_ = 0;
     // with a skip list the arena holds only the experts not skipped (those resident in VRAM without a host copy:
     // docs/DEEPSEEK.md); index_[il][e] is the expert's blob number in its layer, -1 when skipped
     index_.assign(c.n_layer, {});
     free_.assign(c.n_layer, {});
-    int kept = 0;
+    int kept = 0, n_rlay_layers = 0;
+    const bool use_sep = sep_q8_enabled();
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerWeights & L = m.layers[il];
-        blob_[il] = (L.gate_bytes + L.up_bytes + L.down_bytes + 63) / 64 * 64;
+        if (use_sep && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0) {
+            rlay_[il] = 1;
+            gl_[il] = r_layout(F_Q8_0, c.n_embd);
+            dl_[il] = r_layout(F_Q8_0, c.n_ff_exp);
+            gate_bytes_[il] = (size_t) c.n_ff_exp * gl_[il].row_bytes;
+            up_bytes_[il] = (size_t) c.n_ff_exp * gl_[il].row_bytes;
+            down_bytes_[il] = (size_t) c.n_embd * dl_[il].row_bytes;
+            ++n_rlay_layers;
+        } else {
+            gate_bytes_[il] = L.gate_bytes;
+            up_bytes_[il] = L.up_bytes;
+            down_bytes_[il] = L.down_bytes;
+        }
+        blob_[il] = (gate_bytes_[il] + up_bytes_[il] + down_bytes_[il] + 63) / 64 * 64;
         layer_off_[il] = total_;
         index_[il].assign(c.n_expert, -1);
         int n = 0;
@@ -193,16 +232,26 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
     auto worker = [&]() {
         constexpr size_t BUF = 32u << 20;
         uint8_t * buf = stream ? (uint8_t *) aligned_alloc(4096, BUF) : nullptr;
+        std::vector<uint8_t> rbuf;
         for (int j; (j = next.fetch_add(1)) < jobs;) {
             const int il = j / (3 * PARTS), mat = (j / PARTS) % 3, part = j % PARTS;
             const LayerWeights & L = m.layers[il];
             const int e0 = part * c.n_expert / PARTS, e1 = (part + 1) * c.n_expert / PARTS;
             const uint8_t * src = mat == 0 ? L.gate_src : mat == 1 ? L.up_src : L.down_src;
             const size_t sz = mat == 0 ? L.gate_bytes : mat == 1 ? L.up_bytes : L.down_bytes;
-            const size_t dst_off = mat == 0 ? 0 : mat == 1 ? L.gate_bytes : L.gate_bytes + L.up_bytes;
+            const size_t dst_off = mat == 0 ? 0 : mat == 1 ? gate_bytes_[il] : gate_bytes_[il] + up_bytes_[il];
             uint8_t * const dst0 = base_ + layer_off_[il] + dst_off;
+            const bool do_rlay = rlay_[il] != 0;
+            const RLayout RL = do_rlay ? (mat < 2 ? gl_[il] : dl_[il]) : RLayout{};
+            const int nrows = mat < 2 ? c.n_ff_exp : c.n_embd;
+            const size_t src_rb = sz / (size_t) nrows;
+            auto repack_mat = [&](const uint8_t * s_mat, uint8_t * d_mat) {
+                for (int r = 0; r < nrows; ++r)
+                    rfmt_repack_row(RL, s_mat + (size_t) r * src_rb, d_mat + (size_t) r * RL.row_bytes);
+            };
             if (buf) {
                 // each run of kept experts in one read stream, scattered into their blobs as it arrives
+                if (do_rlay && rbuf.size() < sz) rbuf.resize(sz);
                 bool ok = true;
                 for (int e = e0; e < e1 && ok;) {
                     if (index_[il][e] < 0) { ++e; continue; }
@@ -213,7 +262,15 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
                                        [&](const uint8_t * d, size_t off, size_t n) {
                         while (n) {
                             const size_t k = off / sz, within = off % sz, take = std::min(n, sz - within);
-                            memcpy(dst0 + (size_t) index_[il][ea + (int) k] * blob_[il] + within, d, take);
+                            uint8_t * dst_e = dst0 + (size_t) index_[il][ea + (int) k] * blob_[il];
+                            if (!do_rlay) {
+                                memcpy(dst_e + within, d, take);
+                            } else if (within == 0 && take == sz) {
+                                repack_mat(d, dst_e);
+                            } else {
+                                memcpy(rbuf.data() + within, d, take);
+                                if (within + take == sz) repack_mat(rbuf.data(), dst_e);
+                            }
                             d += take; off += take; n -= take;
                         }
                     }, direct);
@@ -229,7 +286,10 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
             madvise((void *) pa, len + ((uintptr_t) s0 - pa), MADV_WILLNEED);
             for (int e = e0; e < e1; ++e) {
                 const int b = index_[il][e];
-                if (b >= 0) memcpy(dst0 + (size_t) b * blob_[il], src + (size_t) e * sz, sz);
+                if (b >= 0) {
+                    if (do_rlay) repack_mat(src + (size_t) e * sz, dst0 + (size_t) b * blob_[il]);
+                    else memcpy(dst0 + (size_t) b * blob_[il], src + (size_t) e * sz, sz);
+                }
             }
             // hand the copied file pages back: at ~192 GiB the page lock below has to migrate pages first and
             // stalls in reclaim with the shards still mapped (pve-container 6.1.15 / kernel 7.0.14-26)
@@ -261,8 +321,9 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
         }
     }
     if (verbose)
-        fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s (copied in %.1f s, %.2f GiB/s, %s), %s\n", n_kept_, total_ / 1073741824.0,
+        fprintf(stderr, "bnk: experts: %d in RAM, %.2f GiB%s%s (copied in %.1f s, %.2f GiB/s, %s), %s\n", n_kept_, total_ / 1073741824.0,
                 spare ? (" with " + std::to_string(spare) + " spare blobs a layer").c_str() : "",
+                n_rlay_layers ? (" [separated Q8_0 R-layout: " + std::to_string(n_rlay_layers) + "/" + std::to_string(c.n_layer) + " layers]").c_str() : "",
                 (t1 - t0) / 1000, total_ / 1073741824.0 / ((t1 - t0) / 1000),
                 !fast_read() ? "through the mapping" : direct_bytes ? (direct ? "read directly" : "read, kept in the page cache")
                              : keep ? "from the page cache" : "from the page cache, handed back",
@@ -454,6 +515,12 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         memset(out, 0, sizeof(float) * T * E);
         return;
     }
+    const bool sep_q8 = st.is_rlay(il) && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0;
+    const RLayout gl = sep_q8 ? st.gate_layout(il) : RLayout{};
+    const RLayout dl = sep_q8 ? st.down_layout(il) : RLayout{};
+    const size_t gbytes = sep_q8 ? st.gate_bytes(il) : L.gate_bytes;
+    const size_t ubytes = sep_q8 ? st.up_bytes(il) : L.up_bytes;
+    const int nsb_E = E / 32, nsb_F = F / 32;
     const auto * tg = ggml_get_type_traits_cpu((ggml_type) L.gate_type);
     const auto * tu = ggml_get_type_traits_cpu((ggml_type) L.up_type);
     const auto * td = ggml_get_type_traits_cpu((ggml_type) L.down_type);
@@ -466,27 +533,44 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
     const int gu_min = gu_multi ? mdot_min_tokens(L.gate_type) : 2, dn_min = dn_multi ? mdot_min_tokens(L.down_type) : 2;
     const size_t xrow = ggml_row_size(xt, E);
     const size_t hrow = down_q2 ? (F / 64) * sizeof(A8P64) : ggml_row_size(td->vec_dot_type, F);
-    const size_t grow = ggml_row_size((ggml_type) L.gate_type, E), urow = ggml_row_size((ggml_type) L.up_type, E);
-    const size_t drow = ggml_row_size((ggml_type) L.down_type, F);
+    const size_t grow = sep_q8 ? gl.row_bytes : ggml_row_size((ggml_type) L.gate_type, E);
+    const size_t urow = sep_q8 ? gl.row_bytes : ggml_row_size((ggml_type) L.up_type, E);
+    const size_t drow = sep_q8 ? dl.row_bytes : ggml_row_size((ggml_type) L.down_type, F);
     auto xfrom = ggml_get_type_traits_cpu(xt)->from_float;
     auto hfrom = ggml_get_type_traits_cpu(td->vec_dot_type)->from_float;
 
-    // group the tasks by expert: one decode of each weight row serves all of the expert's tokens
-    groups_.clear();
-    std::vector<int> gidx(nt);
+    // group the tasks by expert in O(nt): one decode of each weight row serves all of the expert's tokens,
+    // and contiguous group-local slots keep gu_/hq_/tvb inside L1/L2 instead of scattering across nt tasks
+    if ((int) exp_grp_.size() < c.n_expert) exp_grp_.assign(c.n_expert, -1);
+    for (auto & g : groups_) g.clear();
+    int ng = 0;
     for (int i = 0; i < nt; ++i) {
-        int g = 0;
-        while (g < (int) groups_.size() && tasks[groups_[g][0]].expert != tasks[i].expert) ++g;
-        if (g == (int) groups_.size()) groups_.emplace_back();
+        int & g = exp_grp_[tasks[i].expert];
+        if (g < 0) {
+            g = ng++;
+            if (ng > (int) groups_.size()) groups_.emplace_back();
+        }
         groups_[g].push_back(i);
-        gidx[i] = g;
     }
-    const int ng = (int) groups_.size();
+    g_off_.resize(ng + 1);
+    task_slot_.resize(nt);
+    int gpos = 0;
+    for (int gi = 0; gi < ng; ++gi) {
+        exp_grp_[tasks[groups_[gi][0]].expert] = -1;
+        g_off_[gi] = gpos;
+        for (int idx : groups_[gi]) task_slot_[idx] = gpos++;
+    }
+    g_off_[ng] = gpos;
     static const bool prof_on = getenv("BNK_POOL_PROF") != nullptr;
     const double tg1 = now_ms();
 
     gu_.resize((size_t) nt * 2 * F);
-    hq_.resize(hrow * nt + 64);
+    if (sep_q8) {
+        hq_sep_.resize((size_t) nt * F + 64);
+        hd_sep_.resize((size_t) nt * nsb_F + 16);
+    } else {
+        hq_.resize(hrow * nt + 64);
+    }
     if (rows_done_n_ < ng) {
         rows_done_.reset(new std::atomic<int>[ng]);
         rows_done_n_ = ng;
@@ -499,14 +583,25 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
         std::vector<int> mark(T, -1);
         for (int i = 0; i < nt; ++i)
             if (mark[tasks[i].t] < 0) { mark[tasks[i].t] = (int) tok_used.size(); tok_used.push_back(tasks[i].t); }
-        xq_.resize(xrow * tok_used.size());
+        if (sep_q8) {
+            xq_sep_.resize((size_t) tok_used.size() * E + 64);
+            xd_sep_.resize((size_t) tok_used.size() * nsb_E + 16);
+        } else {
+            xq_.resize(xrow * tok_used.size());
+        }
         tok_slot_.assign(mark.begin(), mark.end());
     }
     const int nu = (int) tok_used.size();
     pool_->run([&](int part, int nparts) {
         int b, e;
         split(nu, part, nparts, b, e);
-        for (int u = b; u < e; ++u) xfrom(x + (size_t) tok_used[u] * E, xq_.data() + (size_t) u * xrow, E);
+        if (sep_q8) {
+            for (int u = b; u < e; ++u)
+                quantize_sep_q8_0(x + (size_t) tok_used[u] * E, E, xq_sep_.data() + (size_t) u * E,
+                                  xd_sep_.data() + (size_t) u * nsb_E);
+        } else {
+            for (int u = b; u < e; ++u) xfrom(x + (size_t) tok_used[u] * E, xq_.data() + (size_t) u * xrow, E);
+        }
         split(T, part, nparts, b, e);
         if (e > b) memset(out + (size_t) b * E, 0, sizeof(float) * (size_t) (e - b) * E);
     });
@@ -520,10 +615,16 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
       int b, e;
       for (bool first = true; claim1.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> ysv;
+        thread_local std::vector<const int8_t *> aqv;
+        thread_local std::vector<const float *> adv;
         thread_local std::vector<float> valsv;
         ysv.resize(nt);
+        aqv.resize(nt);
+        adv.resize(nt);
         valsv.resize(nt);
         const void ** ys = ysv.data();
+        const int8_t ** aqp = aqv.data();
+        const float ** adp = adv.data();
         float * vals = valsv.data();
         int g = b;
         while (g < e) {
@@ -531,17 +632,32 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
             const int r_end = std::min(e, (gi + 1) * 2 * F);
             const std::vector<int> & grp = groups_[gi];
             const int n = (int) grp.size();
+            const int s0 = g_off_[gi];
             const uint8_t * blob = st.blob(il, tasks[grp[0]].expert);
-            for (int k = 0; k < n; ++k) ys[k] = xq_.data() + (size_t) tok_slot_[tasks[grp[k]].t] * xrow;
-            for (; g < r_end; ++g) {
-                const int r = g - gi * 2 * F;
-                const uint8_t * w = r < F ? blob + (size_t) r * grow : blob + L.gate_bytes + (size_t) (r - F) * urow;
-                if (gu_multi && n >= gu_min) {
-                    mdot(L.gate_type, E, w, ys, n, vals);
-                } else {
-                    for (int k = 0; k < n; ++k) (r < F ? tg : tu)->vec_dot(E, &vals[k], 0, w, 0, ys[k], 0, 1);
+            if (sep_q8) {
+                for (int k = 0; k < n; ++k) {
+                    const int slot = tok_slot_[tasks[grp[k]].t];
+                    aqp[k] = xq_sep_.data() + (size_t) slot * E;
+                    adp[k] = xd_sep_.data() + (size_t) slot * nsb_E;
                 }
-                for (int k = 0; k < n; ++k) gu_[(size_t) grp[k] * 2 * F + r] = vals[k];
+                for (; g < r_end; ++g) {
+                    const int r = g - gi * 2 * F;
+                    const uint8_t * w = r < F ? blob + (size_t) r * grow : blob + gbytes + (size_t) (r - F) * urow;
+                    mdot_sep_q8_0(E, w, gl.off_b, aqp, adp, n, vals);
+                    for (int k = 0; k < n; ++k) gu_[(size_t) (s0 + k) * 2 * F + r] = vals[k];
+                }
+            } else {
+                for (int k = 0; k < n; ++k) ys[k] = xq_.data() + (size_t) tok_slot_[tasks[grp[k]].t] * xrow;
+                for (; g < r_end; ++g) {
+                    const int r = g - gi * 2 * F;
+                    const uint8_t * w = r < F ? blob + (size_t) r * grow : blob + gbytes + (size_t) (r - F) * urow;
+                    if (gu_multi && n >= gu_min) {
+                        mdot(L.gate_type, E, w, ys, n, vals);
+                    } else {
+                        for (int k = 0; k < n; ++k) (r < F ? tg : tu)->vec_dot(E, &vals[k], 0, w, 0, ys[k], 0, 1);
+                    }
+                    for (int k = 0; k < n; ++k) gu_[(size_t) (s0 + k) * 2 * F + r] = vals[k];
+                }
             }
             const int mine = r_end - std::max(b, gi * 2 * F);
             if (rows_done_[gi].fetch_add(mine, std::memory_order_acq_rel) + mine == 2 * F) {
@@ -549,7 +665,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                 const int ex0 = tasks[grp[0]].expert;
                 const float sg = L.exp_sgate.empty() ? 1.f : L.exp_sgate[ex0], su = L.exp_sup.empty() ? 1.f : L.exp_sup[ex0];
                 for (int k = 0; k < n; ++k) {
-                    float * gu = gu_.data() + (size_t) grp[k] * 2 * F;
+                    const int gs = s0 + k;
+                    float * gu = gu_.data() + (size_t) gs * 2 * F;
                     if (g_cpu_limit > 0.f) {
                         const float lim = g_cpu_limit;
                         for (int r = 0; r < F; ++r)
@@ -557,8 +674,10 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                     } else {
                         for (int r = 0; r < F; ++r) gu[r] = silu(gu[r] * sg) * gu[F + r] * su;
                     }
-                    if (down_q2) quantize_a8p64(gu, F, (A8P64 *) (hq_.data() + grp[k] * hrow));
-                    else hfrom(gu, hq_.data() + grp[k] * hrow, F);
+                    if (sep_q8)
+                        quantize_sep_q8_0(gu, F, hq_sep_.data() + (size_t) gs * F, hd_sep_.data() + (size_t) gs * nsb_F);
+                    else if (down_q2) quantize_a8p64(gu, F, (A8P64 *) (hq_.data() + (size_t) gs * hrow));
+                    else hfrom(gu, hq_.data() + (size_t) gs * hrow, F);
                 }
             }
         }
@@ -573,11 +692,17 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
       int b, e;
       for (bool first = true; claim2.next(part, nparts, first, b, e); first = false) {
         thread_local std::vector<const void *> hsv;
+        thread_local std::vector<const int8_t *> hqv;
+        thread_local std::vector<const float *> hdv;
         thread_local std::vector<float> valsv, tvv;
         hsv.resize(nt);
+        hqv.resize(nt);
+        hdv.resize(nt);
         valsv.resize(nt);
         tvv.resize(nt);
         const void ** hs = hsv.data();
+        const int8_t ** hqp = hqv.data();
+        const float ** hdp = hdv.data();
         float * vals = valsv.data();
         float * tv = tvv.data();
         // Blocked over output rows when many tasks share the layer (prompt windows): each group's activation rows
@@ -595,24 +720,37 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                 for (int gi = 0; gi < ng; ++gi) {
                     const std::vector<int> & grp = groups_[gi];
                     const int n = (int) grp.size();
-                    const uint8_t * w0 = st.blob(il, tasks[grp[0]].expert) + L.gate_bytes + L.up_bytes;
-                    for (int k = 0; k < n; ++k) hs[k] = hq_.data() + grp[k] * hrow;
+                    const int s0 = g_off_[gi];
+                    const uint8_t * w0 = st.blob(il, tasks[grp[0]].expert) + gbytes + ubytes;
                     const float sd = L.exp_sdown.empty() ? 1.f : L.exp_sdown[tasks[grp[0]].expert];
-                    for (int rr = 0; rr < nr; ++rr) {
-                        const uint8_t * w = w0 + (size_t) (r0 + rr) * drow;
-                        if (dn_multi && n >= dn_min) {
-                            mdot(L.down_type, F, w, hs, n, vals);
-                        } else if (down_q2) {
-                            for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
-                        } else {
-                            for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                    if (sep_q8) {
+                        for (int k = 0; k < n; ++k) {
+                            hqp[k] = hq_sep_.data() + (size_t) (s0 + k) * F;
+                            hdp[k] = hd_sep_.data() + (size_t) (s0 + k) * nsb_F;
                         }
-                        for (int k = 0; k < n; ++k) tvb[(size_t) grp[k] * rb_cfg + rr] = vals[k] * sd;
+                        for (int rr = 0; rr < nr; ++rr) {
+                            const uint8_t * w = w0 + (size_t) (r0 + rr) * drow;
+                            mdot_sep_q8_0(F, w, dl.off_b, hqp, hdp, n, vals);
+                            for (int k = 0; k < n; ++k) tvb[(size_t) (s0 + k) * rb_cfg + rr] = vals[k] * sd;
+                        }
+                    } else {
+                        for (int k = 0; k < n; ++k) hs[k] = hq_.data() + (size_t) (s0 + k) * hrow;
+                        for (int rr = 0; rr < nr; ++rr) {
+                            const uint8_t * w = w0 + (size_t) (r0 + rr) * drow;
+                            if (dn_multi && n >= dn_min) {
+                                mdot(L.down_type, F, w, hs, n, vals);
+                            } else if (down_q2) {
+                                for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
+                            } else {
+                                for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                            }
+                            for (int k = 0; k < n; ++k) tvb[(size_t) (s0 + k) * rb_cfg + rr] = vals[k] * sd;
+                        }
                     }
                 }
                 for (int i = 0; i < nt; ++i) {
                     float * o = out + (size_t) tasks[i].t * E + r0;
-                    const float * t = tvb.data() + (size_t) i * rb_cfg;
+                    const float * t = tvb.data() + (size_t) task_slot_[i] * rb_cfg;
                     const float wi = tasks[i].w;
                     for (int rr = 0; rr < nr; ++rr) o[rr] += wi * t[rr];
                 }
@@ -623,19 +761,28 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
             for (int gi = 0; gi < ng; ++gi) {
                 const std::vector<int> & grp = groups_[gi];
                 const int n = (int) grp.size();
-                const uint8_t * w = st.blob(il, tasks[grp[0]].expert) + L.gate_bytes + L.up_bytes + (size_t) r * drow;
-                for (int k = 0; k < n; ++k) hs[k] = hq_.data() + grp[k] * hrow;
-                if (dn_multi && n >= dn_min) {
-                    mdot(L.down_type, F, w, hs, n, vals);
-                } else if (down_q2) {
-                    for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
+                const int s0 = g_off_[gi];
+                const uint8_t * w = st.blob(il, tasks[grp[0]].expert) + gbytes + ubytes + (size_t) r * drow;
+                if (sep_q8) {
+                    for (int k = 0; k < n; ++k) {
+                        hqp[k] = hq_sep_.data() + (size_t) (s0 + k) * F;
+                        hdp[k] = hd_sep_.data() + (size_t) (s0 + k) * nsb_F;
+                    }
+                    mdot_sep_q8_0(F, w, dl.off_b, hqp, hdp, n, vals);
                 } else {
-                    for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                    for (int k = 0; k < n; ++k) hs[k] = hq_.data() + (size_t) (s0 + k) * hrow;
+                    if (dn_multi && n >= dn_min) {
+                        mdot(L.down_type, F, w, hs, n, vals);
+                    } else if (down_q2) {
+                        for (int k = 0; k < n; ++k) vals[k] = dot_q2_0(w, (const A8P64 *) hs[k], F);
+                    } else {
+                        for (int k = 0; k < n; ++k) td->vec_dot(F, &vals[k], 0, w, 0, hs[k], 0, 1);
+                    }
                 }
                 const float sd = L.exp_sdown.empty() ? 1.f : L.exp_sdown[tasks[grp[0]].expert];
-                for (int k = 0; k < n; ++k) tv[grp[k]] = vals[k] * sd;
+                for (int k = 0; k < n; ++k) tv[s0 + k] = vals[k] * sd;
             }
-            for (int i = 0; i < nt; ++i) out[(size_t) tasks[i].t * E + r] += tasks[i].w * tv[i];
+            for (int i = 0; i < nt; ++i) out[(size_t) tasks[i].t * E + r] += tasks[i].w * tv[task_slot_[i]];
         }
       }
     });
