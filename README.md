@@ -6,14 +6,16 @@ Anthropic-compatible server and a live dashboard. It runs mixture-of-experts mod
 splitting them across the GPUs, host RAM and the CPU, and serves several agents at once with their conversations
 kept between turns.
 
-Four engines, one server:
+Six engines, one server:
 
 * **Inkling 2 Mini**: Thinking Machines' looped MoE, entirely in VRAM, up to its native **1M-token context**
-* **Qwen3.8-Flash-Next**: the 80B-class MoE, experts tiered across VRAM, RAM and the CPU
-* **Qwen3.8-27B**: the dense model, tensor parallel over two cards
+* **Qwen3.8-Flash-Next & Qwen4-35B-A3B**: 35B–80B-class MoEs, experts resident in VRAM or tiered across VRAM, RAM and the CPU
+* **Mistral 5 Nano (NemoChonk-Nano-95B-A7B)**: 95B MXFP4 hybrid Gated DeltaProduct + sparse-MQA (DSA) MoE, pipelined across GPUs (with automatic hybrid VRAM/RAM offloading on 16 GB cards)
+* **Muse-Glimmer-1.5-30B**: Meta's 30B dense 3:1 SWA+NoPE hybrid, tensor parallel over two cards, up to its native **1M-token context**
+* **Qwen3.8-27B**: the dense hybrid model, tensor parallel over two cards
 * **DeepSeek-V4.1-Flash**: 763B parameters on two V100s, its 110 GB Engram tables read from the NVMe
 
-All of them read **images**, and all of them draft with their own speculative-decoding heads.
+Every engine drafts with its own speculative-decoding head, and Inkling, Qwen, Mistral 5 Nano, and DeepSeek all read **images**.
 
 **Contents:** [Best numbers](#best-numbers) · [Quick start](#quick-start) · [Requirements](#requirements) ·
 [Models](#models) · [Using it](#using-it) · [Your own settings](#your-own-settings) · [How it works](#how-it-works) ·
@@ -33,8 +35,9 @@ AMD EPYC 7402 (24 cores), 192 GB of DDR4, Ubuntu 24.04, CUDA 12.8.
 | Qwen3.8-Flash-Next UD-IQ3_XXS | `./run.sh ud-iq3_xxs` | as IQ3_S (NLL 1-5% lower) | as IQ3_S | 256K |
 | Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; **85.0 tok/s** pbench steady-state with separated Q8_0 R-layout), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s, ~2.5K in 5.7 s | 256K |
 | **Qwen4-35B-A3B** UD-Q8_K_XL | `./run.sh qwen4` | **145 tok/s** (greedy, MTP drafting); 132 at 123K of context | **3,929 tok/s** at 2.5K, 4,810 at 8K, 5,573 at 33K, 5,493 at 136K; a ~2.5K follow-up at 3,730 tok/s | **786,432** (one slot; or 2-3 x 262K, 4 x 196K, 6 x 128K) |
+| **Mistral 5 Nano** MXFP4/Q8_0 | `./run.sh nano` | **189 tok/s** greedy, **169 tok/s** served (built-in MTP); two agents **239 tok/s** together (two-lane pipelined) | **3,991 tok/s** at 10.8K, **4,571 tok/s** at 20.5K (2-stage pipelined) | **256K × 2** (FP16; 3 × 256K Q8) |
 | **Qwen3.8-27B** Q8_0 (dense) | `./run.sh qwen27b` | **104 tok/s** (greedy, MTP drafting); 88-91 served | 1,333 tok/s at 3K, 970 at 64K | 256K |
-| **Muse-Glimmer-1.5-30B** Q8_0 (dense) | `./run.sh muse` | **112-126 tok/s** (greedy code/math/prose, DFlash-2 `block=16`); **88 tok/s** served median (`102-134` code/math), 131-146 across 2-4 slots | **1,405 tok/s** at 4.5K, 1,395 at 16K, 1,168 at 60K, 943 at 125K | **256K × 4** (or 2 × 1M) |
+| **Muse-Glimmer-1.5-30B** Q8_0 (dense) | `./run.sh muse` | **112-126 tok/s** (greedy code/math/prose, DFlash-2 `block=16`); **88 tok/s** served median (`102-134` code/math), 131-146 across 2-4 slots | **1,633 tok/s** at 4K, 1,583 at 16K, 1,434 at 64K, 1,224 at 128K (`+662 @ 64K` follow-up 1,064 tok/s) | **256K × 4** (or 2 × 1M) |
 | **DeepSeek-V4.1-Flash** IQ2_XS | `./run.sh ds-xs` | ~42 tok/s (one agent), code 45-52; two agents 45 tok/s together | **1,441 tok/s** at 19K, 1,347 at 84K; a later turn at 120K of context in 2-6 s | 256K |
 
 "Greedy" is the engine on its own with deterministic decoding; "served" goes through the HTTP server with the
@@ -75,9 +78,9 @@ bnk is running (inkling, PID 12345)
 
 | | |
 |---|---|
-| GPU | NVIDIA V100 (sm_70), 32 GB. Two for Inkling, the 27B, DeepSeek and Flash-Next Q8_0; Flash-Next IQ3_S also runs on one. Other GPUs are untested. |
+| GPU | NVIDIA V100 (sm_70), 32 GB. Two for Inkling, Qwen4, Mistral 5 Nano, Muse-Glimmer, the 27B, DeepSeek and Flash-Next Q8_0; Flash-Next IQ3_S also runs on one, and Mistral 5 Nano supports 2 × 16 GB V100s via automatic hybrid VRAM/RAM offloading. Other GPUs are untested. |
 | Driver, CUDA | NVIDIA 570 or newer, **CUDA 12.x** (CUDA 13 dropped the V100). `setup.sh` installs both on Ubuntu 22.04/24.04. |
-| RAM | Inkling, 27B: modest (their weights live in VRAM). Flash-Next IQ3_S: 64 GB (its 47 GB of experts are page-locked). DeepSeek, Flash-Next Q8_0: measured with 192 GB. |
+| RAM | Inkling, 27B, Muse-Glimmer: modest (their weights live in VRAM). Mistral 5 Nano (2 × 32 GB): modest (64 GB if offloading on 16 GB cards). Flash-Next IQ3_S: 64 GB (its 47 GB of experts are page-locked). DeepSeek, Flash-Next Q8_0: measured with 192 GB. |
 | CPU | x86_64 with AVX2. |
 | Disk | the model (23-266 GB), plus ~6 GB for Flash-Next's MTP draft layer. |
 
@@ -94,6 +97,7 @@ at v0.1; `docs/HISTORY.md`) and 1,455 tok/s on a 16K prompt (IQ3_S, v0.6.10).
 | `ud-iq3_xxs` | [Qwen3.8-Flash-Next UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 84 GB | the same size and speed as IQ3_S, NLL 1-5% lower |
 | `flash-q8` | [Qwen3.8-Flash-Next Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (Unsloth) | 188 GB | near-lossless; most experts in RAM |
 | `qwen4` | [Qwen4-35B-A3B UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Unsloth) | 63 GB | both GPUs, every weight in VRAM, the 22 GB n-gram table in RAM; slot presets in `configs/examples/`: `qwen4-384k` (2 x 393,216), `qwen4-256k3` (3 x 262,144), `qwen4-196k` (4 x 196,608), `qwen4-128k` (6 x 131,072); smaller K/V caches (`--kv-type` / `BNK_KV_TYPE`, opt-in, fp16 stays the default; quality in `bench/kv/README.md`): `qwen4-q8kv-608k` (q8, 2 x 622,592), `qwen4-fp8kv-640k` (fp8, 2 x 655,360), `qwen4-fp4kv-896k` (NVFP4, 2 x 917,504), `qwen4-fp4kv-448k` (NVFP4, 4 x 458,752), `qwen4-fp4kv-1m` (NVFP4, 1 x 1,048,576); MTP drafter: `.venv/bin/python tools/build_mtp.py --repo Qwen/Qwen4-35B-A3B --experts q8_0 --out ~/.cache/bnk/mtp/mtp-qwen4-35b-a3b-q8_0.gguf` (`bench/qwen4/PLAN.md`) |
+| `nano` | [Mistral 5 Nano MXFP4/Q8_0](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral / NVIDIA) | 55 GB | 95B-A7B hybrid GDP + sparse-MQA MoE with built-in MTP & Pixtral vision (`docs/NEMOCHONK.md`); converted via `tools/convert_nemochonk.py`; presets: `nano-q8` (3 × 256K Q8), `nano-400k`, `nano-16gb` (2 × 16 GB offload), `nano-bnkv` (2 × 512K) |
 | `qwen27b` | [Qwen3.8-27B Q8_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (Unsloth) | 29 GB | dense, tensor parallel (`docs/DENSE.md`); `qwen27b-kv8`: 8-bit KV, four slots |
 | `muse` | [Muse-Glimmer-1.5-30B Q8_0](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (Unsloth) | 31 GB | dense 3:1 SWA+NoPE hybrid, TP=2 + DFlash-2 Q4_K_M (`docs/MUSE.md`); 4 × 256K FP16 KV; `muse-1m` (2 × 1M), `muse-512k` (4 × 512K), `muse-1m4` (4 × 1M Q8 KV) |
 | `ds-xs` | [DeepSeek-V4.1-Flash GSQ-RCO IQ2_XS](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (ISTA-DASLab) | 266 GB | with the 111 GB Engram file (`docs/DEEPSEEK.md`); the DSpark drafter is converted once (`docs/DSPARK.md`); `ds-xs-v100`: a tuned preset |
@@ -107,9 +111,10 @@ at v0.1; `docs/HISTORY.md`) and 1,455 tok/s on a 16K prompt (IQ3_S, v0.6.10).
 
 Models go to the Hugging Face cache (`~/.cache/huggingface/hub`), so a model already downloaded with `hf` is found
 as it is; `--dir` puts them in a folder of your own instead. Gated models need `.venv/bin/hf auth login` after
-accepting the model's terms on its page. Supported architectures: `qwen4exp` (Flash-Next and fine-tunes), `qwen35`
-(the dense Qwen3.8), `deepseek41`, `inkling2_loop`; `./run.sh /path/to/model-00001-of-0000N.gguf` runs one without a
-config.
+accepting the model's terms on its page. Supported architectures: `qwen4exp` (Flash-Next, Qwen4-35B-A3B, and
+fine-tunes), `qwen35` (the dense Qwen3.8), `deepseek41` (DeepSeek-V4.1-Flash), `inkling2_loop` (Inkling 2 Mini),
+`nemochonk` (Mistral 5 Nano), and `muse-glimmer` (Muse-Glimmer-1.5-30B);
+`./run.sh /path/to/model-00001-of-0000N.gguf` runs one without a config.
 
 ## Using it
 
@@ -186,17 +191,18 @@ Details: `configs/local/README.md`, `configs/examples/README.md`. If you edited 
   every engine in `bnk` — enabling 512K–1M+ multi-slot contexts with near-FP16 accuracy and zero calibration.
 * **Native AVX2 tokenization (`toks`, `docs/TOKS.md`).** All supported tokenizer families (`qwen35`, `qwen4`,
   `inkling2`/`gpt-4o`, `joyai-llm`, and `tekken`) run bit-exact through `toks` AVX2 kernels (3–41× faster than Python).
-* **Two GPUs.** Flash-Next splits its layers between the cards; the 27B and Inkling run tensor parallel (half of
-  every layer on each card, the partial sums exchanged by direct GPU-to-GPU copies).
-* **Speculative decoding** with each model's own draft head (MTP, DSpark, DFlash2) plus prompt-lookup drafts,
+* **Two GPUs.** Flash-Next, Qwen4, DeepSeek, and Mistral 5 Nano split their layers across the cards as a pipeline;
+  Qwen3.8-27B, Inkling, and Muse-Glimmer run tensor parallel (half of every layer on each card, the partial sums
+  exchanged by direct GPU-to-GPU copies).
+* **Speculative decoding** with each model's own draft head (MTP, DSpark, DFlash-2) plus prompt-lookup drafts,
   verified in one pass, with exact rejection sampling: the output distribution is the model's own.
 * **Kernels for Volta.** Quantized weights repacked for coalesced loads, tensor-core (mma.m8n8k4) attention and
   expert GEMMs for prompts, CUDA graphs for decode, sampling on the GPU.
 * **Conversations.** State is snapshotted where each turn begins and parked in RAM (DeepSeek: also on disk) when
   more conversations take turns than there are slots; a turn resumes in a fraction of a second.
 
-The design in detail: `docs/ARCHITECTURE.md` (Flash-Next), `docs/DUAL-GPU.md`, `docs/DENSE.md`, `docs/DEEPSEEK.md`,
-`docs/INKLING-PLAN.md`, `docs/VISION.md`.
+The design in detail: `docs/ARCHITECTURE.md` (Flash-Next / Qwen4), `docs/DUAL-GPU.md`, `docs/DENSE.md`,
+`docs/DEEPSEEK.md`, `docs/INKLING-PLAN.md`, `docs/NEMOCHONK.md`, `docs/MUSE.md`, `docs/VISION.md`.
 
 ## Troubleshooting
 
@@ -224,18 +230,19 @@ Questions and bug reports: [GitHub issues](https://github.com/christ-pher/bnk/is
 | `docs/ROADMAP.md` | what was measured, what changed, what is next |
 | `docs/HISTORY.md` | what each version changed, with the numbers of the time |
 | `docs/ARCHITECTURE.md`, `DUAL-GPU.md` | the Flash-Next engine; several GPUs |
-| `docs/INKLING-PLAN.md`, `DENSE.md`, `DEEPSEEK.md`, `DSPARK.md` | the other engines and DeepSeek's drafter |
+| `docs/INKLING-PLAN.md`, `DENSE.md`, `DEEPSEEK.md`, `DSPARK.md`, `NEMOCHONK.md`, `MUSE.md` | the other five engines and DeepSeek's drafter |
 | `docs/BNKV.md`, `bnkv/` | universal `bnkv` KV-cache compression (PR-DREA / zero-host E8-DSO) and standalone MIT library |
 | `docs/TOKS.md` | native AVX2 `toks` tokenization across all model families |
 | `docs/VISION.md`, `NVFP4.md`, `EXPERT-MIX.md`, `LORA.md`, `SERVICE.md` | images, NVFP4 models, mixed expert formats, LoRA, running as a service |
 
-Repository: `src/` the engines and kernels (`core`, `kernels`, `cpu`, `engine` for Flash-Next, `dense`, `deepseek`,
-`inkling`, `vision`, `server`), `serve/` the HTTP server and dashboard, `configs/` the models, `tools/` the CLI and
-model tools, `tests/` kernel tests and benchmarks, `third_party/ggml` (MIT).
+Repository: `src/` the engines and kernels (`core`, `kernels`, `cpu`, `engine` for Flash-Next / Qwen4, `dense`,
+`deepseek`, `inkling`, `chonk`, `muse`, `vision`, `server`), `serve/` the HTTP server and dashboard, `configs/` the
+models, `tools/` the CLI and model tools, `tests/` kernel tests and benchmarks, `third_party/ggml` (MIT).
 
 ## Credits
 
-The models are Qwen's, DeepSeek's and Thinking Machines'; the quantizations ISTA-DASLab's and Unsloth's. bnk
+The models are Qwen's, DeepSeek's, Thinking Machines', Mistral / NVIDIA's, and Meta's; the quantizations
+ISTA-DASLab's and Unsloth's. bnk
 vendors [ggml](https://github.com/ggml-org/ggml) (MIT) for its CPU quantization formats and GGUF parser, and uses
 [llama.cpp](https://github.com/ggml-org/llama.cpp) as its numerical reference. Thanks to everyone who reports issues
 and sends fixes.
