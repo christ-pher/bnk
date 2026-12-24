@@ -31,7 +31,7 @@ AMD EPYC 7402 (24 cores), 192 GB of DDR4, Ubuntu 24.04, CUDA 12.8.
 | ↳ at its native context | `./run.sh inkling-1m` | 27 tok/s at 1M of context | a 998K-token prompt in 27 min (613 tok/s), its needle found | **1,048,576**, replies up to 65,536 tokens |
 | **Qwen3.8-Flash-Next** IQ3_S | `./run.sh iq3_s` | **153 tok/s** at 4K of context, 115 at 64K (greedy); ~106 served | **2,930 tok/s** (64K in 22 s); a follow-up turn starts in **0.5 s** | 256K |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | `./run.sh ud-iq3_xxs` | as IQ3_S (NLL 1-5% lower) | as IQ3_S | 256K |
-| Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; 56.6 in v0.6.11), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s, ~2.5K in 7.0 s | 256K |
+| Qwen3.8-Flash-Next Q8_0 | `./run.sh flash-q8` | **~69 tok/s** served (temperature 1; **85.0 tok/s** pbench steady-state with separated Q8_0 R-layout), two agents ~93-97 together | **1,606 tok/s** at 64K, 1,707 at 128K, 1,673 at 246K (most experts streamed from RAM); a ~250-token follow-up in 1.3 s, ~2.5K in 5.7 s | 256K |
 | **Qwen4-35B-A3B** UD-Q8_K_XL | `./run.sh qwen4` | **145 tok/s** (greedy, MTP drafting); 132 at 123K of context | **3,929 tok/s** at 2.5K, 4,810 at 8K, 5,573 at 33K, 5,493 at 136K; a ~2.5K follow-up at 3,730 tok/s | **786,432** (one slot; or 2-3 x 262K, 4 x 196K, 6 x 128K) |
 | **Qwen3.8-27B** Q8_0 (dense) | `./run.sh qwen27b` | **104 tok/s** (greedy, MTP drafting); 88-91 served | 1,333 tok/s at 3K, 970 at 64K | 256K |
 | **Muse-Glimmer-1.5-30B** Q8_0 (dense) | `./run.sh muse` | **112-126 tok/s** (greedy code/math/prose, DFlash-2 `block=16`); **88 tok/s** served median (`102-134` code/math), 131-146 across 2-4 slots | **1,405 tok/s** at 4.5K, 1,395 at 16K, 1,168 at 60K, 943 at 125K | **256K × 4** (or 2 × 1M) |
@@ -176,9 +176,16 @@ Details: `configs/local/README.md`, `configs/examples/README.md`. If you edited 
 
 ## How it works
 
-* **Tiered experts (Flash-Next, DeepSeek).** The dense weights and the hottest experts live on the GPUs, every
-  expert in page-locked RAM; misses run on the CPU's AVX2 kernels while the GPU carries on, and experts stream over
-  PCIe while a prompt is read. The resident set follows the routing as you use it.
+* **Tiered experts (Flash-Next, DeepSeek, NemoChonk).** The dense weights and the hottest experts live on the GPUs,
+  every expert in page-locked RAM; Q8_0 MoE layers are stored directly in GPU-native separated R-layout in host RAM
+  for zero-repack direct PCIe DMA (chunk-yielded so background swaps never starve MTP drafting), coalesced tensor-core
+  staged prefill, and 2-pass linear-sweep AVX2 CPU kernels. The resident set follows the routing as you use it.
+* **Universal `bnkv` KV-cache compression (`--kv-type bnkv`, `docs/BNKV.md`, standalone MIT library in `bnkv/`).**
+  Progressive Residual Dual-Regime Exact Attention (PR-DREA) compresses KV VRAM by **3.88×–4.49×** vs FP16 (with a
+  4× smaller Q8ResC hot cache and 3× smaller rotated E8 host residual, plus zero-host `bnkv6`/`bnkv5` modes) across
+  every engine in `bnk` — enabling 512K–1M+ multi-slot contexts with near-FP16 accuracy and zero calibration.
+* **Native AVX2 tokenization (`toks`, `docs/TOKS.md`).** All supported tokenizer families (`qwen35`, `qwen4`,
+  `inkling2`/`gpt-4o`, `joyai-llm`, and `tekken`) run bit-exact through `toks` AVX2 kernels (3–41× faster than Python).
 * **Two GPUs.** Flash-Next splits its layers between the cards; the 27B and Inkling run tensor parallel (half of
   every layer on each card, the partial sums exchanged by direct GPU-to-GPU copies).
 * **Speculative decoding** with each model's own draft head (MTP, DSpark, DFlash2) plus prompt-lookup drafts,
@@ -218,6 +225,8 @@ Questions and bug reports: [GitHub issues](https://github.com/christ-pher/bnk/is
 | `docs/HISTORY.md` | what each version changed, with the numbers of the time |
 | `docs/ARCHITECTURE.md`, `DUAL-GPU.md` | the Flash-Next engine; several GPUs |
 | `docs/INKLING-PLAN.md`, `DENSE.md`, `DEEPSEEK.md`, `DSPARK.md` | the other engines and DeepSeek's drafter |
+| `docs/BNKV.md`, `bnkv/` | universal `bnkv` KV-cache compression (PR-DREA / zero-host E8-DSO) and standalone MIT library |
+| `docs/TOKS.md` | native AVX2 `toks` tokenization across all model families |
 | `docs/VISION.md`, `NVFP4.md`, `EXPERT-MIX.md`, `LORA.md`, `SERVICE.md` | images, NVFP4 models, mixed expert formats, LoRA, running as a service |
 
 Repository: `src/` the engines and kernels (`core`, `kernels`, `cpu`, `engine` for Flash-Next, `dense`, `deepseek`,

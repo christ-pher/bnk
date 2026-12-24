@@ -1,6 +1,16 @@
-# bnkv: Dual-Regime Exact Attention KV Cache (`--kv-type bnkv`)
+# bnkv: Universal KV-Cache Compression (`--kv-type bnkv`)
 
-`bnkv` is `bnk`'s custom, universal KV-cache compression engine (**Dual-Regime Exact Attention**). It compresses KV VRAM by **3.88×–3.94×** vs FP16 (**~2× smaller than `--kv8`**) while matching or beating Q8 accuracy across **every single model family in `bnk`** — with **zero training, zero calibration files, zero weight modifications, and 100% needle-in-a-haystack recall**.
+`bnkv` is `bnk`'s custom, universal KV-cache compression engine (**Progressive Residual Dual-Regime Exact Attention / PR-DREA**, plus zero-host E8-DSO modes). It compresses KV VRAM by **3.88×–4.49×** vs FP16 (**2×+ smaller than `--kv8`**) while matching or beating Q8 accuracy across **every single model family in `bnk`** — with **zero training, zero calibration files, zero weight modifications, and 100% needle-in-a-haystack recall**.
+
+## KV Modes (`--kv-type` / `BNK_KV_TYPE`)
+
+| Mode | Architecture | KV VRAM Ratio | Host RAM | Notes |
+|---|---|---:|---:|---|
+| **`bnkv`** *(default)* | **PR-DREA** (`WHT-4/4` + 16K Q8ResC LRU cache + Rotated `E8-32(4)` host residual) | **3.88×–3.94×** (+4× smaller cache) | **3.0× smaller** than FP16 | Best all-around long-context mode (`tau=3e-4`, higher precision than `bnko`) |
+| **`bnkv3`** | **PR-DREA Compact** (`K4/V3` + 16K Q8ResC LRU cache + Rotated `E8-32(4)` host residual) | **4.41×–4.49×** (+4× smaller cache) | **3.0× smaller** than FP16 | Maximum VRAM compression for ultra-long / multi-slot contexts |
+| **`bnko`** | **Original DREA** (`WHT-4/4` + 32K FP16 LRU cache + FP16 pinned host archive) | **3.88×–3.94×** | 1.0× FP16 | Original FP16-host DREA (`tau=1e-3`, exact FP16 host archive) |
+| **`bnkv6`** | **Zero-Host E8-DSO 6+4** (`K64(4)/V64(4)` + RoPE-safe DiagBW, 35.03 dB SNR) | **2.51×–2.55×** | **0 B** | Pure VRAM, zero host RAM, zero Pass-2 refinement |
+| **`bnkv5`** | **Zero-Host E8-DSO 45/32** (`K45(4)/V32(4)` + RoPE-safe DiagBW) | **2.84×–2.89×** | **0 B** | Pure VRAM, higher compression, zero host RAM |
 
 ## Usage
 
@@ -8,10 +18,14 @@
 # Works across ALL bnk engines (Muse-Glimmer, Inkling-2, Qwen4/3.8 MoE & Dense, NemoChonk/Mistral-5, DeepSeek-V4.1)
 ./build/bnk run --model <model.gguf> --kv-type bnkv --ctx 524288 --gpus 0,1
 
+# Compact PR-DREA K4/V3 or pure-VRAM zero-host modes:
+./build/bnk run --model <model.gguf> --kv-type bnkv3 --ctx 1048576 --gpus 0,1
+./build/bnk run --model <model.gguf> --kv-type bnkv6 --ctx 524288 --gpus 0,1
+
 # Or via environment variable:
 BNK_KV_TYPE=bnkv ./build/bnk serve --model <model.gguf> --gpus all
 
-# Optional runtime quality dial (default 1e-3; 3e-4 approaches FP16 machine epsilon without re-encoding KV)
+# Optional runtime quality dial (default 3e-4 for bnkv/bnkv3, 1e-3 for bnko)
 BNK_BNKV_TAU=3e-4 ./build/bnk run --model <model.gguf> --kv-type bnkv
 ```
 

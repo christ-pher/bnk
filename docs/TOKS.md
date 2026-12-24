@@ -10,11 +10,14 @@ is installed, and falls back to the Python path otherwise. The ids are the same 
 ## What changed
 
 - **`serve/tokenizer_json.py`** writes the GGUF's tokenizer as a `tokenizer.json`: the vocabulary, merges and token
-  types come from the GGUF, the pipeline (NFC normalizer, the Split regex, ByteLevel pre-tokenizer / decoder /
-  post-processor) from a table keyed by llama.cpp's `tokenizer.ggml.pre` (`qwen35` today). For the two Qwen 3.8
-  models the result loads in toks with the same vocabulary, merges and ids as `Qwen/Qwen3.8-27B`'s own file (which
-  is byte-identical to the Flash-Next checkpoint's). The file is written once beside the tokenizer pickle in
-  `~/.cache/bnk` (`tok-<key>.json`, 9 MB). `tools/gguf_tokenizer_json.py` writes it by hand.
+  types come from the GGUF, and the pipeline (normalizer, Split regex(es), ByteLevel pre-tokenizer / decoder /
+  post-processor, `ignore_merges`) from a table keyed by llama.cpp's `tokenizer.ggml.pre`. Supported families cover
+  every shipped model in `bnk`: `qwen35` (Flash-Next, Qwen3.8-27B), `qwen4` (Qwen4-35B-A3B, Swift-Qwen4), `inkling2`
+  / `gpt-4o` (Inkling 2 Mini, Muse-Glimmer-1.5-30B), `joyai-llm` (DeepSeek-V4.1-Flash, 3-step `Split` `Sequence` with
+  dense `0..V-1` control-token mapping), and `tekken` (Mistral 5 Nano / NemoChonk, with right-aligned 3-digit grouping
+  handled in `serve/tokenizer.py` via `encode_batch`). Each family is verified bit-identical to the Python path via
+  `tools/tok_check.py`. The file is written once beside the tokenizer pickle in `~/.cache/bnk` (`tok-<key>.json`).
+  `tools/gguf_tokenizer_json.py` writes it by hand.
 - **`serve/tokenizer.py`** loads toks over that file at `from_gguf` (`_attach_toks`: a vocabulary spot check, then
   `toks.Tokenizer.from_file`). `_encode_plain` (the text between added tokens) and `decode` go through toks; the
   added-token split, `encode_chat`'s prefix reuse and the stream decoder are unchanged. `BNK_TOKS=0` keeps the
