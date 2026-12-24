@@ -49,14 +49,15 @@ void muse_pf_post_pre_norm_f16(float * res, const float * x_f32, const half * a1
 
 // QK RMSNorm (eps = rms_eps), optional interleaved NORM RoPE (use_rope = true on SWA layers, false on global NoPE
 // layers), and KV cache store (ring > 0: cell = (pos0 + t) % ring; ring == 0: linear cell = pos0 + t).
-// Modifies q [T, H, D] in place; reads k, v [T, Hkv, D]. Supports FP16 and Q8 KV caches via kv_mode().
+// Modifies q [T, H, D] in place (row stride ldq, 0 => H*D); reads k, v [T, Hkv, D] (row strides ldk, ldv, 0 => Hkv*D).
 void muse_qk_norm_rope_kv(float * q, const float * k, const float * v, const float * qn, const float * kn,
                           half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
-                          const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s);
+                          const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s,
+                          int64_t ldq = 0, int64_t ldk = 0, int64_t ldv = 0);
 
 // In-place QK RMSNorm for NoPE global layers (used with bnkv, which stores K/V separately via bnkv_store_kv).
 void muse_qk_norm_only(float * q, float * k, const float * qn, const float * kn, int T, int H, int Hkv, int D,
-                       float eps, cudaStream_t s);
+                       float eps, cudaStream_t s, int64_t ldq = 0, int64_t ldk = 0);
 
 // Causal attention with fused output gate: out[t, h, d] = (softmax(q k^T * scale) v)[t, h, d] * sigmoid(gate[t, h, d]).
 // window > 0: sliding window of `window` keys [max(0, qpos - window + 1), qpos] stored in a ring of `ring` cells.
@@ -73,9 +74,12 @@ void muse_attn_decode(const float * q, const half * kcache, const half * vcache,
                       float * scratch, cudaStream_t s, ActQ8 * q_out = nullptr, int q_row0 = 0);
 
 // If out16 != nullptr, writes FP16 output directly to out16 instead of FP32 out (eliminating f32_to_f16 before wo GEMM).
+// scratch (optional): temporary float buffer enabling dynamic split-K prefill when grid CTAs under-fill SMs.
+// ldq / ldgate: row strides for q / gate (0 => H*D), enabling zero-copy stacked wq_gate prefill GEMMs.
 void muse_attn_prefill(const float * q, const half * kcache, const half * vcache, const float * gate, float * out,
                        int N, int H, int Hkv, int D, int pos0, int window, int ring, float scale, cudaStream_t s,
-                       half * out16 = nullptr);
+                       half * out16 = nullptr, float * scratch = nullptr, size_t scratch_floats = 0,
+                       int64_t ldq = 0, int64_t ldgate = 0);
 
 // Bit-exact FP16 prefill reading pinned host_k/host_v (or pure-VRAM WHT-6/6 dequant when zh_lb is set).
 struct BnkvLayerBuf;
@@ -83,11 +87,12 @@ constexpr int kMusePfStageToks = 16384;
 void muse_attn_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
                               float * acc_o, float * acc_ml, float * tile_o, float * tile_ml, const float * gate,
                               int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16,
-                              const BnkvLayerBuf * zh_lb = nullptr);
+                              const BnkvLayerBuf * zh_lb = nullptr, int64_t ldq = 0, int64_t ldgate = 0);
 
-// Prefill fused SwiGLU from stacked [N, 2*FF] float buffer -> [N, FF] FP16 buffer:
+// Prefill fused SwiGLU from stacked [N, 2*FF] FP32 or FP16 buffer -> [N, FF] FP16 buffer:
 // out16[r, j] = (half)(silu(gu[r, j]) * gu[r, FF + j]).
 void muse_swiglu_strided_f16(const float * gu, half * out16, int N, int FF, cudaStream_t s);
+void muse_swiglu_strided_h16(const half * gu16, half * out16, int N, int FF, cudaStream_t s);
 
 // 2D strided logits post-processing: for r in [0, rows), c in [0, cols):
 // logits[r * ld + c] = softcap > 0 ? softcap * tanhf((v * scale) / softcap) : v * scale.
@@ -111,5 +116,9 @@ void muse_dflash_attn_tc(const float * q, const half * kring, const half * vring
 void muse_dflash_select(const int32_t * cand, const float * unary, const float * hp, const half * pre, const half * succ,
                         const DFlashParams * par_dev, int n, int K, int rank, int32_t * out, float * prob, float * qout,
                         cudaStream_t s);
+// Batched DFlash2 prefill context feed: reads stacked [rows, 2*HKV*D] (K|V), applies per-head RMSNorm + NeoX RoPE
+// to K, and writes FP16 K and V directly into the power-of-2 ring starting at pos0.
+void muse_dflash_pf_kv_store(const float * kv_strided, const float * k_norm, half * kring, half * vring, int rows,
+                             int HKV, int D, int ring, int pos0, float theta, float eps, cudaStream_t s);
 
 }  // namespace bnk

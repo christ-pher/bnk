@@ -116,16 +116,18 @@ private:
     DevBuf<float> tp_d_[2][2];     // decode P2P inbox [W][E] (f32 fallback)
     DevBuf<half> tp_d16_[2][2];    // decode P2P inbox [W][E] (f16 fast path)
     DevBuf<half> tp_mine_d16_;     // decode local f16 staging [W][E]
-    DevBuf<half> tp_pfd_[2][2];    // prefill P2P staging [pf_max][E]
+    DevBuf<half> tp_pfd_[2][2];    // prefill P2P local fp16 output [pf_max][E]
+    DevBuf<half> tp_peer16_d_[2][2]; // prefill P2P posted-write inbox [pf_max][E]
     DevBuf<float> tp_tmp_;         // decode host->device receive scratch [W][E]
-    DevBuf<half> tp_mine16_, tp_peer16_;   // prefill fp16 staging [pf_max][E]
+    DevBuf<half> tp_mine16_, tp_peer16_;   // prefill host-bounce fp16 staging [pf_max][E]
     std::vector<cudaEvent_t> tp_ev_[2], tp_pfev_[2];
+    cudaEvent_t tp_slice_ev_[2][2][4] = {};
     cudaEvent_t tp_fork_ = nullptr, tp_join_ = nullptr, tp_head_ev_ = nullptr;
 
     static void tp_enable_p2p(MuseEngine * a, MuseEngine * b, bool verbose);
     void tp_send(const float * buf, int rows, int point, int il);
     void tp_wait_peer(int rows, int point, int il, const float *& peer_f32, const half *& peer_f16);
-    void tp_pf_send(const float * partial, int rows, int point, int il);
+    void pf_gemm_tp_send(const QMat & W, const half * X, int K, int N, int point, int il, float * f32_dst);
     void tp_pf_wait_peer(int rows, int point, int il, const half *& a16, const half *& b16);
 
     void load_rank(const std::string & path, const EngineOptions & opt, int dev, int tp_n, int tp_rank,
@@ -164,7 +166,7 @@ private:
     void pf_layer_ffn(int il, int N);
     void pf_layer_post_ffn(int il, int N, const half * a16, const half * b16, bool want_tap);
     void pf_out(int N);
-    void prefill_chunk(const int32_t * tokens, int N, bool want_tap);
+    void prefill_chunk(const int32_t * tokens, int N, bool want_tap, bool need_head);
 
     // Conversation slots & checkpoints
     struct Checkpoint {
@@ -256,7 +258,7 @@ private:
 
     // Prefill activations (up to pf_max_ rows)
     struct {
-        DevBuf<float> res, out, ffn_out, q, gate, k, v, sgu;
+        DevBuf<float> res, out, ffn_out, qgate, kv, sgu;
         DevBuf<int32_t> tok;
         // bnkv exact-FP16 prefill staging (~36 MB shared across all layers)
         DevBuf<half> stage_k, stage_v;

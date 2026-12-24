@@ -26,6 +26,8 @@ MuseEngine::~MuseEngine() {
         for (int par = 0; par < 2; ++par) {
             if (tp_h_[pt][par]) cudaFreeHost(tp_h_[pt][par]);
             if (tp_pfh_[pt][par]) cudaFreeHost(tp_pfh_[pt][par]);
+            for (int s = 0; s < 4; ++s)
+                if (tp_slice_ev_[pt][par][s]) cudaEventDestroy(tp_slice_ev_[pt][par][s]);
         }
         for (cudaEvent_t e : tp_ev_[pt]) cudaEventDestroy(e);
         for (cudaEvent_t e : tp_pfev_[pt]) cudaEventDestroy(e);
@@ -148,7 +150,12 @@ void MuseEngine::tp_enable_p2p(MuseEngine * a, MuseEngine * b, bool verbose) {
             for (int par = 0; par < 2; ++par) {
                 r->tp_d_[pt][par].alloc(r->tp_tmp_.n);
                 r->tp_d16_[pt][par].alloc(r->tp_tmp_.n);
-                if (r->tp_mine16_.n) r->tp_pfd_[pt][par].alloc(r->tp_mine16_.n);
+                if (r->tp_mine16_.n) {
+                    r->tp_pfd_[pt][par].alloc(r->tp_mine16_.n);
+                    r->tp_peer16_d_[pt][par].alloc(r->tp_mine16_.n);
+                    for (int s = 0; s < 4; ++s)
+                        CUDA_CHECK(cudaEventCreateWithFlags(&r->tp_slice_ev_[pt][par][s], cudaEventDisableTiming));
+                }
             }
         }
         r->tp_mine_d16_.alloc(r->tp_tmp_.n);
@@ -322,10 +329,8 @@ void MuseEngine::prefill_alloc(int N) {
     p.res.alloc((size_t) N * E);
     p.out.alloc((size_t) N * E);
     p.ffn_out.alloc((size_t) N * E);
-    p.q.alloc((size_t) N * H * D);
-    p.gate.alloc((size_t) N * H * D);
-    p.k.alloc((size_t) N * Hkv * D);
-    p.v.alloc((size_t) N * Hkv * D);
+    p.qgate.alloc((size_t) N * 2 * H * D);
+    p.kv.alloc((size_t) N * 2 * Hkv * D);
     p.sgu.alloc((size_t) N * 2 * FF);
     p.tok.alloc(N);
     if (kv_bnkv()) {
@@ -340,7 +345,7 @@ void MuseEngine::prefill_alloc(int N) {
     size_t maxw = (size_t) FF * E;
     for (int il = 0; il < c.n_layer; ++il) {
         const MuseLayer & L = model_.layers[il];
-        for (const QMat * m : {&L.wq, &L.wk, &L.wv, &L.wgate, &L.wo, &L.gate, &L.up, &L.gu, &L.down})
+        for (const QMat * m : {&L.wq, &L.wk, &L.wv, &L.wgate, &L.wq_gate, &L.wkv, &L.wo, &L.gate, &L.up, &L.gu, &L.down})
             if (m->valid()) maxw = std::max(maxw, (size_t) m->rows * m->cols);
     }
     gemm_.init(st_, maxw, (size_t) N * std::max({(int64_t) E, (int64_t) FF, (int64_t) H * D}));
@@ -737,16 +742,43 @@ void MuseEngine::tp_wait_peer(int rows, int point, int il, const float *& peer_f
     peer_f16 = nullptr;
 }
 
-void MuseEngine::tp_pf_send(const float * partial, int rows, int point, int il) {
-    const int par = il & 1;
-    const size_t n = (size_t) rows * model_.cfg.n_embd;
-    if (tp_p2p_) {
-        f32_to_f16(partial, tp_pfd_[point][par], (int64_t) n, st_);
-    } else {
-        f32_to_f16(partial, tp_mine16_, (int64_t) n, st_);
-        CUDA_CHECK(cudaMemcpyAsync(tp_pfh_[point][par], tp_mine16_.p, n * sizeof(half), cudaMemcpyDeviceToHost, st_));
+void MuseEngine::pf_gemm_tp_send(const QMat & W, const half * X, int K, int N, int point, int il, float * f32_dst) {
+    const int E = model_.cfg.n_embd;
+    if (!tp()) {
+        gemm_.run_h(W, X, K, N, f32_dst, E);
+        return;
     }
-    CUDA_CHECK(cudaEventRecord(tp_pfev_[point][il], st_));
+    const int par = il & 1;
+    const size_t n = (size_t) N * E;
+    if (tp_p2p_) {
+        static const bool overlap = !getenv("BNK_MUSE_PF_OVERLAP") || atoi(getenv("BNK_MUSE_PF_OVERLAP")) != 0;
+        half * dst_local = tp_pfd_[point][par].p;
+        half * dst_peer = peer_->tp_peer16_d_[point][par].p;
+        if (overlap && N >= 256 && (size_t) W.rows * W.cols <= gemm_.wcap()) {
+            const half * w16 = gemm_.prepare_w(W);
+            const int ns = N >= 1024 ? 4 : 2;
+            const int chunk = ((N + ns - 1) / ns + 7) / 8 * 8;
+            for (int s = 0; s < ns; ++s) {
+                const int r0 = s * chunk;
+                const int len = std::min(chunk, N - r0);
+                if (len <= 0) break;
+                gemm_.raw_f16(w16, E, K, X + (size_t) r0 * K, K, len, dst_local + (size_t) r0 * E, E, 0.f);
+                CUDA_CHECK(cudaEventRecord(tp_slice_ev_[point][par][s], st_));
+                CUDA_CHECK(cudaStreamWaitEvent(st_side_, tp_slice_ev_[point][par][s], 0));
+                CUDA_CHECK(cudaMemcpyPeerAsync(dst_peer + (size_t) r0 * E, peer_->dev_, dst_local + (size_t) r0 * E,
+                                               dev_, (size_t) len * E * sizeof(half), st_side_));
+            }
+            CUDA_CHECK(cudaEventRecord(tp_pfev_[point][il], st_side_));
+        } else {
+            gemm_.run_h_f16(W, X, K, N, dst_local, E);
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst_peer, peer_->dev_, dst_local, dev_, n * sizeof(half), st_));
+            CUDA_CHECK(cudaEventRecord(tp_pfev_[point][il], st_));
+        }
+    } else {
+        gemm_.run_h_f16(W, X, K, N, tp_mine16_.p, E);
+        CUDA_CHECK(cudaMemcpyAsync(tp_pfh_[point][par], tp_mine16_.p, n * sizeof(half), cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaEventRecord(tp_pfev_[point][il], st_));
+    }
 }
 
 void MuseEngine::tp_pf_wait_peer(int rows, int point, int il, const half *& a16, const half *& b16) {
@@ -754,9 +786,8 @@ void MuseEngine::tp_pf_wait_peer(int rows, int point, int il, const half *& a16,
     const size_t n = (size_t) rows * model_.cfg.n_embd;
     CUDA_CHECK(cudaStreamWaitEvent(st_, peer_->tp_pfev_[point][il], 0));
     if (tp_p2p_) {
-        CUDA_CHECK(cudaMemcpyAsync(tp_peer16_.p, peer_->tp_pfd_[point][par].p, n * sizeof(half), cudaMemcpyDeviceToDevice, st_));
         a16 = tp_pfd_[point][par].p;
-        b16 = tp_peer16_.p;
+        b16 = tp_peer16_d_[point][par].p;
     } else {
         CUDA_CHECK(cudaMemcpyAsync(tp_peer16_.p, peer_->tp_pfh_[point][par], n * sizeof(half), cudaMemcpyHostToDevice, st_));
         a16 = tp_mine16_.p;
@@ -1143,46 +1174,65 @@ void MuseEngine::pf_layer_attn(int il, int N) {
     const int pos0 = (int) cur_->history.size() - N;
     auto & p = pf_;
 
-    // gemm_.xbuf() already holds FP16 attn_norm(p.res) from pf_in (il==0) or previous pf_layer_post_ffn (il>0)
-    gemm_.run_h(L.wq, gemm_.xbuf(), E, N, p.q, H * D);
-    gemm_.run_h(L.wgate, gemm_.xbuf(), E, N, p.gate, H * D);
-    gemm_.run_h(L.wk, gemm_.xbuf(), E, N, p.k, Hkv * D);
-    gemm_.run_h(L.wv, gemm_.xbuf(), E, N, p.v, Hkv * D);
+    // gemm_.xbuf() already holds FP16 attn_norm(p.res) from pf_in (il==0) or previous pf_layer_post_ffn (il>0).
+    // Use stacked wq_gate [2*H*D, E] and wkv [2*Hkv*D, E] to halve xbuf HBM reads and avoid tiny M=128 wk/wv GEMMs.
+    const bool use_qg = L.wq_gate.valid() && (size_t) L.wq_gate.rows * L.wq_gate.cols <= gemm_.wcap();
+    float * q_ptr = p.qgate.p;
+    float * gate_ptr = use_qg ? (p.qgate.p + H * D) : (p.qgate.p + (size_t) N * H * D);
+    const int64_t ldq = use_qg ? (int64_t) (2 * H * D) : (int64_t) (H * D);
+    const int64_t ldgate = ldq;
+    if (use_qg) {
+        gemm_.run_h(L.wq_gate, gemm_.xbuf(), E, N, p.qgate, ldq);
+    } else {
+        gemm_.run_h(L.wq, gemm_.xbuf(), E, N, q_ptr, H * D);
+        gemm_.run_h(L.wgate, gemm_.xbuf(), E, N, gate_ptr, H * D);
+    }
 
-    if (!L.swa && kv_bnkv()) {
+    const bool bnkv_global = !L.swa && kv_bnkv();
+    const bool use_wkv = !bnkv_global && L.wkv.valid() && (size_t) L.wkv.rows * L.wkv.cols <= gemm_.wcap();
+    float * k_ptr = p.kv.p;
+    float * v_ptr = use_wkv ? (p.kv.p + Hkv * D) : (p.kv.p + (size_t) N * Hkv * D);
+    const int64_t ldkv = use_wkv ? (int64_t) (2 * Hkv * D) : (int64_t) (Hkv * D);
+    if (use_wkv) {
+        gemm_.run_h(L.wkv, gemm_.xbuf(), E, N, p.kv, ldkv);
+    } else {
+        gemm_.run_h(L.wk, gemm_.xbuf(), E, N, k_ptr, Hkv * D);
+        gemm_.run_h(L.wv, gemm_.xbuf(), E, N, v_ptr, Hkv * D);
+    }
+
+    if (bnkv_global) {
         BnkvLayerBuf & lb = cur_->bnkv[il];
-        muse_qk_norm_only(p.q, p.k, L.q_norm, L.k_norm, N, H, Hkv, D, c.rms_eps, st_);
+        muse_qk_norm_only(q_ptr, k_ptr, L.q_norm, L.k_norm, N, H, Hkv, D, c.rms_eps, st_, ldq, Hkv * D);
         if (lb.needs_dequant_prefill() && !lb.mu_frozen && pos0 == 0 && N >= kBnkvMeanWarmup) {
-            bnkv_freeze_from_f32(p.q, p.k, p.v, lb, H, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, st_);
+            bnkv_freeze_from_f32(q_ptr, k_ptr, v_ptr, lb, H, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, st_, ldq);
             lb.mu_frozen = true;
         }
-        bnkv_store_kv(p.k, p.v, lb, N, Hkv, D, nullptr, pos0, st_);
+        bnkv_store_kv(k_ptr, v_ptr, lb, N, Hkv, D, nullptr, pos0, st_);
         if (!lb.mu_frozen && pos0 + N >= kBnkvMeanWarmup) {
             bnkv_freeze_mean_and_repack(lb, Hkv, D, kBnkvSinks, kBnkvMeanWarmup, pos0 + N, st_);
             lb.mu_frozen = true;
         }
         if (lb.zero_host() && lb.mu_frozen && N >= 64) {
-            bnkv_prefill_pin_salient(p.q, p.k, p.v, lb, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), false,
-                                     bnkv_sc_.sal_scratch, st_);
+            bnkv_prefill_pin_salient(q_ptr, k_ptr, v_ptr, lb, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), false,
+                                     bnkv_sc_.sal_scratch, st_, ldq);
         }
-        if (lb.needs_dequant_prefill()) { lb.pf_k = p.k; lb.pf_v = p.v; lb.pf_pos0 = pos0; lb.pf_n = N; lb.pf_ldk = 0; lb.pf_ldv = 0; }
-        // 100% bit-exact FP16 Tensor-Core prefill via 16K-token VRAM staging tile (zero PCIe/L2 thrashing, ~1% overhead!)
-        muse_attn_prefill_staged(p.q, lb.host_k, lb.host_v, p.stage_k, p.stage_v, p.acc_o, p.acc_ml, p.tile_o,
-                                 p.tile_ml, p.gate, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_, gemm_.xbuf(),
-                                 &lb);
+        if (lb.needs_dequant_prefill()) { lb.pf_k = k_ptr; lb.pf_v = v_ptr; lb.pf_pos0 = pos0; lb.pf_n = N; lb.pf_ldk = 0; lb.pf_ldv = 0; }
+        muse_attn_prefill_staged(q_ptr, lb.host_k, lb.host_v, p.stage_k, p.stage_v, p.acc_o, p.acc_ml, p.tile_o,
+                                 p.tile_ml, gate_ptr, N, H, Hkv, D, pos0, 1.f / sqrtf((float) D), st_, gemm_.xbuf(),
+                                 &lb, ldq, ldgate);
         lb.pf_k = nullptr; lb.pf_v = nullptr; lb.pf_n = 0;
     } else {
         half * kc = kc_ptr(cur_, il);
         half * vc = vc_ptr(cur_, il);
         const int win = L.swa ? c.n_swa : 0;
         const int ring = L.swa ? ring_ : 0;
-        muse_qk_norm_rope_kv(p.q, p.k, p.v, L.q_norm, L.k_norm, kc, vc, N, H, Hkv, D, c.n_rot, c.rope_base, &d_par_->pos0,
-                             ring, L.swa, c.rms_eps, st_);
-        // Write attention output directly as FP16 into gemm_.xbuf() -> skips p.ao buffer & f32_to_f16
-        muse_attn_prefill(p.q, kc, vc, p.gate, nullptr, N, H, Hkv, D, pos0, win, ring, 1.f / sqrtf((float) D), st_,
-                          gemm_.xbuf());
+        muse_qk_norm_rope_kv(q_ptr, k_ptr, v_ptr, L.q_norm, L.k_norm, kc, vc, N, H, Hkv, D, c.n_rot, c.rope_base,
+                             &d_par_->pos0, ring, L.swa, c.rms_eps, st_, ldq, ldkv, ldkv);
+        // Reuse idle p.sgu (163 MB) as split-K scratch for wave-balanced follow-ups; write FP16 straight to gemm_.xbuf()
+        muse_attn_prefill(q_ptr, kc, vc, gate_ptr, nullptr, N, H, Hkv, D, pos0, win, ring, 1.f / sqrtf((float) D), st_,
+                          gemm_.xbuf(), p.sgu.p, p.sgu.n, ldq, ldgate);
     }
-    gemm_.run_h(L.wo, gemm_.xbuf(), H * D, N, p.out, E);
+    pf_gemm_tp_send(L.wo, gemm_.xbuf(), H * D, N, 0, il, p.out.p);
 }
 
 void MuseEngine::pf_layer_post_attn(int il, int N, const half * a16, const half * b16) {
@@ -1197,11 +1247,18 @@ void MuseEngine::pf_layer_ffn(int il, int N) {
     const MuseLayer & L = model_.layers[il];
     const int E = c.n_embd, FF = c.n_ff;
     auto & p = pf_;
+    static const bool f16_gu = !getenv("BNK_MUSE_PF_F16_GU") || atoi(getenv("BNK_MUSE_PF_F16_GU")) != 0;
 
     // gemm_.xbuf() already holds FP16 ffn_norm(p.res) from pf_layer_post_attn
     if (L.gu.valid() && (size_t) L.gu.rows * L.gu.cols <= gemm_.wcap()) {
-        gemm_.run_h(L.gu, gemm_.xbuf(), E, N, p.sgu, 2 * FF);
-        muse_swiglu_strided_f16(p.sgu, gemm_.xbuf(), N, FF, st_);
+        if (f16_gu) {
+            half * sgu16 = (half *) p.sgu.p;
+            gemm_.run_h_f16(L.gu, gemm_.xbuf(), E, N, sgu16, 2 * FF);
+            muse_swiglu_strided_h16(sgu16, gemm_.xbuf(), N, FF, st_);
+        } else {
+            gemm_.run_h(L.gu, gemm_.xbuf(), E, N, p.sgu, 2 * FF);
+            muse_swiglu_strided_f16(p.sgu, gemm_.xbuf(), N, FF, st_);
+        }
     } else {
         float * sg = p.sgu.p;
         float * su = p.sgu.p + (size_t) N * FF;
@@ -1210,7 +1267,7 @@ void MuseEngine::pf_layer_ffn(int il, int N) {
         silu_mul(sg, su, sg, (int64_t) N * FF, st_);
         f32_to_f16(sg, gemm_.xbuf(), (int64_t) N * FF, st_);
     }
-    gemm_.run_h(L.down, gemm_.xbuf(), FF, N, p.ffn_out, E);
+    pf_gemm_tp_send(L.down, gemm_.xbuf(), FF, N, 1, il, p.ffn_out.p);
 }
 
 void MuseEngine::pf_layer_post_ffn(int il, int N, const half * a16, const half * b16, bool want_tap) {
@@ -1240,7 +1297,7 @@ void MuseEngine::pf_out(int N) {
     last_T = 1;
 }
 
-void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap) {
+void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap, bool need_head) {
     const double t0 = now_ms();
     const MuseConfig & c = model_.cfg;
     const int pos0 = pos();
@@ -1254,7 +1311,6 @@ void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap) {
             for (MuseEngine * r : rk) {
                 DeviceScope ds(r->dev_);
                 r->pf_layer_attn(il, N);
-                r->tp_pf_send(r->pf_.out, N, 0, il);
             }
             for (MuseEngine * r : rk) {
                 DeviceScope ds(r->dev_);
@@ -1262,7 +1318,6 @@ void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap) {
                 r->tp_pf_wait_peer(N, 0, il, a16, b16);
                 r->pf_layer_post_attn(il, N, a16, b16);
                 r->pf_layer_ffn(il, N);
-                r->tp_pf_send(r->pf_.ffn_out, N, 1, il);
             }
             for (MuseEngine * r : rk) {
                 DeviceScope ds(r->dev_);
@@ -1271,13 +1326,15 @@ void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap) {
                 r->pf_layer_post_ffn(il, N, a16, b16, want_tap);
             }
         }
-        for (MuseEngine * r : rk) {
-            DeviceScope ds(r->dev_);
-            r->pf_out(N);
-        }
-        {
-            DeviceScope ds(dev_);
-            head_gather_peer(1);
+        if (need_head) {
+            for (MuseEngine * r : rk) {
+                DeviceScope ds(r->dev_);
+                r->pf_out(N);
+            }
+            {
+                DeviceScope ds(dev_);
+                head_gather_peer(1);
+            }
         }
         for (MuseEngine * r : rk) {
             DeviceScope ds(r->dev_);
@@ -1293,15 +1350,17 @@ void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap) {
             pf_layer_ffn(il, N);
             pf_layer_post_ffn(il, N, nullptr, nullptr, want_tap);
         }
-        pf_out(N);
+        if (need_head) pf_out(N);
         CUDA_CHECK(cudaStreamSynchronize(st_));
         pf_tokens_ += N;
     }
     if (want_tap && dflash_ && dflash_->loaded()) {
+        DeviceScope ds(dev_);
         // Also populate tap_acc_ row 0 with the last token's tap for Generator::start's first draft call
         CUDA_CHECK(cudaMemcpyAsync(tap_acc_.p, pf_tap_acc_.p + (size_t) (N - 1) * c.n_embd,
                                    (size_t) c.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st_));
-        dflash_->feed(pf_tap_acc_, N, pos0);
+        dflash_->feed_prefill(pf_tap_acc_, N, pos0, gemm_, pf_.sgu.p, pf_.sgu.n);
+        CUDA_CHECK(cudaStreamSynchronize(st_));
     }
     pf_ms_ += now_ms() - t0;
 }
@@ -1317,7 +1376,8 @@ void MuseEngine::prefill(const std::vector<int32_t> & tokens) {
         if (pf_max_ > 0 && (int) left >= opt_.prefill_min) {
             const int N = (int) std::min<size_t>(pf_max_, left);
             const bool want_tap = dflash_ && dflash_->loaded() && (p0 + N > final_pos - dflash_->window());
-            prefill_chunk(tokens.data() + i, N, want_tap);
+            const bool need_head = (i + (size_t) N >= tokens.size());
+            prefill_chunk(tokens.data() + i, N, want_tap, need_head);
             i += (size_t) N;
         } else {
             const int T = (int) std::min<size_t>(kMaxWindowDense, left);

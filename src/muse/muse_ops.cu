@@ -247,7 +247,8 @@ template <int KVMODE>
 __global__ void muse_qk_norm_rope_kv_k(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
                                        const float * __restrict__ qn, const float * __restrict__ kn,
                                        half * __restrict__ kc, half * __restrict__ vc, int H, int Hkv, int D, int n_rot,
-                                       float base, const int * __restrict__ pos0p, int ring, int use_rope, float eps) {
+                                       float base, const int * __restrict__ pos0p, int ring, int use_rope, float eps,
+                                       int64_t ldq, int64_t ldk, int64_t ldv) {
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int pos0 = *pos0p;
@@ -257,7 +258,7 @@ __global__ void muse_qk_norm_rope_kv_k(float * __restrict__ q, const float * __r
     const bool isq = h < H;
     const int hk = h - H;
 
-    const float x = isq ? q[((int64_t) t * H + h) * D + i] : k[((int64_t) t * Hkv + hk) * D + i];
+    const float x = isq ? q[(int64_t) t * ldq + (int64_t) h * D + i] : k[(int64_t) t * ldk + (int64_t) hk * D + i];
     const float ss = bsum(x * x, sh);
     const float y = x * rsqrtf(ss / (float) D + eps) * (isq ? qn[i] : kn[i]);
 
@@ -276,24 +277,25 @@ __global__ void muse_qk_norm_rope_kv_k(float * __restrict__ q, const float * __r
     }
 
     if (isq) {
-        q[((int64_t) t * H + h) * D + i] = r;
+        q[(int64_t) t * ldq + (int64_t) h * D + i] = r;
     } else {
         const int cell = ring > 0 ? ((pos0 + t) % ring) : (pos0 + t);
         const int64_t row = (int64_t) cell * Hkv + hk;
         kv_store<KVMODE>(kc, row, D, i, r);
-        kv_store<KVMODE>(vc, row, D, i, v[((int64_t) t * Hkv + hk) * D + i]);
+        kv_store<KVMODE>(vc, row, D, i, v[(int64_t) t * ldv + (int64_t) hk * D + i]);
     }
 }
 
 __global__ void muse_qk_norm_only_k(float * __restrict__ q, float * __restrict__ k, const float * __restrict__ qn,
-                                    const float * __restrict__ kn, int H, int Hkv, int D, float eps) {
+                                    const float * __restrict__ kn, int H, int Hkv, int D, float eps,
+                                    int64_t ldq, int64_t ldk) {
     __shared__ float sh[32];
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int i = threadIdx.x;
     const bool isq = h < H;
     const int hk = h - H;
-    float * ptr = isq ? (q + ((int64_t) t * H + h) * D) : (k + ((int64_t) t * Hkv + hk) * D);
+    float * ptr = isq ? (q + (int64_t) t * ldq + (int64_t) h * D) : (k + (int64_t) t * ldk + (int64_t) hk * D);
     const float x = ptr[i];
     const float ss = bsum(x * x, sh);
     ptr[i] = x * rsqrtf(ss / (float) D + eps) * (isq ? qn[i] : kn[i]);
@@ -314,7 +316,9 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
     const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16, float * __restrict__ part_o,
     float * __restrict__ part_ml, int N, int H, int Hkv, Pos0 p0, int window, int ring, float scale, int nsplit,
-    int k_off = 0, int k_lim = 0) {
+    int k_off = 0, int k_lim = 0, int64_t ldq = 0, int64_t ldgate = 0) {
+    if (ldq <= 0) ldq = (int64_t) H * kD128;
+    if (ldgate <= 0) ldgate = (int64_t) H * kD128;
     __shared__ __align__(16) half ks[kKeys * kKS];
     __shared__ __align__(16) half vs[kKeys * kKS];
     __shared__ __align__(16) half ps[G][kRows * kKeys];
@@ -353,7 +357,7 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     uint32_t qa[16];
     {
         const int rr = min(my_row, N - 1);
-        const float * qr = q + ((int64_t) rr * H + h) * kD128 + qp * 32;
+        const float * qr = q + (int64_t) rr * ldq + (int64_t) h * kD128 + qp * 32;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float4 f = *(const float4 *) (qr + 4 * i);
@@ -500,7 +504,7 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
             if (row >= N) continue;
             const float inv = (i & 2) ? inv1 : inv0;
             const int64_t off = ((int64_t) row * H + h) * kD128;
-            const float * gp = gate ? gate + off : nullptr;
+            const float * gp = gate ? gate + (int64_t) row * ldgate + (int64_t) h * kD128 : nullptr;
             float * orow = out ? out + off : nullptr;
             half * o16row = out16 ? out16 + off : nullptr;
 #pragma unroll
@@ -532,12 +536,281 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     }
 }
 
-// Vectorized 1-warp-per-(t, h) split-KV combine with dynamic active-split skip + optional fused ActQ8 quantization.
+// 2-head-per-warp (H2) key-split Tensor-Core D=128 prefill attention (Volta sm_70):
+//   - Each warp computes 2 query heads (h0, h1) x 8 rows simultaneously, reusing EVERY ks (LDS.128) and vs (LDS.64)
+//     fragment across both heads -> halves SMEM bandwidth per FLOP (~11.1 FLOPs/SMEM-byte, breaking the SMEM wall!)
+//   - SHARE_KP=true aliases ps (8 KiB) onto the K buffer (8 KiB) once QK^T finishes reading K:
+//     total SMEM = 32 KiB (qs) + 8 KiB (K/ps) + 8 KiB (V) = 48.0 KiB -> 2 CTAs/SM (96 KiB carveout, 16 warps/SM),
+//     zero vreg spill registers, and only 3 barriers/tile (down from 4)!
+template <int W, bool Q8, int H_SPLIT, bool SHARE_KP>
+__global__ void __launch_bounds__(32 * W, 2) muse_attn_pf_h2_k(
+    const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
+    const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16, float * __restrict__ part_o,
+    float * __restrict__ part_ml, int N, int H, int Hkv, int pos0, int window, int ring, float scale, int nsplit,
+    int k_off = 0, int k_lim = 0, int64_t ldq = 0, int64_t ldgate = 0) {
+    if (ldq <= 0) ldq = (int64_t) H * kD128;
+    if (ldgate <= 0) ldgate = (int64_t) H * kD128;
+    constexpr int kHeads = 2 * W;
+    __shared__ __align__(16) half qs[kHeads][kRows * kD128];
+    __shared__ __align__(16) half ks_buf[kKeys * kD128];
+    __shared__ __align__(16) half vs_buf[kKeys * kD128];
+    __shared__ __align__(16) half ps_sep[SHARE_KP ? 1 : (kHeads * kRows * kKeys)];
+    half * ps_base = SHARE_KP ? ks_buf : ps_sep;
+
+    constexpr int kThreads = 32 * W;
+    constexpr int kLoadsPerThread = (kKeys * (kD128 / 8) + kThreads - 1) / kThreads;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int hk = blockIdx.y / H_SPLIT;
+    const int hsub = blockIdx.y % H_SPLIT;
+    const int h0 = (hk * H_SPLIT + hsub) * kHeads + 2 * warp;
+    const int h1 = h0 + 1;
+    const int split = blockIdx.z;
+    const int bx = (int) gridDim.x - 1 - (int) blockIdx.x;
+    const int r0 = bx * kRows;
+
+    const int n_kv_raw = min(pos0 + N, pos0 + r0 + kRows);
+    const int n_kv = k_lim > 0 ? min(n_kv_raw, k_lim) : n_kv_raw;
+    const int lo = k_lim > 0 ? k_off : (window > 0 ? max(0, pos0 + r0 - window + 1) : 0);
+    const int span = max(0, n_kv - lo);
+    const bool write_part = (nsplit > 1) || (part_o != nullptr);
+    const int per = nsplit > 1 ? ((span + nsplit - 1) / nsplit + kKeys - 1) / kKeys * kKeys : span;
+    const int kbeg = lo + split * per;
+    const int kend = min(n_kv, kbeg + per);
+    if (write_part && kbeg >= kend) {
+        if (lane < kRows) {
+            const int row = r0 + lane;
+            if (row < N) {
+                const int64_t th0 = ((int64_t) split * N + row) * H + h0;
+                const int64_t th1 = th0 + 1;
+                part_ml[th0 * 2] = -FLT_MAX; part_ml[th0 * 2 + 1] = 0.f;
+                part_ml[th1 * 2] = -FLT_MAX; part_ml[th1 * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    // Load both query heads (h0, h1) for this warp into XOR-swizzled SMEM
+    const float scale2 = scale * kLog2e;
+    {
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            half * qdst = qs[2 * warp + hh];
+            const int h = h0 + hh;
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = lane + it * 32;
+                const int rl = idx >> 4;
+                const int c8 = idx & 15;
+                const int rr = min(r0 + rl, N - 1);
+                const float * qr = q + (int64_t) rr * ldq + (int64_t) h * kD128 + c8 * 8;
+                const float4 f0 = *(const float4 *) qr;
+                const float4 f1 = *(const float4 *) (qr + 4);
+                uint4 hq;
+                hq.x = h2u(__floats2half2_rn(sat_h(f0.x * scale2), sat_h(f0.y * scale2)));
+                hq.y = h2u(__floats2half2_rn(sat_h(f0.z * scale2), sat_h(f0.w * scale2)));
+                hq.z = h2u(__floats2half2_rn(sat_h(f1.x * scale2), sat_h(f1.y * scale2)));
+                hq.w = h2u(__floats2half2_rn(sat_h(f1.z * scale2), sat_h(f1.w * scale2)));
+                *(uint4 *) (qdst + rl * kD128 + (c8 ^ rl) * 8) = hq;
+            }
+        }
+    }
+    __syncwarp();
+
+    const int crow0 = (lane & 1) + ((lane >> 4) << 2), crow1 = crow0 + 2;
+    const int qpos0 = pos0 + r0 + crow0, qpos1 = qpos0 + 2;
+    const int maxq = pos0 + r0 + kRows - 1;
+    const int k_key = qp * 8 + j;
+    const int k_swiz = k_key & 7;
+    const int b_row = lane & 3, b_col4 = (lane >> 4) * 4;
+    const int v_swiz_bit = (b_row & 1) << 2;
+    const half * qrow0_s = qs[2 * warp] + j * kD128;
+    const half * krow_s = ks_buf + k_key * kD128;
+
+    float m0[2] = {-FLT_MAX, -FLT_MAX}, m1[2] = {-FLT_MAX, -FLT_MAX};
+    float l0[2] = {0.f, 0.f}, l1[2] = {0.f, 0.f};
+    float o0[4][8], o1[4][8];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { o0[n][i] = 0.f; o1[n][i] = 0.f; }
+
+    int cell_base = (k_lim > 0) ? (kbeg - k_off) : (ring > 0 ? (kbeg % ring) : kbeg);
+    for (int k0 = kbeg; k0 < kend; k0 += kKeys) {
+        const int rem = kend - 1 - k0;
+        const bool full_tile = (rem >= kKeys - 1);
+
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < kLoadsPerThread; ++it) {
+            const int idx = threadIdx.x + it * kThreads;
+            if (idx < kKeys * (kD128 / 8)) {
+                const int key = idx >> 4;
+                const int c8 = idx & 15;
+                const int koff = full_tile ? key : min(key, rem);
+                int cell = cell_base + koff;
+                if (ring > 0 && cell >= ring) cell -= ring;
+                const int64_t krow = (int64_t) cell * Hkv + hk;
+                *(uint4 *) (ks_buf + key * kD128 + (c8 ^ (key & 7)) * 8) = kv_load8<Q8>(kc, krow, kD128, c8 * 8);
+                *(uint4 *) (vs_buf + key * kD128 + (c8 ^ ((key & 1) << 2)) * 8) = kv_load8<Q8>(vc, krow, kD128, c8 * 8);
+            }
+        }
+        __syncthreads();
+
+        // Key-split S = Q K^T for BOTH heads sharing every single K load!
+        float s0[8], s1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { s0[i] = 0.f; s1[i] = 0.f; }
+#pragma unroll 2
+        for (int c = 0; c < 16; ++c) {
+            const uint4 kv = *(const uint4 *) (krow_s + (c ^ k_swiz) * 8);
+            const uint4 qv0 = *(const uint4 *) (qrow0_s + (c ^ j) * 8);
+            mma884(s0, qv0.x, qv0.y, kv.x, kv.y);
+            mma884(s0, qv0.z, qv0.w, kv.z, kv.w);
+            const uint4 qv1 = *(const uint4 *) (qrow0_s + kRows * kD128 + (c ^ j) * 8);
+            mma884(s1, qv1.x, qv1.y, kv.x, kv.y);
+            mma884(s1, qv1.z, qv1.w, kv.z, kv.w);
+        }
+
+        // Wait until all warps finish reading ks_buf before reusing ks_buf for ps
+        if constexpr (SHARE_KP) __syncthreads();
+
+        const bool need_mask = (k0 + kKeys > pos0 + r0) || !full_tile || (window > 0 && maxq - k0 >= window);
+        if (need_mask) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = k0 + qp * 8 + (i & 4) + (lane & 2) + (i & 1);
+                const int qpos = (i & 2) ? qpos1 : qpos0;
+                const int dist = qpos - key;
+                if (dist < 0 || key >= kend || (window > 0 && dist >= window)) {
+                    s0[i] = -FLT_MAX;
+                    s1[i] = -FLT_MAX;
+                }
+            }
+        }
+
+        // Online softmax + packed half2 ps store for head 0 and head 1
+        auto do_softmax = [&](int hh, float (&s)[8], float (&o)[4][8]) {
+            float tm0 = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[4], s[5]));
+            float tm1 = fmaxf(fmaxf(s[2], s[3]), fmaxf(s[6], s[7]));
+#pragma unroll
+            for (int x = 2; x <= 8; x <<= 1) {
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffff, tm0, x));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffff, tm1, x));
+            }
+            const float mn0 = fmaxf(m0[hh], tm0), mn1 = fmaxf(m1[hh], tm1);
+            const float c0 = mn0 == -FLT_MAX ? 1.f : exp2f(m0[hh] - mn0);
+            const float c1 = mn1 == -FLT_MAX ? 1.f : exp2f(m1[hh] - mn1);
+            float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const bool r1 = (i & 2) != 0;
+                const float mn = r1 ? mn1 : mn0;
+                const float p = (s[i] == -FLT_MAX || mn == -FLT_MAX) ? 0.f : exp2f(s[i] - mn);
+                s[i] = p;
+                if (r1) sum1 += p; else sum0 += p;
+            }
+#pragma unroll
+            for (int x = 2; x <= 8; x <<= 1) {
+                sum0 += __shfl_xor_sync(0xffffffff, sum0, x);
+                sum1 += __shfl_xor_sync(0xffffffff, sum1, x);
+            }
+            l0[hh] = l0[hh] * c0 + sum0;
+            l1[hh] = l1[hh] * c1 + sum1;
+            m0[hh] = mn0;
+            m1[hh] = mn1;
+            if (!__all_sync(0xffffffff, c0 == 1.f && c1 == 1.f)) {
+#pragma unroll
+                for (int n = 0; n < 4; ++n)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[n][i] *= (i & 2) ? c1 : c0;
+            }
+            const int l2 = lane & 2;
+            const int u0 = qp * 2, u1 = u0 + 1;
+            half * pw = ps_base + (2 * warp + hh) * (kRows * kKeys);
+            *(half2 *) (pw + crow0 * kKeys + (u0 ^ crow0) * 4 + l2) = __floats2half2_rn(s[0], s[1]);
+            *(half2 *) (pw + crow0 * kKeys + (u1 ^ crow0) * 4 + l2) = __floats2half2_rn(s[4], s[5]);
+            *(half2 *) (pw + crow1 * kKeys + (u0 ^ crow1) * 4 + l2) = __floats2half2_rn(s[2], s[3]);
+            *(half2 *) (pw + crow1 * kKeys + (u1 ^ crow1) * 4 + l2) = __floats2half2_rn(s[6], s[7]);
+        };
+        do_softmax(0, s0, o0);
+        do_softmax(1, s1, o1);
+        __syncwarp();
+
+        // O += P V for BOTH heads sharing every single V load!
+        const half * prow0_s = ps_base + (2 * warp) * (kRows * kKeys) + j * kKeys;
+#pragma unroll 2
+        for (int sstep = 0; sstep < 8; ++sstep) {
+            const uint2 pv0 = *(const uint2 *) (prow0_s + (sstep ^ j) * 4);
+            const uint2 pv1 = *(const uint2 *) (prow0_s + kRows * kKeys + (sstep ^ j) * 4);
+            const half * vrow = vs_buf + (sstep * 4 + b_row) * kD128;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int vc0 = ((qp + 4 * n) ^ v_swiz_bit) * 8 + b_col4;
+                const uint2 b = *(const uint2 *) (vrow + vc0);
+                mma884_rr(o0[n], pv0.x, pv0.y, b.x, b.y);
+                mma884_rr(o1[n], pv1.x, pv1.y, b.x, b.y);
+            }
+        }
+
+        cell_base += kKeys;
+        if (ring > 0 && cell_base >= ring) cell_base -= ring;
+    }
+
+    auto store_head = [&](int hh, int h, const float (&o)[4][8]) {
+        if (!write_part) {
+            const float inv0 = l0[hh] > 0.f ? 1.f / l0[hh] : 0.f;
+            const float inv1 = l1[hh] > 0.f ? 1.f / l1[hh] : 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = (i & 2) ? crow1 : crow0;
+                const int row = r0 + rr;
+                if (row >= N) continue;
+                const float inv = (i & 2) ? inv1 : inv0;
+                const int64_t off = ((int64_t) row * H + h) * kD128;
+                const float * gp = gate ? gate + (int64_t) row * ldgate + (int64_t) h * kD128 : nullptr;
+                float * orow = out ? out + off : nullptr;
+                half * o16row = out16 ? out16 + off : nullptr;
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                    const float val = o[n][i] * inv * (gp ? sigmoid_(gp[d]) : 1.f);
+                    if (o16row) o16row[d] = __float2half_rn(fminf(fmaxf(val, -65504.f), 65504.f));
+                    else orow[d] = val;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = (i & 2) ? crow1 : crow0;
+                const int row = r0 + rr;
+                if (row >= N) continue;
+                const int64_t th = ((int64_t) split * N + row) * H + h;
+                float * po = part_o + th * kD128;
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const int d = (qp + 4 * n) * 8 + (i & 4) + (lane & 2) + (i & 1);
+                    po[d] = o[n][i];
+                }
+                if (qp == 0 && (lane & 2) == 0 && (i & 5) == 0) {
+                    part_ml[th * 2] = (i & 2) ? m1[hh] : m0[hh];
+                    part_ml[th * 2 + 1] = (i & 2) ? l1[hh] : l0[hh];
+                }
+            }
+        }
+    };
+    store_head(0, h0, o0);
+    store_head(1, h1, o1);
+}
+
+// Vectorized 1-warp-per-(t, h) split-KV combine with dynamic active-split skip + optional fused ActQ8 / FP16 output.
 // Each lane handles 4 consecutive dims (float4), so 8 consecutive lanes = 32 dims = 1 Q8_0 block (exact quant4_store).
 template <bool Q>
 __global__ void muse_attn_combine_v_k(const float * __restrict__ part_o, const float * __restrict__ part_ml,
-                                      const float * __restrict__ gate, float * __restrict__ out, int N, int H, Pos0 p0,
-                                      int window, int nsplit, ActQ8 act, int q_row0) {
+                                      const float * __restrict__ gate, float * __restrict__ out,
+                                      half * __restrict__ out16, int N, int H, Pos0 p0, int window, int nsplit,
+                                      ActQ8 act, int q_row0, int64_t ldgate = 0) {
+    if (ldgate <= 0) ldgate = (int64_t) H * kD128;
     const int th = blockIdx.x, t = th / H, h = th % H;
     const int lane = threadIdx.x;   // 0..31 -> d = lane * 4 .. lane * 4 + 3 (D = 128)
     const int pos0 = p0.get();
@@ -571,13 +844,15 @@ __global__ void muse_attn_combine_v_k(const float * __restrict__ part_o, const f
     const int64_t off = ((int64_t) t * H + h) * kD128 + lane * 4;
     float4 res;
     if (gate) {
-        const float4 g = *(const float4 *) (gate + off);
+        const int64_t goff = (int64_t) t * ldgate + (int64_t) h * kD128 + lane * 4;
+        const float4 g = *(const float4 *) (gate + goff);
         res = make_float4(o.x * inv * sigmoid_(g.x), o.y * inv * sigmoid_(g.y), o.z * inv * sigmoid_(g.z),
                           o.w * inv * sigmoid_(g.w));
     } else {
         res = make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
     }
     if (out) *(float4 *) (out + off) = res;
+    if (out16) store_h4(out16 + off, res);
     if constexpr (Q) {
         const int64_t qoff = ((int64_t) (q_row0 + t) * H + h) * kD128 + lane * 4;
         quant4_store(res, qoff, act);
@@ -588,7 +863,10 @@ __global__ void muse_attn_combine_v_k(const float * __restrict__ part_o, const f
 template <int KVMODE>
 __global__ void muse_attn_ref_k(const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
                                 const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16,
-                                int N, int H, int Hkv, int D, Pos0 p0, int window, int ring, float scale) {
+                                int N, int H, int Hkv, int D, Pos0 p0, int window, int ring, float scale,
+                                int64_t ldq = 0, int64_t ldgate = 0) {
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    if (ldgate <= 0) ldgate = (int64_t) H * D;
     const int th = blockIdx.x, t = th / H, h = th % H;
     const int hk = h / (H / Hkv);
     const int lane = threadIdx.x;
@@ -596,7 +874,7 @@ __global__ void muse_attn_ref_k(const float * __restrict__ q, const half * __res
     const int lo = window > 0 ? max(0, qpos - window + 1) : 0;
     const int per_lane = D / 32;
     float qv[8], acc[8];
-    const float * qp = q + ((int64_t) t * H + h) * D;
+    const float * qp = q + (int64_t) t * ldq + (int64_t) h * D;
     for (int d = 0; d < per_lane; ++d) {
         qv[d] = qp[lane * per_lane + d] * scale;
         acc[d] = 0.f;
@@ -631,7 +909,7 @@ __global__ void muse_attn_ref_k(const float * __restrict__ q, const half * __res
     }
     const float inv = l > 0.f ? 1.f / l : 0.f;
     const int64_t base = ((int64_t) t * H + h) * D;
-    const float * gp = gate ? gate + base : nullptr;
+    const float * gp = gate ? gate + (int64_t) t * ldgate + (int64_t) h * D : nullptr;
     float * op = out ? out + base : nullptr;
     half * o16p = out16 ? out16 + base : nullptr;
     for (int d = 0; d < per_lane; ++d) {
@@ -645,30 +923,120 @@ __global__ void muse_attn_ref_k(const float * __restrict__ q, const half * __res
 template <int G, int H_SPLIT = 1>
 bool launch_tc(const float * q, const half * kc, const half * vc, const float * gate, float * out, half * out16,
                float * part_o, float * part_ml, int N, int H, int Hkv, Pos0 p0, int window, int ring, float scale,
-               int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s) {
+               int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s, int64_t ldq = 0, int64_t ldgate = 0) {
     const dim3 grid((N + kRows - 1) / kRows, Hkv * H_SPLIT, nsplit);
     if (kv_q8())
         muse_attn_tc_k<G, true, H_SPLIT><<<grid, 32 * G, 0, s>>>(
-            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale, nsplit);
+            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale, nsplit, 0, 0, ldq, ldgate);
     else
         muse_attn_tc_k<G, false, H_SPLIT><<<grid, 32 * G, 0, s>>>(
-            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale, nsplit);
+            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale, nsplit, 0, 0, ldq, ldgate);
     if (nsplit > 1) {
         if (q_out)
-            muse_attn_combine_v_k<true><<<N * H, 32, 0, s>>>(part_o, part_ml, gate, out, N, H, p0, window, nsplit,
-                                                             *q_out, q_row0);
+            muse_attn_combine_v_k<true><<<N * H, 32, 0, s>>>(part_o, part_ml, gate, out, out16, N, H, p0, window,
+                                                             nsplit, *q_out, q_row0, ldgate);
         else
-            muse_attn_combine_v_k<false><<<N * H, 32, 0, s>>>(part_o, part_ml, gate, out, N, H, p0, window, nsplit,
-                                                              ActQ8{}, 0);
+            muse_attn_combine_v_k<false><<<N * H, 32, 0, s>>>(part_o, part_ml, gate, out, out16, N, H, p0, window,
+                                                              nsplit, ActQ8{}, 0, ldgate);
     } else if (q_out) {
         quantize_act(out, H * kD128, N, H * kD128, *q_out, s);
     }
     return true;
 }
 
+template <int W, int H_SPLIT, bool SHARE_KP>
+bool launch_pf_h2(const float * q, const half * kc, const half * vc, const float * gate, float * out, half * out16,
+                  float * part_o, float * part_ml, int N, int H, int Hkv, int pos0, int window, int ring, float scale,
+                  int nsplit, cudaStream_t s, int k_off = 0, int k_lim = 0, int64_t ldq = 0, int64_t ldgate = 0) {
+    static bool carve_done[2] = {false, false};
+    const int qi = kv_q8() ? 1 : 0;
+    if (!carve_done[qi]) {
+        carve_done[qi] = true;
+        if (qi) cudaFuncSetAttribute(muse_attn_pf_h2_k<W, true, H_SPLIT, SHARE_KP>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        else cudaFuncSetAttribute(muse_attn_pf_h2_k<W, false, H_SPLIT, SHARE_KP>,
+                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    }
+    const dim3 grid((N + kRows - 1) / kRows, Hkv * H_SPLIT, nsplit);
+    if (qi)
+        muse_attn_pf_h2_k<W, true, H_SPLIT, SHARE_KP><<<grid, 32 * W, 0, s>>>(
+            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, k_off, k_lim,
+            ldq, ldgate);
+    else
+        muse_attn_pf_h2_k<W, false, H_SPLIT, SHARE_KP><<<grid, 32 * W, 0, s>>>(
+            q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, k_off, k_lim,
+            ldq, ldgate);
+    if (nsplit > 1) {
+        muse_attn_combine_v_k<false><<<N * H, 32, 0, s>>>(part_o, part_ml, gate, out, out16, N, H, Pos0{pos0, nullptr},
+                                                          window, nsplit, ActQ8{}, 0, ldgate);
+    }
+    return true;
+}
+
+bool dispatch_pf_keys(const float * q, const half * kc, const half * vc, const float * gate, float * out, half * out16,
+                      int N, int H, int Hkv, int D, int pos0, int window, int ring, float scale, float * scratch,
+                      size_t scratch_floats, cudaStream_t s, float * ext_part_o = nullptr,
+                      float * ext_part_ml = nullptr, int k_off = 0, int k_lim = 0,
+                      int64_t ldq = 0, int64_t ldgate = 0) {
+    static const bool tc_on = !getenv("BNK_MUSE_ATTN_TC") || atoi(getenv("BNK_MUSE_ATTN_TC")) != 0;
+    // H2 (2-heads/warp, key-split, SHARE_KP for G=16 -> 48 KiB SMEM, 2 CTAs/SM, 0 spills, ~36-39 TFLOPS on V100 @ 150W)
+    // BNK_MUSE_PF_VAR=0 falls back to legacy muse_attn_tc_k
+    static const int pf_var = getenv("BNK_MUSE_PF_VAR") ? atoi(getenv("BNK_MUSE_PF_VAR")) : 4;
+    if (!tc_on || pf_var == 0 || D != kD128 || H % Hkv != 0 || N < 1 ||
+        (kv_mode() != KV_F16 && kv_mode() != KV_Q8 && !kv_is_bnkv(kv_mode())))
+        return false;
+    const int G = H / Hkv;
+    if (G != 2 && G != 4 && G != 8 && G != 16) return false;
+
+    const int base_ctas = ((N + kRows - 1) / kRows) * Hkv;
+    const int avg_span = window > 0 ? std::min(window, pos0 + N) : (pos0 + N / 2);
+    int nsplit = 1;
+    float * part_o = ext_part_o;
+    float * part_ml = ext_part_ml;
+    if (!ext_part_o && scratch && scratch_floats > 0 && avg_span >= 4096 && base_ctas < 256) {
+        // Wave-aware split-K: fill 72 SMs x 2 CTAs/SM = 144 slots/wave with >=90% wave efficiency
+        static const int wave_slots = getenv("BNK_MUSE_PF_WAVE") ? atoi(getenv("BNK_MUSE_PF_WAVE")) : 144;
+        const size_t per_split = (size_t) N * H * (kD128 + 2);
+        const int max_s = (int) std::min<size_t>(kMuseDecSplitsMax, scratch_floats / std::max<size_t>(1, per_split));
+        const int span_cap = std::max(1, avg_span / 1024);
+        const int hi_s = std::min({max_s, span_cap, 36});
+        if (hi_s >= 2) {
+            int best_s = 1;
+            double best_eff = (double) base_ctas / (((base_ctas + wave_slots - 1) / wave_slots) * wave_slots);
+            for (int sp = 2; sp <= hi_s; ++sp) {
+                const int tot_ctas = base_ctas * sp;
+                if (tot_ctas < wave_slots && sp < hi_s) continue;
+                const int waves = (tot_ctas + wave_slots - 1) / wave_slots;
+                const double eff = (double) tot_ctas / (double) (waves * wave_slots);
+                // Small penalty for extra combine traffic when waves already saturated
+                const double score = eff - 0.002 * sp;
+                if (score > best_eff + 0.03) {
+                    best_eff = score;
+                    best_s = sp;
+                    if (eff >= 0.92 && tot_ctas >= wave_slots) break;
+                }
+            }
+            nsplit = best_s;
+        }
+        if (nsplit > 1) {
+            part_o = scratch;
+            part_ml = scratch + (size_t) nsplit * N * H * kD128;
+        }
+    }
+
+    switch (G) {
+        case 2: return launch_pf_h2<1, 1, false>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, s, k_off, k_lim, ldq, ldgate);
+        case 4: return launch_pf_h2<2, 1, false>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, s, k_off, k_lim, ldq, ldgate);
+        case 8: return launch_pf_h2<4, 1, false>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, s, k_off, k_lim, ldq, ldgate);
+        case 16: return launch_pf_h2<8, 1, true>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, pos0, window, ring, scale, nsplit, s, k_off, k_lim, ldq, ldgate);
+        default: return false;
+    }
+}
+
 bool dispatch_tc(const float * q, const half * kc, const half * vc, const float * gate, float * out, half * out16,
                  float * part_o, float * part_ml, int N, int H, int Hkv, int D, Pos0 p0, int window, int ring,
-                 float scale, int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s) {
+                 float scale, int nsplit, ActQ8 * q_out, int q_row0, cudaStream_t s,
+                 int64_t ldq = 0, int64_t ldgate = 0) {
     static const bool tc_on = !getenv("BNK_MUSE_ATTN_TC") || atoi(getenv("BNK_MUSE_ATTN_TC")) != 0;
     static const bool use_g16 = !getenv("BNK_MUSE_ATTN_G16") || atoi(getenv("BNK_MUSE_ATTN_G16")) != 0;
     if (!tc_on || D != kD128 || H % Hkv != 0 || N < 1 || (kv_mode() != KV_F16 && kv_mode() != KV_Q8 && !kv_is_bnkv(kv_mode())))
@@ -676,39 +1044,108 @@ bool dispatch_tc(const float * q, const half * kc, const half * vc, const float 
     switch (H / Hkv) {
         case 1:
             return launch_tc<1>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
-                                nsplit, q_out, q_row0, s);
+                                nsplit, q_out, q_row0, s, ldq, ldgate);
         case 2:
             return launch_tc<2>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
-                                nsplit, q_out, q_row0, s);
+                                nsplit, q_out, q_row0, s, ldq, ldgate);
         case 4:
             return launch_tc<4>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
-                                nsplit, q_out, q_row0, s);
+                                nsplit, q_out, q_row0, s, ldq, ldgate);
         case 8:
             return launch_tc<8>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
-                                nsplit, q_out, q_row0, s);
+                                nsplit, q_out, q_row0, s, ldq, ldgate);
         case 16:
-            // Prefill (nsplit==1) benefits from G=16 (1 CTA shares KV across all 16 heads);
-            // Decode (nsplit>1) benefits from G=8, H_SPLIT=2 (2x CTAs at small split counts, lower regs/CTA).
             if (use_g16 && nsplit == 1)
                 return launch_tc<16, 1>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring,
-                                        scale, nsplit, q_out, q_row0, s);
+                                        scale, nsplit, q_out, q_row0, s, ldq, ldgate);
             return launch_tc<8, 2>(q, kc, vc, gate, out, out16, part_o, part_ml, N, H, Hkv, p0, window, ring, scale,
-                                   nsplit, q_out, q_row0, s);
+                                   nsplit, q_out, q_row0, s, ldq, ldgate);
         default: return false;
     }
 }
 
 // ------------------------------------------------------------------------------------------------ Prefill SwiGLU & Logits
+// Vectorized 2D SwiGLU from stacked [N, 2*FF] FP32 -> [N, FF] FP16 (zero 64-bit div/mod, float4 loads + uint2 stores).
+__global__ void muse_swiglu_strided_f16_v_k(const float * __restrict__ gu, half * __restrict__ out16, int N, int FF) {
+    const int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int FF4 = FF >> 2;
+    if (j4 >= FF4) return;
+    for (int r = blockIdx.y; r < N; r += gridDim.y) {
+        const int64_t base = (int64_t) r * (2 * FF);
+        const float4 g = ((const float4 *) (gu + base))[j4];
+        const float4 u = ((const float4 *) (gu + base + FF))[j4];
+        const float4 y = make_float4((g.x / (1.f + __expf(-g.x))) * u.x, (g.y / (1.f + __expf(-g.y))) * u.y,
+                                     (g.z / (1.f + __expf(-g.z))) * u.z, (g.w / (1.f + __expf(-g.w))) * u.w);
+        store_h4(out16 + (int64_t) r * FF + 4 * j4, y);
+    }
+}
+
+// Vectorized 2D SwiGLU from stacked [N, 2*FF] FP16 -> [N, FF] FP16 (halves gu HBM write/read traffic).
+__global__ void muse_swiglu_strided_h16_v_k(const half * __restrict__ gu16, half * __restrict__ out16, int N, int FF) {
+    const int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int FF4 = FF >> 2;
+    if (j4 >= FF4) return;
+    for (int r = blockIdx.y; r < N; r += gridDim.y) {
+        const int64_t base = (int64_t) r * (2 * FF);
+        const float4 g = load_h4(gu16 + base + 4 * j4);
+        const float4 u = load_h4(gu16 + base + FF + 4 * j4);
+        const float4 y = make_float4((g.x / (1.f + __expf(-g.x))) * u.x, (g.y / (1.f + __expf(-g.y))) * u.y,
+                                     (g.z / (1.f + __expf(-g.z))) * u.z, (g.w / (1.f + __expf(-g.w))) * u.w);
+        store_h4(out16 + (int64_t) r * FF + 4 * j4, y);
+    }
+}
+
 __global__ void muse_swiglu_strided_f16_k(const float * __restrict__ gu, half * __restrict__ out16, int N, int FF) {
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t tot = (int64_t) N * FF;
-    if (idx >= tot) return;
-    const int r = (int) (idx / FF);
-    const int j = (int) (idx % FF);
-    const float g = gu[(int64_t) r * (2 * FF) + j];
-    const float u = gu[(int64_t) r * (2 * FF) + FF + j];
-    const float y = (g / (1.f + __expf(-g))) * u;
-    out16[idx] = __float2half_rn(fminf(fmaxf(y, -65504.f), 65504.f));
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= FF) return;
+    for (int r = blockIdx.y; r < N; r += gridDim.y) {
+        const float g = gu[(int64_t) r * (2 * FF) + j];
+        const float u = gu[(int64_t) r * (2 * FF) + FF + j];
+        const float y = (g / (1.f + __expf(-g))) * u;
+        out16[(int64_t) r * FF + j] = __float2half_rn(fminf(fmaxf(y, -65504.f), 65504.f));
+    }
+}
+
+__global__ void muse_swiglu_strided_h16_k(const half * __restrict__ gu16, half * __restrict__ out16, int N, int FF) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= FF) return;
+    for (int r = blockIdx.y; r < N; r += gridDim.y) {
+        const float g = __half2float(gu16[(int64_t) r * (2 * FF) + j]);
+        const float u = __half2float(gu16[(int64_t) r * (2 * FF) + FF + j]);
+        const float y = (g / (1.f + __expf(-g))) * u;
+        out16[(int64_t) r * FF + j] = __float2half_rn(fminf(fmaxf(y, -65504.f), 65504.f));
+    }
+}
+
+// Batched DFlash2 prefill context feed: one (row, head) per block, D/2 threads.
+// Reads K from kv_strided[row, 0..HKV*D) and V from kv_strided[row, HKV*D..2*HKV*D),
+// applies per-head RMSNorm + NeoX RoPE (matching dflash_headnorm_rope_k bit-for-bit), and writes FP16 K/V to ring.
+__global__ void muse_dflash_pf_kv_store_k(const float * __restrict__ kv_strided, const float * __restrict__ k_norm,
+                                          half * __restrict__ kr, half * __restrict__ vr, int HKV, int D, int ring_mask,
+                                          int pos0, float theta, float eps) {
+    const int row = blockIdx.x / HKV, hd = blockIdx.x % HKV, i = threadIdx.x, half_d = D >> 1;
+    const int64_t kvd = (int64_t) HKV * D;
+    const float * kp = kv_strided + (int64_t) row * (2 * kvd) + (int64_t) hd * D;
+    const float * vp = kp + kvd;
+    const float a = kp[i], b = kp[i + half_d];
+    float ss = a * a + b * b;
+    __shared__ float red[32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    if ((i & 31) == 0) red[i >> 5] = ss;
+    __syncthreads();
+    float tot = 0.f;
+    for (int k = 0; k < (half_d + 31) / 32; ++k) tot += red[k];
+    const float r = rsqrtf(tot / (float) D + eps);
+    const float x1 = a * r * k_norm[i], x2 = b * r * k_norm[i + half_d];
+    const double ang = (double) (pos0 + row) * pow((double) theta, -2.0 * (double) i / (double) D);
+    const float cs = (float) cos(ang), sn = (float) sin(ang);
+    const size_t slot = (size_t) ((pos0 + row) & ring_mask);
+    const size_t dst = (slot * (size_t) HKV + (size_t) hd) * (size_t) D;
+    kr[dst + i] = __float2half(x1 * cs - x2 * sn);
+    kr[dst + i + half_d] = __float2half(x2 * cs + x1 * sn);
+    vr[dst + i] = __float2half(vp[i]);
+    vr[dst + i + half_d] = __float2half(vp[i + half_d]);
 }
 
 __global__ void muse_logit_scale_softcap_2d_k(float * __restrict__ x, int rows, int64_t cols, int64_t ld, float scale,
@@ -1294,22 +1731,29 @@ void muse_pf_post_pre_norm_f16(float * res, const float * x_f32, const half * a1
 
 void muse_qk_norm_rope_kv(float * q, const float * k, const float * v, const float * qn, const float * kn,
                           half * kcache, half * vcache, int T, int H, int Hkv, int D, int n_rot, float base,
-                          const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s) {
+                          const int * pos0_dev, int ring, bool use_rope, float eps, cudaStream_t s,
+                          int64_t ldq, int64_t ldk, int64_t ldv) {
     if (kv_mode() != KV_F16 && !kv_is_bnkv(kv_mode()) && D % 32 != 0) {
         fprintf(stderr, "muse_qk_norm_rope_kv: quantized KV requires D %% 32 == 0\n");
         abort();
     }
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    if (ldk <= 0) ldk = (int64_t) Hkv * D;
+    if (ldv <= 0) ldv = (int64_t) Hkv * D;
     // Under bnkv/bnkv6, SWA layers stay exact FP16
     const int eff = kv_is_bnkv(kv_mode()) ? KV_F16 : kv_mode();
     kv_dispatch(eff, [&](auto m) {
         muse_qk_norm_rope_kv_k<decltype(m)::value><<<dim3(T, H + Hkv), D, 0, s>>>(
-            q, k, v, qn, kn, kcache, vcache, H, Hkv, D, n_rot, base, pos0_dev, ring, use_rope ? 1 : 0, eps);
+            q, k, v, qn, kn, kcache, vcache, H, Hkv, D, n_rot, base, pos0_dev, ring, use_rope ? 1 : 0, eps,
+            ldq, ldk, ldv);
     });
 }
 
 void muse_qk_norm_only(float * q, float * k, const float * qn, const float * kn, int T, int H, int Hkv, int D,
-                       float eps, cudaStream_t s) {
-    muse_qk_norm_only_k<<<dim3(T, H + Hkv), D, 0, s>>>(q, k, qn, kn, H, Hkv, D, eps);
+                       float eps, cudaStream_t s, int64_t ldq, int64_t ldk) {
+    if (ldq <= 0) ldq = (int64_t) H * D;
+    if (ldk <= 0) ldk = (int64_t) Hkv * D;
+    muse_qk_norm_only_k<<<dim3(T, H + Hkv), D, 0, s>>>(q, k, qn, kn, H, Hkv, D, eps, ldq, ldk);
 }
 
 int muse_decode_splits() {
@@ -1352,21 +1796,26 @@ void muse_attn_decode(const float * q, const half * kcache, const half * vcache,
 
 void muse_attn_prefill(const float * q, const half * kcache, const half * vcache, const float * gate, float * out,
                        int N, int H, int Hkv, int D, int pos0, int window, int ring, float scale, cudaStream_t s,
-                       half * out16) {
+                       half * out16, float * scratch, size_t scratch_floats, int64_t ldq, int64_t ldgate) {
+    if (dispatch_pf_keys(q, kcache, vcache, gate, out, out16, N, H, Hkv, D, pos0, window, ring, scale, scratch,
+                         scratch_floats, s, nullptr, nullptr, 0, 0, ldq, ldgate))
+        return;
     if (dispatch_tc(q, kcache, vcache, gate, out, out16, nullptr, nullptr, N, H, Hkv, D, Pos0{pos0, nullptr}, window,
-                    ring, scale, 1, nullptr, 0, s))
+                    ring, scale, 1, nullptr, 0, s, ldq, ldgate))
         return;
     kv_dispatch(kv_mode(), [&](auto m) {
         muse_attn_ref_k<decltype(m)::value><<<N * H, 32, 0, s>>>(
-            q, kcache, vcache, gate, out, out16, N, H, Hkv, D, Pos0{pos0, nullptr}, window, ring, scale);
+            q, kcache, vcache, gate, out, out16, N, H, Hkv, D, Pos0{pos0, nullptr}, window, ring, scale, ldq, ldgate);
     });
 }
 
 __global__ void muse_attn_tile_merge_k(float * __restrict__ acc_o, float * __restrict__ acc_ml,
                                        const float * __restrict__ tile_o, const float * __restrict__ tile_ml,
                                        const float * __restrict__ gate, half * __restrict__ out16, int N, int H,
-                                       int is_first, int is_last) {
+                                       int is_first, int is_last, int64_t ldgate = 0) {
+    if (ldgate <= 0) ldgate = (int64_t) H * kD128;
     const int th = blockIdx.x;
+    const int t = th / H, h = th % H;
     const int lane = threadIdx.x;   // 0..31 -> float4 (D=128)
     const float tm = tile_ml[th * 2];
     const float tl = tile_ml[th * 2 + 1];
@@ -1401,7 +1850,8 @@ __global__ void muse_attn_tile_merge_k(float * __restrict__ acc_o, float * __res
         const int64_t off = (int64_t) th * kD128 + lane * 4;
         float4 res;
         if (gate) {
-            const float4 g = *(const float4 *) (gate + off);
+            const int64_t goff = (int64_t) t * ldgate + (int64_t) h * kD128 + lane * 4;
+            const float4 g = *(const float4 *) (gate + goff);
             res = make_float4(ao.x * inv * sigmoid_(g.x), ao.y * inv * sigmoid_(g.y), ao.z * inv * sigmoid_(g.z),
                               ao.w * inv * sigmoid_(g.w));
         } else {
@@ -1414,7 +1864,7 @@ __global__ void muse_attn_tile_merge_k(float * __restrict__ acc_o, float * __res
 void muse_attn_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k, half * stage_v,
                               float * acc_o, float * acc_ml, float * tile_o, float * tile_ml, const float * gate,
                               int N, int H, int Hkv, int D, int pos0, float scale, cudaStream_t s, half * out16,
-                              const BnkvLayerBuf * zh_lb) {
+                              const BnkvLayerBuf * zh_lb, int64_t ldq, int64_t ldgate) {
     const int tot = pos0 + N;
     const int G = H / Hkv;
     const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
@@ -1430,33 +1880,53 @@ void muse_attn_prefill_staged(const float * q, const half * host_k, const half *
         const bool is_first = (k0 == 0);
         const bool is_last = (k0 + kn >= tot);
         const bool single = is_first && is_last;
-        const dim3 grid((N + kRows - 1) / kRows, Hkv, 1);
         float * po = single ? nullptr : tile_o;
         float * pml = single ? nullptr : tile_ml;
         half * o16 = single ? out16 : nullptr;
-        if (G == 16) {
-            muse_attn_tc_k<16, false, 1><<<grid, 32 * 16, 0, s>>>(
-                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
-                k0 + kn);
-        } else if (G == 8) {
-            muse_attn_tc_k<8, false, 1><<<grid, 32 * 8, 0, s>>>(
-                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
-                k0 + kn);
-        } else {
-            muse_attn_tc_k<4, false, 1><<<grid, 32 * 4, 0, s>>>(
-                q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1, k0,
-                k0 + kn);
+        if (!dispatch_pf_keys(q, stage_k, stage_v, gate, nullptr, o16, N, H, Hkv, D, pos0, 0, 0, scale, nullptr, 0, s,
+                              po, pml, k0, k0 + kn, ldq, ldgate)) {
+            const dim3 grid((N + kRows - 1) / kRows, Hkv, 1);
+            if (G == 16) {
+                muse_attn_tc_k<16, false, 1><<<grid, 32 * 16, 0, s>>>(
+                    q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1,
+                    k0, k0 + kn, ldq, ldgate);
+            } else if (G == 8) {
+                muse_attn_tc_k<8, false, 1><<<grid, 32 * 8, 0, s>>>(
+                    q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1,
+                    k0, k0 + kn, ldq, ldgate);
+            } else {
+                muse_attn_tc_k<4, false, 1><<<grid, 32 * 4, 0, s>>>(
+                    q, stage_k, stage_v, gate, nullptr, o16, po, pml, N, H, Hkv, Pos0{pos0, nullptr}, 0, 0, scale, 1,
+                    k0, k0 + kn, ldq, ldgate);
+            }
         }
         if (!single) {
             muse_attn_tile_merge_k<<<N * H, 32, 0, s>>>(acc_o, acc_ml, tile_o, tile_ml, gate, out16, N, H,
-                                                        is_first ? 1 : 0, is_last ? 1 : 0);
+                                                        is_first ? 1 : 0, is_last ? 1 : 0, ldgate);
         }
     }
 }
 
 void muse_swiglu_strided_f16(const float * gu, half * out16, int N, int FF, cudaStream_t s) {
-    const int64_t tot = (int64_t) N * FF;
-    muse_swiglu_strided_f16_k<<<(unsigned) ((tot + 255) / 256), 256, 0, s>>>(gu, out16, N, FF);
+    if (N <= 0 || FF <= 0) return;
+    const int gy = N < 65535 ? N : 65535;
+    if ((FF & 3) == 0 && (((uintptr_t) gu & 15) == 0) && (((uintptr_t) out16 & 7) == 0)) {
+        const int gx = ((FF >> 2) + 255) / 256;
+        muse_swiglu_strided_f16_v_k<<<dim3(gx, gy), 256, 0, s>>>(gu, out16, N, FF);
+    } else {
+        muse_swiglu_strided_f16_k<<<dim3((FF + 255) / 256, gy), 256, 0, s>>>(gu, out16, N, FF);
+    }
+}
+
+void muse_swiglu_strided_h16(const half * gu16, half * out16, int N, int FF, cudaStream_t s) {
+    if (N <= 0 || FF <= 0) return;
+    const int gy = N < 65535 ? N : 65535;
+    if ((FF & 3) == 0 && (((uintptr_t) gu16 & 7) == 0) && (((uintptr_t) out16 & 7) == 0)) {
+        const int gx = ((FF >> 2) + 255) / 256;
+        muse_swiglu_strided_h16_v_k<<<dim3(gx, gy), 256, 0, s>>>(gu16, out16, N, FF);
+    } else {
+        muse_swiglu_strided_h16_k<<<dim3((FF + 255) / 256, gy), 256, 0, s>>>(gu16, out16, N, FF);
+    }
 }
 
 void muse_logit_scale_softcap_2d(float * logits, int rows, int64_t cols, int64_t ld, float scale, float softcap,
@@ -1535,6 +2005,13 @@ void muse_dflash_select(const int32_t * cand, const float * unary, const float *
                         const DFlashParams * par_dev, int n, int K, int rank, int32_t * out, float * prob, float * qout,
                         cudaStream_t s) {
     muse_dflash_select_k<<<1, 32, 0, s>>>(cand, unary, hp, pre, succ, par_dev, n, K, rank, out, prob, qout);
+}
+
+void muse_dflash_pf_kv_store(const float * kv_strided, const float * k_norm, half * kring, half * vring, int rows,
+                             int HKV, int D, int ring, int pos0, float theta, float eps, cudaStream_t s) {
+    if (rows <= 0) return;
+    muse_dflash_pf_kv_store_k<<<rows * HKV, D / 2, 0, s>>>(kv_strided, k_norm, kring, vring, HKV, D, ring - 1, pos0,
+                                                           theta, eps);
 }
 
 }  // namespace bnk

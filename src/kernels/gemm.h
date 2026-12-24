@@ -33,8 +33,13 @@ public:
     void run(const QMat & W, const float * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate = false);
     // same with an fp16 input already prepared
     void run_h(const QMat & W, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate = false);
+    // same with fp16 output (CUBLAS_COMPUTE_32F accumulation rounded to fp16 on store)
+    void run_h_f16(const QMat & W, const half * X, int64_t ldx, int N, half * Y16, int64_t ldy, bool accumulate = false);
+    // dequantize W into wbuf() once (or return W.data directly for plain row-major F16) for multi-slice raw / raw_f16 calls
+    const half * prepare_w(const QMat & W);
     // raw fp16 product: Y[N][M] = X[N][K] . W[M][K]^T
     void raw(const half * W, int M, int K, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, float beta);
+    void raw_f16(const half * W, int M, int K, const half * X, int64_t ldx, int N, half * Y16, int64_t ldy, float beta);
     // Grouped projection with interleaved token rows. W has G contiguous M-by-K matrices.
     void project_groups(const QMat & W, const float * X, int N, int G, float * Y, half * input_scratch);
     // grouped raw products (one cuBLAS call): Y_g[N_g][M] = X_g[N_g][K] . W_g[M][K]^T, fp16 outputs

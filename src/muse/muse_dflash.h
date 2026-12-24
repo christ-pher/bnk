@@ -47,6 +47,9 @@ public:
     }
     // Feed context rows from a tap accumulator (pre-norm): positions pos0..pos0+n-1 of the current slot
     void feed(const float * acc_rows, int n, int pos0);
+    // Batched cuBLAS prefill feed (reuses MuseEngine's Gemm workspace & scratch: 0 host syncs, reads wkv once)
+    void feed_prefill(const float * acc_rows, int n, int pos0, class Gemm & gemm, float * kv_scratch,
+                      size_t kv_scratch_floats);
 
     // ---- Drafter interface
     int run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob) override;

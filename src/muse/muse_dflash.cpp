@@ -434,6 +434,33 @@ void MuseDFlash::feed(const float * acc_rows, int n, int pos0) {
     fed_[cur_] = std::max(fed_[cur_], pos0 + n);
 }
 
+void MuseDFlash::feed_prefill(const float * acc_rows, int n, int pos0, Gemm & gemm, float * kv_scratch,
+                              size_t kv_scratch_floats) {
+    DeviceScope ds(dev_);
+    const int skip = std::max(0, std::min(n, fed_[cur_] - pos0));
+    const int cnt = n - skip;
+    if (cnt <= 0) {
+        fed_[cur_] = std::max(fed_[cur_], pos0 + n);
+        return;
+    }
+    const size_t need_kv = (size_t) cnt * 2 * HKV * D;
+    if (cnt <= kMaxWindowDense || !kv_scratch || kv_scratch_floats < need_kv) {
+        feed(acc_rows, n, pos0);
+        return;
+    }
+    if (pos0 + skip > fed_[cur_]) valid_lo_[cur_] = pos0 + skip;
+    // Batched RMSNorm -> FP16 into gemm.xbuf(), then 1 cuBLAS GEMM + 1 fused headnorm/RoPE/ring-store per DFlash layer
+    muse_rmsnorm_f16(acc_rows + (size_t) skip * E, F(hidden_norm_), gemm.xbuf(), cnt, E, eps_, st_);
+    const size_t ls = (size_t) kRing * HKV * D;
+    for (int l = 0; l < (int) layers_.size(); ++l) {
+        const Layer & L = layers_[l];
+        gemm.run_h(L.wkv, gemm.xbuf(), E, cnt, kv_scratch, 2 * HKV * D);
+        muse_dflash_pf_kv_store(kv_scratch, F(L.k_norm), kc_[cur_].p + l * ls, vc_[cur_].p + l * ls, cnt, HKV, D,
+                                kRing, pos0 + skip, theta_, eps_, st_);
+    }
+    fed_[cur_] = std::max(fed_[cur_], pos0 + n);
+}
+
 // ------------------------------------------------------------------------------------------------ Block Draft Pass
 void MuseDFlash::ffn(int l) {
     const Layer & L = layers_[l];

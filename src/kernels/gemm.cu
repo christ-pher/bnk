@@ -130,6 +130,45 @@ void Gemm::raw(const half * W, int M, int K, const half * X, int64_t ldx, int N,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
+void Gemm::raw_f16(const half * W, int M, int K, const half * X, int64_t ldx, int N, half * Y16, int64_t ldy, float beta) {
+    const float alpha = 1.f;
+    CUBLAS_CHECK(cublasGemmEx(h_, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha, W, CUDA_R_16F, K, X, CUDA_R_16F,
+                              (int) ldx, &beta, Y16, CUDA_R_16F, (int) ldy, CUBLAS_COMPUTE_32F,
+                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+const half * Gemm::prepare_w(const QMat & W) {
+    static const bool copy_f16 = getenv("BNK_GEMM_F16_COPY") != nullptr;
+    if (!copy_f16 && W.type == 1 /* GGML_TYPE_F16 */ && W.layout == 0 && W.scale == 1.f &&
+        W.row_bytes == (size_t) W.cols * 2 && W.cols % 8 == 0 && ((uintptr_t) W.data & 15) == 0) {
+        return (const half *) W.data;
+    }
+    if ((size_t) W.rows * W.cols > wcap_) throw std::runtime_error("gemm: prepare_w weight larger than workspace");
+    dequant_rows_f16(W, 0, W.rows, w16_, st_);
+    return w16_;
+}
+
+void Gemm::run_h_f16(const QMat & W, const half * X, int64_t ldx, int N, half * Y16, int64_t ldy, bool accumulate) {
+    static const bool copy_f16 = getenv("BNK_GEMM_F16_COPY") != nullptr;
+    if (!copy_f16 && W.type == 1 /* GGML_TYPE_F16 */ && W.layout == 0 && W.scale == 1.f &&
+        W.row_bytes == (size_t) W.cols * 2 && W.cols % 8 == 0 && ((uintptr_t) W.data & 15) == 0) {
+        raw_f16((const half *) W.data, (int) W.rows, (int) W.cols, X, ldx, N, Y16, ldy, accumulate ? 1.f : 0.f);
+        return;
+    }
+    if ((size_t) W.rows * W.cols <= wcap_) {
+        dequant_rows_f16(W, 0, W.rows, w16_, st_);
+        raw_f16(w16_, (int) W.rows, (int) W.cols, X, ldx, N, Y16, ldy, accumulate ? 1.f : 0.f);
+        return;
+    }
+    const int64_t step = (int64_t) (wcap_ / (size_t) W.cols) / 64 * 64;
+    if (step < 64) throw std::runtime_error("gemm: weight larger than the workspace");
+    for (int64_t r0 = 0; r0 < W.rows; r0 += step) {
+        const int n = (int) std::min<int64_t>(step, W.rows - r0);
+        dequant_rows_f16(W, r0, n, w16_, st_);
+        raw_f16(w16_, n, (int) W.cols, X, ldx, N, Y16 + r0, ldy, accumulate ? 1.f : 0.f);
+    }
+}
+
 void Gemm::run_h(const QMat & W, const half * X, int64_t ldx, int N, float * Y, int64_t ldy, bool accumulate) {
     // plain row-major fp16 weights (BF16 checkpoints converted at load): cuBLAS reads them where they are, instead
     // of a copy into the workspace per call (Qwen4-35B-A3B 64K read: 1.0 s of copies; BNK_GEMM_F16_COPY=1: the copy)
