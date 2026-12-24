@@ -366,7 +366,7 @@ int ExpertCache::adapt(const uint32_t * counts_dev, cudaStream_t s, int max_swap
         {
             uint8_t * dst = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
             if (st_->is_rlay(c.il)) {
-                CUDA_CHECK(cudaMemcpyAsync(dst, st_->blob(c.il, c.in), sb_[c.il], cudaMemcpyHostToDevice, copy_));
+                moe_copy_direct(dst, st_->blob(c.il, c.in), sb_[c.il], copy_);
             } else {
                 const Config & cf = m_->cfg;
                 const LayerWeights & L = m_->layers[c.il];
@@ -474,7 +474,7 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         if (!src) throw std::runtime_error("expert cache: the incoming expert has no host copy");
         uint8_t * dst = layer_base_[x.il] + (size_t) x.slot * sb_[x.il];
         if (store.is_rlay(x.il)) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, src, sb_[x.il], cudaMemcpyHostToDevice, copy_));
+            moe_copy_direct(dst, src, sb_[x.il], copy_);
         } else {
             const Config & cf = m_->cfg;
             const LayerWeights & L = m_->layers[x.il];
@@ -935,7 +935,7 @@ int ExpertCache::fill_empty(cudaStream_t s, int max_fills) {
         if (started >= max_fills || started >= swap_n_) break;
         uint8_t * dst = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
         if (st_->is_rlay(c.il)) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, st_->blob(c.il, c.e), sb_[c.il], cudaMemcpyHostToDevice, copy_));
+            moe_copy_direct(dst, st_->blob(c.il, c.e), sb_[c.il], copy_);
         } else {
             const LayerWeights & L = m_->layers[c.il];
             const size_t bb = st_->blob_bytes(c.il);

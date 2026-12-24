@@ -772,6 +772,27 @@ void moe_repack_blobs(const uint8_t * src, size_t src_stride, uint8_t * const * 
     check_launch("moe_repack");
 }
 
+__global__ void moe_copy_yield_k() {}
+
+void moe_copy_direct(void * dst, const void * src, size_t bytes, cudaStream_t st) {
+    if (!bytes) return;
+    static const size_t chunk = (size_t) (getenv("BNK_COPY_CHUNK_KIB") ? atoi(getenv("BNK_COPY_CHUNK_KIB")) : 2048) << 10;
+    if (chunk == 0 || bytes <= chunk) {
+        cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+        moe_copy_yield_k<<<1, 1, 0, st>>>();
+        check_launch("moe_copy_direct");
+        return;
+    }
+    auto * d = (uint8_t *) dst;
+    const auto * s = (const uint8_t *) src;
+    for (size_t off = 0; off < bytes; off += chunk) {
+        const size_t n = std::min(chunk, bytes - off);
+        cudaMemcpyAsync(d + off, s + off, n, cudaMemcpyHostToDevice, st);
+        moe_copy_yield_k<<<1, 1, 0, st>>>();
+    }
+    check_launch("moe_copy_direct");
+}
+
 template <int NT>
 static void hits_launch(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & xq, int T, int k, int E, int F,
                         cudaStream_t st, int phase, int cold_lo) {

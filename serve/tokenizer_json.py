@@ -12,17 +12,30 @@ import json
 
 from .gguf_meta import read_metadata
 
-# llama.cpp's pre-tokenizer names -> the tokenizer.json pipeline (normalizer, Split regex, ignore_merges)
+# llama.cpp's pre-tokenizer names -> the tokenizer.json pipeline (normalizer, Split regex(es), ignore_merges)
 QWEN35_RE = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
              r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 GPT4O_RE = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
             r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
             r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# DeepSeek-V4.1 (LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM): three sequential Isolated Split passes before ByteLevel.
+JOYAI_LLM_RES = [
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+]
+# Mistral tekken (v15): same as TEKKEN except right-aligned 3-digit grouping is handled by splitting \p{N}{4,}
+# runs at their leading (len % 3) boundary in serve/tokenizer.py, because toks rejects nested lookaheads.
+TEKKEN_TOKS_RE = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+                  r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+                  r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 PIPELINES = {
     "qwen35": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE, "ignore_merges": False},
     "qwen4": {"normalizer": {"type": "NFC"}, "regex": QWEN35_RE, "ignore_merges": False},
     "inkling2": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": True},
     "gpt-4o": {"normalizer": None, "regex": GPT4O_RE, "ignore_merges": False},
+    "joyai-llm": {"normalizer": None, "regexes": JOYAI_LLM_RES, "ignore_merges": False},
+    "tekken": {"normalizer": None, "regex": TEKKEN_TOKS_RE, "ignore_merges": True},
 }
 
 # llama.cpp token types
@@ -37,24 +50,33 @@ def build_tokenizer_json(md: dict) -> dict | None:
         return None
     tokens = md["tokenizer.ggml.tokens"]
     types = md.get("tokenizer.ggml.token_type") or [NORMAL] * len(tokens)
+    # toks requires model.vocab ids to be dense 0..V-1. Models like DeepSeek (0..2) and tekken (0..999) place
+    # control/user-defined tokens before the normal BPE vocabulary, so include any token up to the last normal/byte
+    # id in model.vocab (while still listing control/user-defined tokens in added_tokens, matching HF tokenizer.json).
+    last_norm = max((i for i, ty in enumerate(types) if ty in (NORMAL, BYTE)), default=-1)
     vocab, added = {}, []
     for i, (t, ty) in enumerate(zip(tokens, types)):
         if ty in (CONTROL, USER_DEFINED):
             added.append({"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
                           "normalized": False, "special": ty == CONTROL})
-        elif ty in (NORMAL, BYTE):
-            vocab[t] = i
-        # UNUSED ([PAD...] rows that pad the embedding table) and UNKNOWN are no tokenizer's ids
+            if i < last_norm and t not in vocab:
+                vocab[t] = i
+        elif ty in (NORMAL, BYTE) or i < last_norm:
+            if t not in vocab:
+                vocab[t] = i
+        # UNUSED ([PAD...] rows past the BPE vocab) and UNKNOWN are no tokenizer's ids
     byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    regexes = pipe.get("regexes") or [pipe["regex"]]
+    pretokenizers = [{"type": "Split", "pattern": {"Regex": r}, "behavior": "Isolated", "invert": False}
+                     for r in regexes]
+    pretokenizers.append(byte_level)
     return {
         "version": "1.0",
         "truncation": None,
         "padding": None,
         "added_tokens": added,
         "normalizer": pipe["normalizer"],
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": pipe["regex"]}, "behavior": "Isolated", "invert": False},
-            byte_level]},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": pretokenizers},
         "post_processor": byte_level,
         "decoder": byte_level,
         "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",

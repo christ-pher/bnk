@@ -83,6 +83,10 @@ struct HostShare {
 void moe_repack_blobs(const uint8_t * src, size_t src_stride, uint8_t * const * dst, int n, int F, int E,
                       int gate_type, size_t g_rb, int down_type, size_t d_rb, cudaStream_t st);
 
+// Background H2D copy of an already R-layout expert blob, chunked with a 1-thread yield kernel so back-to-back
+// swaps cannot starve latency-critical small transfers on the compute/MTP streams in Volta's Copy Engine FIFO.
+void moe_copy_direct(void * dst, const void * src, size_t bytes, cudaStream_t st);
+
 struct MoeScratch {
     HitList * hits = nullptr;  // device
     float * gu = nullptr;      // [kMaxRouted][W][2F]

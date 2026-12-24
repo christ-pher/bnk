@@ -55,6 +55,9 @@ TEKKEN = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo
           r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 PRE_SINGLE = {"inkling2": GPT4O, "gpt-4o": GPT4O, "tekken": TEKKEN}
 IGNORE_MERGES = {"inkling2", "tekken"}
+# Right-aligned 3-digit grouping for tekken under toks: runs of >=4 digits whose length is not a multiple of 3
+# are split once after their leading (len % 3) digits so toks's left-aligned \p{N}{1,3} matches tekken identically.
+_TEKKEN_NUM_RE = regex.compile(r"\p{N}{4,}")
 
 
 def _split_sequence(text: str, pres: list) -> list[str]:
@@ -223,6 +226,19 @@ class Tokenizer:
     def _encode_plain(self, text: str) -> list[int]:
         if self.toks is not None:
             # a segment between added tokens: hf's pipeline without added-token extraction, no template
+            if getattr(self, "pre_name", "") == "tekken":
+                cuts = [m.start() + rem for m in _TEKKEN_NUM_RE.finditer(text) if (rem := (m.end() - m.start()) % 3)]
+                if cuts:
+                    pieces: list[str] = []
+                    pos = 0
+                    for c in cuts:
+                        pieces.append(text[pos:c])
+                        pos = c
+                    pieces.append(text[pos:])
+                    out: list[int] = []
+                    for sub in self.toks.encode_batch(pieces, add_special_tokens=False, added_tokens="none"):
+                        out.extend(sub)
+                    return out
             return self.toks.encode(text, add_special_tokens=False, added_tokens="none")
         # the cache is keyed by the word as written: a hit skips the byte mapping too (most words, after the first
         # few requests); the mapping itself is a str.translate over the word's UTF-8 bytes read as Latin-1
