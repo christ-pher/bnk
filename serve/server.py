@@ -86,29 +86,37 @@ class State:
         ds = None
         ink = False
         mis = None
+        muse_vis = None
         if args.mmproj:
             md = read_metadata(args.mmproj, {"clip.projector_type", "clip.vision.projector_type", "clip.vision.patch_size",
                                              "clip.vision.image_size",
                                              "clip.vision.projector.scale_factor", "clip.vision.image_min_pixels",
                                              "clip.vision.spatial_merge_size"})
-            if md.get("clip.projector_type", md.get("clip.vision.projector_type")) == "inkling2v":   # Inkling 2: its template's image token, any size
+            proj_t = md.get("clip.projector_type", md.get("clip.vision.projector_type"))
+            if proj_t == "inkling2v":   # Inkling 2: its template's image token, any size
                 self.image_pad = self.tok.id_of("<|unused_200054|>")
                 ink = True
-            if md.get("clip.projector_type") == "nemochonk":   # Mistral 5 Nano: its template's [IMG], mistral_common's sizing
+            if proj_t == "nemochonk":   # Mistral 5 Nano: its template's [IMG], mistral_common's sizing
                 self.image_pad = self.tok.id_of("[IMG]")
                 mis = {"patch": int(md.get("clip.vision.patch_size", 14)), "merge": int(md.get("clip.vision.spatial_merge_size", 2)),
                        "max_size": int(md.get("clip.vision.image_size", 1540))}
-            if md.get("clip.projector_type") == "deepseek41v":   # DeepSeek-V4.1: its own grid, at most 1,024 cells
+            if proj_t == "deepseek41v":   # DeepSeek-V4.1: its own grid, at most 1,024 cells
                 self.image_pad = self.tok.id_of("<｜deepseek_image｜>")
                 ds = {"patch": int(md.get("clip.vision.patch_size", 14)), "merge": int(md.get("clip.vision.projector.scale_factor", 3)),
                       "min_pixels": int(md.get("clip.vision.image_min_pixels", 544 * 544))}
+            if proj_t in ("muse-glimmer-1.5", "muse-glimmer"):   # Meta Muse-Glimmer: <|patch|> -> <|image_start|> ... <|image_end|>
+                self.image_pad = self.tok.id_of("<|patch|>")
+                muse_vis = {"patch": int(md.get("clip.vision.patch_size", 14)),
+                            "merge": int(md.get("clip.vision.spatial_merge_size", 2)),
+                            "start_id": self.tok.id_of("<|image_start|>"),
+                            "end_id": self.tok.id_of("<|image_end|>")}
         if args.mmproj and self.image_pad is not None:
             self.images = Images(str(Path(args.cache_dir).expanduser() / "images"),
-                                 max_tokens=min(args.image_max_tokens, 1024) if ds else args.image_max_tokens,
+                                 max_tokens=min(args.image_max_tokens, 1024) if ds else (min(args.image_max_tokens, 4096) if muse_vis else args.image_max_tokens),
                                  fetch_urls=os.environ.get("BNK_IMAGE_URLS", "1") != "0", deepseek=ds,
                                  inkling={"patch": int(md.get("clip.vision.patch_size", 20)),
                                           "merge": int(md.get("clip.vision.spatial_merge_size", 2))} if ink else None,
-                                 mistral=mis)
+                                 mistral=mis, muse=muse_vis)
         # stop tokens: EOS plus the chat turn end (<|im_end|> for Qwen, <|eot|>/<|end_of_text|> for Muse-Glimmer)
         self.stop_ids = sorted({t for t in [self.tok.ids.get("eos_token_id"), self.tok.ids.get("eot_token_id"),
                                             self.tok.id_of("<|im_end|>"), self.tok.id_of("<|endoftext|>"),

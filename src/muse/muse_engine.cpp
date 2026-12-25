@@ -133,6 +133,17 @@ void MuseEngine::load(const std::string & path, const EngineOptions & opt) {
         dflash_->bind(tap_acc_, res_);
         CUDA_CHECK(cudaSetDevice(dev_));
     }
+
+    // Optional Muse-Glimmer vision encoder (--mmproj FILE) on GPU 0; borrows scratch from budget_ during encode
+    if (!opt.mmproj.empty()) {
+        DeviceScope ds(dev_);
+        images_ = std::make_unique<ImageStore>();
+        images_->cache_limit = (size_t) (opt.vision_cache_gib * 1073741824.0);
+        images_->open(opt.mmproj, dev_, &budget_, opt.verbose);
+        if (images_->cfg().kind != Projector::MuseGlimmer || images_->cfg().out_dim != model_.cfg.n_embd)
+            throw std::runtime_error("vision: " + opt.mmproj + " is not Muse-Glimmer's encoder (muse-glimmer-1.5, out " +
+                                     std::to_string(model_.cfg.n_embd) + ")");
+    }
 }
 
 void MuseEngine::tp_enable_p2p(MuseEngine * a, MuseEngine * b, bool verbose) {
@@ -1055,7 +1066,11 @@ void MuseEngine::fwd_prepare(const std::vector<BatchWin> & batch) {
         q->history.insert(q->history.end(), b.tokens, b.tokens + b.T);
         q->pending_T = b.commit_all ? 0 : b.T;
         q->last_r0 = r0;
-        for (int j = 0; j < b.T; ++j) h_tok_[r0 + j] = b.tokens[j];
+        for (int j = 0; j < b.T; ++j) {
+            if (is_image_id(b.tokens[j]))
+                throw std::runtime_error("muse forward: image tokens must be processed via prefill()");
+            h_tok_[r0 + j] = b.tokens[j];
+        }
         h_par_[wins_.size() - 1] = WinParams{wins_.back().pos0, b.T, seq_, 0};
         key.insert(key.end(), {b.slot, b.T});
     }
@@ -1160,8 +1175,19 @@ void MuseEngine::pf_in(const int32_t * tokens, int N) {
     cur_->history.insert(cur_->history.end(), tokens, tokens + N);
     *h_par_ = WinParams{pos0, N, ++seq_, 0};
     CUDA_CHECK(cudaMemcpyAsync(d_par_, h_par_, sizeof(WinParams), cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(pf_.tok.p, tokens, (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+    bool has_img = false;
+    for (int j = 0; j < N; ++j) if (is_image_id(tokens[j])) { has_img = true; break; }
+    const int32_t * tok_src = tokens;
+    if (has_img) {
+        if (!head_->images()) throw std::runtime_error("muse: prompt contains images but no vision encoder is loaded (--mmproj)");
+        pf_tok_safe_.resize(N);
+        for (int j = 0; j < N; ++j) pf_tok_safe_[j] = is_image_id(tokens[j]) ? 0 : tokens[j];
+        tok_src = pf_tok_safe_.data();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(pf_.tok.p, tok_src, (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
     dequant_gather(model_.tok_embd, pf_.tok, N, pf_.res, st_);
+    // Muse-Glimmer applies scaleless embd_norm (RMSNorm 1e-5) to both text and vision embeddings (llama_model_muse_glimmer::graph).
+    if (has_img) head_->images_->put_rows(cur_->history, pos0, N, pf_.res, st_);
     // Fused: scaleless RMSNorm on pf_.res + layer-0 attn_norm -> gemm_.xbuf() (FP16)
     muse_embd_norm_pre_f16(pf_.res, model_.layers[0].attn_norm, gemm_.xbuf(), N, model_.cfg.n_embd, model_.cfg.rms_eps,
                            st_);
@@ -1367,14 +1393,25 @@ void MuseEngine::prefill_chunk(const int32_t * tokens, int N, bool want_tap, boo
 
 void MuseEngine::prefill(const std::vector<int32_t> & tokens) {
     if (tokens.empty()) return;
+    bool has_images = false;
+    for (int32_t t : tokens) if (is_image_id(t)) { has_images = true; break; }
+    if (has_images) {
+        if (!images()) throw std::runtime_error("muse: prompt contains images but no vision encoder is loaded (--mmproj)");
+        if (pf_max_ <= 0) throw std::runtime_error("muse: images need the prompt chunk path (--prefill-chunk > 0)");
+        images_->encode_all(tokens.data(), (int) tokens.size());
+    }
     const int final_pos = pos() + (int) tokens.size();
     ensure_ctx(final_pos + kMaxWindowDense);
     size_t i = 0;
     while (i < tokens.size()) {
         const size_t left = tokens.size() - i;
         const int p0 = pos();
-        if (pf_max_ > 0 && (int) left >= opt_.prefill_min) {
-            const int N = (int) std::min<size_t>(pf_max_, left);
+        const int N_cand = pf_max_ > 0 ? (int) std::min<size_t>(pf_max_, left) : 0;
+        bool chunk_has_img = false;
+        if (has_images && N_cand > 0)
+            for (int j = 0; j < N_cand; ++j) if (is_image_id(tokens[i + j])) { chunk_has_img = true; break; }
+        if (pf_max_ > 0 && ((int) left >= opt_.prefill_min || chunk_has_img)) {
+            const int N = N_cand;
             const bool want_tap = dflash_ && dflash_->loaded() && (p0 + N > final_pos - dflash_->window());
             const bool need_head = (i + (size_t) N >= tokens.size());
             prefill_chunk(tokens.data() + i, N, want_tap, need_head);

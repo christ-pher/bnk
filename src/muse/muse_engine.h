@@ -28,6 +28,7 @@
 #include "kernels/gemv.h"
 #include "muse/muse_dflash.h"
 #include "muse/muse_model.h"
+#include "vision/images.h"
 
 namespace bnk {
 
@@ -96,6 +97,7 @@ public:
     int cache_resident() const override { return 0; }
     size_t cache_bytes() const override { return 0; }
     size_t kv_bytes_mapped() const override;
+    ImageStore * images() override { return images_ && images_->enabled() ? images_.get() : nullptr; }
 
     static constexpr int kMaxSlots = 8;
 
@@ -267,6 +269,9 @@ private:
 
     // Optional DFlash2 speculative drafter (GPU 0 owns context + taps; GPU 1 shares FFN & reuses LM head)
     std::unique_ptr<MuseDFlash> dflash_;
+    // Optional vision encoder & host embedding cache (GPU 0 only; opt.mmproj)
+    std::unique_ptr<ImageStore> images_;
+    std::vector<int32_t> pf_tok_safe_;
     DevBuf<float> tap_acc_, pf_tap_acc_;
     DevBuf<int8_t> tap_actq_;
     DevBuf<float> tap_actd_;

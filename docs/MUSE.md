@@ -35,6 +35,18 @@ with native **DFlash-2** (`block_size = 16`) speculative decoding on `2 × Tesla
   in-memory, converts BF16 conv/selector weights to `Q8_0` R-layout and codebooks to FP16, reuses `MuseEngine`'s
   already-split TP=2 LM head with zero head VRAM duplication (`1.46 GiB` GPU 0 + `550 MiB` GPU 1), uses Volta TC
   non-causal FlashAttention (`muse_dflash_attn_tc`), windowed 2K prefill taps, and multi-GPU CUDA graphs.
+* **Vision Encoder (`src/vision/`, projector `muse-glimmer-1.5`):** Loads `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`
+  (50-layer ViT-G/14, `E = 1536`, `F = 8960`, 16 heads, `D = 96`, temporal patch sum `w0 + w1`, bilinear `32×32`
+  position table, 1-indexed 2D RoPE `w|h`, block-diagonal `32×32` sparse window attention on 37/50 layers + global on
+  every 4th & last layer via Volta `mma884` `D = 96` FlashAttention `muse_flash_attn_d96_k`, channel-outer `2×2` pixel
+  shuffle, and 3-layer exact-erf GELU projector to `6656`). Weights stay in page-locked host RAM (`3.66 GiB`, parallel
+  BF16→FP16 load in `~4.0 s`) and stream layer-by-layer; scratch is borrowed from GPU 0's `VramBudget` during encode
+  and released immediately after. Embeddings are injected into both TP ranks before Muse's scaleless `embd_norm`;
+  images are wrapped in `<|image_start|>` ... `<|image_end|>` (`serve/vision.py` `muse_glimmer_size`, LANCZOS resize
+  to multiples of `28`, up to 4,096 tokens).
+  * Verified vs FP32 NumPy reference: `224×168` `cos mean = 0.999966`, multi-window `504×476` `cos mean = 0.999849`.
+  * Single V100 @ 150 W encode times: `224×168` (48 tok) `298 ms`, `504×476` (306 tok) `301 ms`, `896×896` (1,024 tok)
+    `509 ms`, `1792×1008` (2,304 tok) `1.33 s`, `1792×1792` (4,096 tok max) `2.92 s`.
 
 ## Configs
 

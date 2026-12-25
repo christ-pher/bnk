@@ -18,6 +18,7 @@ downloaded (`./models.sh download iq3_s` fetches it with the model). `BNK_VISION
 | Qwen3.8-Flash-Next-FP4-Local | the same file (`"mmproj_from"`: the IQ3_S config) |
 | Qwen3.8-27B-Q4, -Q8_0, -NVFP4 | `mmproj-BF16.gguf` (unsloth repo; NVFP4 through `"mmproj_from"`) |
 | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS (ds-xs) | `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `exp_probs_b_vl.f32` (ISTA-DASLab repo at `a419d74c`: `"mmproj_revision"`, `"mmproj_extra"`) |
+| Muse-Glimmer-1.5-30B (`muse`, `muse-1m`, `muse-512k`, `muse-1m4`) | `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`unsloth/Muse-Glimmer-1.5-30B-GGUF`, projector `muse-glimmer-1.5`: 50-layer ViT-G/14, `D=96` FlashAttention, sparse `32×32` + global layers, `2×2` channel-outer pixel shuffle, `<|image_start|>`/`<|image_end|>`; `509 ms` at `896×896`, `1.33 s` at `1792×1008`, `2.92 s` at `1792×1792`) |
 
 ```json
 "messages": [{"role": "user", "content": [

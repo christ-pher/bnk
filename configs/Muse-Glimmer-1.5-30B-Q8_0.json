@@ -12,7 +12,8 @@
     "files": [
       "Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
-    ]
+    ],
+    "mmproj": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
   },
   "mtp": "",
   "sampling": {

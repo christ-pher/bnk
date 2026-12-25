@@ -203,6 +203,9 @@ void ElasticBuf::ensure(size_t bytes) {
     cu_check(cuMemSetAccess(va_ + mapped_, need, &acc, 1), "access");
     const double e3 = tm ? vnow() : 0;
     cu_check(cuMemsetD8(va_ + mapped_, 0, need), "clear");
+    // cuMemsetD8 runs on the legacy default stream, which does not synchronize with cudaStreamNonBlocking streams
+    // (such as VisionEncoder's st_/copy_ or engine streams). Wait for the clear to finish before handing out the VA.
+    cu_check(cuStreamSynchronize(nullptr), "clear sync");
     if (tm) {
         VmemTimes & t = vmem_t(name_);
         t.room += e1 - e0; t.map += e2 - e1; t.access += e3 - e2; t.clear += vnow() - e3; ++t.calls;

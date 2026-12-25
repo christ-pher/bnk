@@ -94,6 +94,32 @@ def mistral_size(w: int, h: int, unit: int, max_size: int, max_tokens: int) -> t
     return gw * unit, gh * unit
 
 
+def muse_glimmer_size(w: int, h: int, patch_hw: int, max_tokens: int) -> tuple[int, int]:
+    """Muse-Glimmer's aspect-ratio-preserving sizing (transformers get_aspect_ratio_preserving_size /
+    llama.cpp muse_glimmer_grid_size): returns (width, height) multiples of patch_hw (28) within max_tokens."""
+    i_nph = h / patch_hw
+    i_npw = w / patch_hw
+    ratio = i_npw / i_nph if i_nph > 0.0 else 1.0
+    if i_nph * i_npw > max_tokens:
+        i_nph = math.sqrt(max_tokens / ratio)
+        i_npw = i_nph * ratio
+    hs = (math.floor(i_nph), math.ceil(i_nph))
+    ws = (math.floor(i_npw), math.ceil(i_npw))
+    target_ar = h / w
+    best_nph, best_npw, best_d = -1, -1, 0.0
+    for nph in hs:
+        for npw in ws:
+            if nph < 1 or npw < 1 or nph * npw > max_tokens:
+                continue
+            d = abs(nph / npw - target_ar)
+            if best_nph < 0 or d < best_d or (d == best_d and nph * npw > best_nph * best_npw):
+                best_nph, best_npw, best_d = nph, npw, d
+    if best_nph < 0:
+        best_nph = max(1, int(math.floor(i_nph + 0.5)))
+        best_npw = max(1, int(math.floor(i_npw + 0.5)))
+    return best_npw * patch_hw, best_nph * patch_hw
+
+
 def call_order(messages) -> list:
     """DeepSeek-V4.1 renders parallel tool results in the order of the calls (encoding.py
     sort_tool_results_by_call_order): the messages with each run of user and tool messages' tool results put in that
@@ -137,7 +163,7 @@ def image_parts(messages) -> list:
             if p.get("type") == "image_url" or "image_url" in p:
                 u = p.get("image_url")
                 out.append(u.get("url") if isinstance(u, dict) else u)
-            elif p.get("type") == "image" or "image" in p:
+            elif p.get("type") in ("image", "input_image") or "image" in p:
                 out.append(p.get("image") or p.get("source") or p.get("url"))
     return out
 
@@ -159,12 +185,16 @@ class Images:
 
     def __init__(self, dir: str, unit: int = 32, min_tokens: int = 8, max_tokens: int = 4096,
                  max_dir_bytes: int = 4 << 30, fetch_urls: bool = True, max_fetch_bytes: int = 32 << 20,
-                 deepseek: dict | None = None, inkling: dict | None = None, mistral: dict | None = None):
+                 deepseek: dict | None = None, inkling: dict | None = None, mistral: dict | None = None,
+                 muse: dict | None = None):
         self.dir = dir
         # Mistral 5 Nano (projector nemochonk): mistral_common's ImageEncoder sizing: the longer side at most
         # max_size, the merged grid ceil(side / (patch * merge)), the image stretched to exactly fill it; read as rows
         # of cells each followed by [IMG_BREAK] ([IMG_END] after the last)
         self.mistral = mistral
+        # Meta Muse-Glimmer (projector muse-glimmer-1.5): aspect-ratio-preserving 28x28 cells (LANCZOS stretch),
+        # wrapped in <|image_start|> ... <|image_end|>
+        self.muse = muse
         self.deepseek = deepseek   # DeepSeek's grid: {"patch", "merge", "min_pixels"}; max_tokens caps its span
         # Inkling 2: any size (the encoder pads to whole 40-pixel cells with the reference's raw -1); only an image of
         # more than max_tokens cells is scaled down (aspect kept, to whole cells), as llama.cpp's preprocessor does
@@ -235,6 +265,12 @@ class Images:
                 shrink = w <= im.width and h <= im.height
                 im = im.resize((w, h), Image.BOX if shrink else Image.BILINEAR)
             cells = (h // u) * (w // u + 1)
+        elif self.muse:
+            u = self.muse["patch"] * self.muse["merge"]
+            w, h = muse_glimmer_size(im.width, im.height, u, self.max_tokens)
+            if (w, h) != (im.width, im.height):
+                im = im.resize((w, h), Image.LANCZOS)
+            cells = (h // u) * (w // u)
         elif self.inkling:
             u = self.inkling["patch"] * self.inkling["merge"]
             w, h = im.width, im.height
@@ -321,7 +357,11 @@ class Images:
         out, k = [], 0
         for t in ids:
             if t == pad_id:
+                if self.muse and self.muse.get("start_id") is not None:
+                    out.append(self.muse["start_id"])
                 out.extend([imgs[k]["id"]] * imgs[k]["tokens"])
+                if self.muse and self.muse.get("end_id") is not None:
+                    out.append(self.muse["end_id"])
                 k += 1
             else:
                 out.append(t)

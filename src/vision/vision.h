@@ -34,7 +34,7 @@
 
 namespace bnk {
 
-enum class Projector { Qwen3VL, DeepSeek41V, Inkling2V, Nemochonk };
+enum class Projector { Qwen3VL, DeepSeek41V, Inkling2V, Nemochonk, MuseGlimmer };
 
 struct VisionConfig {
     Projector kind = Projector::Qwen3VL;
@@ -127,6 +127,13 @@ private:
     size_t ds_carve(int N, int M, size_t * offs) const;
     void load_nemo();
     void encode_nemo(const uint8_t * rgb, int H, int W, float * out);
+    // Meta Muse-Glimmer (muse-glimmer-1.5 / muse-glimmer): 50-layer ViT over 14x14 patches (temporal sum w0+w1,
+    // bilinear 32x32 pos table, pre_ln, 1-indexed 2D RoPE w|h, 32x32 sparse windows + every 4th/last global, post_ln,
+    // channel-outer 2x2 pixel shuffle, 3-layer erf-GELU projector)
+    bool muse_swap_pos_wh_ = false;
+    int muse_mid_dim_ = 0;
+    void load_muse(bool is_1_5);
+    void encode_muse(const uint8_t * rgb, int H, int W, float * out);
 };
 
 }  // namespace bnk
