@@ -325,6 +325,27 @@ void DenseEngine::sync_positions(const std::vector<int32_t> & tokens) {
     }
 }
 
+void DenseEngine::pf_wait_all() {
+    for (DenseEngine * s = next_.get(); s; s = s->next_.get())
+        if (s->worker_) s->worker_->wait();
+}
+
+void DenseEngine::pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, double c0) {
+    prefill_chunk_here(tokens, N, buf);
+    if (next_) {
+        next_->worker_->wait();
+        next_->worker_->post([next = next_.get(), tokens, N, pos0, buf, c0]() {
+            next->pf_post_chunk(tokens, N, pos0, buf, c0);
+        });
+    } else {
+        mtp_feed(pf_.res, tokens, N, pos0);
+        std::lock_guard<std::mutex> lk(head_->stats_mu_);
+        head_->pstats.ms += now_ms() - c0;
+        head_->pstats.tokens += N;
+        head_->pstats.chunks++;
+    }
+}
+
 void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
     DeviceScope ds(dev_);
     join_commit();
@@ -369,7 +390,10 @@ void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
         return;
     }
     static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
-    if (next_ && pipe && !worker_) worker_ = std::make_unique<Worker>();
+    if (next_ && pipe) {
+        for (DenseEngine * s = next_.get(); s; s = s->next_.get())
+            if (!s->worker_) s->worker_ = std::make_unique<Worker>();
+    }
     // Chunks of even size on a pipeline, enough of them that the stages overlap (a read in one chunk leaves the
     // GPUs taking turns: 3,000 tokens 715 tok/s whole, 1,100+ in four): at least one per stage, chunks of at least
     // BNK_PIPE_CHUNK_MIN (512) tokens as the GEMMs lose efficiency below that; a read shorter than BNK_PIPE_SPLIT
@@ -389,18 +413,19 @@ void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
     int buf = 0;
     auto drain = [&]() {
         if (!posted) return;
-        worker_->wait();
+        pf_wait_all();
         posted = false;
         if (on_prefill_progress && handed < tokens.size()) on_prefill_progress(handed, tokens.size());
     };
     auto settle = [&]() {
         if (!posted) return;
         try {
-            worker_->wait();
+            pf_wait_all();
         } catch (...) {
         }
         posted = false;
     };
+    const bool interleave_decode = on_prefill_progress && other_busy();
     while (i < tokens.size()) try {
         const size_t left = tokens.size() - i;
         const int pos0 = pos();
@@ -410,16 +435,12 @@ void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
             const int32_t * tk = tokens.data() + i;
             const double c0 = now_ms();
             prefill_chunk_here(tk, N, buf);
-            worker_->wait();
+            if (interleave_decode) pf_wait_all();
+            else next_->worker_->wait();
             if (posted && on_prefill_progress) on_prefill_progress(handed, tokens.size());
             const int b = buf;
-            worker_->post([this, t, tk, N, pos0, b, c0]() {
-                for (DenseEngine * s = next_.get(); s; s = s->next_.get()) s->prefill_chunk_here(tk, N, b);
-                t->mtp_feed(t->pf_.res, tk, N, pos0);
-                std::lock_guard<std::mutex> lk(stats_mu_);
-                pstats.ms += now_ms() - c0;
-                pstats.tokens += N;
-                pstats.chunks++;
+            next_->worker_->post([next = next_.get(), tk, N, pos0, b, c0]() {
+                next->pf_post_chunk(tk, N, pos0, b, c0);
             });
             posted = true;
             buf ^= 1;
@@ -446,7 +467,7 @@ void DenseEngine::prefill(const std::vector<int32_t> & tokens) {
         throw;
     }
     if (posted) {
-        worker_->wait();
+        pf_wait_all();
         if (on_prefill_progress) on_prefill_progress(handed, tokens.size());
     }
     for (DenseEngine * s = this; s; s = s->next_.get()) s->last_T = t->last_T;

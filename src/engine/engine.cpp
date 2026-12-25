@@ -1516,8 +1516,7 @@ void Engine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane) 
 
 void Engine::forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
                                bool stage0_done) {
-    if (!lookahead_ok()) throw std::runtime_error("lookahead: needs a two-stage pipeline with shadows");
-    Engine * s1 = next_.get();
+    if (!lookahead_ok()) throw std::runtime_error("lookahead: needs a multi-stage pipeline with shadows");
     Seq * q = seqs_.at(win.slot).get();
     if (q != cur_) select(win.slot);
     if (q->spec_T) throw std::runtime_error("lookahead: a speculative window is still pending");
@@ -1526,12 +1525,18 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
     auto say = [&](const char * what) { if (dbg) fprintf(stderr, "la %7.1f ms: %s (pos %d pending %d spec %d)\n", now_ms() - t0, what, pos(), cur_->pending_T, cur_->spec_T); };
     const std::vector<BatchWin> batch{win};
     if (!stage0_done) fwd_prepare(batch, lane);
-    s1->fwd_prepare(batch, lane);
+    for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_prepare(batch, lane);
     say("prepared");
     if (!stage0_done) fwd_launch(nullptr);
-    s1->fwd_launch(stage0_done ? nullptr : ev_out_);
+    {
+        cudaEvent_t after = stage0_done ? nullptr : ev_out_;
+        for (Engine * s = next_.get(); s; s = s->next_.get()) {
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+    }
     say("launched");
-    // the drafter chains ahead on a worker (GPU 1's drafter stream), then the second stage's CPU experts
+    // the drafter chains ahead on a worker (last GPU's drafter stream), then the later stages' CPU experts
     std::vector<int32_t> spec;
     int nspec = 0;
     std::mutex mu;
@@ -1539,13 +1544,11 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
     bool chained = false;
     if (!svc_) svc_ = std::make_unique<Worker>();
     if (!la_worker_) la_worker_ = std::make_unique<Worker>();
-    // the second stage's CPU experts answered from the start: its forward may already be running (a confirmed
-    // speculation) and its kernels wait on them, with the drafter's chain needing that GPU too
-    static const bool seq_svc = getenv("BNK_LA_SEQ_SVC") != nullptr;   // bisection: the second stage served after the first, on this thread
+    static const bool seq_svc = getenv("BNK_LA_SEQ_SVC") != nullptr;
     if (!seq_svc)
         svc_->post([&]() {
-            s1->fwd_service();
-            say("worker: stage 1 serviced");
+            for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
+            say("worker: tail stages serviced");
         });
     la_worker_->post([&]() {
         say("chain: start");
@@ -1569,7 +1572,7 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
             fwd_end();   // the first stage's half is done: its rows wait in the hand-off buffer, the window is pending
             say("stage 0 done");
         }
-        if (seq_svc) s1->fwd_service();
+        if (seq_svc) for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [&]() { return chained; });
@@ -1579,8 +1582,6 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
             spec.resize(nspec);
             spec_begin(q, spec, 1 - lane);
             say("spec launched");
-            // its CPU experts and its end on a worker: the verdict (the second stage's logits) is processed
-            // meanwhile; a miss then only waits for what is left of it
             if (!spec_worker_) spec_worker_ = std::make_unique<Worker>();
             spec_inflight_ = true;
             spec_worker_->post([this]() {
@@ -1599,8 +1600,8 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
         spec_join();
         std::rethrow_exception(err);
     }
-    s1->fwd_end();
-    say("stage 1 done");
+    for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_end();
+    say("tail stages done");
     times.total_ms += now_ms() - t0;
     times.calls++;
 }
@@ -1634,7 +1635,7 @@ void Engine::spec_confirm() {
         q->spec_T = 0;
         q->spec_lane = -1;
     }
-    next_->commit_here(next_->cur_->pending_T);
+    for (Engine * s = next_.get(); s; s = s->next_.get()) s->commit_here(s->cur_->pending_T);
 }
 
 void Engine::spec_abort() {
@@ -2230,7 +2231,7 @@ void Engine::fwd_launch(cudaEvent_t after) {
 
 void Engine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane, const std::vector<BatchWin> & second_in,
                           int second_lane) {
-    if (stages() != 2) throw std::runtime_error("forward_pipe: needs a pipeline of two GPUs");
+    if (stages() < 2) throw std::runtime_error("forward_pipe: needs a pipeline of at least two GPUs");
     if (!first_in.empty() && !second_in.empty() && first_lane == second_lane)
         throw std::runtime_error("forward_pipe: the two batches need different lanes");
     auto sorted = [](std::vector<BatchWin> b) {
@@ -2241,17 +2242,24 @@ void Engine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane
     for (const auto & w : a)
         for (const auto & v : b)
             if (w.slot == v.slot) throw std::runtime_error("forward_pipe: a slot in both batches");
-    Engine * s1 = next_.get();
     const double t0 = now_ms();
     // the second batch's rows came from the first GPU in the previous call (already finished): no event to wait on
     if (!a.empty()) fwd_prepare(a, first_lane);
-    if (!b.empty()) s1->fwd_prepare(b, second_lane);
+    if (!b.empty()) for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_prepare(b, second_lane);
     if (!a.empty()) fwd_launch(nullptr);
-    if (!b.empty()) s1->fwd_launch(nullptr);
-    // each GPU's CPU experts answered at the same time: the second's on a helper thread
+    if (!b.empty()) {
+        cudaEvent_t after = nullptr;
+        for (Engine * s = next_.get(); s; s = s->next_.get()) {
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+    }
+    // stage 0 and tail stages' CPU experts answered at the same time: tail stages on a helper thread
     if (!b.empty()) {
         if (!svc_) svc_ = std::make_unique<Worker>();
-        svc_->post([s1]() { s1->fwd_service(); });
+        svc_->post([this]() {
+            for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
+        });
     }
     std::exception_ptr err;
     try {
@@ -2262,7 +2270,7 @@ void Engine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane
     if (!b.empty()) svc_->wait();
     if (err) std::rethrow_exception(err);
     if (!a.empty()) fwd_end();
-    if (!b.empty()) s1->fwd_end();
+    if (!b.empty()) for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_end();
     times.total_ms += now_ms() - t0;
     times.calls++;
 }
@@ -2423,6 +2431,52 @@ void Engine::group_xfer_ensure() {
     }
 }
 
+bool Engine::other_busy() const {
+    const int cur = current_slot();
+    for (int i = 0; i < (int) busy_.size(); ++i)
+        if (i != cur && busy_[i]) return true;
+    return false;
+}
+
+void Engine::pf_wait_all() {
+    for (Engine * s = next_.get(); s; s = s->next_.get())
+        if (s->worker_) s->worker_->wait();
+}
+
+void Engine::pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, double c0, bool final_chunk) {
+    prefill_chunk_here(tokens, N, buf, final_chunk);
+    if (next_) {
+        next_->worker_->wait();
+        next_->worker_->post([next = next_.get(), tokens, N, pos0, buf, c0, final_chunk]() {
+            next->pf_post_chunk(tokens, N, pos0, buf, c0, final_chunk);
+        });
+    } else {
+        mtp_feed(pf_.res, tokens, N, pos0);
+        std::lock_guard<std::mutex> lk(head_->stats_mu_);
+        head_->pstats.ms += now_ms() - c0;
+        head_->pstats.tokens += N;
+        head_->pstats.chunks++;
+    }
+}
+
+void Engine::pf_post_group(const int32_t * tokens, const std::vector<int> & sizes, int total, int pos0, int buf, double c0) {
+    prefill_group_here(tokens, sizes, buf);
+    if (next_) {
+        next_->worker_->wait();
+        next_->worker_->post([next = next_.get(), tokens, sizes, total, pos0, buf, c0]() {
+            next->pf_post_group(tokens, sizes, total, pos0, buf, c0);
+        });
+    } else {
+        const int HCg = model_.cfg.hc_dim();
+        for (int o = 0, k = 0; k < (int) sizes.size(); o += sizes[k++])
+            mtp_feed(pf_group_.as<float>() + (size_t) o * HCg, tokens + o, sizes[k], pos0 + o);
+        std::lock_guard<std::mutex> lk(head_->stats_mu_);
+        head_->pstats.ms += now_ms() - c0;
+        head_->pstats.tokens += total;
+        head_->pstats.chunks += (int64_t) sizes.size();
+    }
+}
+
 void Engine::prefill(const std::vector<int32_t> & tokens) {
     DeviceScope ds(dev_);
     join_commit();
@@ -2489,9 +2543,12 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     }
     const double pt1 = now_ms();
     Engine * t = tail();
-    // several stages: chunk k+1 on the first stage while the worker runs chunk k through the others
+    // several stages: each non-head stage has its own worker so all N stages & PCIe links overlap concurrently
     static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
-    if (next_ && pipe && !worker_) worker_ = std::make_unique<Worker>();
+    if (next_ && pipe) {
+        for (Engine * s = next_.get(); s; s = s->next_.get())
+            if (!s->worker_) s->worker_ = std::make_unique<Worker>();
+    }
     // Chunks of even size: a read of a chunk and a bit would leave the later stages a tiny last chunk to overlap
     // with (2,100 tokens: 1,050 + 1,050 rather than 2,048 + 52). A read that fits one chunk stays whole: with the
     // experts on the tensor cores, a 603-token follow-up split in two measured 617-631 ms against 604 ms whole
@@ -2541,19 +2598,20 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
     int buf = 0;
     auto drain = [&]() {
         if (!posted) return;
-        worker_->wait();
+        pf_wait_all();
         posted = false;
         if (on_prefill_progress && handed < tokens.size()) on_prefill_progress(handed, tokens.size());
     };
-    // an error on this thread waits for the worker first: the caller resets the conversation on every stage next
+    // an error on this thread waits for all workers first: the caller resets the conversation on every stage next
     auto settle = [&]() {
         if (!posted) return;
         try {
-            worker_->wait();
+            pf_wait_all();
         } catch (...) {
         }
         posted = false;
     };
+    const bool interleave_decode = on_prefill_progress && other_busy();
     while (i < tokens.size()) try {
         const size_t left = tokens.size() - i;
         const int pos0 = pos();
@@ -2567,17 +2625,12 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
                 const double c0 = now_ms();
                 if (next_ && pipe) {
                     prefill_group_here(tk, sizes, buf);
-                    worker_->wait();
+                    if (interleave_decode) pf_wait_all();
+                    else next_->worker_->wait();
                     if (posted && on_prefill_progress) on_prefill_progress(handed, tokens.size());
                     const int b = buf;
-                    worker_->post([this, t, tk, sizes, total, pos0, b, c0, HCg]() {
-                        for (Engine * s = next_.get(); s; s = s->next_.get()) s->prefill_group_here(tk, sizes, b);
-                        for (int o = 0, k = 0; k < (int) sizes.size(); o += sizes[k++])
-                            t->mtp_feed(t->pf_group_.as<float>() + (size_t) o * HCg, tk + o, sizes[k], pos0 + o);
-                        std::lock_guard<std::mutex> lk(stats_mu_);
-                        pstats.ms += now_ms() - c0;
-                        pstats.tokens += total;
-                        pstats.chunks += (int64_t) sizes.size();
+                    next_->worker_->post([next = next_.get(), tk, sizes, total, pos0, b, c0]() {
+                        next->pf_post_group(tk, sizes, total, pos0, b, c0);
                     });
                     posted = true;
                     buf ^= 1;
@@ -2602,16 +2655,12 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
             const int32_t * tk = tokens.data() + i;
             const double c0 = now_ms();
             prefill_chunk_here(tk, N, buf, false);
-            worker_->wait();   // the previous chunk is through every stage (its progress reported here)
+            if (interleave_decode) pf_wait_all();
+            else next_->worker_->wait();
             if (posted && on_prefill_progress) on_prefill_progress(handed, tokens.size());
             const int b = buf;
-            worker_->post([this, t, tk, N, pos0, b, c0, final_chunk]() {
-                for (Engine * s = next_.get(); s; s = s->next_.get()) s->prefill_chunk_here(tk, N, b, final_chunk);
-                t->mtp_feed(t->pf_.res, tk, N, pos0);
-                std::lock_guard<std::mutex> lk(stats_mu_);
-                pstats.ms += now_ms() - c0;
-                pstats.tokens += N;
-                pstats.chunks++;
+            next_->worker_->post([next = next_.get(), tk, N, pos0, b, c0, final_chunk]() {
+                next->pf_post_chunk(tk, N, pos0, b, c0, final_chunk);
             });
             posted = true;
             buf ^= 1;
@@ -2638,7 +2687,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         throw;
     }
     if (posted) {
-        worker_->wait();
+        pf_wait_all();
         if (on_prefill_progress) on_prefill_progress(handed, tokens.size());
     }
     // the first token's logits are the last stage's last rows: other conversations decoded between the chunks may

@@ -1287,7 +1287,8 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     if (pipeline) {
                         const double c0 = now_ms();
                         prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
-                        next_->pf_worker_->wait();   // stage 1 finished the previous group and forwarded it downstream
+                        if (on_prefill_progress && other_busy()) pf_wait_all();
+                        else next_->pf_worker_->wait();   // stage 1 finished the previous group and forwarded it downstream
                         if (posted && on_prefill_progress) on_prefill_progress(handed, n);
                         const int b = buf;
                         next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone]() {

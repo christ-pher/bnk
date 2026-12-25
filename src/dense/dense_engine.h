@@ -71,7 +71,10 @@ public:
     int rollback(int max_pos) override;
     void select_conversation(const std::vector<int32_t> &) override {}
     int reusable(const std::vector<int32_t> & prompt) const override;
-    void set_busy(const std::vector<int> &) override {}
+    void set_busy(const std::vector<int> & slots) override {
+        busy_.assign(seqs_.size(), 0);
+        for (int s : slots) if (s >= 0 && s < (int) busy_.size()) busy_[s] = 1;
+    }
     int parked() const override { return 0; }
     size_t parked_bytes() const override { return 0; }
     void drop_parked_all() override {}
@@ -83,6 +86,7 @@ public:
     static constexpr int kLanes = 2;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
+    bool supports_pipe_decode() const override { return !tp() && stages() >= 2; }
     int row0_of(int slot) const override { return seqs_.at(slot)->last_r0; }
     void commit(int c) override;
     const float * residual_dev() const override { return next_ && !tp() ? next_->residual_dev() : res_.p; }
@@ -174,6 +178,14 @@ private:
         void wait();
     };
     std::unique_ptr<Worker> worker_;
+    void pf_wait_all();
+    void pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, double c0);
+    bool other_busy() const {
+        const int cur = current_slot();
+        for (int i = 0; i < (int) busy_.size(); ++i) if (i != cur && busy_[i]) return true;
+        return false;
+    }
+    std::vector<char> busy_;
     std::mutex stats_mu_;
     cudaEvent_t ev_out_ = nullptr, ev_t0_ = nullptr, ev_t1_ = nullptr;
     double gpu_ms_ = 0, pf_ms_ = 0;

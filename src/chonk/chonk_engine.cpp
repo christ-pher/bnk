@@ -65,7 +65,7 @@ ChonkEngine::~ChonkEngine() {
                     }
             }
             if (stages_.size() > 1) {
-                DeviceScope dsl(stages_.back()->dev);
+                DeviceScope ds1(stages_[1]->dev);
                 for (int l = 0; l < 2; ++l)
                     for (int t = 0; t <= kChonkWin; ++t)
                         for (int d = 0; d < 2; ++d)
@@ -74,7 +74,7 @@ ChonkEngine::~ChonkEngine() {
             }
         }
         {
-            DeviceScope dsl(stages_.back()->dev);
+            DeviceScope dsm(stages_[mtp_stage_]->dev);
             convs_.clear();
         }
     }
@@ -83,7 +83,7 @@ ChonkEngine::~ChonkEngine() {
         sp->slots.clear();
         sp->spec_state.reset();
         sp->pre_ssm.clear();
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < kChonkMaxBufs; ++b) {
             if (sp->done[b]) cudaEventDestroy(sp->done[b]);
             if (sp->copied[b]) cudaEventDestroy(sp->copied[b]);
             if (sp->chunk_done[b]) cudaEventDestroy(sp->chunk_done[b]);
@@ -95,9 +95,10 @@ ChonkEngine::~ChonkEngine() {
         if (sp->sb) cudaStreamDestroy(sp->sb);
         if (sp->st) cudaStreamDestroy(sp->st);
     }
-    for (int b = 0; b < 2; ++b)
+    for (int b = 0; b < kChonkMaxBufs; ++b)
         if (h_tok_[b]) cudaFreeHost(h_tok_[b]);
-    if (h_pos_batch_) cudaFreeHost(h_pos_batch_);
+    for (int b = 0; b < 2; ++b)
+        if (h_pos_batch_[b]) cudaFreeHost(h_pos_batch_[b]);
     if (h_argmax_) cudaFreeHost(h_argmax_);
     if (h_topk_ids_) cudaFreeHost(h_topk_ids_);
     if (h_topk_vals_) cudaFreeHost(h_topk_vals_);
@@ -235,6 +236,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     const bool want_mtp = has_head_ && !opt.mtp.empty() && opt.mtp != "none" && opt.mtp != "off" &&
                           gguf_.find("mtp.linear") != nullptr;
     mtp_stage_ = (want_mtp && mtp_on_gpu0) ? 0 : (n - 1);
+    nbufs_ = std::min(kChonkMaxBufs, std::max(2, n));
 
     // Detect whether all routed MXFP4 experts fit in VRAM; if not (or if --cache-gib / BNK_CHONK_OFFLOAD is set),
     // activate hybrid VRAM/RAM expert offloading. When all experts fit, offload_ stays false with zero overhead!
@@ -278,7 +280,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         if (i > 0) CUDA_CHECK(cudaStreamCreateWithFlags(&s.copy_st, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_fork, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_join, cudaEventDisableTiming));
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < nbufs_; ++b) {
             CUDA_CHECK(cudaEventCreateWithFlags(&s.done[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&s.copied[b], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&s.chunk_done[b], cudaEventDisableTiming));
@@ -421,16 +423,16 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     for (int i = 0; i < n; ++i) {
         Stage & s = *stages_[i];
         DeviceScope ds(s.dev);
-        for (int b = 0; b < 2; ++b) s.S_buf[b].alloc((size_t) W * kChonkStreams * E);
+        for (int b = 0; b < nbufs_; ++b) s.S_buf[b].alloc((size_t) W * kChonkStreams * E);
         if (want_mtp && n > 1) {
             if (i == 0) {
-                for (int b = 0; b < 2; ++b) s.emb_buf[b].alloc((size_t) W * E);
+                for (int b = 0; b < nbufs_; ++b) s.emb_buf[b].alloc((size_t) W * E);
                 if (mtp_stage_ == 0) {
-                    for (int b = 0; b < 2; ++b) s.R_buf[b].alloc((size_t) W * E);
+                    for (int b = 0; b < nbufs_; ++b) s.R_buf[b].alloc((size_t) W * E);
                     s.res_stage.alloc((size_t) kChonkWin * E);
                 }
             } else if (i == n - 1 && mtp_stage_ != 0) {
-                for (int b = 0; b < 2; ++b) s.emb_buf[b].alloc((size_t) W * E);
+                for (int b = 0; b < nbufs_; ++b) s.emb_buf[b].alloc((size_t) W * E);
             }
         }
         s.S_cur = s.S_buf[0].p;
@@ -490,7 +492,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         s.tc_items_dn.alloc(c.n_exp);
         s.tc_max_blocks = chonk_moe_tc_max_blocks(P, c.n_exp);
         s.tc_blocks.alloc(s.tc_max_blocks);
-        s.d_pos.alloc(2);
+        s.d_pos.alloc(nbufs_);
         s.d_pos_batch.alloc(kChonkWin);
         s.actq.alloc((size_t) kMaxGemvRows * maxk);
         s.actd.alloc((size_t) kMaxGemvRows * maxk / 32);
@@ -524,9 +526,10 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         }
 
     CUDA_CHECK(cudaSetDevice(stages_[0]->dev));
-    for (int b = 0; b < 2; ++b)
+    for (int b = 0; b < nbufs_; ++b)
         CUDA_CHECK(cudaHostAlloc((void **) &h_tok_[b], (size_t) (W + 1) * 4, cudaHostAllocPortable));
-    CUDA_CHECK(cudaHostAlloc((void **) &h_pos_batch_, (size_t) kChonkWin * 4, cudaHostAllocPortable));
+    for (int b = 0; b < 2; ++b)
+        CUDA_CHECK(cudaHostAlloc((void **) &h_pos_batch_[b], (size_t) kChonkWin * 4, cudaHostAllocPortable));
     CUDA_CHECK(cudaHostAlloc((void **) &h_argmax_, (size_t) kChonkWin * 4, cudaHostAllocPortable));
     CUDA_CHECK(cudaHostAlloc((void **) &h_topk_ids_, (size_t) kChonkWin * kTopkMax * 4, cudaHostAllocPortable));
     CUDA_CHECK(cudaHostAlloc((void **) &h_topk_vals_, (size_t) kChonkWin * kTopkMax * 4, cudaHostAllocPortable));
@@ -579,8 +582,8 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
         enc.set_markers(m);
     }
 
-    // 5b. Optional Stage 0 shared GDP shadow for single-slot two-GPU lookahead pipelining (~224 MiB on GPU 0)
-    if (!offload_ && n == 2 && stages_[0]->dev != stages_[1]->dev && load_mtp && env_int("BNK_CHONK_LOOKAHEAD", 1) != 0) {
+    // 5b. Optional Stage 0 shared GDP shadow for single-slot multi-GPU lookahead pipelining (~224 MiB on GPU 0)
+    if (!offload_ && n >= 2 && dev0_distinct() && load_mtp && env_int("BNK_CHONK_LOOKAHEAD", 1) != 0) {
         Stage & s0 = *stages_[0];
         DeviceScope ds0(s0.dev);
         size_t fr = 0, tot = 0;
@@ -2501,7 +2504,7 @@ void ChonkEngine::enqueue_stage(size_t si, int slot, int T, int pos0, int buf, b
                                        cudaMemcpyDeviceToDevice, s.st));
             CUDA_CHECK(cudaMemcpyAsync(nx.d_pos.p + buf, s.d_pos.p + buf, 4, cudaMemcpyDeviceToDevice, s.st));
         }
-        if (wait_prev || graph_mode) CUDA_CHECK(cudaEventRecord(s.done[buf], s.st));
+        CUDA_CHECK(cudaEventRecord(s.done[buf], s.st));
     } else if (with_head && has_head_) {
         head(s, T, pos0, feed_mtp);
     } else if (feed_mtp && mtp_.loaded()) {
@@ -2571,8 +2574,8 @@ void ChonkEngine::enqueue_stage_batch(size_t si, const std::vector<WinSpan> & sp
     s.S_cur = s.S_buf[buf].p;
     s.act.h = T_tot >= 4 ? s.acth.p : nullptr;
     s.act_sc.h = T_tot >= 4 ? s.act_sch.p : nullptr;
-    for (size_t i = 0; i < spans.size(); ++i) h_pos_batch_[i] = spans[i].pos0;
-    CUDA_CHECK(cudaMemcpyAsync(s.d_pos_batch.p, h_pos_batch_, spans.size() * 4, cudaMemcpyHostToDevice, s.st));
+    for (size_t i = 0; i < spans.size(); ++i) h_pos_batch_[buf & 1][i] = spans[i].pos0;
+    CUDA_CHECK(cudaMemcpyAsync(s.d_pos_batch.p, h_pos_batch_[buf & 1], spans.size() * 4, cudaMemcpyHostToDevice, s.st));
     if (si == 0) {
         CUDA_CHECK(cudaMemcpyAsync(s.tok.p, h_tok_[buf], (size_t) T_tot * 4, cudaMemcpyHostToDevice, s.st));
         dequant_gather(s.W.tok_embd, s.tok, T_tot, s.x, s.st);
@@ -2704,14 +2707,16 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
     const bool interleave = on_prefill_progress && std::any_of(busy_slots_.begin(), busy_slots_.end(),
                                                                [slot](int other) { return other != slot; });
 
-    if (pipe_on && !offload_ && stages_.size() == 2 && !interleave && !dump_streams && !logits_hook &&
+    if (pipe_on && !offload_ && stages_.size() >= 2 && !interleave && !dump_streams && !logits_hook &&
         total >= (size_t) std::max(pipe_min, 2 * kChonkWin + 2)) {
+        const size_t nst = stages_.size();
+        const int nbuf = nbufs_;
         int cs = chunk_;
-        if ((int) total < 2 * chunk_) {
-            const int parts = std::max(2, (int) total / std::max(pipe_min, 256));
+        if ((int) total < (int) nst * chunk_) {
+            const int parts = std::max((int) nst, (int) total / std::max(pipe_min, 256));
             cs = std::min(chunk_, std::max(kChonkWin + 1, (((int) total + parts - 1) / parts + 7) & ~7));
         }
-        Stage & s0 = *stages_[0], & s1 = *stages_[1];
+        Stage & s0 = *stages_[0], & slast = *stages_.back();
         const bool any_imgs = std::any_of(tokens.begin(), tokens.end(), is_image_id);
         if (any_imgs) {
             if (!images()) throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
@@ -2719,12 +2724,12 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
             seq_.insert(seq_.end(), tokens.begin(), tokens.end());
         }
         const bool mtp_gpu0 = mtp_.loaded() && mtp_stage_ == 0;
-        const bool mtp_emb = mtp_.loaded() && s0.emb_buf[0].p != nullptr && (mtp_gpu0 || s1.emb_buf[0].p != nullptr);
+        const bool mtp_emb = mtp_.loaded() && s0.emb_buf[0].p != nullptr && (mtp_gpu0 || slast.emb_buf[0].p != nullptr);
         int c_idx = 0;
-        size_t slot_end[2] = {0, 0};
-        int pm_n[2] = {0, 0}, pm_pos[2] = {0, 0};
+        size_t slot_end[kChonkMaxBufs] = {};
+        int pm_n[kChonkMaxBufs] = {}, pm_pos[kChonkMaxBufs] = {};
         int first_cs = cs;
-        if (total >= (size_t) (2 * cs) && cs >= 1024) {
+        if (total >= (size_t) ((int) nst * cs) && cs >= 1024) {
             const int rem = (int) (total % (size_t) cs);
             if (rem >= 256 && rem <= 1024) first_cs = (rem + 7) & ~7;
             else first_cs = 512;
@@ -2736,13 +2741,13 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
             const int n = (int) std::min<size_t>(cur_cs, left);
             const bool last_chunk = (i + n >= total);
             const int pos0 = base_pos + (int) i;
-            const int buf = c_idx & 1;
+            const int buf = c_idx % nbuf;
             const bool dsa_active = pos0 + n > cfg_.idx_topk;
-            if (c_idx >= 2) {
-                DeviceScope ds1(s1.dev);
-                CUDA_CHECK(cudaEventSynchronize(s1.chunk_done[buf]));
+            if (c_idx >= nbuf) {
+                DeviceScope dsl(slast.dev);
+                CUDA_CHECK(cudaEventSynchronize(slast.chunk_done[buf]));
                 if (on_prefill_progress) on_prefill_progress(slot_end[buf], total);
-                // When MTP lives on GPU 0, feed chunk c_idx-2 locally on GPU 0 before reusing buf!
+                // When MTP lives on GPU 0, feed chunk c_idx-nbuf locally on GPU 0 before reusing buf!
                 if (mtp_gpu0 && pm_n[buf] > 0) {
                     feed_mtp_prefill_chunk(slot, buf, pm_n[buf], pm_pos[buf]);
                     pm_n[buf] = 0;
@@ -2755,30 +2760,38 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
                 h_tok_[buf][t] = is_image_id(tk) ? 0 : tk;
             }
             h_tok_[buf][chunk_] = pos0;
-            if (c_idx >= 2) {
+            if (c_idx >= nbuf) {
                 DeviceScope ds0(s0.dev);
-                CUDA_CHECK(cudaStreamWaitEvent(s0.st, s1.copied[buf], 0));
+                CUDA_CHECK(cudaStreamWaitEvent(s0.st, stages_[1]->copied[buf], 0));
             }
             enqueue_stage(0, slot, n, pos0, buf, false, true, chunk_imgs, false, dsa_active, false, true, false, false,
                           mtp_emb);
-            // Dedicated P2P DMA copy stream on GPU 1: overlaps S_cur (and emb_buf only if MTP is on GPU 1) with compute!
-            {
-                DeviceScope ds1(s1.dev);
-                CUDA_CHECK(cudaStreamWaitEvent(s1.copy_st, s0.done[buf], 0));
-                if (c_idx >= 2) CUDA_CHECK(cudaStreamWaitEvent(s1.copy_st, s1.chunk_done[buf], 0));
-                CUDA_CHECK(cudaMemcpyAsync(s1.d_pos.p + buf, h_tok_[buf] + chunk_, 4, cudaMemcpyHostToDevice, s1.copy_st));
-                CUDA_CHECK(cudaMemcpyAsync(s1.S_buf[buf].p, s0.S_buf[buf].p, (size_t) n * kChonkStreams * cfg_.E * 4,
-                                           cudaMemcpyDeviceToDevice, s1.copy_st));
-                if (mtp_emb && !mtp_gpu0)
-                    CUDA_CHECK(cudaMemcpyAsync(s1.emb_buf[buf].p, s0.emb_buf[buf].p, (size_t) n * cfg_.E * 4,
-                                               cudaMemcpyDeviceToDevice, s1.copy_st));
-                CUDA_CHECK(cudaEventRecord(s1.copied[buf], s1.copy_st));
-            }
-            enqueue_stage(1, slot, n, pos0, buf, last_chunk, true, false, false, dsa_active, mtp_.loaded(), false, false,
-                          true, mtp_emb && !mtp_gpu0);
-            {
-                DeviceScope ds1(s1.dev);
-                CUDA_CHECK(cudaEventRecord(s1.chunk_done[buf], s1.st));
+            // Dedicated P2P DMA copy stream on every downstream stage: overlaps S_cur transfer with compute across all N GPUs!
+            for (size_t si = 1; si < nst; ++si) {
+                Stage & sp = *stages_[si - 1];
+                Stage & sc = *stages_[si];
+                const bool is_last = (si + 1 == nst);
+                {
+                    DeviceScope dsc(sc.dev);
+                    CUDA_CHECK(cudaStreamWaitEvent(sc.copy_st, sp.done[buf], 0));
+                    if (c_idx >= nbuf) {
+                        CUDA_CHECK(cudaStreamWaitEvent(sc.copy_st, sc.chunk_done[buf], 0));
+                        if (!is_last) CUDA_CHECK(cudaStreamWaitEvent(sc.copy_st, stages_[si + 1]->copied[buf], 0));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(sc.d_pos.p + buf, h_tok_[buf] + chunk_, 4, cudaMemcpyHostToDevice, sc.copy_st));
+                    CUDA_CHECK(cudaMemcpyAsync(sc.S_buf[buf].p, sp.S_buf[buf].p, (size_t) n * kChonkStreams * cfg_.E * 4,
+                                               cudaMemcpyDeviceToDevice, sc.copy_st));
+                    if (is_last && mtp_emb && !mtp_gpu0)
+                        CUDA_CHECK(cudaMemcpyAsync(sc.emb_buf[buf].p, s0.emb_buf[buf].p, (size_t) n * cfg_.E * 4,
+                                                   cudaMemcpyDeviceToDevice, sc.copy_st));
+                    CUDA_CHECK(cudaEventRecord(sc.copied[buf], sc.copy_st));
+                }
+                enqueue_stage(si, slot, n, pos0, buf, is_last && last_chunk, true, false, false, dsa_active,
+                              is_last && mtp_.loaded(), false, false, true, is_last && mtp_emb && !mtp_gpu0);
+                {
+                    DeviceScope dsc(sc.dev);
+                    CUDA_CHECK(cudaEventRecord(sc.chunk_done[buf], sc.st));
+                }
             }
             slot_end[buf] = i + n;
             pm_n[buf] = n;
@@ -2786,12 +2799,12 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
             i += n;
         }
         {
-            DeviceScope ds1(s1.dev);
-            CUDA_CHECK(cudaStreamSynchronize(s1.st));
+            DeviceScope dsl(slast.dev);
+            CUDA_CHECK(cudaStreamSynchronize(slast.st));
         }
         if (mtp_gpu0) {
-            for (int k = std::max(0, c_idx - 2); k < c_idx; ++k) {
-                const int b = k & 1;
+            for (int k = std::max(0, c_idx - nbuf); k < c_idx; ++k) {
+                const int b = k % nbuf;
                 if (pm_n[b] > 0) {
                     feed_mtp_prefill_chunk(slot, b, pm_n[b], pm_pos[b]);
                     pm_n[b] = 0;
@@ -2882,12 +2895,76 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
     offload_maybe_adapt();
 }
 
-// Two-lane pipelined decode on 2 GPUs: GPU 0 runs `first` (stage 0 -> S_buf[first_lane]) concurrently with
-// GPU 1 running `second` (S_buf[second_lane] -> stage 1 + head). For 2 concurrent slots (1 slot per lane),
-// both GPUs execute per-stage CUDA graphs in parallel!
+void ChonkEngine::launch_tail_stages(const std::vector<WinSpan> & sp1, int T1, int lane, bool wait_s0_event,
+                                     bool & used_graph) {
+    used_graph = false;
+    Stage & s1 = *stages_[1];
+    if (sp1.size() == 1 && graphs_on_ && !dump_streams) {
+        used_graph = true;
+        DeviceScope ds1(s1.dev);
+        if (wait_s0_event) CUDA_CHECK(cudaStreamWaitEvent(s1.st, stages_[0]->done[lane], 0));
+        const WinSpan & w = sp1[0];
+        ConvSlot & cs = *convs_[w.slot];
+        cudaGraphExec_t & g = cs.s1_graphs[lane][w.T][w.dsa_active ? 1 : 0][w.commit_all ? 1 : 0];
+        if (!g) {
+            cudaGraph_t gr;
+            CUDA_CHECK(cudaStreamBeginCapture(s1.st, cudaStreamCaptureModeThreadLocal));
+            for (size_t si = 1; si < stages_.size(); ++si)
+                enqueue_stage(si, w.slot, w.T, w.pos0, lane, si + 1 == stages_.size(), w.commit_all, false, true,
+                              w.dsa_active, false, si > 1, si + 1 < stages_.size());
+            if (stages_.size() > 2) {
+                Stage & last = *stages_.back();
+                {
+                    DeviceScope dsl(last.dev);
+                    CUDA_CHECK(cudaEventRecord(last.done[lane], last.st));
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(s1.st, last.done[lane], 0));
+            }
+            CUDA_CHECK(cudaStreamEndCapture(s1.st, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&g, gr, 0));
+            cudaGraphDestroy(gr);
+            ++graph_captures_;
+        }
+        CUDA_CHECK(cudaGraphLaunch(g, s1.st));
+        logits_rows_ = has_head_ ? w.T : 0;
+    } else if (sp1.size() == 1) {
+        const WinSpan & w = sp1[0];
+        h_tok_[lane][chunk_] = w.pos0;
+        if (wait_s0_event) {
+            DeviceScope ds1(s1.dev);
+            CUDA_CHECK(cudaStreamWaitEvent(s1.st, stages_[0]->done[lane], 0));
+        }
+        for (size_t si = 1; si < stages_.size(); ++si)
+            enqueue_stage(si, w.slot, w.T, w.pos0, lane, si + 1 == stages_.size(), w.commit_all, false, false,
+                          w.dsa_active, false, si > 1, false);
+    } else {
+        if (wait_s0_event) {
+            DeviceScope ds1(s1.dev);
+            CUDA_CHECK(cudaStreamWaitEvent(s1.st, stages_[0]->done[lane], 0));
+        }
+        for (size_t si = 1; si < stages_.size(); ++si)
+            enqueue_stage_batch(si, sp1, T1, lane, si + 1 == stages_.size(), si > 1, false);
+    }
+}
+
+void ChonkEngine::sync_tail_stages(bool used_graph) {
+    if (used_graph) {
+        DeviceScope ds1(stages_[1]->dev);
+        CUDA_CHECK(cudaStreamSynchronize(stages_[1]->st));
+    } else {
+        Stage & last = *stages_.back();
+        DeviceScope dsl(last.dev);
+        CUDA_CHECK(cudaStreamSynchronize(last.st));
+    }
+    for (size_t si = 1; si < stages_.size(); ++si) stages_[si]->forwards++;
+}
+
+// Two-lane pipelined decode on 2+ GPUs: GPU 0 runs `first` (stage 0 -> S_buf[first_lane]) concurrently with
+// GPUs 1..N-1 running `second` (S_buf[second_lane] -> stages 1..N-1 + head). For 2 concurrent slots (1 slot per lane),
+// Stage 0 and the tail stages execute per-stage CUDA graphs in parallel!
 void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_lane,
                                const std::vector<BatchWin> & second, int second_lane) {
-    if (stages_.size() != 2) throw std::runtime_error("nemochonk: forward_pipe needs a 2-GPU pipeline");
+    if (stages_.size() < 2) throw std::runtime_error("nemochonk: forward_pipe needs a multi-GPU pipeline");
     if (!first.empty() && !second.empty() && first_lane == second_lane)
         throw std::runtime_error("nemochonk: forward_pipe needs distinct lanes");
     for (const auto & a : first)
@@ -2897,7 +2974,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
     offload_finish_swaps();
     const double t0 = now_ms();
 
-    Stage & s0 = *stages_[0], & s1 = *stages_[1];
+    Stage & s0 = *stages_[0];
 
     // Prepare first lane (GPU 0)
     std::vector<WinSpan> sp0;
@@ -2916,7 +2993,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
     if (T0 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe first exceeds kChonkWin");
     if (first.size() == 1) h_tok_[first_lane][chunk_] = sp0[0].pos0;
 
-    // Prepare second lane (GPU 1: S_buf[second_lane] and d_pos[second_lane] were pushed on the prior step!)
+    // Prepare second lane (GPUs 1..N-1: S_buf[second_lane] and d_pos[second_lane] were pushed on the prior step!)
     std::vector<WinSpan> sp1;
     int T1 = 0;
     for (const auto & w : second) {
@@ -2956,35 +3033,11 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         }
     }
 
-    // Launch Stage 1 on GPU 1 CONCURRENTLY with GPU 0!
-    if (!second.empty()) {
-        DeviceScope ds1(s1.dev);
-        if (second.size() == 1 && graphs_on_ && !dump_streams) {
-            const WinSpan & w = sp1[0];
-            ConvSlot & cs = *convs_[w.slot];
-            cudaGraphExec_t & g = cs.s1_graphs[second_lane][w.T][w.dsa_active ? 1 : 0][w.commit_all ? 1 : 0];
-            if (!g) {
-                cudaGraph_t gr;
-                CUDA_CHECK(cudaStreamBeginCapture(s1.st, cudaStreamCaptureModeThreadLocal));
-                enqueue_stage(1, w.slot, w.T, w.pos0, second_lane, true, w.commit_all, false, true, w.dsa_active,
-                              false, false, false);
-                CUDA_CHECK(cudaStreamEndCapture(s1.st, &gr));
-                CUDA_CHECK(cudaGraphInstantiate(&g, gr, 0));
-                cudaGraphDestroy(gr);
-                ++graph_captures_;
-            }
-            CUDA_CHECK(cudaGraphLaunch(g, s1.st));
-            logits_rows_ = has_head_ ? w.T : 0;
-        } else if (second.size() == 1) {
-            const WinSpan & w = sp1[0];
-            enqueue_stage(1, w.slot, w.T, w.pos0, second_lane, true, w.commit_all, false, false, w.dsa_active,
-                          false, false, false);
-        } else {
-            enqueue_stage_batch(1, sp1, T1, second_lane, true, false, false);
-        }
-    }
+    // Launch tail stages 1..N-1 CONCURRENTLY with GPU 0!
+    bool tail_graphed = false;
+    if (!second.empty()) launch_tail_stages(sp1, T1, second_lane, false, tail_graphed);
 
-    // Synchronize both GPUs
+    // Synchronize GPU 0 and tail stages
     if (!first.empty()) {
         if (first.size() == 1 && graphs_on_ && !dump_streams) freeze_bnkv_means(sp0[0].slot, sp0[0].pos0);
         DeviceScope ds0(s0.dev);
@@ -2992,9 +3045,7 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         s0.forwards++;
     }
     if (!second.empty()) {
-        DeviceScope ds1(s1.dev);
-        CUDA_CHECK(cudaStreamSynchronize(s1.st));
-        s1.forwards++;
+        sync_tail_stages(tail_graphed);
         last_T = logits_rows_;
         for (const auto & w : second) {
             ConvSlot & cs = *convs_[w.slot];
@@ -3010,9 +3061,9 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
     times.calls++;
 }
 
-// Overlapped two-lane pipelined decode with GPU 0 MTP: launches Stage 1 on `second` (GPU 1) IMMEDIATELY, runs
+// Overlapped two-lane pipelined decode with GPU 0 MTP: launches tail stages 1..N-1 on `second` IMMEDIATELY, runs
 // `build_first()` (GPU 0 MTP drafting of the prior lane from s0.res_stage + window assembly) concurrently with
-// GPU 1 Stage 1, then launches Stage 0 on `first` (GPU 0) and syncs both GPUs before staging new residuals!
+// tail stages, then launches Stage 0 on `first` (GPU 0) and syncs all stages before staging new residuals!
 void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
                                        const std::vector<BatchWin> & second, int second_lane) {
     if (offload_ || !mtp_overlaps_stage1() || second.empty()) {
@@ -3024,15 +3075,15 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
     if (mtp_.loaded()) mtp_.sync_async();
     const double t0 = now_ms();
 
-    Stage & s0 = *stages_[0], & s1 = *stages_[1];
+    Stage & s0 = *stages_[0];
 
-    // Pre-reserve elastic KV/IK for all active slots BEFORE launching Stage 1 so cuMemMap never races GPU 1!
+    // Pre-reserve elastic KV/IK for all active slots BEFORE launching tail stages so cuMemMap never races GPUs 1..N-1!
     for (int sl = 0; sl < (int) convs_.size(); ++sl) {
         const int need = std::min(opt_.max_ctx, (int) convs_[sl]->history.size() + 2 * kChonkWin);
         if (need > convs_[sl]->ctx_mapped) ensure_ctx(sl, need);
     }
 
-    // 1. Prepare & launch Stage 1 on `second` (GPU 1) IMMEDIATELY!
+    // 1. Prepare & launch tail stages 1..N-1 on `second` IMMEDIATELY!
     std::vector<WinSpan> sp1;
     int T1 = 0;
     for (const auto & w : second) {
@@ -3043,38 +3094,14 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
         T1 += w.T;
     }
     if (T1 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe_overlap second exceeds kChonkWin");
-    {
-        DeviceScope ds1(s1.dev);
-        if (second.size() == 1 && graphs_on_ && !dump_streams) {
-            const WinSpan & w = sp1[0];
-            ConvSlot & cs = *convs_[w.slot];
-            cudaGraphExec_t & g = cs.s1_graphs[second_lane][w.T][w.dsa_active ? 1 : 0][w.commit_all ? 1 : 0];
-            if (!g) {
-                cudaGraph_t gr;
-                CUDA_CHECK(cudaStreamBeginCapture(s1.st, cudaStreamCaptureModeThreadLocal));
-                enqueue_stage(1, w.slot, w.T, w.pos0, second_lane, true, w.commit_all, false, true, w.dsa_active,
-                              false, false, false);
-                CUDA_CHECK(cudaStreamEndCapture(s1.st, &gr));
-                CUDA_CHECK(cudaGraphInstantiate(&g, gr, 0));
-                cudaGraphDestroy(gr);
-                ++graph_captures_;
-            }
-            CUDA_CHECK(cudaGraphLaunch(g, s1.st));
-            logits_rows_ = has_head_ ? w.T : 0;
-        } else if (second.size() == 1) {
-            const WinSpan & w = sp1[0];
-            enqueue_stage(1, w.slot, w.T, w.pos0, second_lane, true, w.commit_all, false, false, w.dsa_active,
-                          false, false, false);
-        } else {
-            enqueue_stage_batch(1, sp1, T1, second_lane, true, false, false);
-        }
-    }
+    bool tail_graphed = false;
+    launch_tail_stages(sp1, T1, second_lane, false, tail_graphed);
 
-    // 2. CONCURRENTLY with GPU 1 Stage 1: run GPU 0 MTP drafting + assemble `first` windows!
+    // 2. CONCURRENTLY with tail stages: run GPU 0 MTP drafting + assemble `first` windows!
     std::vector<BatchWin> first = build_first ? build_first() : std::vector<BatchWin>{};
     if (mtp_.loaded()) mtp_.sync_async();
 
-    // 3. Prepare & launch Stage 0 on `first` (GPU 0) while GPU 1 finishes Stage 1!
+    // 3. Prepare & launch Stage 0 on `first` (GPU 0) while tail stages finish!
     std::vector<WinSpan> sp0;
     int T0 = 0;
     for (const auto & w : first) {
@@ -3116,23 +3143,19 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
         }
     }
 
-    // 4. Sync both GPUs, then stage `second`'s residuals (12-192 KB) onto GPU 0 for next round's overlapped draft!
+    // 4. Sync GPU 0 & tail stages, then stage `second`'s residuals (12-192 KB) onto GPU 0 for next round's overlapped draft!
     if (!first.empty()) {
         if (first.size() == 1 && graphs_on_ && !dump_streams) freeze_bnkv_means(sp0[0].slot, sp0[0].pos0);
         DeviceScope ds0(s0.dev);
         CUDA_CHECK(cudaStreamSynchronize(s0.st));
         s0.forwards++;
     }
-    {
-        DeviceScope ds1(s1.dev);
-        CUDA_CHECK(cudaStreamSynchronize(s1.st));
-        s1.forwards++;
-        last_T = logits_rows_;
-        for (const auto & w : second) {
-            ConvSlot & cs = *convs_[w.slot];
-            cs.history.insert(cs.history.end(), w.tokens, w.tokens + w.T);
-            if (!w.commit_all) cs.pending_T = w.T;
-        }
+    sync_tail_stages(tail_graphed);
+    last_T = logits_rows_;
+    for (const auto & w : second) {
+        ConvSlot & cs = *convs_[w.slot];
+        cs.history.insert(cs.history.end(), w.tokens, w.tokens + w.T);
+        if (!w.commit_all) cs.pending_T = w.T;
     }
     stage_res_to_mtp(logits_rows_);
     const double dt = now_ms() - t0;
@@ -3141,11 +3164,11 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
     times.calls++;
 }
 
-// Single-slot two-GPU lookahead pipelining: GPU 0 speculatively runs the next window `W'` into its shared GDP shadow
-// (s0.spec_state) concurrently while GPU 1 finishes verifying `W`! On HIT (`spec_confirm`), shadow promotes into real
+// Single-slot multi-GPU lookahead pipelining: GPU 0 speculatively runs the next window `W'` into its shared GDP shadow
+// (s0.spec_state) concurrently while GPUs 1..N-1 finish verifying `W`! On HIT (`spec_confirm`), shadow promotes into real
 // Stage 0 state (~75 us D2D, zero host sync); on MISS (`spec_discard`), real Stage 0 state is untouched.
 bool ChonkEngine::lookahead_ok() const {
-    return !offload_ && stages_.size() == 2 && stages_[0]->dev != stages_[1]->dev && stages_[0]->spec_state != nullptr &&
+    return !offload_ && stages_.size() >= 2 && dev0_distinct() && stages_[0]->spec_state != nullptr &&
            mtp_.loaded() && !dump_streams && !logits_hook;
 }
 
@@ -3160,10 +3183,10 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     if (T < 1 || T > kChonkWin) throw std::runtime_error("nemochonk lookahead: window out of range");
     if (mtp_.loaded()) mtp_.sync_async();
 
-    Stage & s0 = *stages_[0], & s1 = *stages_[1];
+    Stage & s0 = *stages_[0];
     const int P = stage0_done ? ((int) cs.history.size() - T) : (int) cs.history.size();
     if (P + T > opt_.max_ctx) throw std::runtime_error("nemochonk lookahead: context full");
-    // Reserve elastic KV/IK ahead of Stage 1 launch so concurrent GPU 0 speculation never touches VMM while GPU 1 runs
+    // Reserve elastic KV/IK ahead of tail stages launch so concurrent GPU 0 speculation never touches VMM while tail runs
     ensure_ctx(win.slot, std::min(opt_.max_ctx, P + T + 2 * kChonkWin));
     if (graphs_on_) freeze_bnkv_means(win.slot, (int) cs.history.size(), P);
 
@@ -3197,29 +3220,12 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
         s0.forwards++;
     }
 
-    // 2. Launch Stage 1 on W asynchronously on GPU 1 (waits on s0.done[lane]!)
-    {
-        DeviceScope ds1(s1.dev);
-        CUDA_CHECK(cudaStreamWaitEvent(s1.st, s0.done[lane], 0));
-        if (graphs_on_) {
-            cudaGraphExec_t & g = cs.s1_graphs[lane][T][dsa_active ? 1 : 0][win.commit_all ? 1 : 0];
-            if (!g) {
-                cudaGraph_t gr;
-                CUDA_CHECK(cudaStreamBeginCapture(s1.st, cudaStreamCaptureModeThreadLocal));
-                enqueue_stage(1, win.slot, T, P, lane, true, win.commit_all, false, true, dsa_active, false, false, false);
-                CUDA_CHECK(cudaStreamEndCapture(s1.st, &gr));
-                CUDA_CHECK(cudaGraphInstantiate(&g, gr, 0));
-                cudaGraphDestroy(gr);
-                ++graph_captures_;
-            }
-            CUDA_CHECK(cudaGraphLaunch(g, s1.st));
-            logits_rows_ = has_head_ ? T : 0;
-        } else {
-            enqueue_stage(1, win.slot, T, P, lane, true, win.commit_all, false, false, dsa_active, false, false, false);
-        }
-    }
+    // 2. Launch tail stages 1..N-1 on W asynchronously (waits on s0.done[lane]!)
+    bool tail_graphed = false;
+    std::vector<WinSpan> sp1 = {WinSpan{win.slot, 0, T, P, win.commit_all, dsa_active}};
+    launch_tail_stages(sp1, T, lane, true, tail_graphed);
 
-    // 3. Concurrently while GPU 1 verifies W: ask chain() for speculative next window W' and run it on GPU 0!
+    // 3. Concurrently while tail stages verify W: ask chain() for speculative next window W' and run it on GPU 0!
     std::vector<int32_t> spec;
     const int nspec = chain ? chain(spec) : 0;
     if (nspec > 0 && nspec <= kChonkWin && P + T + nspec + kChonkWin <= opt_.max_ctx) {
@@ -3264,13 +3270,9 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
         s0.forwards++;
     }
 
-    // 4. Synchronize ONLY GPU 1 so CPU can verify logits while GPU 0 finishes the tail of W'!
-    {
-        DeviceScope ds1(s1.dev);
-        CUDA_CHECK(cudaStreamSynchronize(s1.st));
-        s1.forwards++;
-        last_T = logits_rows_;
-    }
+    // 4. Synchronize ONLY tail stages so CPU can verify logits while GPU 0 finishes the tail of W'!
+    sync_tail_stages(tail_graphed);
+    last_T = logits_rows_;
     stage_res_to_mtp(logits_rows_);
     const double dt = now_ms() - t0;
     s0.gpu_ms += dt;
@@ -3283,7 +3285,7 @@ void ChonkEngine::spec_confirm() {
     if (!cs.spec_T) throw std::runtime_error("nemochonk lookahead: nothing to confirm");
     const int T_prev = cs.pending_T;
     const int spec_T = cs.spec_T;
-    Stage & s0 = *stages_[0], & s1 = *stages_[1];
+    Stage & s0 = *stages_[0];
     // 1. On GPU 0 (asynchronously on s0.st after W' finishes): save pre_ssm at P+T_prev (for spec_abort),
     //    then promote shadow (conv/ssm/conv_win/ssm_hist) to real slot state!
     {
@@ -3304,11 +3306,15 @@ void ChonkEngine::spec_confirm() {
                                            cudaMemcpyDeviceToDevice, s0.st));
         }
     }
-    // 2. On GPU 1: commit Stage 1's verified window T_prev in full (ssm is already at P + T_prev!)
-    if (T_prev > 0 && s1.n_gdp > 0) {
-        DeviceScope ds1(s1.dev);
-        SlotState & sl1 = *s1.slots[cur_slot_];
-        chonk_conv_advance_multi(sl1.d_conv_win_ptrs.p, sl1.d_conv_ptrs.p, s1.n_gdp, T_prev, cfg_.gdp_conv_ch(), s1.st);
+    // 2. On tail stages 1..N-1: commit each stage's verified window T_prev in full (ssm is already at P + T_prev!)
+    if (T_prev > 0) {
+        for (size_t si = 1; si < stages_.size(); ++si) {
+            Stage & st = *stages_[si];
+            if (st.n_gdp <= 0) continue;
+            DeviceScope dst(st.dev);
+            SlotState & slt = *st.slots[cur_slot_];
+            chonk_conv_advance_multi(slt.d_conv_win_ptrs.p, slt.d_conv_ptrs.p, st.n_gdp, T_prev, cfg_.gdp_conv_ch(), st.st);
+        }
     }
     cs.pending_T = spec_T;
     cs.spec_T = 0;

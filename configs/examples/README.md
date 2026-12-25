@@ -17,6 +17,11 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 | `nano-bnkv` | Mistral-5-Nano-MXFP4-Q8_0-BNKV-512Kx2 | bnkv KV, 2 slots x 512K (2x FP16) |
 | `qwen4-bnkv-768k` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-768Kx2 | bnkv KV, 2 slots x 768K (2x FP16) |
 | `qwen4-bnkv` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-1M | bnkv KV, 1 slot x 1M (native max) |
+| `ds-mxfp4-3gpu` | DeepSeek-V4.1-Flash-1214-MXFP4-3xV100 | 3xV100: native MXFP4, 14/14/12 split, bnkv6, DSpark |
+| `ds-xs-3gpu` | DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-3xV100 | 3xV100: IQ2_XS, 14/14/12 split, 100% resident experts |
+| `nano-3gpu` | Mistral-5-Nano-MXFP4-Q8_0-3xV100 | 3xV100: 4 slots x 512K (bnkv), full chunk=2048, MTP |
+| `flash-q8-3gpu` | Qwen3.8-Flash-Next-Q8_0-3xV100 | 3xV100: ~75% Q8_0 resident, 3-PCIe prefill, bnkv6 |
+| `qwen4-3gpu` | Qwen4-35B-A3B-UD-Q8_K_XL-3xV100-1Mx2 | 3xV100: 2 slots x 1M (bnkv), 100% resident, MTP |
 
 Every Qwen4 layout holds at most 786,432 tokens in all (its KV pool on two 32 GB cards); the default, `qwen4`, is
 one slot of 786,432.

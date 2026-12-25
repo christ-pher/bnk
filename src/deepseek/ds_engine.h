@@ -100,7 +100,10 @@ public:
     void set_slot_ablit(float alpha) override;
     float slot_ablit() const override { return cur_->ablit_alpha; }
     int park_min() const override { return opt_.park_min; }
-    void set_busy(const std::vector<int> &) override {}
+    void set_busy(const std::vector<int> & slots) override {
+        busy_.assign(seqs_.size(), 0);
+        for (int s : slots) if (s >= 0 && s < (int) busy_.size()) busy_[s] = 1;
+    }
     int parked() const override { return (int) parked_.size(); }
     size_t parked_bytes() const override;
     void drop_parked_all() override;
@@ -190,6 +193,12 @@ private:
     void pf_push_kv(int pos0, int N, int lend);
     void pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone);
     void pf_wait_all();
+    bool other_busy() const {
+        const int cur = current_slot();
+        for (int i = 0; i < (int) busy_.size(); ++i) if (i != cur && busy_[i]) return true;
+        return false;
+    }
+    std::vector<char> busy_;
     int lane_ = 0;
     size_t xfer_floats() const { return (size_t) kMaxWindow * (model_.ds.hc_dim() + model_.ds.hc); }
     std::mutex stats_mu_;

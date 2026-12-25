@@ -27,7 +27,8 @@
 
 namespace bnk {
 
-constexpr int kChonkWin = 16;   // rows of a decode / verify window (all slots together)
+constexpr int kChonkWin = 16;     // rows of a decode / verify window (all slots together)
+constexpr int kChonkMaxBufs = 4;  // max pipeline ring buffers for N-GPU pipelined prefill
 
 class ChonkEngine : public EngineApi {
 public:
@@ -78,8 +79,9 @@ public:
     void forward_batch(const std::vector<BatchWin> & wins) override;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
+    bool supports_pipe_decode() const override { return stages_.size() >= 2; }
     bool mtp_overlaps_stage1() const override {
-        return mtp_.loaded() && stages_.size() == 2 && mtp_stage_ == 0 && stages_[0]->dev != stages_[1]->dev;
+        return mtp_.loaded() && stages_.size() >= 2 && mtp_stage_ == 0 && dev0_distinct();
     }
     void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
                               const std::vector<BatchWin> & second, int second_lane) override;
@@ -164,10 +166,10 @@ private:
         cudaStream_t sb = nullptr;                      // side stream: overlaps routed MoE with mixer + shared expert
         cudaStream_t copy_st = nullptr;                 // dedicated P2P DMA copy stream for pipelined prefill
         cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
-        cudaEvent_t done[2] = {nullptr, nullptr};      // stage finished S_buf[buf]
-        cudaEvent_t copied[2] = {nullptr, nullptr};    // next stage finished copying S_buf[buf] from previous stage
-        cudaEvent_t chunk_done[2] = {nullptr, nullptr};// last stage finished chunk in slot buf
-        cudaEvent_t r_copied[2] = {nullptr, nullptr};  // last stage copy_st finished DMA'ing R_rows to stage 0 R_buf[buf]
+        cudaEvent_t done[kChonkMaxBufs] = {};          // stage finished S_buf[buf]
+        cudaEvent_t copied[kChonkMaxBufs] = {};        // next stage finished copying S_buf[buf] from previous stage
+        cudaEvent_t chunk_done[kChonkMaxBufs] = {};    // stage finished chunk in slot buf
+        cudaEvent_t r_copied[kChonkMaxBufs] = {};      // last stage copy_st finished DMA'ing R_rows to stage 0 R_buf[buf]
         VramBudget budget;
         ChonkWeights W;
         ChonkStageCache cache;
@@ -183,10 +185,10 @@ private:
         std::unique_ptr<SlotState> spec_state;          // Stage 0 shared GDP shadow for single-slot lookahead
         std::vector<DevBuf<float>> pre_ssm;             // Stage 0 pre-confirm ssm snapshot for spec_abort
         int n_gdp = 0;
-        // double-buffered streams for pipelined prefill & two-lane decode (S_cur points to S_buf[buf])
-        DevBuf<float> S_buf[2];
-        DevBuf<float> emb_buf[2];                       // double-buffered [W][E] embeddings for zero-P2P-gather MTP prefill
-        DevBuf<float> R_buf[2];                         // stage 0: double-buffered [W][E] R_rows DMA'd from stage 1 for MTP prefill
+        // ring-buffered streams for N-stage pipelined prefill & two-lane decode (S_cur points to S_buf[buf])
+        DevBuf<float> S_buf[kChonkMaxBufs];
+        DevBuf<float> emb_buf[kChonkMaxBufs];           // ring-buffered [W][E] embeddings for zero-P2P-gather MTP prefill
+        DevBuf<float> R_buf[kChonkMaxBufs];             // stage 0: ring-buffered [W][E] R_rows DMA'd from last stage for MTP prefill
         DevBuf<float> res_stage;                        // stage 0: [kChonkWin][E] staged decode residuals for GPU 0 MTP
         float * S_cur = nullptr;
         // activations (chunk rows)
@@ -287,8 +289,9 @@ private:
     uint64_t restoring_id_ = 0;
     int protect_slot_ = -1;
     int fork_min_ = 64;
-    int32_t * h_tok_[2] = {nullptr, nullptr};   // double-buffered pinned tokens + pos0
-    int32_t * h_pos_batch_ = nullptr;           // pinned per-span pos0 for forward_batch
+    int32_t * h_tok_[kChonkMaxBufs] = {};       // ring-buffered pinned tokens + pos0
+    int32_t * h_pos_batch_[2] = {nullptr, nullptr}; // per-lane pinned per-span pos0 for forward_batch / forward_pipe
+    int nbufs_ = 2;                             // active prefill ring depth (min(kChonkMaxBufs, max(2, stages)))
     int32_t * h_argmax_ = nullptr;              // pinned D2H staging for argmax_all
     int32_t * h_topk_ids_ = nullptr;            // pinned D2H staging for topk_rows_host
     float * h_topk_vals_ = nullptr;
@@ -298,6 +301,15 @@ private:
     int mtp_stage_ = 0;
     ChonkMtp mtp_;
 
+    bool dev0_distinct() const {
+        if (stages_.size() < 2) return false;
+        const int d0 = stages_[0]->dev;
+        for (size_t i = 1; i < stages_.size(); ++i)
+            if (stages_[i]->dev == d0) return false;
+        return true;
+    }
+    void launch_tail_stages(const std::vector<WinSpan> & sp1, int T1, int lane, bool wait_s0_event, bool & used_graph);
+    void sync_tail_stages(bool used_graph);
     void stage_res_to_mtp(int T);
     void feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0);
 

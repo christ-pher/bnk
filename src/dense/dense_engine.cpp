@@ -204,7 +204,11 @@ void DenseEngine::load(const std::string & path, const EngineOptions & opt) {
     for (int d : gpus)
         if (d < 0 || d >= count) throw std::runtime_error("no CUDA device " + std::to_string(d) + " (" + std::to_string(count) + " visible)");
     const bool tpar = opt.tp > 0 && gpus.size() > 1;
-    if (tpar && gpus.size() != 2) throw std::runtime_error("tensor parallel: two GPUs (--gpus 0,1)");
+    if (tpar && gpus.size() > 2) {
+        if (opt.verbose)
+            fprintf(stderr, "bnk: dense: using first 2 GPUs (%d, %d) for tensor parallelism\n", gpus[0], gpus[1]);
+        gpus.resize(2);
+    }
     const std::vector<int> bounds = gpus.size() > 1 && !tpar ? plan_split(path, opt, gpus) : std::vector<int>{0, -1, -1};
     DenseEngine * s = this, * prev = nullptr;
     for (size_t k = 0; k < gpus.size(); ++k) {
@@ -1281,7 +1285,7 @@ void DenseEngine::fwd_end() {
 // commit: the lanes have their own window buffers.
 void DenseEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane, const std::vector<BatchWin> & second_in,
                                int second_lane) {
-    if (stages() != 2 || tp()) throw std::runtime_error("forward_pipe: needs a pipeline of two GPUs");
+    if (stages() < 2 || tp()) throw std::runtime_error("forward_pipe: needs a pipeline of at least two GPUs");
     if (!first_in.empty() && !second_in.empty() && first_lane == second_lane)
         throw std::runtime_error("forward_pipe: the two batches need different lanes");
     auto sorted = [](std::vector<BatchWin> b) {
@@ -1292,14 +1296,19 @@ void DenseEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first
     for (const auto & w : a)
         for (const auto & v : b)
             if (w.slot == v.slot) throw std::runtime_error("forward_pipe: a slot in both batches");
-    DenseEngine * s1 = next_.get();
     const double t0 = now_ms();
     if (!a.empty()) fwd_prepare(a, first_lane);
-    if (!b.empty()) s1->fwd_prepare(b, second_lane);
+    if (!b.empty()) for (DenseEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_prepare(b, second_lane);
     if (!a.empty()) fwd_launch(nullptr);
-    if (!b.empty()) s1->fwd_launch(nullptr);
+    if (!b.empty()) {
+        cudaEvent_t after = nullptr;
+        for (DenseEngine * s = next_.get(); s; s = s->next_.get()) {
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+    }
     if (!a.empty()) fwd_end();
-    if (!b.empty()) s1->fwd_end();
+    if (!b.empty()) for (DenseEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_end();
     times.total_ms += now_ms() - t0;
     times.calls++;
 }

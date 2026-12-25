@@ -60,7 +60,11 @@ void InkEngine::load(const std::string & path, const EngineOptions & opt) {
         gpus = opt.gpus;
     }
     if (env_int("BNK_INK_TP", 1) == 0 || gpus.size() < 2) gpus.resize(1);
-    if (gpus.size() > 2) gpus.resize(2);
+    if (gpus.size() > 2) {
+        if (opt.verbose)
+            fprintf(stderr, "bnk: inkling: TP=2 only (Hkv=4); using first 2 GPUs (%d, %d)\n", gpus[0], gpus[1]);
+        gpus.resize(2);
+    }
     const int n = (int) gpus.size();
     load_rank(path, opt, gpus[0], n, 0);
     if (n == 2) {

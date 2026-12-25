@@ -170,6 +170,7 @@ public:
     static constexpr int kLanes = 2;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane);
+    bool supports_pipe_decode() const override { return stages() >= 2; }
     int row0_of(int slot) const;   // where that slot's rows started in the last forward
     void commit(int c);
     // The commit (the DeltaNet recurrence over the kept rows) runs on its own stream, overlapping the drafter;
@@ -227,7 +228,7 @@ public:
     void set_slot_ablit(float alpha) override;
     float slot_ablit() const override { return cur_->ablit_alpha; }
     bool can_fork() const override;
-    bool lookahead_ok() const override { return first() && !last_ && next_ && next_->last_ && !seqs_.empty() && !seqs_[0]->ssm_shadow.empty(); }
+    bool lookahead_ok() const override { return first() && !last_ && next_ && !seqs_.empty() && !seqs_[0]->ssm_shadow.empty(); }
     void forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
                            bool stage0_done) override;
     bool spec_pending() const override { return spec_inflight_ || cur_->spec_T > 0; }
@@ -295,6 +296,10 @@ private:
         void wait();                          // until idle; rethrows the job's exception
     };
     std::unique_ptr<Worker> worker_;
+    void pf_wait_all();
+    void pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, double c0, bool final_chunk);
+    void pf_post_group(const int32_t * tokens, const std::vector<int> & sizes, int total, int pos0, int buf, double c0);
+    bool other_busy() const;
     std::unique_ptr<Worker> svc_;   // forward_pipe: answers the second stage's CPU experts meanwhile
     std::unique_ptr<Worker> la_worker_;   // lookahead: the drafter's chain-ahead (the service must run beside it)
     std::unique_ptr<Worker> spec_worker_;  // lookahead: the speculative forward's CPU experts and its end, while the verdict is processed
