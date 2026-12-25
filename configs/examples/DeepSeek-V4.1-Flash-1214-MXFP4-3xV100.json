@@ -1,0 +1,42 @@
+{
+  "notes": "Three-V100 (96 GB VRAM) preset for native MXFP4 DeepSeek-V4.1-Flash-1214 converted via tools/convert_deepseek41.py. Auto-splits 14/14/12 layers (GPU 0: 0-13, GPU 1: 14-27, GPU 2: 28-39 + LM head + DSpark) with remote KV+candidate mirroring for layer 20, 3-PCIe-link pipelined prefill, bnkv6 zero-host compressed KV, and multi-token AVX2 MXFP4 CPU experts. Update 'model' to point to shard 1 of your converted GGUF.",
+  "aliases": [
+    "ds-mxfp4-3gpu",
+    "deepseek-mxfp4"
+  ],
+  "variant": "3xV100 (96 GB): native MXFP4, 14/14/12 split, bnkv6, DSpark",
+  "counts_from": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS",
+  "engine_env": {
+    "BNK_KV_TYPE": "bnkv6",
+    "BNK_DS_INDEX_TC": "1",
+    "BNK_DS_INDEX_MASK_SCORES": "1"
+  },
+  "model": "/root/.cache/bnk/DeepSeek-V4.1-Flash-1214-MXFP4/DeepSeek-V4.1-Flash-1214-MXFP4-00001-of-00007.gguf",
+  "mtp": "dspark/DeepSeek-V4.1-Flash-1017-DSpark.gguf",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0
+  },
+  "chat_template_file": "templates/deepseek-v4.1.jinja",
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "DeepSeek-V4.1-Flash-MXFP4",
+    "--max-tokens",
+    "32768",
+    "--slots",
+    "2",
+    "--ctx",
+    "262144",
+    "--draft",
+    "5"
+  ],
+  "engine_args": [
+    "--gpus",
+    "0,1,2",
+    "--vram-reserve-gib",
+    "1.0"
+  ]
+}

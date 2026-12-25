@@ -113,6 +113,7 @@ public:
     static constexpr int kMaxSlots = 8;
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
+    bool supports_pipe_decode() const override { return stages() >= 2; }
     int row0_of(int slot) const override { return seqs_.at(slot)->last_r0; }
     void commit(int c) override;
     const float * residual_dev() const override { return next_ ? next_->residual_dev() : res_.p; }
@@ -172,6 +173,23 @@ private:
     void init_cache(const Ranking & rank);
     // the residual rows (hc * E floats) and the pending pre-mix (hc floats) per row between stages: pinned host
     float * xfer_in_[kLanes] = {}, * xfer_out_[kLanes] = {};
+    // multi-stage remote KV & candidate-mask mirroring: when a stage boundary falls inside a KV source's consumer
+    // span (e.g. 3-GPU 14/14/12 split where stage 2 owns layers 28-39 whose kv_src=20 and cand_src=20 live on stage 1),
+    // the consumer stage keeps a local mirror of ckc/ikc (and BNKV buffers) for each ks in remote_kv_srcs_ and
+    // receives newly compressed rows + cand bits across the stage boundary.
+    std::vector<int> remote_kv_srcs_;   // sorted ks < l0_ mirrored on this stage
+    std::vector<int> kv_local_srcs_;    // sorted ks with local ckc/ikc on this stage (remote_kv_srcs_ U owned is_kv_src)
+    std::vector<int> kv_push_srcs_;     // sorted ks pushed from this stage to next_ (== next_->remote_kv_srcs_)
+    bool need_cand_in_ = false, send_cand_out_ = false;
+    DsKvXferLayout kv_xfer_lay_;
+    std::vector<uint8_t *> kv_xfer_in_[kLanes], kv_xfer_out_[kLanes];
+    uint32_t * cand_xfer_in_[kLanes] = {}, * cand_xfer_out_[kLanes] = {};
+    DevBuf<uint8_t> kv_stage_;
+    bool has_kv_src(int ks) const;
+    bool map_has_kv_src(int ks) const;
+    void pf_push_kv(int pos0, int N, int lend);
+    void pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone);
+    void pf_wait_all();
     int lane_ = 0;
     size_t xfer_floats() const { return (size_t) kMaxWindow * (model_.ds.hc_dim() + model_.ds.hc); }
     std::mutex stats_mu_;
@@ -499,7 +517,8 @@ private:
         void wait();
     };
     std::unique_ptr<Worker> pf_worker_;
-    float * pf_xfer_[2] = {nullptr, nullptr};   // pinned: a group's residual rows + pre-mix between stages (two in flight)
+    float * pf_xfer_in_[2] = {nullptr, nullptr}, * pf_xfer_out_[2] = {nullptr, nullptr};
+    uint32_t * pf_cand_in_[2] = {nullptr, nullptr}, * pf_cand_out_[2] = {nullptr, nullptr};
     std::vector<std::vector<int>> pf_rank_;      // per layer: this stage's non-resident experts, hottest first
     double pf_ms_ = 0;
     int64_t pf_tokens_ = 0;

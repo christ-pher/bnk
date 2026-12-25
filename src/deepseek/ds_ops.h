@@ -207,4 +207,24 @@ void ds_hc_mean_ring(const float * res, float * ring, int64_t ldo, int T, int hc
 // kwin[p - origin][:] = ring[p % kDsRing][:] for p in [p_from, p_to): a chunk's window rows before it, out of the ring
 void ds_ring_read(const half * ring, int origin, half * kwin, int p_from, int p_to, int D, cudaStream_t s);
 
+// Multi-stage remote compressed-KV mirroring (decode, CUDA-graph-safe): packs/unpacks the compressed rows written
+// by a decode window (pos0..pos0+T-1, identical group rule to ds_compress) into/from a compact staging buffer so
+// a downstream stage whose kv_src[il] < l0_ keeps a local mirror of ckc/ikc (and BNKV buffers).
+struct DsKvXferLayout {
+    size_t off_ikc = 0, ikc_bytes = 0;
+    size_t off_ckc = 0, ckc_bytes = 0;
+    size_t off_q4 = 0, q4_bytes = 0;
+    size_t off_qh = 0, qh_bytes = 0;
+    size_t off_sc = 0, sc_bytes = 0;
+    size_t off_host = 0, host_bytes = 0;
+    size_t row_bytes = 0;
+};
+DsKvXferLayout ds_kv_xfer_layout(int D, int ID, int kv_mode);
+void ds_kv_xfer_pack(uint8_t * stage, const DsKvXferLayout & lay, int slot_base, const half * ikc, const half * ckc,
+                     const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, const half * host_ckc,
+                     int T, int ratio, const int * pos0, cudaStream_t s);
+void ds_kv_xfer_unpack(const uint8_t * stage, const DsKvXferLayout & lay, int slot_base, half * ikc, half * ckc,
+                       uint8_t * ckc_q4, uint8_t * ckc_qh, half * ckc_sc, half * host_ckc, int32_t * cache_tag,
+                       int T, int ratio, const int * pos0, cudaStream_t s);
+
 }  // namespace bnk

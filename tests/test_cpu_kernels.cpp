@@ -17,6 +17,12 @@ void bench_mdot(const char * path);
 int main(int argc, char ** argv) {
     ggml_cpu_init();
     if (getenv("BENCH")) { for (int i = 1; i < argc; ++i) bench_mdot(argv[i]); return 0; }
+    if (getenv("MDOT_ONLY")) {
+        int f = 0;
+        for (int i = 1; i < argc; ++i) f += test_mdot(argv[i]);
+        printf(f ? "mdot FAILURES\n" : "mdot all OK\n");
+        return f;
+    }
     if (argc > 2) {
         int f = 0;
         for (int i = 2; i < argc; ++i) f += test_mdot(argv[i]);

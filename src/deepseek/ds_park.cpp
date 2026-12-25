@@ -70,8 +70,7 @@ int fork_min() {
 template <typename F> void DsEngine::each_ctx(int n, F && f) {
     const DsConfig & c = model_.ds;
     const bool use_bnkv = kv_bnkv();
-    for (int il = l0_; il < l1_; ++il) {
-        if (!c.is_kv_src(il)) continue;
+    for (int il : kv_local_srcs_) {
         const size_t rows = (size_t) n / std::max(1, c.ratio[il]) + 1;   // the rows positions [0, n) wrote
         if (use_bnkv) {
             const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), c.head_dim);
@@ -293,7 +292,7 @@ static bool poison_on() {
 
 void DsEngine::poison_here() {
     DeviceScope ds(dev_);
-    for (int il = l0_; il < l1_; ++il) {
+    for (int il : kv_local_srcs_) {
         if (cur_->ckv_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_buf[il].ptr(), 0xff, cur_->ckv_buf[il].mapped(), st_));
         if (cur_->ckv_qh_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_qh_buf[il].ptr(), 0xff, cur_->ckv_qh_buf[il].mapped(), st_));
         if (cur_->ckv_sc_buf[il].mapped()) CUDA_CHECK(cudaMemsetAsync(cur_->ckv_sc_buf[il].ptr(), 0xff, cur_->ckv_sc_buf[il].mapped(), st_));
@@ -333,9 +332,8 @@ void DsEngine::restore_copy(uint64_t id, bool finish) {
         };
         each_ctx((int) p.history.size(), in);
         if (kv_bnkv()) {
-            const DsConfig & c = model_.ds;
-            for (int il = l0_; il < l1_; ++il)
-                if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+            for (int il : kv_local_srcs_)
+                if (cur_->ckc_cache_tag[il].p)
                     ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
                                                     cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
                                                     bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
@@ -407,9 +405,8 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
             src += parts[part++];
         });
         if (kv_bnkv()) {
-            const DsConfig & c = model_.ds;
-            for (int il = l0_; il < l1_; ++il)
-                if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+            for (int il : kv_local_srcs_)
+                if (cur_->ckc_cache_tag[il].p)
                     ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
                                                     cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
                                                     bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);

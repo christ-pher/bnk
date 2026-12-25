@@ -466,6 +466,96 @@ void iq4_nl_rows(const block_iq4_nl * x, int nb, const block_q8_0 * const * y, f
     for (int t = 0; t < NT; ++t) s[t] = hsum8(_mm256_add_ps(acc[0][t], acc[1][t]));
 }
 
+// ---------------------------------------------------------------------------------------------- MXFP4 x Q8_0
+// A 32-weight block holds one E8M0 scale and 16 nibble bytes (low nibbles = elements 0..15, high nibbles = 16..31)
+// and pairs 1:1 with Q8_0. Uses ggml's doubled-e2m1 table (kvalues_fp4) and halved E8M0 scale table; two parity
+// accumulators match ggml_vec_dot_mxfp4_q8_0 bit-for-bit while hoisting weight decode across NT tokens.
+static const float * e8m0_half_table() {
+    struct Tab {
+        float v[256];
+        Tab() {
+            for (int i = 0; i < 256; ++i) v[i] = GGML_E8M0_TO_FP32_HALF((uint8_t) i);
+        }
+    };
+    static const Tab t;
+    return t.v;
+}
+
+template <int NT>
+void mxfp4_rows(const block_mxfp4 * __restrict x, int nb, const block_q8_0 * const * __restrict y, float * __restrict s) {
+    const float * eh = e8m0_half_table();
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m256i m4b256 = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const block_q8_0 * yt[NT];
+    __m128 acc[NT];
+    for (int t = 0; t < NT; ++t) {
+        yt[t] = y[t];
+        acc[t] = _mm_setzero_ps();
+    }
+    int ib = 0;
+    for (; ib + 3 < nb; ib += 4) {
+        __m256i s01[NT], p2[NT];
+        {
+            const __m128i q = _mm_loadu_si128((const __m128i *) x[ib + 0].qs);
+            const __m256i w = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), m4b256));
+            const __m256i aw = _mm256_abs_epi8(w);
+#pragma GCC unroll 4
+            for (int t = 0; t < NT; ++t)
+                s01[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) yt[t][ib + 0].qs), w)), ones);
+        }
+        {
+            const __m128i q = _mm_loadu_si128((const __m128i *) x[ib + 1].qs);
+            const __m256i w = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), m4b256));
+            const __m256i aw = _mm256_abs_epi8(w);
+#pragma GCC unroll 4
+            for (int t = 0; t < NT; ++t) {
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) yt[t][ib + 1].qs), w)), ones);
+                s01[t] = _mm256_hadd_epi32(s01[t], p1);
+            }
+        }
+        {
+            const __m128i q = _mm_loadu_si128((const __m128i *) x[ib + 2].qs);
+            const __m256i w = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), m4b256));
+            const __m256i aw = _mm256_abs_epi8(w);
+#pragma GCC unroll 4
+            for (int t = 0; t < NT; ++t)
+                p2[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) yt[t][ib + 2].qs), w)), ones);
+        }
+        {
+            const __m128i q = _mm_loadu_si128((const __m128i *) x[ib + 3].qs);
+            const __m256i w = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), m4b256));
+            const __m256i aw = _mm256_abs_epi8(w);
+            const __m128 dw = _mm_set_ps(eh[x[ib + 3].e], eh[x[ib + 2].e], eh[x[ib + 1].e], eh[x[ib + 0].e]);
+#pragma GCC unroll 4
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_0 * yb = yt[t] + ib;
+                const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) yb[3].qs), w)), ones);
+                const __m256i h = _mm256_hadd_epi32(s01[t], _mm256_hadd_epi32(p2[t], p3));
+                const __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+                const __m128 dy = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0, yb[3].d, yb[2].d, yb[1].d, yb[0].d));
+                acc[t] = _mm_fmadd_ps(_mm_mul_ps(dw, dy), _mm_cvtepi32_ps(sum4), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        const __m128 shuf = _mm_movehdup_ps(acc[t]);
+        const __m128 sums = _mm_add_ps(acc[t], shuf);
+        s[t] = _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+    }
+    for (; ib < nb; ++ib) {
+        const __m128i q = _mm_loadu_si128((const __m128i *) x[ib].qs);
+        const __m256i w = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q, 4), q), m4b256));
+        const __m256i aw = _mm256_abs_epi8(w);
+        const float dw = eh[x[ib].e];
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0 & yb = yt[t][ib];
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) yb.qs), w)), ones);
+            s[t] += (dw * fp16(yb.d)) * hsum8(_mm256_cvtepi32_ps(p));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- NVFP4 x Q8_0
 // A 64-weight block holds four 16-weight sub-blocks (UE4M3 scale each; byte i of a sub-block's 8 code bytes is
 // element i in the low nibble, i + 8 in the high one) and pairs with two Q8_0 blocks. The codes go through the
@@ -666,7 +756,8 @@ int mdot_min_tokens(int type) {
 bool mdot_supported(int type) {
     return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
-           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_K || type == GGML_TYPE_NVFP4 ||
+           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4 ||
            (type == GGML_TYPE_Q8_0 && q8_mdot_on());
 }
 
@@ -698,6 +789,9 @@ void mdot(int type, int n, const void * row, const void * const * y, int T, floa
             break;
         case GGML_TYPE_Q5_K:
             dispatch<block_q5_K, block_q8_K, q5_k_rows<1>, q5_k_rows<2>, q5_k_rows<3>, q5_k_rows<4>>(row, n / QK_K, y, T, s);
+            break;
+        case GGML_TYPE_MXFP4:
+            dispatch<block_mxfp4, block_q8_0, mxfp4_rows<1>, mxfp4_rows<2>, mxfp4_rows<3>, mxfp4_rows<4>>(row, n / QK_MXFP4, y, T, s);
             break;
         case GGML_TYPE_NVFP4:
             dispatch<block_nvfp4, block_q8_0, nvfp4_rows<1>, nvfp4_rows<2>, nvfp4_rows<3>, nvfp4_rows<4>>(row, n / QK_NVFP4, y, T, s);

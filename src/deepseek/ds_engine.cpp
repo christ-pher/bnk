@@ -85,7 +85,14 @@ size_t DsEngine::kv_bytes_mapped() const {
 
 DsEngine::~DsEngine() {
     pf_worker_.reset();
-    if (first()) for (float * b : pf_xfer_) if (b) cudaFreeHost(b);
+    if (!first()) {
+        for (float * b : pf_xfer_in_) if (b) cudaFreeHost(b);
+        for (uint32_t * b : pf_cand_in_) if (b) cudaFreeHost(b);
+        for (int l = 0; l < kLanes; ++l) {
+            for (uint8_t * b : kv_xfer_in_[l]) if (b) cudaFreeHost(b);
+            if (cand_xfer_in_[l]) cudaFreeHost(cand_xfer_in_[l]);
+        }
+    }
     for (auto & kv : fwd_graphs_) if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
     for (auto & q : seqs_) {
         for (half * h : q->ckc_host) if (h) cudaFreeHost(h);
@@ -100,6 +107,16 @@ DsEngine::~DsEngine() {
     if (d_ablit_scales_) cudaFree(d_ablit_scales_);
     for (auto p : h_eg_rows_) cudaFreeHost(p);
     if (!first()) for (float * b : xfer_in_) if (b) cudaFreeHost(b);
+}
+
+bool DsEngine::has_kv_src(int ks) const {
+    if (std::find(kv_local_srcs_.begin(), kv_local_srcs_.end(), ks) != kv_local_srcs_.end()) return true;
+    return pl0_ >= 0 && ks >= pl0_ && ks < l0_ && model_.ds.is_kv_src(ks);
+}
+
+bool DsEngine::map_has_kv_src(int ks) const {
+    if (std::find(kv_local_srcs_.begin(), kv_local_srcs_.end(), ks) != kv_local_srcs_.end()) return true;
+    return ctx_l0() < l0_ && ks >= ctx_l0() && ks < l0_ && model_.ds.is_kv_src(ks);
 }
 
 void DsEngine::load(const std::string & path, const EngineOptions & opt) {
@@ -124,7 +141,9 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     }
     for (int d : gpus)
         if (d < 0 || d >= count) throw std::runtime_error("no CUDA device " + std::to_string(d));
-    // the layer split: --split, else at the compressed-KV source layer nearest the middle (its consumers follow it)
+    // the layer split: --split, else balanced across GPUs at index/KV source boundaries. On 2 GPUs this lands on
+    // layer 20 (is_kv_src); on 3 GPUs the effective layer count (+2 for the last stage's LM head / DSpark) lands on
+    // 14 and 28 (14 / 14 / 12 layers -> uniform ~2.05 GiB/layer expert cache across all 3 cards).
     std::vector<int> bounds{0};
     if (gpus.size() > 1) {
         if (!opt.split.empty()) {
@@ -134,11 +153,25 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
             GgufModel g;
             g.open(path);
             const DsConfig c = load_ds_config(g);
+            const int head_extra = gpus.size() >= 3 && c.n_layer >= 20 ? 2 : 0;
+            const int eff_layers = c.n_layer + head_extra;
             for (size_t k = 1; k < gpus.size(); ++k) {
-                const int target = (int) ((int64_t) c.n_layer * k / gpus.size());
-                int best = target;
-                for (int il = 1; il < c.n_layer; ++il)
-                    if (c.is_kv_src(il) && std::abs(il - target) < std::abs(best - target)) best = il;
+                const int target = (int) ((int64_t) eff_layers * k / gpus.size());
+                const int lo = bounds.back() + 1;
+                const int hi = c.n_layer - (int) (gpus.size() - k);
+                int best = -1, best_d = 1 << 30;
+                bool best_kv = false;
+                for (int il = lo; il <= hi; ++il) {
+                    if (!(c.ratio[il] == 0 || c.is_idx_src(il))) continue;
+                    const int d = std::abs(il - target);
+                    const bool kv = c.is_kv_src(il);
+                    if (d < best_d || (d == best_d && kv && !best_kv)) {
+                        best = il;
+                        best_d = d;
+                        best_kv = kv;
+                    }
+                }
+                if (best < 0) best = std::clamp(target, lo, hi);
                 bounds.push_back(best);
             }
         }
@@ -166,6 +199,55 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
             prev = s;
             s->next_ = std::make_unique<DsEngine>();
             s = s->next_.get();
+        }
+    }
+    // Wire remote compressed-KV & candidate-mask transfers across stages (backward from last stage so multi-hop
+    // relays work for arbitrary N stages).
+    {
+        std::vector<DsEngine *> chain;
+        for (DsEngine * st = this; st; st = st->next_.get()) chain.push_back(st);
+        const DsConfig & dc = model_.ds;
+        for (int idx = (int) chain.size() - 2; idx >= 0; --idx) {
+            DsEngine * cur_st = chain[idx];
+            DsEngine * nxt_st = chain[idx + 1];
+            cur_st->kv_push_srcs_ = nxt_st->remote_kv_srcs_;
+            for (int ks : cur_st->kv_push_srcs_) {
+                if (!cur_st->owns(ks) &&
+                    std::find(cur_st->remote_kv_srcs_.begin(), cur_st->remote_kv_srcs_.end(), ks) == cur_st->remote_kv_srcs_.end()) {
+                    throw std::runtime_error("remote KV relay: stage " + std::to_string(idx) + " missing mirror for layer " +
+                                             std::to_string(ks));
+                }
+            }
+            if (nxt_st->need_cand_in_) {
+                cur_st->send_cand_out_ = true;
+                if (dc.cand_src >= 0 && !cur_st->owns(dc.cand_src) && !cur_st->need_cand_in_)
+                    throw std::runtime_error("remote candidate relay: stage " + std::to_string(idx) + " missing candidate mask");
+            }
+        }
+        const DsKvXferLayout lay = ds_kv_xfer_layout(dc.head_dim, dc.idx_dim, kv_mode());
+        for (size_t idx = 0; idx < chain.size(); ++idx) {
+            DsEngine * st = chain[idx];
+            st->kv_xfer_lay_ = lay;
+            DeviceScope dss(st->dev_);
+            if (!st->remote_kv_srcs_.empty() || !st->kv_push_srcs_.empty())
+                st->kv_stage_.alloc((size_t) kMaxWindow * lay.row_bytes);
+            if (!st->first()) {
+                for (int l = 0; l < kLanes; ++l) {
+                    st->kv_xfer_in_[l].assign(st->remote_kv_srcs_.size(), nullptr);
+                    for (size_t j = 0; j < st->remote_kv_srcs_.size(); ++j)
+                        CUDA_CHECK(cudaHostAlloc((void **) &st->kv_xfer_in_[l][j], (size_t) kMaxWindow * lay.row_bytes,
+                                                 cudaHostAllocPortable));
+                    if (st->need_cand_in_ && st->n_blocks_max_ > 0)
+                        CUDA_CHECK(cudaHostAlloc((void **) &st->cand_xfer_in_[l],
+                                                 (size_t) kMaxWindow * ds_candidate_words(st->n_blocks_max_) * sizeof(uint32_t),
+                                                 cudaHostAllocPortable));
+                }
+                DsEngine * p = chain[idx - 1];
+                for (int l = 0; l < kLanes; ++l) {
+                    p->kv_xfer_out_[l] = st->kv_xfer_in_[l];
+                    p->cand_xfer_out_[l] = st->cand_xfer_in_[l];
+                }
+            }
         }
     }
     if (!opt.mmproj.empty()) load_vision(opt);
@@ -236,11 +318,20 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
         }
     }
     if (env_int("BNK_DS_LOOKUP", 1) != 0) lookup_drafter_ = std::make_unique<LookupOnlyDrafter>();
-    if (pf_max_ > 0 && next_) {   // two transfer buffers for overlapping groups
-        for (int b = 0; b < 2; ++b) {
-            CUDA_CHECK(cudaHostAlloc((void **) &pf_xfer_[b], (size_t) pf_group_ * (c.hc * model_.ds.n_embd + model_.ds.hc) * 4,
-                                     cudaHostAllocPortable));
-            for (DsEngine * st = next_.get(); st; st = st->next_.get()) st->pf_xfer_[b] = pf_xfer_[b];
+    if (pf_max_ > 0 && next_) {   // per-stage double-buffered transfer buffers so all N stages pipeline simultaneously
+        for (DsEngine * prev_st = this, * st = next_.get(); st; prev_st = st, st = st->next_.get()) {
+            for (int b = 0; b < 2; ++b) {
+                CUDA_CHECK(cudaHostAlloc((void **) &st->pf_xfer_in_[b],
+                                         (size_t) pf_group_ * (c.hc * model_.ds.n_embd + model_.ds.hc) * 4,
+                                         cudaHostAllocPortable));
+                prev_st->pf_xfer_out_[b] = st->pf_xfer_in_[b];
+                if (st->need_cand_in_ && st->n_blocks_max_ > 0) {
+                    CUDA_CHECK(cudaHostAlloc((void **) &st->pf_cand_in_[b],
+                                             (size_t) pf_group_ * ds_candidate_words(st->n_blocks_max_) * sizeof(uint32_t),
+                                             cudaHostAllocPortable));
+                    prev_st->pf_cand_out_[b] = st->pf_cand_in_[b];
+                }
+            }
         }
     }
     // the prompt path's prefetch order: each layer's non-resident experts, hottest first (the ranking, then the rest)
@@ -285,6 +376,32 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     model_.load(path, opt.ple_gguf, opt.verbose, l0_, l1_, first(), last_, pl0_);
     if (l1_ < 0) l1_ = model_.ds.n_layer;
     const DsConfig & c = model_.ds;
+    // Validate index-source boundary and record local + remote KV sources and remote candidate mask dependencies.
+    if (l0_ < l1_ && c.ratio[l0_] > 0 && !c.is_idx_src(l0_))
+        throw std::runtime_error("deepseek41: stage boundary at layer " + std::to_string(l0_) +
+                                 " is not an index source (split at an index_source_layer_id)");
+    remote_kv_srcs_.clear();
+    kv_local_srcs_.clear();
+    need_cand_in_ = false;
+    for (int il = l0_; il < l1_; ++il) {
+        if (c.is_kv_src(il)) kv_local_srcs_.push_back(il);
+        if (c.ratio[il] > 0) {
+            const int ks = c.kv_src[il];
+            if (ks >= 0 && ks < l0_ && std::find(remote_kv_srcs_.begin(), remote_kv_srcs_.end(), ks) == remote_kv_srcs_.end()) {
+                remote_kv_srcs_.push_back(ks);
+                kv_local_srcs_.push_back(ks);
+            }
+            if (c.cand_src >= 0 && c.cand_src < l0_ && c.is_idx_src(il) && il > c.cand_src) need_cand_in_ = true;
+        }
+    }
+    std::sort(remote_kv_srcs_.begin(), remote_kv_srcs_.end());
+    std::sort(kv_local_srcs_.begin(), kv_local_srcs_.end());
+    if (opt.verbose && !remote_kv_srcs_.empty()) {
+        fprintf(stderr, "bnk: layers %d-%d: mirroring remote KV source(s)", l0_, l1_ - 1);
+        for (int ks : remote_kv_srcs_) fprintf(stderr, " %d", ks);
+        if (need_cand_in_) fprintf(stderr, " + candidate mask from layer %d", c.cand_src);
+        fprintf(stderr, "\n");
+    }
     if (pl0_ >= 0) {   // the helper's layers start at a kv source and every one of them reads its sources among them
         bool ok = c.is_kv_src(pl0_) && c.is_idx_src(pl0_);
         for (int il = pl0_; il < l0_; ++il)
@@ -450,8 +567,8 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
         const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), D);
         const size_t ckv_row_b = kv_bnkv() ? ((size_t) (D / 2) + qh_row_b + 2 * sizeof(half))
                                            : ((size_t) D * sizeof(half));
-        for (int il = l0_; il < l1_; ++il)
-            if (c.is_kv_src(il)) ctx_full += (size_t) (opt.max_ctx / c.ratio[il] + kMaxWindow) * (ckv_row_b + (size_t) c.idx_dim * sizeof(half));
+        for (int il : kv_local_srcs_)
+            ctx_full += (size_t) (opt.max_ctx / c.ratio[il] + kMaxWindow) * (ckv_row_b + (size_t) c.idx_dim * sizeof(half));
         fprintf(stderr, "bnk: layers %d-%d: context %d: %.1f MiB of compressed KV%s per slot when full (mapped as used), "
                         "%.1f MiB of window rings, %d CPU expert threads%s\n",
                 l0_, l1_ - 1, opt.max_ctx, ctx_full / 1048576.0,
@@ -470,8 +587,10 @@ void DsEngine::init_cache(const Ranking & rank) {
     const bool use_zh = kv_bnkv_zh();
     const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), c.head_dim);
     size_t ctx_full = 0;
-    for (int il = help_elastic_ ? l0_ : pf_l0(); il < l1_; ++il)   // (an elastic helper's mirror borrows at read time)
-        if (c.is_kv_src(il)) {
+    for (int il = 0; il < c.n_layer; ++il) {   // (an elastic helper's mirror borrows at read time)
+        const bool inc = (std::find(kv_local_srcs_.begin(), kv_local_srcs_.end(), il) != kv_local_srcs_.end()) ||
+                         (!help_elastic_ && pl0_ >= 0 && il >= pl0_ && il < l0_ && c.is_kv_src(il));
+        if (inc) {
             const size_t rows = (size_t) (opt_.max_ctx / c.ratio[il] + kMaxWindow);
             ctx_full += use_bnkv
                             ? (vmem_round(rows * (c.head_dim / 2)) +
@@ -480,6 +599,7 @@ void DsEngine::init_cache(const Ranking & rank) {
                             : vmem_round(rows * c.head_dim * sizeof(half));
             ctx_full += vmem_round(rows * c.idx_dim * sizeof(half));
         }
+    }
     ctx_full *= seqs_.size();
     size_t mapped = 0;
     for (auto & q : seqs_) {
@@ -565,38 +685,37 @@ void DsEngine::alloc_seq(Seq & q) {
             CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
         }
     }
-    for (int il = pf_l0(); il < l1_; ++il) {
-        q.ring[il].alloc((size_t) kDsRing * c.head_dim);
-        if (c.is_kv_src(il)) {
-            const size_t rows = (size_t) opt_.max_ctx / c.ratio[il] + kMaxWindow;
-            if (use_bnkv) {
-                q.ckv_buf[il].reserve(rows * (c.head_dim / 2), &budget_, "compressed KV bnkv q4");
-                q.ckv_sc_buf[il].reserve(rows * 2 * sizeof(half), &budget_, "compressed KV bnkv sc");
-                q.ckc_q4[il].view(q.ckv_buf[il].as<uint8_t>(), rows * (c.head_dim / 2));
-                q.ckc_sc[il].view(q.ckv_sc_buf[il].as<half>(), rows * 2);
-                if (use_zh) {
-                    q.ckv_qh_buf[il].reserve(rows * qh_row_b, &budget_, "compressed KV bnkv qh");
-                    q.ckc_qh[il].view(q.ckv_qh_buf[il].as<uint8_t>(), rows * qh_row_b);
-                } else {
-                    q.ckc_cache[il].alloc((size_t) kDsBnkvCacheCap * c.head_dim);
-                    q.ckc_cache_tag[il].alloc(kDsBnkvCacheCap);
-                    q.ckc_cache_stamp[il].alloc(kDsBnkvCacheCap);
-                    ds_bnkv_cache_reset(DsBnkvCache{q.ckc_cache[il].p, q.ckc_cache_tag[il].p, q.ckc_cache_stamp[il].p,
-                                                    bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
-                    CUDA_CHECK(cudaHostAlloc((void **) &q.ckc_host[il], rows * c.head_dim * sizeof(half),
-                                             cudaHostAllocMapped | cudaHostAllocPortable));
-                    CUDA_CHECK(cudaHostGetDevicePointer(&q.ckc_host_dev[il], q.ckc_host[il], 0));
-                }
+    for (int il = pf_l0(); il < l1_; ++il) q.ring[il].alloc((size_t) kDsRing * c.head_dim);
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (!has_kv_src(il)) continue;
+        const size_t rows = (size_t) opt_.max_ctx / c.ratio[il] + kMaxWindow;
+        if (use_bnkv) {
+            q.ckv_buf[il].reserve(rows * (c.head_dim / 2), &budget_, "compressed KV bnkv q4");
+            q.ckv_sc_buf[il].reserve(rows * 2 * sizeof(half), &budget_, "compressed KV bnkv sc");
+            q.ckc_q4[il].view(q.ckv_buf[il].as<uint8_t>(), rows * (c.head_dim / 2));
+            q.ckc_sc[il].view(q.ckv_sc_buf[il].as<half>(), rows * 2);
+            if (use_zh) {
+                q.ckv_qh_buf[il].reserve(rows * qh_row_b, &budget_, "compressed KV bnkv qh");
+                q.ckc_qh[il].view(q.ckv_qh_buf[il].as<uint8_t>(), rows * qh_row_b);
             } else {
-                q.ckv_buf[il].reserve(rows * c.head_dim * sizeof(half), &budget_, "compressed KV");
-                q.ckc[il].view(q.ckv_buf[il].as<half>(), rows * c.head_dim);
+                q.ckc_cache[il].alloc((size_t) kDsBnkvCacheCap * c.head_dim);
+                q.ckc_cache_tag[il].alloc(kDsBnkvCacheCap);
+                q.ckc_cache_stamp[il].alloc(kDsBnkvCacheCap);
+                ds_bnkv_cache_reset(DsBnkvCache{q.ckc_cache[il].p, q.ckc_cache_tag[il].p, q.ckc_cache_stamp[il].p,
+                                                bnkv_miss_tok_.p, bnkv_miss_cnt_.p, bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+                CUDA_CHECK(cudaHostAlloc((void **) &q.ckc_host[il], rows * c.head_dim * sizeof(half),
+                                         cudaHostAllocMapped | cudaHostAllocPortable));
+                CUDA_CHECK(cudaHostGetDevicePointer(&q.ckc_host_dev[il], q.ckc_host[il], 0));
             }
-            q.ikc_buf[il].reserve(rows * c.idx_dim * sizeof(half), &budget_, "index keys");
-            q.ikc[il].view(q.ikc_buf[il].as<half>(), rows * c.idx_dim);
-            if (c.ratio[il] > 1) {
-                q.st_kv[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
-                q.st_sc[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
-            }
+        } else {
+            q.ckv_buf[il].reserve(rows * c.head_dim * sizeof(half), &budget_, "compressed KV");
+            q.ckc[il].view(q.ckv_buf[il].as<half>(), rows * c.head_dim);
+        }
+        q.ikc_buf[il].reserve(rows * c.idx_dim * sizeof(half), &budget_, "index keys");
+        q.ikc[il].view(q.ikc_buf[il].as<half>(), rows * c.idx_dim);
+        if (c.ratio[il] > 1 && pf_owns(il)) {
+            q.st_kv[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
+            q.st_sc[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
         }
     }
 }
@@ -654,8 +773,8 @@ void DsEngine::map_ctx(int cells) {
     const bool use_bnkv = kv_bnkv();
     const bool use_zh = kv_bnkv_zh();
     const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), c.head_dim);
-    for (int il = ctx_l0(); il < l1_; ++il) {
-        if (!c.is_kv_src(il)) continue;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (!map_has_kv_src(il)) continue;
         const size_t rows = (size_t) cells / c.ratio[il] + kMaxWindow;
         if (grow) {
             if (use_bnkv) {
@@ -920,8 +1039,8 @@ void DsEngine::reset_here() {
     each_state([&](float * d, size_t n) { CUDA_CHECK(cudaMemsetAsync(d, 0, n * 4, st_)); });
     if (kv_bnkv()) {
         const DsConfig & c = model_.ds;
-        for (int il = pf_l0(); il < l1_; ++il)
-            if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+        for (int il = 0; il < c.n_layer; ++il)
+            if (has_kv_src(il) && cur_->ckc_cache_tag[il].p)
                 ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
                                                 cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
                                                 bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
@@ -977,9 +1096,8 @@ int DsEngine::rollback_here(int max_pos) {
         off += b;
     });
     if (kv_bnkv()) {
-        const DsConfig & c = model_.ds;
-        for (int il = l0_; il < l1_; ++il)
-            if (c.is_kv_src(il) && cur_->ckc_cache_tag[il].p)
+        for (int il : kv_local_srcs_)
+            if (cur_->ckc_cache_tag[il].p)
                 ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
                                                 cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
                                                 bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
@@ -1452,6 +1570,22 @@ void DsEngine::enqueue_forward(int T) {
     } else {
         CUDA_CHECK(cudaMemcpyAsync(res_.p, xfer_in_[lane_], (size_t) T * HC * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(pre_, xfer_in_[lane_] + (size_t) kMaxWindow * HC, (size_t) T * c.hc * 4, cudaMemcpyHostToDevice, st_));
+        // Unpack newly written rows of any remote compressed-KV sources into this stage's local mirror.
+        for (size_t j = 0; j < remote_kv_srcs_.size(); ++j) {
+            const int ks = remote_kv_srcs_[j];
+            CUDA_CHECK(cudaMemcpyAsync(kv_stage_.p, kv_xfer_in_[lane_][j], (size_t) T * kv_xfer_lay_.row_bytes,
+                                       cudaMemcpyHostToDevice, st_));
+            for (size_t wi = 0; wi < wins_.size(); ++wi) {
+                const Win & w = wins_[wi];
+                ds_kv_xfer_unpack(kv_stage_.p, kv_xfer_lay_, w.r0, w.q->ikc[ks].p, w.q->ckc[ks].p, w.q->ckc_q4[ks].p,
+                                  w.q->ckc_qh[ks].p, w.q->ckc_sc[ks].p, w.q->ckc_host_dev[ks], w.q->ckc_cache_tag[ks].p,
+                                  w.T, c.ratio[ks], &d_par_[wi].pos0, st_);
+            }
+        }
+        if (need_cand_in_ && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(cand_.p, cand_xfer_in_[lane_],
+                                       (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, st_));
     }
     for (int il = l0_; il < l1_; ++il) layer_forward(il, T);
     if (pull_P_ && l1_ - l0_ >= 2) CUDA_CHECK(cudaStreamWaitEvent(st_, ev_pull_join_, 0));   // the pull stream rejoins
@@ -1459,6 +1593,21 @@ void DsEngine::enqueue_forward(int T) {
     else {
         CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_], res_.p, (size_t) T * HC * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_] + (size_t) kMaxWindow * HC, pre_, (size_t) T * c.hc * 4, cudaMemcpyDeviceToHost, st_));
+        for (size_t j = 0; j < kv_push_srcs_.size(); ++j) {
+            const int ks = kv_push_srcs_[j];
+            for (size_t wi = 0; wi < wins_.size(); ++wi) {
+                const Win & w = wins_[wi];
+                ds_kv_xfer_pack(kv_stage_.p, kv_xfer_lay_, w.r0, w.q->ikc[ks].p, w.q->ckc[ks].p, w.q->ckc_q4[ks].p,
+                                w.q->ckc_qh[ks].p, w.q->ckc_sc[ks].p, w.q->ckc_host_dev[ks], w.T, c.ratio[ks],
+                                &d_par_[wi].pos0, st_);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(kv_xfer_out_[lane_][j], kv_stage_.p, (size_t) T * kv_xfer_lay_.row_bytes,
+                                       cudaMemcpyDeviceToHost, st_));
+        }
+        if (send_cand_out_ && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(cand_xfer_out_[lane_], cand_.p,
+                                       (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, st_));
     }
 }
 
@@ -1530,7 +1679,7 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
 
 void DsEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane, const std::vector<BatchWin> & second_in,
                             int second_lane) {
-    if (stages() != 2) throw std::runtime_error("forward_pipe: needs a pipeline of two GPUs");
+    if (stages() < 2) throw std::runtime_error("forward_pipe: needs a pipeline of at least two GPUs");
     if (!first_in.empty() && !second_in.empty() && first_lane == second_lane)
         throw std::runtime_error("forward_pipe: the two batches need different lanes");
     auto sorted = [](std::vector<BatchWin> b) {
@@ -1541,21 +1690,33 @@ void DsEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first_la
     for (const auto & w : a)
         for (const auto & v : b)
             if (w.slot == v.slot) throw std::runtime_error("forward_pipe: a slot in both batches");
-    DsEngine * s1 = next_.get();
     const double t0 = now_ms();
     if (!a.empty()) fwd_prepare(a, first_lane);
-    if (!b.empty()) s1->fwd_prepare(b, second_lane);
+    if (!b.empty()) for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_prepare(b, second_lane);
     if (!a.empty()) fwd_launch(nullptr);
-    if (!b.empty()) s1->fwd_launch(nullptr);
-    // both stages' CPU experts at once: the second stage's on a helper thread (the pool takes one caller at a time)
+    if (!b.empty()) {
+        cudaEvent_t after = nullptr;
+        for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+    }
+    // stage 0 and stages 1..N-1 service their CPU experts concurrently (the pool takes one caller at a time)
     std::exception_ptr err;
     std::thread th;
-    if (!b.empty()) th = std::thread([&]() { try { s1->fwd_service(); } catch (...) { err = std::current_exception(); } });
+    if (!b.empty())
+        th = std::thread([&]() {
+            try {
+                for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
+            } catch (...) {
+                err = std::current_exception();
+            }
+        });
     if (!a.empty()) fwd_service();
     if (th.joinable()) th.join();
     if (err) std::rethrow_exception(err);
     if (!a.empty()) fwd_end();
-    if (!b.empty()) s1->fwd_end();
+    if (!b.empty()) for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_end();
     times.total_ms += now_ms() - t0;
     times.calls++;
 }

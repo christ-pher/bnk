@@ -846,7 +846,7 @@ int DsEngine::skip_layer() const {
         if (il >= yl) return -1;
     const DsEngine * s = head_;
     while (s && !s->owns(yl)) s = s->next_.get();
-    return s && s->last_ ? yl : -1;
+    return s ? yl : -1;
 }
 
 // the rows that go through every layer: one window by default, as DeepSeek's own serving replays the last 128 (not
@@ -859,6 +859,59 @@ int DsEngine::skip_keep() const {
     if (yl < 0) return 0;
     static const int keep_env = env_int("BNK_DS_SKIP_KEEP", -1);
     return keep_env == 0 ? (c.n_layer - yl) * (c.window - 1) + c.window : std::max(keep_env, c.window);
+}
+
+// Push newly compressed rows [pos0/ratio, (pos0+N)/ratio) of any KV source mirrored by downstream stages.
+void DsEngine::pf_push_kv(int pos0, int N, int lend) {
+    if (kv_push_srcs_.empty() || !next_) return;
+    const DsConfig & c = model_.ds;
+    const int D = c.head_dim, ID = c.idx_dim;
+    const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), D);
+    Seq & src = *cur_;
+    Seq & dst = *next_->cur_;
+    for (int ks : kv_push_srcs_) {
+        if (ks >= lend) continue;
+        const int ratio = c.ratio[ks];
+        const size_t row0 = (size_t) pos0 / ratio;
+        const size_t row1 = (size_t) (pos0 + N) / ratio;
+        if (row1 <= row0) continue;
+        const size_t n_rows = row1 - row0;
+        CUDA_CHECK(cudaMemcpyPeerAsync(dst.ikc[ks].p + row0 * ID, next_->dev_, src.ikc[ks].p + row0 * ID, dev_,
+                                       n_rows * ID * sizeof(half), st_));
+        if (kv_bnkv()) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst.ckc_q4[ks].p + row0 * (D / 2), next_->dev_,
+                                           src.ckc_q4[ks].p + row0 * (D / 2), dev_, n_rows * (D / 2), st_));
+            if (kv_bnkv_zh())
+                CUDA_CHECK(cudaMemcpyPeerAsync(dst.ckc_qh[ks].p + row0 * qh_row_b, next_->dev_,
+                                               src.ckc_qh[ks].p + row0 * qh_row_b, dev_, n_rows * qh_row_b, st_));
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst.ckc_sc[ks].p + row0 * 2, next_->dev_, src.ckc_sc[ks].p + row0 * 2, dev_,
+                                           n_rows * 2 * sizeof(half), st_));
+            if (!kv_bnkv_zh())
+                CUDA_CHECK(cudaMemcpyAsync(dst.ckc_host[ks] + row0 * D, src.ckc_host[ks] + row0 * D,
+                                           n_rows * D * sizeof(half), cudaMemcpyDefault, st_));
+        } else {
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst.ckc[ks].p + row0 * D, next_->dev_, src.ckc[ks].p + row0 * D, dev_,
+                                           n_rows * D * sizeof(half), st_));
+        }
+    }
+}
+
+void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone) {
+    prefill_group_here(tokens, N, buf, skip, use_helper, layer_cone);
+    if (next_) {
+        next_->pf_worker_->wait();
+        next_->pf_worker_->post([next = next_.get(), tokens, N, buf, c0, skip, use_helper, layer_cone]() {
+            next->pf_post_stage(tokens, N, buf, c0, skip, use_helper, layer_cone);
+        });
+    } else {
+        std::lock_guard<std::mutex> lk(head_->stats_mu_);
+        head_->times.total_ms += now_ms() - c0;
+    }
+}
+
+void DsEngine::pf_wait_all() {
+    for (DsEngine * s = next_.get(); s; s = s->next_.get())
+        if (s->pf_worker_) s->pf_worker_->wait();
 }
 
 // ------------------------------------------------------------------------------------------------ a group
@@ -903,7 +956,10 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     // a skipped group: the layers before the skip layer, then its compressed KV only (yl < 0: as usual)
     const int yl = skip ? skip_layer() : -1;
     if (skip && yl < 0) throw std::runtime_error("prefill_group: a skipped group without a skip layer");
-    if (yl >= 0 && l0_ > yl) {   // (no stage after the skip layer's: skip_layer() checks)
+    if (yl >= 0 && l0_ > yl) {
+        for (int l2 = l0_; l2 < l1_; ++l2) CUDA_CHECK(cudaMemsetAsync(cur_->ring[l2].p, 0, cur_->ring[l2].n * sizeof(half), st_));
+        pf_push_kv(pos0, N, l0_);
+        CUDA_CHECK(cudaStreamSynchronize(st_));
         cur_->pending_T = 0;
         return;
     }
@@ -911,7 +967,7 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     const int lstart = use_helper ? pf_l0() : l0_;
     const int hand = use_helper && head_->hand_ >= 0 && head_->hand_ > l0_ && head_->hand_ < l1_ ? head_->hand_ : -1;
     const int lend = hand >= 0 ? hand : yl >= 0 ? std::min(l1_, yl + 1) : l1_;
-    const int cone_start = layer_cone && last_ ? skip_layer() : -1;
+    const int cone_start = layer_cone && l1_ > skip_layer() ? skip_layer() : -1;
     if (cone_start >= 0 && env_int("BNK_DS_PF_CONE_TRACE", 0))
         fprintf(stderr, "bnk: DeepSeek prefill cone GPU %d: layer %d keeps %d rows, layer %d keeps %d rows\n",
                 dev_, cone_start, N, lend - 1, N - (lend - 1 - cone_start) * (c.window - 1));
@@ -984,8 +1040,12 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         }
         ds_onehot(pre_, N, c.hc, st_);
     } else {
-        CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
-        CUDA_CHECK(cudaMemcpyAsync(pre_, pf_xfer_[buf] + (size_t) pf_group_ * HC, (size_t) N * c.hc * 4, cudaMemcpyHostToDevice, st_));
+        CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_in_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
+        CUDA_CHECK(cudaMemcpyAsync(pre_, pf_xfer_in_[buf] + (size_t) pf_group_ * HC, (size_t) N * c.hc * 4, cudaMemcpyHostToDevice, st_));
+        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, st_));
     }
     double tl = now_ms();
     if (g_pf_prof) g_prof.setup += tl - t0 - g_prof.engram_host + prof_lap(st_, tl);
@@ -1052,11 +1112,16 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         g_prof.gather += prof_lap(st_, tl);
     }
     if (eg_th.joinable()) eg_th.join();
-    if (yl >= 0 && owns(yl)) {   // a skipped group ends at the skip layer (its stage is the last): no logits
+    pf_push_kv(pos0, N, lend);
+    if (yl >= 0 && owns(yl)) {   // a skipped group ends at the skip layer: no logits, downstream stages skip layers
     } else if (last_) pf_head(N);
     else {
-        CUDA_CHECK(cudaMemcpyAsync(pf_xfer_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
-        CUDA_CHECK(cudaMemcpyAsync(pf_xfer_[buf] + (size_t) pf_group_ * HC, pre_, (size_t) N * c.hc * 4, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf] + (size_t) pf_group_ * HC, pre_, (size_t) N * c.hc * 4, cudaMemcpyDeviceToHost, st_));
+        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, st_));
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     g_prof.head += prof_lap(st_, tl);
@@ -1146,10 +1211,16 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         throw std::runtime_error("images need the prompt path (--prefill-chunk)");
     size_t i = 0;
     if (pf_max_ > 0) {
-        // several stages: group k+1 on the first stage while the worker runs group k through the others
+        // Ensure every stage's elastic KV buffers cover the entire prompt up front so concurrent peer-mirroring
+        // across pipelined stages never races with map_ctx.
+        ensure_ctx(pos() + (int) n + kMaxWindow);
+        // several stages: each non-head stage runs its own worker so all N PCIe links stream experts concurrently
         static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
         const bool pipeline = next_ && pipe;
-        if (pipeline && !pf_worker_) pf_worker_ = std::make_unique<Worker>();
+        if (pipeline) {
+            for (DsEngine * s = next_.get(); s; s = s->next_.get())
+                if (!s->pf_worker_) s->pf_worker_ = std::make_unique<Worker>();
+        }
         // a long prompt's skip: the rows before its last skip_keep() go through the layers before the skip layer only
         // (their own groups: the cut is a group boundary), BNK_DS_SKIP_MIN (2,048) of them at least: the cut costs
         // stage 0 a group boundary (each streamed expert read once more), so 1,428 skipped rows of a 4K prompt lost 5%
@@ -1179,7 +1250,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         int buf = 0;
         auto settle = [&]() {
             if (!posted) return;
-            try { pf_worker_->wait(); } catch (...) {}
+            try { pf_wait_all(); } catch (...) {}
             posted = false;
         };
         // the prompt helper: its mirror takes the conversation so far before the skipped groups (BNK_DS_PF_HELP)
@@ -1201,7 +1272,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                 const bool layer_cone = use_cone && !skip;
                 if (!skip && help) {   // the skipped groups are through the helper: the first stage takes their state back
                     if (posted) {
-                        pf_worker_->wait();
+                        pf_wait_all();
                         posted = false;
                         if (on_prefill_progress) on_prefill_progress(handed, n);
                     }
@@ -1216,13 +1287,11 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     if (pipeline) {
                         const double c0 = now_ms();
                         prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
-                        pf_worker_->wait();   // the previous group is through every stage
+                        next_->pf_worker_->wait();   // stage 1 finished the previous group and forwarded it downstream
                         if (posted && on_prefill_progress) on_prefill_progress(handed, n);
                         const int b = buf;
-                        pf_worker_->post([this, tk, N, b, c0, skip, use_helper, layer_cone]() {
-                            for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->prefill_group_here(tk, N, b, skip, use_helper, layer_cone);
-                            std::lock_guard<std::mutex> lk(stats_mu_);
-                            times.total_ms += now_ms() - c0;
+                        next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone]() {
+                            next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone);
                         });
                         posted = true;
                         buf ^= 1;
@@ -1235,7 +1304,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                 }
             }
             if (posted) {
-                pf_worker_->wait();
+                pf_wait_all();
                 posted = false;
                 if (on_prefill_progress) on_prefill_progress(handed, n);
             }

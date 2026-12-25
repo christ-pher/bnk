@@ -3883,4 +3883,87 @@ void ds_copy_rows(const float * x, int64_t ldx, float * y, int64_t ldy, int T, i
     copy_rows_k<<<dim3(min(256, (n + 255) / 256), T), 256, 0, s>>>(x, ldx, y, ldy, n);
 }
 
+DsKvXferLayout ds_kv_xfer_layout(int D, int ID, int kv_mode) {
+    DsKvXferLayout lay;
+    auto push = [&](size_t bytes, size_t & off, size_t & sz) {
+        off = lay.row_bytes;
+        sz = bytes;
+        lay.row_bytes = (lay.row_bytes + bytes + 15) / 16 * 16;
+    };
+    push((size_t) ID * sizeof(half), lay.off_ikc, lay.ikc_bytes);
+    const bool use_bnkv = kv_mode == 4 || kv_mode == 5 || kv_mode == 6;
+    const bool use_zh = kv_mode == 5 || kv_mode == 6;
+    if (use_bnkv) {
+        push((size_t) (D / 2), lay.off_q4, lay.q4_bytes);
+        if (use_zh) push(ds_bnkv_qh_row_bytes(kv_mode, D), lay.off_qh, lay.qh_bytes);
+        push(2 * sizeof(half), lay.off_sc, lay.sc_bytes);
+        if (!use_zh) push((size_t) D * sizeof(half), lay.off_host, lay.host_bytes);
+    } else {
+        push((size_t) D * sizeof(half), lay.off_ckc, lay.ckc_bytes);
+    }
+    return lay;
+}
+
+template <bool Pack>
+__global__ void kv_xfer_rows_k(uint8_t * stage, DsKvXferLayout lay, int slot_base, uint8_t * ikc, uint8_t * ckc,
+                               uint8_t * ckc_q4, uint8_t * ckc_qh, uint8_t * ckc_sc, uint8_t * host_ckc,
+                               int32_t * cache_tag, int T, int ratio, const int * pos0p) {
+    const int pos0 = *pos0p, g = blockIdx.x;
+    int j;
+    if (ratio == 1) {
+        if (g >= T) return;
+        j = pos0 + g;
+    } else {
+        const int first = pos0 + ((ratio - 1 - pos0 % ratio) + ratio) % ratio;
+        const int p = first + g * ratio;
+        if (p > pos0 + T - 1) return;
+        j = p / ratio;
+    }
+    uint8_t * st_row = stage + (size_t) (slot_base + g) * lay.row_bytes;
+    auto xfer = [&](uint8_t * buf, size_t off, size_t bytes) {
+        if (!buf || !bytes) return;
+        uint32_t * s32 = (uint32_t *) (st_row + off);
+        uint32_t * b32 = (uint32_t *) (buf + (size_t) j * bytes);
+        const size_t n32 = bytes / 4;
+        for (size_t i = threadIdx.x; i < n32; i += blockDim.x) {
+            if constexpr (Pack) s32[i] = b32[i];
+            else b32[i] = s32[i];
+        }
+    };
+    xfer(ikc, lay.off_ikc, lay.ikc_bytes);
+    xfer(ckc, lay.off_ckc, lay.ckc_bytes);
+    xfer(ckc_q4, lay.off_q4, lay.q4_bytes);
+    xfer(ckc_qh, lay.off_qh, lay.qh_bytes);
+    xfer(ckc_sc, lay.off_sc, lay.sc_bytes);
+    xfer(host_ckc, lay.off_host, lay.host_bytes);
+    if constexpr (!Pack) {
+        if (threadIdx.x == 0 && cache_tag) {
+            const int s0 = ds_bnkv_set_base(j);
+#pragma unroll
+            for (int w = 0; w < kDsBnkvCacheWays; ++w)
+                if (cache_tag[s0 + w] == j) cache_tag[s0 + w] = -1;
+        }
+    }
+}
+
+void ds_kv_xfer_pack(uint8_t * stage, const DsKvXferLayout & lay, int slot_base, const half * ikc, const half * ckc,
+                     const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, const half * host_ckc,
+                     int T, int ratio, const int * pos0, cudaStream_t s) {
+    const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
+    if (groups <= 0) return;
+    kv_xfer_rows_k<true><<<groups, 256, 0, s>>>(stage, lay, slot_base, (uint8_t *) ikc, (uint8_t *) ckc,
+                                                (uint8_t *) ckc_q4, (uint8_t *) ckc_qh, (uint8_t *) ckc_sc,
+                                                (uint8_t *) host_ckc, nullptr, T, ratio, pos0);
+}
+
+void ds_kv_xfer_unpack(const uint8_t * stage, const DsKvXferLayout & lay, int slot_base, half * ikc, half * ckc,
+                       uint8_t * ckc_q4, uint8_t * ckc_qh, half * ckc_sc, half * host_ckc, int32_t * cache_tag,
+                       int T, int ratio, const int * pos0, cudaStream_t s) {
+    const int groups = ratio == 1 ? T : (T + ratio - 1) / ratio;
+    if (groups <= 0) return;
+    kv_xfer_rows_k<false><<<groups, 256, 0, s>>>((uint8_t *) stage, lay, slot_base, (uint8_t *) ikc, (uint8_t *) ckc,
+                                                 ckc_q4, ckc_qh, (uint8_t *) ckc_sc, (uint8_t *) host_ckc, cache_tag,
+                                                 T, ratio, pos0);
+}
+
 }  // namespace bnk
