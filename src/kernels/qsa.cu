@@ -376,27 +376,29 @@ __global__ void __launch_bounds__(256) qsa_score_win_warp_k(const float * __rest
     __shared__ float qs[TT * IH * ID];
     const int pos0 = *pos0p + t_off;
     const int nb = (pos0 + TT) / r;
-    const int b0 = blockIdx.x * 8;
-    if (b0 >= nb) return;
+    if (blockIdx.x * 8 >= nb) return;
     for (int i = threadIdx.x; i < TT * IH * ID / 4; i += 256)
         ((float4 *) qs)[i] = __ldg((const float4 *) q + i);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int b = b0 + warp;
-    if (b >= nb) return;
-    const float4 kv = __ldg((const float4 *) (pooled + (size_t) b * ID) + lane);
+    const int stride = gridDim.x * 8;
+    for (int b0 = blockIdx.x * 8; b0 < nb; b0 += stride) {
+        const int b = b0 + warp;
+        if (b >= nb) break;
+        const float4 kv = __ldg((const float4 *) (pooled + (size_t) b * ID) + lane);
 #pragma unroll
-    for (int t = 0; t < TT; ++t) {
-        const int qpos = pos0 + t;
-        if (qpos + 1 <= dense_cells || b >= (qpos + 1) / r) continue;
-        float sc = 0.f;
+        for (int t = 0; t < TT; ++t) {
+            const int qpos = pos0 + t;
+            if (qpos + 1 <= dense_cells || b >= (qpos + 1) / r) continue;
+            float sc = 0.f;
 #pragma unroll
-        for (int h = 0; h < IH; ++h) {
-            const float4 qv = ((const float4 *) (qs + (t * IH + h) * ID))[lane];
-            const float d = qsa_warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w);
-            sc += fmaxf(d, 0.f);
+            for (int h = 0; h < IH; ++h) {
+                const float4 qv = ((const float4 *) (qs + (t * IH + h) * ID))[lane];
+                const float d = qsa_warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w);
+                sc += fmaxf(d, 0.f);
+            }
+            if (lane == 0) scores[(size_t) t * max_blocks + b] = sc;
         }
-        if (lane == 0) scores[(size_t) t * max_blocks + b] = sc;
     }
 }
 
@@ -405,7 +407,9 @@ static void score_win(const float * q, const float * pooled, float * scores, int
                       const int * pos0, int t_off, cudaStream_t s) {
     static const bool old_win = getenv("BNK_QSA_SCORE_WIN_OLD") && atoi(getenv("BNK_QSA_SCORE_WIN_OLD")) != 0;
     if (!old_win && sh.id == 128) {
-        qsa_score_win_warp_k<TT><<<(max_blocks + 7) / 8, 256, 0, s>>>(
+        // Persistent grid cap: avoids launching 32,769 empty CTAs at 1M max_ctx on short contexts (CUDA-graph safe).
+        const int grid = std::min((max_blocks + 7) / 8, 288);
+        qsa_score_win_warp_k<TT><<<grid, 256, 0, s>>>(
             q, pooled, scores, max_blocks, sh.ratio, sh.dense_cells(), pos0, t_off);
         return;
     }
@@ -1542,6 +1546,29 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_staged_k(const float * _
     }
 }
 
+// Mark the union of selected QSA blocks in [b_lo, b_hi) for queries [0..nq).
+// mask[0] bit 0 = 1 if any query uses dense attention (n_sel == 0); mask[1 + (b - b_lo) / 32] bit ((b - b_lo) & 31) = 1
+// for each block selected by at least one query. Lets bnkv_dequant_to_f16 skip unselected blocks bit-identically.
+__global__ void __launch_bounds__(256) qsa_mark_sel_blocks_k(const int32_t * __restrict__ sel,
+                                                             const int32_t * __restrict__ n_sel, int nq, int K,
+                                                             int b_lo, int b_hi, uint32_t * __restrict__ mask) {
+    const int ti = blockIdx.x;
+    if (ti >= nq) return;
+    const int ns = n_sel[ti];
+    if (ns <= 0) {
+        if (threadIdx.x == 0) atomicOr(&mask[0], 1u);
+        return;
+    }
+    const int32_t * sl = sel + (int64_t) ti * K;
+    for (int j = threadIdx.x; j < ns; j += blockDim.x) {
+        const int b = sl[j];
+        if (b >= b_lo && b < b_hi) {
+            const int d = b - b_lo;
+            atomicOr(&mask[1 + (d >> 5)], 1u << (d & 31));
+        }
+    }
+}
+
 void qsa_attention_prefill_staged(const float * q, const half * host_k, const half * host_v, half * stage_k,
                                   half * stage_v, float * acc_ml, const float * qfull_gate, const int32_t * sel,
                                   const int32_t * n_sel, float * out, int t0, int t1, const QsaShape & sh, int pos0,
@@ -1557,12 +1584,41 @@ void qsa_attention_prefill_staged(const float * q, const half * host_k, const ha
         return;
     }
     const size_t row_bytes = (size_t) sh.Hkv * sh.D * sizeof(half);
+    const int r = sh.ratio > 0 ? sh.ratio : 1;
     const int step = sh.ratio > 0 ? (kQsaBnkvStageToks / sh.ratio * sh.ratio) : kQsaBnkvStageToks;
+    // Per-device small block bitmap for sparse-only bnkv dequant (up to 32K/r blocks -> <= 4 KiB).
+    static uint32_t * s_mask[16] = {};
+    static size_t s_mask_words[16] = {};
+    const bool use_mask = use_zh && sel && n_sel && sh.top_blocks > 0 && sh.ratio > 0 &&
+                          (!getenv("BNK_BNKV_SPARSE_DEQ") || atoi(getenv("BNK_BNKV_SPARSE_DEQ")) != 0);
+    uint32_t * d_mask = nullptr;
+    size_t mask_bytes = 0;
+    if (use_mask) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const int di = dev & 15;
+        const size_t nwords = 1 + ((size_t) ((step + r - 1) / r) + 31) / 32;
+        if (s_mask_words[di] < nwords) {
+            if (s_mask[di]) cudaFree(s_mask[di]);
+            CUDA_CHECK(cudaMalloc(&s_mask[di], nwords * sizeof(uint32_t)));
+            s_mask_words[di] = nwords;
+        }
+        d_mask = s_mask[di];
+        mask_bytes = nwords * sizeof(uint32_t);
+    }
+    const int tail_from = ((pos0 + t0 + 1) / r) * r;
     for (int k_lo = 0; k_lo < n_tot; k_lo += step) {
         const int k_cnt = std::min(step, n_tot - k_lo);
         const int k_hi = k_lo + k_cnt;
         if (use_zh) {
-            bnkv_dequant_to_f16(*zh_lb, sh.Hkv, sh.D, k_lo, k_cnt, stage_k, stage_v, s);
+            if (d_mask) {
+                CUDA_CHECK(cudaMemsetAsync(d_mask, 0, mask_bytes, s));
+                const int b_lo = k_lo / r, b_hi = (k_hi + r - 1) / r;
+                qsa_mark_sel_blocks_k<<<t1 - t0, 256, 0, s>>>(sel, n_sel, t1 - t0, sh.top_blocks, b_lo, b_hi, d_mask);
+                bnkv_dequant_to_f16(*zh_lb, sh.Hkv, sh.D, k_lo, k_cnt, stage_k, stage_v, s, d_mask, r, tail_from);
+            } else {
+                bnkv_dequant_to_f16(*zh_lb, sh.Hkv, sh.D, k_lo, k_cnt, stage_k, stage_v, s);
+            }
         } else {
             CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k + (size_t) k_lo * sh.Hkv * sh.D, (size_t) k_cnt * row_bytes,
                                        cudaMemcpyHostToDevice, s));
@@ -1570,7 +1626,7 @@ void qsa_attention_prefill_staged(const float * q, const half * host_k, const ha
                                        cudaMemcpyHostToDevice, s));
         }
         qsa_attn_prefill_staged_k<<<dim3(t1 - t0, sh.Hkv), 128, 0, s>>>(
-            q, stage_k, stage_v, qfull_gate, sel, n_sel, acc_ml, out, t0, sh.H, sh.Hkv, sh.ratio > 0 ? sh.ratio : 1,
+            q, stage_k, stage_v, qfull_gate, sel, n_sel, acc_ml, out, t0, sh.H, sh.Hkv, r,
             sh.top_blocks, pos0, k_lo, k_hi, scale, k_lo == 0 ? 1 : 0, k_hi >= n_tot ? 1 : 0);
     }
 }

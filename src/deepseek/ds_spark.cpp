@@ -280,9 +280,19 @@ void DsSpark::stage_forward(int il, int T) {
     ds_rope_kv_prep(q_, H, kvr_, F(L.kv_norm), sl.ring[il].p, T, D, R, pos_.p, rope_, c_.eps, st_);
     ds_attention_block(q_, sl.ring[il].p, F(L.sinks), attn_o_, T, H, D, c_.window, R, pos_.p, rope_, 1.f / sqrtf((float) D), st_, sl.fed_lo);
     const int G = c_.o_groups, GW = H * D / G, OL = c_.o_lora;
-    for (int g = 0; g < G; ++g) {
-        quantize_act(attn_o_.p + (size_t) g * GW, (int64_t) H * D, T, GW, act2_, st_);
-        gemv(qmat_rows(L.o_a, (int64_t) g * OL, OL), &act2_, nullptr, 0, T, oa_.p + (size_t) g * OL, (int64_t) G * OL, false, st_);
+    if (L.o_a.layout == 1 && OL % 16 == 0) {
+        quantize_act(attn_o_, (int64_t) H * D, T, (int64_t) H * D, act2_, st_);
+        ActQ8 av = act2_;
+        av.cols = GW;
+        GemvSplit sp;
+        sp.grp_rows = OL;
+        sp.grp_cols = GW;
+        gemv(L.o_a, &av, nullptr, 0, T, oa_, (int64_t) G * OL, false, st_, sp);
+    } else {
+        for (int g = 0; g < G; ++g) {
+            quantize_act(attn_o_.p + (size_t) g * GW, (int64_t) H * D, T, GW, act2_, st_);
+            gemv(qmat_rows(L.o_a, (int64_t) g * OL, OL), &act2_, nullptr, 0, T, oa_.p + (size_t) g * OL, (int64_t) G * OL, false, st_);
+        }
     }
     quantize_act(oa_, (int64_t) G * OL, T, (int64_t) G * OL, act2_, st_);
     gemv(L.o_b, &act2_, nullptr, 0, T, out_, E, false, st_);
@@ -321,6 +331,10 @@ void DsSpark::stage_forward(int il, int T) {
         const LayerWeights & W = ev_.layers[il];
         const int F = c_.n_ff;
         const size_t blob = store_.blob_bytes(il);
+        const bool is_r = store_.is_rlay(il);
+        const RLayout gl = is_r ? store_.gate_layout(il) : RLayout{};
+        const RLayout dl = is_r ? store_.down_layout(il) : RLayout{};
+        const size_t dn_off = is_r ? (store_.gate_bytes(il) + store_.up_bytes(il)) : (W.gate_bytes + W.up_bytes);
         h_vw_.assign((size_t) vlist_.size() * T, 0.f);
         for (const auto & tk : tasks_) {
             const auto it = std::find(vlist_.begin(), vlist_.end(), tk.expert);
@@ -331,14 +345,31 @@ void DsSpark::stage_forward(int il, int T) {
         for (size_t j = 0; j < vlist_.size(); ++j) {
             const uint8_t * b = vslab_[il].p + (size_t) vslot_of_[il][vlist_[j]] * blob;
             QMat gu, dn;
-            gu.data = b; gu.type = W.gate_type; gu.rows = 2 * F; gu.cols = E; gu.row_bytes = W.gate_bytes / F;
-            dn.data = b + W.gate_bytes + W.up_bytes; dn.type = W.down_type; dn.rows = E; dn.cols = F; dn.row_bytes = W.down_bytes / E;
+            gu.data = b; gu.type = W.gate_type; gu.rows = 2 * F; gu.cols = E;
+            gu.row_bytes = is_r ? gl.row_bytes : W.gate_bytes / F;
+            dn.data = b + dn_off; dn.type = W.down_type; dn.rows = E; dn.cols = F;
+            dn.row_bytes = is_r ? dl.row_bytes : W.down_bytes / E;
+            if (is_r) {
+                gu.layout = 1;
+                gu.r_off[0] = gl.off_a; gu.r_off[1] = gl.off_b; gu.r_off[2] = gl.off_c; gu.r_off[3] = gl.off_d; gu.r_off[4] = gl.off_e;
+                dn.layout = 1;
+                dn.r_off[0] = dl.off_a; dn.r_off[1] = dl.off_b; dn.r_off[2] = dl.off_c; dn.r_off[3] = dl.off_d; dn.r_off[4] = dl.off_e;
+            }
             gemv(gu, &act_, nullptr, 0, T, vgu_, 2 * F, false, st_);   // act_: xn_ quantized (ds_hc_pre_norm_q)
             quantize_act_silu_mul(vgu_, vgu_.p + F, 2 * F, T, F, act2_, st_);
             gemv(dn, &act2_, nullptr, 0, T, vdn_, E, false, st_);
             ds_add_scaled_rows(vdn_, vw_.p + j * T, vout_, T, E, st_);
         }
     }
+    // Enqueue the shared expert on GPU BEFORE pool_->run() so GPU computes both resident routed experts and the
+    // shared expert completely in parallel with the CPU pool!
+    if (L.sh_gu.valid()) gemv(L.sh_gu, &act_, nullptr, 0, T, sg_, Fx, false, st_, GemvSplit{Fx, su_, Fx});
+    else {
+        gemv(L.sh_gate, &act_, nullptr, 0, T, sg_, Fx, false, st_);
+        gemv(L.sh_up, &act_, nullptr, 0, T, su_, Fx, false, st_);
+    }
+    quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
+    gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
     const std::vector<ExpertTask> & on_cpu = vram ? cpu_tasks_ : tasks_;
     const bool has_cpu = !on_cpu.empty();
     if (has_cpu) pool_->run(ev_, store_, il, T, h_xp_, on_cpu, h_outp_);
@@ -358,13 +389,6 @@ void DsSpark::stage_forward(int il, int T) {
         }
     }
     if (has_cpu) CUDA_CHECK(cudaMemcpyAsync(cpu_out_.p, h_outp_, (size_t) T * E * 4, cudaMemcpyHostToDevice, st_));
-    if (L.sh_gu.valid()) gemv(L.sh_gu, &act_, nullptr, 0, T, sg_, Fx, false, st_, GemvSplit{Fx, su_, Fx});
-    else {
-        gemv(L.sh_gate, &act_, nullptr, 0, T, sg_, Fx, false, st_);
-        gemv(L.sh_up, &act_, nullptr, 0, T, su_, Fx, false, st_);
-    }
-    quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
-    gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
     // moe_out = shared + routed
     if (has_cpu) ds_add(shared_out_, cpu_out_, moe_out_, (size_t) T * E, st_);
     else CUDA_CHECK(cudaMemcpyAsync(moe_out_.p, shared_out_.p, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, st_));
@@ -548,10 +572,43 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
     }
 }
 
+void DsSpark::observe_verify(int T, double ms) {
+    if (T <= 0 || T > 8 || ms <= 0.0 || ms > 2000.0) return;
+    static const bool pin_round = getenv("BNK_DS_SPARK_ROUND_MS") != nullptr;
+    static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+    if (pin_round && pin_row) return;
+    if (verify_n_[T] == 0) verify_ms_[T] = (float) ms;
+    else verify_ms_[T] = 0.85f * verify_ms_[T] + 0.15f * (float) ms;
+    verify_n_[T]++;
+    // Fit empirical intercept (round_ms_) and marginal slope (row_ms_) using the highest two observed T buckets
+    // when available (captures real marginal cost at multi-token verify windows instead of under-estimating from T=1).
+    int t_hi = 0, t_prev = 0;
+    for (int t = 8; t >= 1; --t) {
+        if (verify_n_[t] >= 2) {
+            if (!t_hi) t_hi = t;
+            else { t_prev = t; break; }
+        }
+    }
+    if (t_hi > 0 && t_prev > 0 && t_hi > t_prev) {
+        const float slope = std::max(1.0f, std::min(30.0f, (verify_ms_[t_hi] - verify_ms_[t_prev]) / (float) (t_hi - t_prev)));
+        const float base = std::max(10.0f, std::min(verify_ms_[t_prev], verify_ms_[t_prev] - slope * (float) (t_prev - 1)));
+        if (!pin_round) round_ms_ = base;
+        if (!pin_row) row_ms_ = slope;
+    } else {
+        // Before two distinct T values have >= 2 samples, scale round_ms_ and row_ms_ proportionally (marginal ~18%
+        // of base round cost per extra verify row, matching MoE shared-expert sub-linear scaling).
+        const float base = (float) ms / (1.0f + 0.18f * (float) (T - 1));
+        const float slope = std::max(1.0f, 0.18f * base);
+        if (!pin_round) round_ms_ = 0.85f * round_ms_ + 0.15f * base;
+        if (!pin_row) row_ms_ = 0.85f * row_ms_ + 0.15f * slope;
+    }
+}
+
 void DsSpark::vram_init(bool verbose) {
-    // default 32 a stage (1.7 GiB of the last GPU's expert cache): prose +12%, code / math unchanged (docs/DSPARK.md)
+    // default 48,32,16 across the 3 stages (same 96 experts / 1.68 GiB VRAM as 32,32,32, matched to the 79/92/99%
+    // stage routing skew from docs/DSPARK.md to slash Stage-0 CPU misses); override via BNK_DS_SPARK_VRAM.
     const char * env = getenv("BNK_DS_SPARK_VRAM");
-    if (!env) env = "32";
+    if (!env) env = c_.n_layer == 3 ? "48,32,16" : "32";
     std::vector<int> k;
     if (env) {
         for (const char * p = env; *p;) {

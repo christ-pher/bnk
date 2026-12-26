@@ -6,6 +6,7 @@
 #include <vector>
 #include <cstdlib>
 #include <algorithm>
+#include <mutex>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -51,7 +52,31 @@ CUmemAllocationProp prop_for_device() {
     return p;
 }
 
+std::mutex & vmem_peer_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::vector<std::pair<int, int>> & vmem_peer_pairs() {
+    static std::vector<std::pair<int, int>> pairs;
+    return pairs;
+}
+std::vector<int> vmem_peers_for(int ord) {
+    std::lock_guard<std::mutex> lk(vmem_peer_mu());
+    std::vector<int> out;
+    for (const auto & p : vmem_peer_pairs())
+        if (p.first == ord) out.push_back(p.second);
+    return out;
+}
+
 }  // namespace
+
+void vmem_register_peer(int dev, int peer) {
+    if (dev == peer || dev < 0 || peer < 0) return;
+    std::lock_guard<std::mutex> lk(vmem_peer_mu());
+    auto & pairs = vmem_peer_pairs();
+    const std::pair<int, int> kv{dev, peer};
+    if (std::find(pairs.begin(), pairs.end(), kv) == pairs.end()) pairs.push_back(kv);
+}
 
 size_t vmem_granularity() {
     static size_t g = 0;
@@ -196,11 +221,26 @@ void ElasticBuf::ensure(size_t bytes) {
         if (!budget_ || !reclaim_on_oom_ || budget_->reclaiming_ || !budget_->make_room(need) || !map_pieces(mapped_, bytes))
             throw std::runtime_error(name_ + ": out of VRAM mapping " + std::to_string(need >> 20) + " MiB");
     }
-    CUmemAccessDesc acc = {};
-    acc.location = prop_for_device().location;
-    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    int ord = 0;
+    cudaGetDevice(&ord);
+    CUmemAccessDesc acc[16] = {};
+    int n_acc = 0;
+    acc[n_acc].location = prop_for_device().location;
+    acc[n_acc].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    ++n_acc;
+    for (int peer : vmem_peers_for(ord)) {
+        if (n_acc < 16) {
+            CUdevice pdev;
+            if (cuDeviceGet(&pdev, peer) == CUDA_SUCCESS) {
+                acc[n_acc].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                acc[n_acc].location.id = pdev;
+                acc[n_acc].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                ++n_acc;
+            }
+        }
+    }
     const double e2 = tm ? vnow() : 0;
-    cu_check(cuMemSetAccess(va_ + mapped_, need, &acc, 1), "access");
+    cu_check(cuMemSetAccess(va_ + mapped_, need, acc, (size_t) n_acc), "access");
     const double e3 = tm ? vnow() : 0;
     cu_check(cuMemsetD8(va_ + mapped_, 0, need), "clear");
     // cuMemsetD8 runs on the legacy default stream, which does not synchronize with cudaStreamNonBlocking streams

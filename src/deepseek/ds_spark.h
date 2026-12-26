@@ -71,6 +71,9 @@ public:
     void step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out) override;
     void set_temperature(float t) override { temperature_ = t; }
     const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override;
+    // Feed actual target verify timings (T rows, wall ms) so DSpark adapts round_ms_ / row_ms_ dynamically to
+    // the hardware and model quant (e.g. MXFP4 vs IQ2_XS, cold vs warm cache) unless pinned by env vars.
+    void observe_verify(int T, double ms);
 
 private:
     bool loaded_ = false;
@@ -93,6 +96,8 @@ private:
     // BNK_DS_SPARK_PMIN) is a floor on the product on top of that.
     float p_min_ = 0.f;
     float round_ms_ = 40.f, row_ms_ = 10.f, draft_ms_ = 12.f;
+    float verify_ms_[9] = {};    // per-T EMA of observed target verify latency (ms)
+    int verify_n_[9] = {};       // observation count per T (1..8)
     size_t vram_bytes_ = 0;
     const float * targets_dev_ = nullptr;
     int nslots_ = 0;

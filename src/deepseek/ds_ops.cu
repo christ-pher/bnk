@@ -972,14 +972,279 @@ void ds_attention_block(const float * q, const half * ring, const float * sinks,
     else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
 }
 
+// Split-K FP16 Tensor Core MLA attention for decode/verify windows (T = 1..8, H % 16 == 0, D = 512):
+// Loads each FP16 KV row ONCE into shared memory for 16 query heads (16x less HBM traffic than attention_split_k)
+// and computes QK^T & PV on FP16 Tensor Cores (wmma 16x16x16) across n_splits parallel blocks per (token, head_blk)
+// to saturate all 80 V100 SMs even at T=1..5.
+constexpr int kF16TcThreads = 256, kF16TcHeads = 16, kF16TcRows = 32, kF16TcLd = 520, kF16TcLdP = kF16TcRows + 8;
+constexpr size_t kF16TcQ = (size_t) kF16TcHeads * kF16TcLd * 2;     // 16,640 B
+constexpr size_t kF16TcK = (size_t) kF16TcRows * kF16TcLd * 2;      // 33,280 B
+constexpr size_t kF16TcS = (size_t) 8 * 16 * 16 * 4;                //  8,192 B
+constexpr size_t kF16TcP = (size_t) kF16TcHeads * kF16TcLdP * 2;    //  1,280 B
+constexpr size_t kF16TcSmem = kF16TcQ + kF16TcK + kF16TcS + kF16TcP; // 59,392 B
+static_assert(kF16TcQ + kF16TcK >= (size_t) kF16TcHeads * 512 * 4, "Os fits inside Q + K");
+static_assert(kF16TcSmem <= 90 * 1024, "fits V100 96 KB shared memory");
+
+__global__ void __launch_bounds__(kF16TcThreads, 1) attention_fp16_tc_split_k(
+    const float * __restrict__ q, const half * __restrict__ ring, const half * __restrict__ comp,
+    const int32_t * __restrict__ idx, int k_sel, int T, int H, int W, const int * pos0p,
+    float scale, int origin, int n_splits, float * __restrict__ part_o, float * __restrict__ part_ml) {
+    namespace wm = nvcuda::wmma;
+    constexpr int D = 512;
+    extern __shared__ __align__(32) unsigned char tc_smem[];
+    half * Qs = (half *) tc_smem;
+    half * Ks = (half *) (tc_smem + kF16TcQ);
+    float * Ss = (float *) (tc_smem + kF16TcQ + kF16TcK);
+    half * Ps = (half *) (tc_smem + kF16TcQ + kF16TcK + kF16TcS);
+    float * Os = (float *) tc_smem;
+    __shared__ float s_qf[kF16TcHeads], s_corr[kF16TcHeads];
+    __shared__ uint8_t s_ok[kF16TcRows];
+
+    const int hb = blockIdx.x * kF16TcHeads;
+    const int t = blockIdx.y;
+    const int split = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos = *pos0p + t;
+    const int n_win = min(W, pos + 1);
+    const int total = n_win + (idx ? k_sel : 0);
+    const int n_tiles = (total + kF16TcRows - 1) / kF16TcRows;
+    const int t_per = (n_tiles + n_splits - 1) / n_splits;
+    const int tbeg = split * t_per;
+    const int tend = min(n_tiles, tbeg + t_per);
+
+    const int hh = tid >> 4, lr = tid & 15;
+    if (tbeg >= tend) {
+        if (lr == 0) {
+            const int64_t slot = ((int64_t) split * T + t) * H + hb + hh;
+            part_ml[slot * 2] = -1e30f;
+            part_ml[slot * 2 + 1] = 0.f;
+        }
+        return;
+    }
+
+    Ss[tid] = (float) (tid >> 4);
+    for (int h_loc = warp; h_loc < kF16TcHeads; h_loc += 8) {
+        const float * qr = q + ((int64_t) t * H + hb + h_loc) * D;
+        float a = 0.f;
+        for (int c = lane; c < D; c += 32) a = fmaxf(a, fabsf(qr[c]));
+        a = warp_max(a);
+        const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.f, 12 - e);
+        for (int c = lane; c < D; c += 32) Qs[h_loc * kF16TcLd + c] = __float2half_rn(qr[c] * up);
+        if (lane == 0) s_qf[h_loc] = scale / up;
+    }
+    __syncthreads();
+
+    int rowmap[8];
+    {
+        wm::fragment<wm::accumulator, 16, 16, 16, float> f;
+        wm::load_matrix_sync(f, Ss, 16, wm::mem_row_major);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rowmap[i] = (int) f.x[i];
+    }
+
+    const int sr = warp & 1, sk = (warp >> 1) * 128;
+    const int oc = warp * 64;
+    const int fr = tid >> 3, fv = (tid & 7) * 64;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.f);
+    float m = -1e30f, l = 0.f;
+
+    const int32_t * idx_row = idx ? (idx + (int64_t) t * k_sel) : nullptr;
+    for (int tile = tbeg; tile < tend; ++tile) {
+        const int r0 = tile * kF16TcRows;
+        const int j = r0 + fr;
+        const half * src = nullptr;
+        if (j < total) {
+            if (j < n_win) {
+                const int p = pos - n_win + 1 + j;
+                src = ring + (int64_t) (origin >= 0 ? p - origin : p % kDsRing) * D + fv;
+            } else if (idx_row) {
+                const int c = idx_row[j - n_win];
+                if (c >= 0) src = comp + (int64_t) c * D + fv;
+            }
+        }
+        if ((tid & 7) == 0) s_ok[fr] = src != nullptr ? 1 : 0;
+        uint4 * d4 = (uint4 *) (Ks + fr * kF16TcLd + fv);
+        if (src) {
+            const uint4 * s4 = (const uint4 *) src;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = s4[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(a, Qs + sk + kk, kF16TcLd);
+                wm::load_matrix_sync(b, Ks + sr * 16 * kF16TcLd + sk + kk, kF16TcLd);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(Ss + warp * 256, acc, 16, wm::mem_row_major);
+        }
+        __syncthreads();
+
+        {
+            const float qf = s_qf[hh];
+            float sv[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int rr = lr + 16 * k;
+                const float * ps = Ss + (rr >> 4) * 256 + hh * 16 + (rr & 15);
+                sv[k] = s_ok[rr] ? (ps[0] + ps[2 * 256] + ps[4 * 256] + ps[6 * 256]) * qf : -1e30f;
+            }
+            float mt = fmaxf(sv[0], sv[1]);
+#pragma unroll
+            for (int off = 8; off; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+            const float mn = fmaxf(m, mt);
+            const float corr = (m > -1e29f && mn > -1e29f) ? __expf(m - mn) : 0.f;
+            float psum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int rr = lr + 16 * k;
+                const float pv = (s_ok[rr] && mn > -1e29f) ? __expf(sv[k] - mn) : 0.f;
+                psum += pv;
+                Ps[hh * kF16TcLdP + rr] = __float2half_rn(pv * kTcPScale);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+            l = l * corr + psum;
+            m = mn;
+            if (lr == 0) s_corr[hh] = corr;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f].x[i] *= s_corr[rowmap[i]];
+#pragma unroll
+        for (int rt = 0; rt < kF16TcRows; rt += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::load_matrix_sync(a, Ps + rt, kF16TcLdP);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                wm::load_matrix_sync(b, Ks + rt * kF16TcLd + oc + f * 16, kF16TcLd);
+                wm::mma_sync(o[f], a, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lr == 0) {
+        const int64_t slot = ((int64_t) split * T + t) * H + hb + hh;
+        part_ml[slot * 2] = m;
+        part_ml[slot * 2 + 1] = l;
+    }
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::store_matrix_sync(Os + oc + f * 16, o[f], D, wm::mem_row_major);
+    __syncthreads();
+    float * po_base = part_o + (((int64_t) split * T + t) * H + hb) * D;
+    for (int i = tid; i < kF16TcHeads * (D / 4); i += kF16TcThreads) {
+        const int h_loc = i / (D / 4), c4 = (i % (D / 4)) * 4;
+        *(float4 *) (po_base + h_loc * D + c4) = *(const float4 *) (Os + h_loc * D + c4);
+    }
+}
+
+// Merge partial split-K FP16 TC states, apply de-RoPE, and optionally fuse Q8_0 quantization of attn_o!
+// grid (H, T), block 128 threads (4 floats = 2 pairs per thread -> 512 dims, 8 threads per 32-elem quant block).
+template <bool FuseQ>
+__global__ void __launch_bounds__(128) attention_fp16_tc_merge_k(
+    const float * __restrict__ part_o, const float * __restrict__ part_ml, const float * __restrict__ sinks,
+    float * __restrict__ out, int T, int H, int n_rot, const int * pos0p, const float * inv_freq,
+    int n_splits, ActQ8 q_out, int q_row0) {
+    constexpr int D = 512;
+    __shared__ float s_w[16], s_inv;
+    const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    if (tid == 0) {
+        float M = -1e30f;
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t slot = ((int64_t) s * T + t) * H + h;
+            M = fmaxf(M, part_ml[slot * 2]);
+        }
+        float L = 0.f;
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t slot = ((int64_t) s * T + t) * H + h;
+            const float ms = part_ml[slot * 2], ls = part_ml[slot * 2 + 1];
+            const float w = (ls > 0.f && ms > -1e29f) ? __expf(ms - M) : 0.f;
+            s_w[s] = w;
+            L += ls * w;
+        }
+        L += __expf(sinks[h] - M);
+        s_inv = 1.f / (kTcPScale * L);
+    }
+    __syncthreads();
+    const int c = tid * 4;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = 0; s < n_splits; ++s) {
+        const float w = s_w[s];
+        if (w == 0.f) continue;
+        const float4 v = *(const float4 *) (part_o + (((int64_t) s * T + t) * H + h) * D + c);
+        acc.x += v.x * w; acc.y += v.y * w; acc.z += v.z * w; acc.w += v.w * w;
+    }
+    const float inv = s_inv;
+    acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
+    const int r0d = D - n_rot;
+    if (c >= r0d) {
+        const int pos = *pos0p + t;
+        float sn0, cs0, sn1, cs1;
+        rot_sc(pos, inv_freq, (c - r0d) >> 1, sn0, cs0);
+        rot_sc(pos, inv_freq, (c + 2 - r0d) >> 1, sn1, cs1);
+        const float ax = acc.x, ay = acc.y, az = acc.z, aw = acc.w;
+        acc.x = ax * cs0 + ay * sn0;
+        acc.y = -ax * sn0 + ay * cs0;
+        acc.z = az * cs1 + aw * sn1;
+        acc.w = -az * sn1 + aw * cs1;
+    }
+    *(float4 *) (out + ((int64_t) t * H + h) * D + c) = acc;
+    if constexpr (FuseQ) {
+        const int64_t gidx = ((int64_t) (q_row0 + t) * H + h) * D + c;
+        quant4_store(acc, gidx, q_out);
+    }
+}
+
+static void attention_fp16_tc_split_ready() {
+    static bool done[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || done[dev]) return;
+    CUDA_CHECK(cudaFuncSetAttribute(attention_fp16_tc_split_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kF16TcSmem));
+    done[dev] = true;
+}
+
 void ds_attention(const float * q, const half * ring, const half * comp, const int32_t * idx, int k_sel,
                   const float * sinks, float * out, int T, int H, int D, int W, int n_rot, const int * pos0,
-                  const float * inv_freq, float scale, cudaStream_t s, int origin) {
+                  const float * inv_freq, float scale, cudaStream_t s, int origin,
+                  float * part_o, float * part_ml, ActQ8 * q_out, int q_row0) {
     if (D != 512 || H % 8) throw std::runtime_error("ds_attention: D must be 512 and H a multiple of 8");
+    static const bool fp16_tc_dec = env_int("BNK_DS_ATTN_TC_DEC", 1) != 0;
+    if (fp16_tc_dec && part_o && part_ml && T >= 1 && T <= 8 && H % kF16TcHeads == 0) {
+        attention_fp16_tc_split_ready();
+        const int n_splits = idx ? (T <= 2 ? 10 : 8) : 4;
+        attention_fp16_tc_split_k<<<dim3(H / kF16TcHeads, T, n_splits), kF16TcThreads, kF16TcSmem, s>>>(
+            q, ring, comp, idx, k_sel, T, H, W, pos0, scale, origin, n_splits, part_o, part_ml);
+        if (q_out)
+            attention_fp16_tc_merge_k<true><<<dim3(H, T), 128, 0, s>>>(
+                part_o, part_ml, sinks, out, T, H, n_rot, pos0, inv_freq, n_splits, *q_out, q_row0);
+        else
+            attention_fp16_tc_merge_k<false><<<dim3(H, T), 128, 0, s>>>(
+                part_o, part_ml, sinks, out, T, H, n_rot, pos0, inv_freq, n_splits, ActQ8{}, 0);
+        return;
+    }
     static const bool split_off = env_int("BNK_DS_ATTN_SPLIT", 1) == 0;
     if (T <= 16 && !split_off) {
         if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
         else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
+        if (q_out) quantize_act(out, (int64_t) H * D, T, (int64_t) H * D, *q_out, s);
         return;
     }
     static const bool tc = env_int("BNK_DS_ATTN_TC", 1) != 0;
@@ -3395,10 +3660,337 @@ __global__ void __launch_bounds__(128) index_scores_k(const float * __restrict__
         scores[(int64_t) t * lds + c] = acc;
     }
 }
+// Persistent multi-row indexer scorer for decode/verify windows (T = 1..8, ID = 128, optional candidate mask):
+// loads each compressed key ikc[c] ONCE across all TT rows (TTx less HBM traffic), caches iw in shared memory,
+// and caps the grid at 320 CTAs to eliminate empty CTA launch overhead at 262K max_ctx. 100% FP32 bit-exact.
+template <int TT, int CandidateBlock>
+__global__ void __launch_bounds__(128) index_scores_win_k(const float * __restrict__ iq, const half * __restrict__ ikc,
+                                                          const float * __restrict__ iw, float * scores, int IH, int ID,
+                                                          int ratio, int n_max, int64_t lds, const int * pos0p,
+                                                          const uint32_t * __restrict__ cand, int bs, int64_t ldc) {
+    __shared__ float sw[TT * 64];
+    if (IH <= 64) {
+        for (int i = threadIdx.x; i < TT * IH; i += 128) sw[i] = iw[i];
+        __syncthreads();
+    }
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos0 = *pos0p;
+    const int n_vis_max = (pos0 + TT) / ratio;
+    const int stride = gridDim.x * 4;
+    for (int c = blockIdx.x * 4 + w; c < n_max; c += stride) {
+        if (c >= n_vis_max) {
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < TT; ++t) scores[(int64_t) t * lds + c] = -INFINITY;
+            }
+            continue;
+        }
+        unsigned mask = (1u << TT) - 1u;
+        if constexpr (CandidateBlock != 0) {
+            unsigned m0 = 0u;
+            if (lane == 0) {
+                const int block = c / (CandidateBlock > 0 ? CandidateBlock : bs);
+                const int word = block >> 5;
+                const uint32_t bit = 1u << (block & 31);
+#pragma unroll
+                for (int t = 0; t < TT; ++t) {
+                    const int n_vis = (pos0 + t + 1) / ratio;
+                    if (c < n_vis && (cand[(int64_t) t * ldc + word] & bit)) m0 |= (1u << t);
+                }
+            }
+            mask = __shfl_sync(0xffffffffu, m0, 0);
+            if (!mask) continue;
+        }
+        const uint2 kr = *(const uint2 *) (ikc + (int64_t) c * ID + lane * 4);
+        const half2 * k2 = (const half2 *) &kr;
+        const float2 ka = __half22float2(k2[0]);
+        const float2 kb = __half22float2(k2[1]);
+        float acc[TT];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[t] = 0.f;
+        const float * qb_base = iq + lane * 4;
+        for (int h = 0; h < IH; ++h) {
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                if constexpr (CandidateBlock != 0) {
+                    if (!(mask & (1u << t))) continue;
+                }
+                const float4 qv = __ldg((const float4 *) (qb_base + ((int64_t) t * IH + h) * ID));
+                const float d = warp_sum(qv.x * ka.x + qv.y * ka.y + qv.z * kb.x + qv.w * kb.y);
+                const float wt = (IH <= 64) ? sw[t * IH + h] : iw[t * IH + h];
+                acc[t] += fmaxf(d, 0.f) * wt;
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                if constexpr (CandidateBlock != 0) {
+                    if (mask & (1u << t)) scores[(int64_t) t * lds + c] = acc[t];
+                } else {
+                    const int n_vis = (pos0 + t + 1) / ratio;
+                    scores[(int64_t) t * lds + c] = (c < n_vis) ? acc[t] : -INFINITY;
+                }
+            }
+        }
+    }
+}
+
+// Persistent multi-row FP16 WMMA Tensor-Core indexer scorer for decode/verify windows (T = 1..8, IH = 32, ID = 128):
+// Stages all TT*32 query rows ONCE in shared memory with exact power-of-2 per-row FP16 scaling (inverse folded into
+// iw weights), then streams 16-key tiles of ikc[c] through 16x16x16 WMMA Tensor Cores -> ~10-15x faster than FP32!
+constexpr int kIdxTcLd = 136; // 128 + 8 half padding (bank-conflict-free)
+template <int TT, int CandidateBlock>
+__global__ void __launch_bounds__(128) index_scores_tc_win_k(
+    const float * __restrict__ iq, const half * __restrict__ ikc, const float * __restrict__ iw,
+    float * __restrict__ scores, int ratio, int n_max, int64_t lds, const int * pos0p,
+    const uint32_t * __restrict__ cand, int bs, int64_t ldc) {
+    namespace wm = nvcuda::wmma;
+    constexpr int IH = 32, ID = 128;
+    extern __shared__ __align__(32) unsigned char idx_smem[];
+    half * Qs = (half *) idx_smem;                                            // [TT * 32][136]
+    half * Ks = Qs + (size_t) TT * IH * kIdxTcLd;                             // [16][136]
+    float * Ss = (float *) (Ks + 16 * kIdxTcLd);                              // [4][256]
+    __shared__ float sw[TT * IH];
+    __shared__ float s_out[TT][2][16];
+
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    // Stage all TT * 32 query rows ONCE per CTA with exact power-of-2 FP16 scaling; fold 1/up into sw.
+    for (int r = w; r < TT * IH; r += 4) {
+        const float * qr = iq + (int64_t) r * ID;
+        float v[4], a = 0.f;
+        const float4 f4 = *(const float4 *) (qr + lane * 4);
+        v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+        a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        a = warp_max(a);
+        const int e = a > 0.f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.f, 8 - e);
+        half * dst = Qs + (size_t) r * kIdxTcLd + lane * 4;
+        dst[0] = __float2half_rn(v[0] * up);
+        dst[1] = __float2half_rn(v[1] * up);
+        dst[2] = __float2half_rn(v[2] * up);
+        dst[3] = __float2half_rn(v[3] * up);
+        if (lane == 0) sw[r] = iw[r] / up;
+    }
+    __syncthreads();
+
+    const int pos0 = *pos0p;
+    const int n_vis_max = (pos0 + TT) / ratio;
+    const int stride = gridDim.x * 16;
+    const int kr_row = tid >> 3, kr_col = (tid & 7) * 16; // 16 rows x 8 threads/row x 16 halves/thread = 16x128
+
+    for (int c0 = blockIdx.x * 16; c0 < n_max; c0 += stride) {
+        if (c0 >= n_vis_max) {
+            if (tid < 16) {
+                const int c = c0 + tid;
+                if (c < n_max) {
+#pragma unroll
+                    for (int t = 0; t < TT; ++t) scores[(int64_t) t * lds + c] = -INFINITY;
+                }
+            }
+            continue;
+        }
+        unsigned t_mask = (1u << TT) - 1u;
+        uint16_t k_mask[TT];
+        if constexpr (CandidateBlock != 0) {
+            unsigned tm = 0u;
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const int n_vis = (pos0 + t + 1) / ratio;
+                uint16_t km = 0u;
+                if constexpr (CandidateBlock == 8) {
+                    const int b0 = c0 >> 3;
+                    const uint32_t w0 = cand[(int64_t) t * ldc + (b0 >> 5)];
+                    const bool ok0 = (w0 & (1u << (b0 & 31))) != 0;
+                    const int b1 = b0 + 1;
+                    const uint32_t w1 = ((b1 >> 5) == (b0 >> 5)) ? w0 : cand[(int64_t) t * ldc + (b1 >> 5)];
+                    const bool ok1 = (c0 + 8 < n_vis) && ((w1 & (1u << (b1 & 31))) != 0);
+                    if (ok0) km |= 0x00ffu;
+                    if (ok1) km |= 0xff00u;
+                    if (c0 + 16 > n_vis) {
+                        const int keep = max(0, n_vis - c0);
+                        km &= (uint16_t) ((1u << keep) - 1u);
+                    }
+                } else {
+                    for (int j = 0; j < 16; ++j) {
+                        const int c = c0 + j;
+                        if (c < n_vis) {
+                            const int b = c / bs;
+                            if (cand[(int64_t) t * ldc + (b >> 5)] & (1u << (b & 31))) km |= (uint16_t) (1u << j);
+                        }
+                    }
+                }
+                k_mask[t] = km;
+                if (km) tm |= (1u << t);
+            }
+            t_mask = tm;
+            if (!t_mask) continue;
+        }
+
+        // Load 16 x 128 FP16 keys into Ks[16][136]
+        {
+            const int c = c0 + kr_row;
+            uint4 * d4 = (uint4 *) (Ks + kr_row * kIdxTcLd + kr_col);
+            if (c < n_vis_max) {
+                const uint4 * s4 = (const uint4 *) (ikc + (int64_t) c * ID + kr_col);
+                d4[0] = s4[0];
+                d4[1] = s4[1];
+            } else {
+                d4[0] = make_uint4(0u, 0u, 0u, 0u);
+                d4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // Each of the 4 warps takes (t, ht) tiles across TT * 2 head-tiles (16 heads each)
+        float * Sw = Ss + w * 256;
+        for (int job = w; job < TT * 2; job += 4) {
+            const int t = job >> 1, ht = job & 1;
+            if constexpr (CandidateBlock != 0) {
+                if (!(t_mask & (1u << t))) continue;
+            }
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+            const half * qb = Qs + (size_t) (t * IH + ht * 16) * kIdxTcLd;
+#pragma unroll
+            for (int kk = 0; kk < ID; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(a, qb + kk, kIdxTcLd);
+                wm::load_matrix_sync(b, Ks + kk, kIdxTcLd);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(Sw, acc, 16, wm::mem_row_major);
+            __syncwarp();
+            // Lanes 0..15 sum h_loc 0..7, lanes 16..31 sum h_loc 8..15 for key j = lane & 15
+            const int j = lane & 15, h0 = (lane >> 4) * 8;
+            const float * wptr = sw + t * IH + ht * 16 + h0;
+            float sum = 0.f;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) sum += fmaxf(Sw[(h0 + h) * 16 + j], 0.f) * wptr[h];
+            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            if (lane < 16) s_out[t][ht][j] = sum;
+        }
+        __syncthreads();
+
+        // Store scores for [c0, c0+16)
+        if (tid < TT * 16) {
+            const int t = tid >> 4, j = tid & 15;
+            const int c = c0 + j;
+            if (c < n_max) {
+                if constexpr (CandidateBlock != 0) {
+                    if (k_mask[t] & (1u << j))
+                        scores[(int64_t) t * lds + c] = s_out[t][0][j] + s_out[t][1][j];
+                } else {
+                    const int n_vis = (pos0 + t + 1) / ratio;
+                    scores[(int64_t) t * lds + c] = (c < n_vis) ? (s_out[t][0][j] + s_out[t][1][j]) : -INFINITY;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int TT, int Cand>
+static void launch_index_scores_tc_win(const float * iq, const half * ikc, const float * iw, float * scores,
+                                       int ratio, int n_max, int64_t lds, const int * pos0,
+                                       const uint32_t * cand, int bs, int64_t ldc, cudaStream_t s) {
+    constexpr size_t smem = (size_t) TT * 32 * kIdxTcLd * 2 + 16 * kIdxTcLd * 2 + 4 * 256 * 4;
+    if constexpr (smem > 48 * 1024) {
+        static bool ready[16] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 16 && !ready[dev]) {
+            CUDA_CHECK(cudaFuncSetAttribute(index_scores_tc_win_k<TT, Cand>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+            ready[dev] = true;
+        }
+    }
+    const int grid = std::min((n_max + 15) / 16, 320);
+    index_scores_tc_win_k<TT, Cand><<<grid, 128, smem, s>>>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc);
+}
+
 void ds_index_scores(const float * iq, const half * ikc, const float * iw, float * scores, int T, int IH, int ID,
                      int ratio, int n_max, int64_t lds, const int * pos0, cudaStream_t s, const uint32_t * cand, int bs) {
     if (ID != 128) throw std::runtime_error("ds_index_scores: ID must be 128");
     if (n_max <= 0) return;
+    static const bool win_tc = env_int("BNK_DS_INDEX_WIN_TC", env_int("BNK_DS_INDEX_TC", 0)) != 0;
+    if (win_tc && IH == 32 && T >= 1 && T <= 8) {
+        if (!cand) {
+            switch (T) {
+                case 1: launch_index_scores_tc_win<1, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 2: launch_index_scores_tc_win<2, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 3: launch_index_scores_tc_win<3, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 4: launch_index_scores_tc_win<4, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 5: launch_index_scores_tc_win<5, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 6: launch_index_scores_tc_win<6, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                case 7: launch_index_scores_tc_win<7, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+                default: launch_index_scores_tc_win<8, 0>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, nullptr, 0, 0, s); return;
+            }
+        }
+        if (bs <= 0) throw std::runtime_error("ds_index_scores: missing candidate block size");
+        const int64_t ldc = ds_candidate_words((lds + bs - 1) / bs);
+        if (bs == 8) {
+            switch (T) {
+                case 1: launch_index_scores_tc_win<1, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 2: launch_index_scores_tc_win<2, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 3: launch_index_scores_tc_win<3, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 4: launch_index_scores_tc_win<4, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 5: launch_index_scores_tc_win<5, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 6: launch_index_scores_tc_win<6, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                case 7: launch_index_scores_tc_win<7, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+                default: launch_index_scores_tc_win<8, 8>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, 8, ldc, s); return;
+            }
+        }
+        switch (T) {
+            case 1: launch_index_scores_tc_win<1, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 2: launch_index_scores_tc_win<2, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 3: launch_index_scores_tc_win<3, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 4: launch_index_scores_tc_win<4, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 5: launch_index_scores_tc_win<5, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 6: launch_index_scores_tc_win<6, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            case 7: launch_index_scores_tc_win<7, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+            default: launch_index_scores_tc_win<8, -1>(iq, ikc, iw, scores, ratio, n_max, lds, pos0, cand, bs, ldc, s); return;
+        }
+    }
+    if (T >= 1 && T <= 8 && (!getenv("BNK_DS_INDEX_WIN_OLD") || atoi(getenv("BNK_DS_INDEX_WIN_OLD")) == 0)) {
+        const int grid = std::min((n_max + 3) / 4, 320);
+        if (!cand) {
+            switch (T) {
+                case 1: index_scores_win_k<1, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 2: index_scores_win_k<2, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 3: index_scores_win_k<3, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 4: index_scores_win_k<4, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 5: index_scores_win_k<5, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 6: index_scores_win_k<6, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                case 7: index_scores_win_k<7, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+                default: index_scores_win_k<8, 0><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, nullptr, 0, 0); return;
+            }
+        }
+        if (bs <= 0) throw std::runtime_error("ds_index_scores: missing candidate block size");
+        const int64_t ldc = ds_candidate_words((lds + bs - 1) / bs);
+        if (bs == 8) {
+            switch (T) {
+                case 1: index_scores_win_k<1, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 2: index_scores_win_k<2, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 3: index_scores_win_k<3, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 4: index_scores_win_k<4, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 5: index_scores_win_k<5, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 6: index_scores_win_k<6, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                case 7: index_scores_win_k<7, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+                default: index_scores_win_k<8, 8><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, 8, ldc); return;
+            }
+        }
+        switch (T) {
+            case 1: index_scores_win_k<1, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 2: index_scores_win_k<2, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 3: index_scores_win_k<3, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 4: index_scores_win_k<4, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 5: index_scores_win_k<5, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 6: index_scores_win_k<6, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            case 7: index_scores_win_k<7, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+            default: index_scores_win_k<8, -1><<<grid, 128, 0, s>>>(iq, ikc, iw, scores, IH, ID, ratio, n_max, lds, pos0, cand, bs, ldc); return;
+        }
+    }
     const dim3 grid((n_max + 3) / 4, T);
     if (cand) {
         if (bs <= 0) throw std::runtime_error("ds_index_scores: missing candidate block size");

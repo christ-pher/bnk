@@ -404,6 +404,7 @@ __host__ __device__ constexpr bool is_float_fmt(int t) { return t == QT_F32 || t
         case QT_IQ4_XS: F.template operator()<QT_IQ4_XS>(); break;   \
         case QT_Q8_0: F.template operator()<QT_Q8_0>(); break;       \
         case QT_Q2_0: F.template operator()<QT_Q2_0>(); break;       \
+        case QT_MXFP4: F.template operator()<QT_MXFP4>(); break;     \
         case QT_NVFP4: F.template operator()<QT_NVFP4>(); break;     \
         case QT_NVFP4_16: F.template operator()<QT_NVFP4_16>(); break; \
         default: bnk_unsupported_format(fmt);                        \

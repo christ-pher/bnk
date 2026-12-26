@@ -604,6 +604,7 @@ __device__ __forceinline__ int region_of(const MoeRegions & R, int slot) {
         case QT_IQ4_XS: BODY(QT_IQ4_XS); break;                          \
         case QT_Q8_0: BODY(QT_Q8_0); break;                              \
         case QT_Q2_0: BODY(QT_Q2_0); break;                              \
+        case QT_MXFP4: BODY(QT_MXFP4); break;                            \
         case QT_NVFP4: BODY(QT_NVFP4); break;                            \
         default: break;                                                  \
     }

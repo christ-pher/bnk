@@ -53,7 +53,7 @@ int bnkv_ultra_cold_sets() {
             int n = std::atoi(e);
             if (n <= 0) return kBnkvUltraColdSets;
             int p = 1;
-            while (p * 2 <= n && p * 2 <= kBnkvCacheColdSets) p *= 2;
+            while (p * 2 <= n && p * 2 <= 32768) p *= 2;
             return p;
         }
         return kBnkvUltraColdSets;
@@ -958,16 +958,23 @@ __global__ void bnkv_prefill_salience_insert_k(const float * __restrict__ k, con
 }
 
 // Reconstruct [pos0 .. pos0 + n_tok) FP16 K/V directly in VRAM for zero-host & ULTRA prefill staging.
+// When blk_mask is non-null: blk_mask[0] bit 0 indicates dense fallback (1 = all tokens active); otherwise
+// block b = (pos - mask_pos0) / mask_ratio is checked in blk_mask[1 + (b >> 5)] bit (b & 31) for pos < tail_from.
 template <int E>
 __global__ void bnkv_dequant_to_f16_k(BnkvLayerBuf lb, int Hkv, int pos0, int n_tok,
-                                      half * __restrict__ dst_k, half * __restrict__ dst_v) {
+                                      half * __restrict__ dst_k, half * __restrict__ dst_v,
+                                      const uint32_t * __restrict__ blk_mask, int mask_pos0, int mask_ratio, int tail_from) {
     constexpr int D = 32 * E;
     constexpr int kResQhBytes = (5 * D) / 32;
     const int i = blockIdx.x;
     if (i >= n_tok) return;
+    const int pos = pos0 + i;
+    if (blk_mask && pos < tail_from && !(blk_mask[0] & 1u)) {
+        const int b = (pos - mask_pos0) / mask_ratio;
+        if (!((blk_mask[1 + (b >> 5)] >> (b & 31)) & 1u)) return;
+    }
     const int hk = blockIdx.y % Hkv;
     const bool is_v = blockIdx.y >= Hkv;
-    const int pos = pos0 + i;
     const int64_t src_row = (int64_t) pos * Hkv + hk;
     const int64_t dst_row = (int64_t) i * Hkv + hk;
     const int cs = bnkv_cache_probe(lb, hk, pos);
@@ -1572,6 +1579,27 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
 
     if (t == 0 && split == 0 && tid == 0) sc.miss_cnt[hk] = 0;
 
+    // Compute this split's tile range BEFORE rotating Q so idle splits (e.g. short context with nsplit=24)
+    // exit immediately without redundant WHT-256 / q_dot_mu work. split==0 always writes sc.q_rot & sc.q_dot_mu.
+    const int pos0 = pos0_dev ? *pos0_dev : pos0_val;
+    const int qpos = pos0 + t;
+    const int ns = n_sel[t];
+    const int tail_start = has_tail ? ((qpos + 1) / ratio * ratio) : (qpos + 1);
+    const int n_keys = (ns == 0) ? (qpos + 1) : (ns * ratio + (has_tail ? (qpos + 1 - tail_start) : 0));
+    const int n_tiles = (n_keys + kTile - 1) / kTile;
+    const int t_per = (n_tiles + nsplit - 1) / nsplit;
+    const int tbeg = split * t_per;
+    const int tend = min(n_tiles, tbeg + t_per);
+
+    if (tbeg >= tend && split > 0) {
+        if (tid < G) {
+            const int64_t slot_th = ((int64_t) split * T + t) * H + hk * G + tid;
+            sc.part_ml[slot_th * 2] = -FLT_MAX;
+            sc.part_ml[slot_th * 2 + 1] = 0.f;
+        }
+        return;
+    }
+
     const int64_t ldq = bias.ldq ? bias.ldq : (int64_t) H * kD;
     const float sc2 = scale * kLog2e;
     float * qr_smem = (float *) ks;
@@ -1618,16 +1646,6 @@ __global__ void __launch_bounds__(256, 2) bnkv_sparse_pass1_tc256_k(const float 
             if (split == 0) store_f32_lane<8>(sc.q_rot + th * kD, qv);
         }
     }
-
-    const int pos0 = pos0_dev ? *pos0_dev : pos0_val;
-    const int qpos = pos0 + t;
-    const int ns = n_sel[t];
-    const int tail_start = has_tail ? ((qpos + 1) / ratio * ratio) : (qpos + 1);
-    const int n_keys = (ns == 0) ? (qpos + 1) : (ns * ratio + (has_tail ? (qpos + 1 - tail_start) : 0));
-    const int n_tiles = (n_keys + kTile - 1) / kTile;
-    const int t_per = (n_tiles + nsplit - 1) / nsplit;
-    const int tbeg = split * t_per;
-    const int tend = min(n_tiles, tbeg + t_per);
 
     if (tid < G) {
         m_smem[tid] = -FLT_MAX;
@@ -3619,7 +3637,8 @@ void bnkv_store_kv(const float * k, const float * v, const BnkvLayerBuf & lb, in
 }
 
 void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int n_tok,
-                         half * dst_k, half * dst_v, cudaStream_t s) {
+                         half * dst_k, half * dst_v, cudaStream_t s,
+                         const uint32_t * blk_mask, int mask_ratio, int tail_from) {
     if (n_tok <= 0) return;
     // Fast exact-copy split when current prefill chunk overlaps [pos0 .. pos0 + n_tok) in S7 zero-host mode:
     if (lb.pf_k && lb.pf_v && lb.pf_n > 0) {
@@ -3628,8 +3647,8 @@ void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int 
         if (ov_beg < ov_end) {
             if (ov_beg > pos0) {
                 const int pre_n = ov_beg - pos0;
-                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v);
-                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v);
+                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v, blk_mask, pos0, mask_ratio, tail_from);
+                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(pre_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, pre_n, dst_k, dst_v, blk_mask, pos0, mask_ratio, tail_from);
             }
             const int ov_n = ov_end - ov_beg;
             const int64_t ldk = lb.pf_ldk > 0 ? lb.pf_ldk : (int64_t) Hkv * D;
@@ -3641,16 +3660,16 @@ void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int 
             if (ov_end < pos0 + n_tok) {
                 const int post_n = (pos0 + n_tok) - ov_end;
                 const size_t post_off = (size_t) (ov_end - pos0) * Hkv * D;
-                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off);
-                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off);
+                if (D == 128) bnkv_dequant_to_f16_k<4><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off, blk_mask, pos0, mask_ratio, tail_from);
+                else if (D == 256) bnkv_dequant_to_f16_k<8><<<dim3(post_n, Hkv * 2), 32, 0, s>>>(lb, Hkv, ov_end, post_n, dst_k + post_off, dst_v + post_off, blk_mask, pos0, mask_ratio, tail_from);
             }
             return;
         }
     }
     if (D == 128)
-        bnkv_dequant_to_f16_k<4><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, n_tok, dst_k, dst_v);
+        bnkv_dequant_to_f16_k<4><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, n_tok, dst_k, dst_v, blk_mask, pos0, mask_ratio, tail_from);
     else if (D == 256)
-        bnkv_dequant_to_f16_k<8><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, n_tok, dst_k, dst_v);
+        bnkv_dequant_to_f16_k<8><<<dim3(n_tok, Hkv * 2), 32, 0, s>>>(lb, Hkv, pos0, n_tok, dst_k, dst_v, blk_mask, pos0, mask_ratio, tail_from);
     else
         throw std::runtime_error("bnkv_dequant_to_f16: unsupported head dim " + std::to_string(D));
 }

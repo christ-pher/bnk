@@ -126,7 +126,7 @@ private:
     int32_t pick(const float * logits_row, std::vector<std::pair<int32_t, float>> & dist);
     void draft_from(const float * R_row, int32_t tok, int cell);
     // the lookup's proposal for what follows `bonus` (the token the next window starts with), into lookup_
-    void lookup_drafts(int32_t bonus);
+    void lookup_drafts(int32_t bonus, int hist_len = -1);
     // after the MTP's first draft of a round: picks the lookup's chain or the MTP's as this round's drafts; true
     // when the MTP chain is to be continued (step())
     bool choose_drafts(int32_t mtp_first, float mtp_prob);

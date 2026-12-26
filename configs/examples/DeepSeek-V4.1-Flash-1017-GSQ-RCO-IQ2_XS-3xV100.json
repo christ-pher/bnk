@@ -8,7 +8,9 @@
   "engine_env": {
     "BNK_KV_TYPE": "bnkv6",
     "BNK_DS_INDEX_TC": "1",
-    "BNK_DS_INDEX_MASK_SCORES": "1"
+    "BNK_DS_INDEX_MASK_SCORES": "1",
+    "BNK_DS_PF_HELP": "8,14",
+    "BNK_DS_PF_HELP_MIN": "12288"
   },
   "source": {
     "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",

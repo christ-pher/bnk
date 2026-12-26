@@ -13,6 +13,9 @@
 #include <condition_variable>
 #include <thread>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <cublas_v2.h>
 
 #include "deepseek/ds_engine.h"
@@ -98,20 +101,12 @@ void DsEngine::prefill_alloc(int N, int G) {
     const int NG = N * G, P = NG * k;
     auto & p = pf_;
     p.n_chunks_max = G;
-    // group-sized
+    // Persistent group-sized buffers (live across both Phase A attention/shared and Phase B MoE)
     p.res.alloc((size_t) NG * HC); p.xn.alloc((size_t) NG * E);
     p.pre_a.alloc((size_t) NG * c.hc); p.pre_b.alloc((size_t) NG * c.hc); p.post.alloc((size_t) NG * c.hc);
     p.comb.alloc((size_t) NG * c.hc * c.hc);
-    p.shared.alloc((size_t) NG * E); p.moe.alloc((size_t) NG * E); p.cpu.alloc((size_t) NG * E);
+    p.shared.alloc((size_t) NG * E);
     p.vl.alloc((size_t) NG);
-    p.rlog.alloc((size_t) NG * NE); p.w.alloc(P); p.w2.alloc(P); p.ids.alloc(P); p.ids2.alloc(P); p.perm.alloc(P + 4); p.inv.alloc(P + 4);
-    p.xg.alloc((size_t) NG * E); p.hh.alloc((size_t) P * Fx); p.dd.alloc((size_t) (P + 1) * E);
-    // chunk-sized
-    p.mixed.alloc((size_t) N * E); p.xnc.alloc((size_t) N * E); p.out.alloc((size_t) N * E);
-    p.attn_pre.alloc((size_t) N * c.hc); p.postc.alloc((size_t) N * c.hc); p.combc.alloc((size_t) N * c.hc * c.hc);
-    p.qr.alloc((size_t) N * QL); p.qrn.alloc((size_t) N * QL); p.q.alloc((size_t) N * H * D); p.kvr.alloc((size_t) N * D);
-    p.attn_o.alloc((size_t) N * H * D); p.oa.alloc((size_t) N * OG * OL); p.ckv.alloc((size_t) N * D); p.sc.alloc((size_t) N * D);
-    p.kwin.alloc((size_t) (N + c.window) * D);
     if (kv_bnkv()) {
         p.bnkv_stage_rows = std::min(opt_.max_ctx, 65536);
         p.bnkv_stage_ckc.alloc((size_t) p.bnkv_stage_rows * D);
@@ -119,37 +114,68 @@ void DsEngine::prefill_alloc(int N, int G) {
         p.bnkv_staged_rows = 0;
         p.bnkv_staged_seq = nullptr;
     }
-    p.iq.alloc((size_t) N * IH * ID); p.iw.alloc((size_t) N * IH);
     // the indexer's scores for a piece of the chunk at a time: at most ~128 MiB
     p.score_rows = std::max(1, std::min(N, (int) ((128u << 20) / (lds_ * 4))));
     p.n_sub = (N + p.score_rows - 1) / p.score_rows;
-    p.scores.alloc((size_t) p.score_rows * lds_);
-    // the picks and candidate blocks: a row of every chunk of the group. The layers that reuse their index source's
-    // picks (topk_src: 3-7, 9-13, 15-19, 21-23 ...) and candidates (layers after cand_src) run after all of the
-    // source layer's chunks, so a chunk-sized buffer gave every chunk the group's last chunk's picks: earlier rows
-    // attended to compressed rows chosen for later ones (and written past their position). Candidates only where a
-    // stage owns the candidate source or a layer after it (one bit per block: ~32 MiB at 8,192 rows and 262K)
     bool cand_here = false;
     for (int il = l0_; il < l1_; ++il) cand_here |= c.cand_src >= 0 && il >= c.cand_src;
-    if (n_blocks_max_) {
-        p.cand_scratch.alloc((size_t) p.score_rows * n_blocks_max_);
-        if (cand_here) p.cand.alloc((size_t) NG * ds_candidate_words(n_blocks_max_));
-    }
+    if (n_blocks_max_ && cand_here) p.cand.alloc((size_t) NG * ds_candidate_words(n_blocks_max_));
     p.idx.alloc((size_t) NG * c.idx_topk);
     p.pos.alloc((size_t) G * p.n_sub + 1);
     p.tok.alloc(N);
-    p.sg.alloc((size_t) N * 2 * Fx); p.sh.alloc((size_t) N * Fx);
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_par, (size_t) G * sizeof(WinParams), cudaHostAllocDefault));
     CUDA_CHECK(cudaMalloc((void **) &p.d_par, (size_t) G * sizeof(WinParams)));
     int n_eg = 0;
     for (int il : c.engram_layers) n_eg += pf_owns(il);
     if (n_eg) {
-        const int64_t cols = (int64_t) c.eg_cols() * c.eg_dim;
-        p.eg_emb.alloc((size_t) N * cols);
-        p.eg_kv.alloc((size_t) N * (c.hc + 1) * E);
         p.eg_rows_per_layer = (size_t) NG * c.eg_cols() * model_.engram_tab[0]->row_bytes();
         CUDA_CHECK(cudaHostAlloc((void **) &p.eg_rows, p.eg_rows_per_layer * c.engram_layers.size(), cudaHostAllocMapped));
     }
+    p.xc_rows = std::max(1, NG / 4);
+    // Alias non-overlapping Phase A (attention/engram/shared loop) and Phase B (pf_moe + hc_post) scratch buffers
+    // inside a single device slab -> reclaims ~1.1-1.3 GiB/GPU (~3.5+ GiB across 3 GPUs) for resident experts!
+    auto align256 = [](size_t x) { return (x + 255) & ~(size_t) 255; };
+    auto carve_phase_a = [&](uint8_t * base) {
+        size_t off = 0;
+        auto put = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
+            off = align256(off);
+            if (base) b.view((T *) (base + off), cnt);
+            off += cnt * sizeof(T);
+        };
+        put(p.mixed, (size_t) N * E); put(p.xnc, (size_t) N * E); put(p.out, (size_t) N * E);
+        put(p.attn_pre, (size_t) N * c.hc); put(p.postc, (size_t) N * c.hc); put(p.combc, (size_t) N * c.hc * c.hc);
+        put(p.qr, (size_t) N * QL); put(p.qrn, (size_t) N * QL); put(p.q, (size_t) N * H * D); put(p.kvr, (size_t) N * D);
+        put(p.attn_o, (size_t) N * H * D); put(p.oa, (size_t) N * OG * OL); put(p.ckv, (size_t) N * D); put(p.sc, (size_t) N * D);
+        put(p.kwin, (size_t) (N + c.window) * D);
+        put(p.iq, (size_t) N * IH * ID); put(p.iw, (size_t) N * IH);
+        put(p.scores, (size_t) p.score_rows * lds_);
+        if (n_blocks_max_) put(p.cand_scratch, (size_t) p.score_rows * n_blocks_max_);
+        put(p.sg, (size_t) N * 2 * Fx); put(p.sh, (size_t) N * Fx);
+        if (n_eg) {
+            const int64_t cols = (int64_t) c.eg_cols() * c.eg_dim;
+            put(p.eg_emb, (size_t) N * cols);
+            put(p.eg_kv, (size_t) N * (c.hc + 1) * E);
+        }
+        return align256(off);
+    };
+    auto carve_phase_b = [&](uint8_t * base) {
+        size_t off = 0;
+        auto put = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
+            off = align256(off);
+            if (base) b.view((T *) (base + off), cnt);
+            off += cnt * sizeof(T);
+        };
+        put(p.moe, (size_t) NG * E); put(p.cpu, (size_t) NG * E);
+        put(p.rlog, (size_t) NG * NE); put(p.w, P); put(p.w2, P); put(p.ids, P); put(p.ids2, P);
+        put(p.perm, P + 4); put(p.inv, P + 4);
+        put(p.xg, (size_t) NG * E); put(p.hh, (size_t) P * Fx); put(p.dd, (size_t) (P + 1) * E);
+        put(p.xc, (size_t) p.xc_rows * E);
+        return align256(off);
+    };
+    const size_t scratch_bytes = std::max(carve_phase_a(nullptr), carve_phase_b(nullptr));
+    p.scratch.alloc(scratch_bytes);
+    carve_phase_a(p.scratch.p);
+    carve_phase_b(p.scratch.p);
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_ids, (size_t) P * 4, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_ids2, (size_t) P * 4, cudaHostAllocDefault));
     // the host side of the expert tables and the CPU answer: mapped, read by kernels (not copy-engine transfers: those
@@ -162,11 +188,6 @@ void DsEngine::prefill_alloc(int N, int G) {
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_cpu, (size_t) NG * E * 4, cudaHostAllocMapped));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_cpu_map, (size_t) NG * 4, cudaHostAllocMapped));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_cpu_tok, (size_t) NG * 4, cudaHostAllocMapped));
-    // the CPU's rows go out compact: a copy of every row (168 MB at 8,192 tokens) took 52 ms on the compute stream
-    // per layer beside the expert stream, and everything behind it waited. A quarter of the group's rows is room enough
-    // (the CPU takes a few hundred tokens' experts a layer); more falls back to the whole copy.
-    p.xc_rows = std::max(1, NG / 4);
-    p.xc.alloc((size_t) p.xc_rows * E);
     p.max_blocks = P / kTcTile + NE + 1;
     p.items_bytes = ((size_t) NE * sizeof(TcItem) + (size_t) p.max_blocks * sizeof(TcBlock) + 15) / 16 * 16;
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_items, p.items_bytes, cudaHostAllocMapped));
@@ -189,25 +210,27 @@ void DsEngine::prefill_alloc(int N, int G) {
         CUDA_CHECK(cudaEventCreate(&p.wt0[i]));
         CUDA_CHECK(cudaEventCreate(&p.wt1[i]));
     }
-    // GEMM workspace: the largest matrix dequantized at once, and a chunk x the widest input
+    // GEMM workspace: cap to 80 MiB FP16 (40M elems) — Gemm::run_h automatically row-slices larger matrices
+    // (like eg_wkv on Engram layers, saving ~220 MiB VRAM on GPUs 0 & 1 for extra resident experts!).
     size_t maxw = 0;
     for (int il = help_elastic_ ? l0_ : pf_l0(); il < l1_; ++il) {   // (an elastic helper's larger weights go by row ranges)
         const DsLayer & L = model_.layers[il];
-        for (const QMat * m : {&L.q_a, &L.q_b, &L.kv, &L.o_b, &L.sh_gu, &L.sh_gate, &L.sh_up, &L.sh_down, &L.eg_wkv, &L.comp_kv,
+        for (const QMat * m : {&L.q_a, &L.q_b, &L.kv, &L.o_a, &L.o_b, &L.sh_gu, &L.sh_gate, &L.sh_up, &L.sh_down, &L.eg_wkv, &L.comp_kv,
                                &L.comp_gate, &L.idx_q_b, &L.idx_proj})
-            if (m->valid() || m->rows > 0) maxw = std::max(maxw, (size_t) m->rows * m->cols);   // (an elastic helper's are parked: no data, the shape stays)
-        maxw = std::max(maxw, (size_t) OL * (H * D / OG));
+            if (m->valid() || m->rows > 0) maxw = std::max(maxw, (size_t) m->rows * m->cols);
+        maxw = std::max(maxw, (size_t) OG * OL * (H * D / OG));
     }
+    const size_t min_oa = (size_t) OG * OL * (H * D / OG);
+    maxw = std::max(min_oa, std::min<size_t>(maxw, 40ull << 20));
     const int64_t maxk = std::max<int64_t>({(int64_t) E, (int64_t) QL, (int64_t) H * D / OG, (int64_t) OG * OL, (int64_t) Fx,
                                             (int64_t) c.eg_cols() * c.eg_dim});
     gemm_.init(st_, maxw, (size_t) N * maxk);
     pf_pcie_us_mb_ = env_double("BNK_PCIE_US_PER_MB", opt_.pcie_us_per_mb);
 }
 
-// the group's Engram table rows of one Engram layer for tokens [t0, t1) of the group (host; the rows are read from
-// the memory-mapped table on several threads so that the page faults overlap). Runs on a thread of its own from the
-// group's start, a chunk at a time and the earlier layer first: a cold table costs ~0.2 s per 2,048 tokens a layer,
-// and layer 1's chunks are waited for one at a time behind only layer 0's work.
+// the group's Engram table rows of one Engram layer for tokens [t0, t1) of the group:
+// Deduplicates repeated n-gram rows (~48% duplicates on real code/text!) and sorts unique rows in file-offset order
+// before issuing parallel MADV_WILLNEED + copies, then scatters duplicate slots in RAM — halving NVMe IOPS & syscalls!
 void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
     const DsConfig & c = model_.ds;
     auto & p = pf_;
@@ -217,19 +240,67 @@ void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
     const TensorRef & tab = *model_.engram_tab[e];
     const size_t rb = tab.row_bytes();
     uint8_t * dst = p.eg_rows + e * p.eg_rows_per_layer;
-    auto part = [&](int a, int b) {
+    static const bool willneed = env_int("BNK_DS_EG_WILLNEED", 1) != 0;
+    const long page = sysconf(_SC_PAGESIZE);
+    const int n = t1 - t0;
+    if (n <= 0) return;
+
+    // 1. Compute all (row, slot) pairs and sort by row index (file offset) to deduplicate & sweep monotonically
+    struct Item { uint64_t row; uint32_t slot; };
+    const size_t total = (size_t) n * cols;
+    std::vector<Item> items(total);
+    {
         uint64_t rows[64];
-        for (int t = a; t < b; ++t) {
+        size_t idx = 0;
+        for (int t = t0; t < t1; ++t) {
             engram_hash(e, cur_->history, pos0 + t, rows);
-            for (int col = 0; col < cols; ++col) memcpy(dst + ((size_t) t * cols + col) * rb, tab.data + rows[col] * rb, rb);
+            const uint32_t base_slot = (uint32_t) t * (uint32_t) cols;
+            for (int col = 0; col < cols; ++col)
+                items[idx++] = Item{rows[col], base_slot + (uint32_t) col};
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const Item & a, const Item & b) { return a.row < b.row; });
+
+    // 2. Build compact unique-run list [run_beg[u] .. run_beg[u+1]) sharing the exact same Engram row
+    std::vector<uint32_t> run_beg;
+    run_beg.reserve(total / 2 + 2);
+    for (size_t i = 0; i < total; ) {
+        run_beg.push_back((uint32_t) i);
+        const uint64_t r = items[i].row;
+        while (i < total && items[i].row == r) ++i;
+    }
+    const size_t n_uniq = run_beg.size();
+    run_beg.push_back((uint32_t) total);
+
+    // 3. Parallel sorted read of unique rows only (with MADV_WILLNEED lookahead) + in-RAM scatter for duplicates
+    auto part = [&](size_t u0, size_t u1) {
+        constexpr size_t kAhead = 64;
+        size_t advised = u0;
+        auto adv_to = [&](size_t lim) {
+            if (!willneed) return;
+            for (; advised < lim && advised < u1; ++advised) {
+                const uint64_t r = items[run_beg[advised]].row;
+                const uintptr_t addr = (uintptr_t) (tab.data + r * rb), a0 = addr & ~(uintptr_t) (page - 1);
+                madvise((void *) a0, (size_t) (addr - a0) + rb, MADV_WILLNEED);
+            }
+        };
+        adv_to(u0 + kAhead);
+        for (size_t u = u0; u < u1; ++u) {
+            if (u + kAhead > advised) adv_to(u + kAhead);
+            const uint32_t i0 = run_beg[u], i1 = run_beg[u + 1];
+            const uint64_t r = items[i0].row;
+            uint8_t * first_dst = dst + (size_t) items[i0].slot * rb;
+            memcpy(first_dst, tab.data + r * rb, rb);
+            for (uint32_t k = i0 + 1; k < i1; ++k)
+                memcpy(dst + (size_t) items[k].slot * rb, first_dst, rb);
         }
     };
     static const int max_th = env_int("BNK_DS_EG_THREADS", 32);
-    const int n = t1 - t0, nth = std::max(1, std::min(max_th, n / 32));
-    if (nth == 1) part(t0, t1);
+    const int nth = std::max(1, std::min<int>(max_th, (int) (n_uniq / 128)));
+    if (nth == 1) part(0, n_uniq);
     else {
         std::vector<std::thread> th;
-        for (int i = 0; i < nth; ++i) th.emplace_back(part, t0 + (int) ((int64_t) n * i / nth), t0 + (int) ((int64_t) n * (i + 1) / nth));
+        for (int i = 0; i < nth; ++i) th.emplace_back(part, n_uniq * i / nth, n_uniq * (i + 1) / nth);
         for (auto & t : th) t.join();
     }
     std::lock_guard<std::mutex> lk(head_->stats_mu_);
@@ -367,9 +438,14 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
     // the ring takes the chunk's last positions for the chunks and decode windows that follow
     ds_ring_fill(p.kwin, origin, cur_->ring[il], std::max(pos0, pos0 + N - kDsRing), pos0 + N, D, st_);
     const int OG = c.o_groups, GW = H * D / OG, OL = c.o_lora;
-    for (int g = 0; g < OG; ++g)
-        gemm_.run(qmat_rows(L.o_a, (int64_t) g * OL, OL), p.attn_o.p + (size_t) g * GW, (int64_t) H * D, N,
-                  p.oa.p + (size_t) g * OL, (int64_t) OG * OL);
+    // p.q is dead after attention and holds N * H * D floats (2x the FP16 scratch needed for project_groups).
+    if ((size_t) L.o_a.rows * (size_t) L.o_a.cols <= gemm_.wcap() && L.o_a.rows == (int64_t) OG * OL && L.o_a.cols == GW) {
+        gemm_.project_groups(L.o_a, p.attn_o.p, N, OG, p.oa.p, (half *) p.q.p);
+    } else {
+        for (int g = 0; g < OG; ++g)
+            gemm_.run(qmat_rows(L.o_a, (int64_t) g * OL, OL), p.attn_o.p + (size_t) g * GW, (int64_t) H * D, N,
+                      p.oa.p + (size_t) g * OL, (int64_t) OG * OL);
+    }
     gemm_.run(L.o_b, p.oa, (int64_t) OG * OL, N, p.out, E);
     const float ablit_a = cur_->ablit_alpha;
     if (ablit_a != 0.f && ablit_has_layer(il)) {
@@ -555,6 +631,10 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
         head_->times.routed += P;
         head_->layer_routed[il] += P;
+        if (head_->pf_prompt_counts_.size() == (size_t) c.n_layer * NE) {
+            uint32_t * dst_c = head_->pf_prompt_counts_.data() + (size_t) il * NE;
+            for (int e = 0; e < NE; ++e) dst_c[e] += (uint32_t) cnt[e];
+        }
     }
     // where each used non-resident expert runs: the prefetched wave (free), PCIe waves (most-used first, while that
     // beats the CPU), or the CPU
@@ -573,24 +653,29 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     std::vector<int> nr;   // candidates for PCIe / CPU, most-used first
     for (int e = 0; e < NE; ++e)
         if (cnt[e] && cache_.slot_of(il, e) < 0 && !pre[e]) nr.push_back(e);
-    // a prompt-only layer (the helper, il < l0_): the experts resident on the first stage have no host copy; they come
-    // over from its VRAM by peer copy (R layout), first and never to the CPU
-    const bool borrowed = il < l0_;
+    // a prompt-only layer (the helper, il < l0_): the experts resident on its owner stage have no host copy; they
+    // come over from that stage's VRAM by peer copy (R layout), first and never to the CPU
+    const bool borrowed = is_pf_only(il);
+    DsEngine * owner_st = borrowed ? owner_of(il) : nullptr;
     auto peer = [&](int e) { return borrowed && !store_->blob(il, e); };
     std::sort(nr.begin(), nr.end(), [&](int a, int b) { return peer(a) != peer(b) ? peer(a) : cnt[a] > cnt[b]; });
     size_t n_peer = 0;
     while (n_peer < nr.size() && peer(nr[n_peer])) ++n_peer;
-    const MoeLayerDesc dpeer = borrowed ? head_->cache_.desc(il) : MoeLayerDesc{};
+    const MoeLayerDesc dpeer = (borrowed && owner_st) ? owner_st->cache_.desc(il) : MoeLayerDesc{};
     const size_t cap_peer = borrowed && dpeer.blob ? p.stage_bytes / dpeer.blob : 0;
-    if (n_peer && !cap_peer) throw std::runtime_error("prefill: no staging room for the first stage's experts");
+    if (n_peer && !cap_peer) throw std::runtime_error("prefill: no staging room for the owner stage's experts");
     double cpu_scale;
     {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
         cpu_scale = head_->pf_cpu_scale_;
     }
     static const double cpu_us = env_double("BNK_CPU_US_PER_EXPERT_TOKEN", opt_.cpu_us_per_expert_token);
+    static const double cpu_mult_env = env_double("BNK_DS_PF_CPU_MULT", 0.0);
+    // When multiple stages pipeline concurrently, they share ONE CPU ExpertPool lock while each GPU has its own
+    // dedicated PCIe 3.0 x16 link. Scale t_tok by the active stage count so 3 GPUs don't 3x over-subscribe the CPU.
+    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (double) std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
     const double t_pcie = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;              // ms per expert over PCIe
-    const double t_tok = cpu_scale * cpu_us * blob / 2.2e6 / 1000.0;          // ms per (expert, token) on the CPU (the
+    const double t_tok = contention * cpu_scale * cpu_us * blob / 2.2e6 / 1000.0; // ms per (expert, token) on the CPU (the
                                                                               // constant was measured on 2.2 MB experts)
     auto t_cpu = [&](int e) { return t_tok * (cnt[e] + 1); };                 // one decode of the rows plus a dot per token
     double cpu_total = 0;
@@ -687,12 +772,18 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     TcItem * h_it = (TcItem *) p.h_items;
     TcBlock * h_bl = (TcBlock *) (h_it + NE);
     int n_it = 0, n_bl = 0;
-    struct Set { int bl0, nbl; int buf; };   // buf: -1 resident, else the staging buffer to wait for
+    const bool has_narrow = (ds.gate_type == GGML_TYPE_IQ2_XXS || ds.gate_type == GGML_TYPE_IQ2_XS ||
+                             ds.gate_type == GGML_TYPE_IQ2_S || ds.gate_type == GGML_TYPE_MXFP4) &&
+                            (ds.down_type == GGML_TYPE_IQ2_XXS || ds.down_type == GGML_TYPE_IQ2_XS ||
+                             ds.down_type == GGML_TYPE_IQ2_S || ds.down_type == GGML_TYPE_MXFP4) &&
+                            (!getenv("BNK_DS_TC_NARROW") || atoi(getenv("BNK_DS_TC_NARROW")) != 0);
+    // Split each set into wide (> kTcNarrowTile, 64-tok tile) and narrow (<= kTcNarrowTile, 16-tok tile, 2 blocks/SM)
+    struct Set { int bl0, nbl; int nbl0, nnbl; int buf; };
     std::vector<Set> sets;
     auto add_set = [&](auto && take, int buf) {
-        Set s{n_bl, 0, buf};
+        Set s{n_bl, 0, 0, 0, buf};
         for (int e = 0; e < NE; ++e) {
-            if (!cnt[e] || on_cpu[e] || !take(e)) continue;
+            if (!cnt[e] || on_cpu[e] || !take(e) || (has_narrow && cnt[e] <= kTcNarrowTile)) continue;
             const int sl = cache_.slot_of(il, e);
             const size_t stride = peer(e) ? dpeer.blob : blob;
             const uint8_t * src = sl >= 0 ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
@@ -702,6 +793,20 @@ void DsEngine::pf_moe(int il, int N, int row0) {
             if (sl >= 0) g_prof.resident++; else g_prof.staged++;
         }
         s.nbl = n_bl - s.bl0;
+        s.nbl0 = n_bl;
+        if (has_narrow) {
+            for (int e = 0; e < NE; ++e) {
+                if (!cnt[e] || on_cpu[e] || !take(e) || cnt[e] > kTcNarrowTile) continue;
+                const int sl = cache_.slot_of(il, e);
+                const size_t stride = peer(e) ? dpeer.blob : blob;
+                const uint8_t * src = sl >= 0 ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
+                h_it[n_it] = TcItem{src, off[e], cnt[e], e};
+                h_bl[n_bl++] = TcBlock{n_it, 0};
+                ++n_it;
+                if (sl >= 0) g_prof.resident++; else g_prof.staged++;
+            }
+        }
+        s.nnbl = n_bl - s.nbl0;
         sets.push_back(s);
     };
     add_set([&](int e) { return cache_.slot_of(il, e) >= 0; }, -1);
@@ -718,14 +823,23 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     ds_copy_from_host(p.d_h_items, p.items.p, p.items_bytes, st_);
     const TcItem * d_it = (const TcItem *) p.items.p;
     const TcBlock * d_bl = (const TcBlock *) (d_it + NE);
+    auto run_set = [&](const Set & s, const MoeLayerDesc & desc) {
+        if (s.nbl) {
+            moe_tc_gu(d_it, d_bl + s.bl0, s.nbl, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, false);
+            moe_tc_down(d_it, d_bl + s.bl0, s.nbl, desc, p.hh, p.dd, E, Fx, st_, false);
+        }
+        if (s.nnbl) {
+            moe_tc_gu(d_it, d_bl + s.nbl0, s.nnbl, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, true);
+            moe_tc_down(d_it, d_bl + s.nbl0, s.nnbl, desc, p.hh, p.dd, E, Fx, st_, true);
+        }
+    };
     // resident experts: no wait; the prefetched wave: its copies are in flight since the layer before
     const size_t n_fixed = sets.size() - waves.size();
     for (size_t si = 0; si < n_fixed; ++si) {
         const Set & s = sets[si];
-        if (!s.nbl) continue;
+        if (!s.nbl && !s.nnbl) continue;
         if (s.buf >= 0) CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[s.buf], 0));
-        moe_tc_gu(d_it, d_bl + s.bl0, s.nbl, s.buf < 0 ? d : ds, p.xg, E, p.perm, p.hh, E, Fx, st_);
-        moe_tc_down(d_it, d_bl + s.bl0, s.nbl, s.buf < 0 ? d : ds, p.hh, p.dd, E, Fx, st_);
+        run_set(s, s.buf < 0 ? d : ds);
         if (s.buf >= 0) CUDA_CHECK(cudaEventRecord(p.used[s.buf], st_));
     }
     // the PCIe waves: each one's copies after its buffer's last reader, its compute after its copies
@@ -737,10 +851,10 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         for (size_t j = waves[w].first; j < waves[w].second; ++j) {
             const int e = nr[j];
             if (pw) {
-                const int sl = head_->cache_.slot_of(il, e);
-                if (sl < 0) throw std::runtime_error("prefill: an expert with neither a host copy nor a slot on the first stage");
+                const int sl = owner_st->cache_.slot_of(il, e);
+                if (sl < 0) throw std::runtime_error("prefill: an expert with neither a host copy nor a slot on its owner stage");
                 CUDA_CHECK(cudaMemcpyPeerAsync(p.stage[b] + (size_t) p.stage_idx[e] * dpeer.blob, dev_, dpeer.base + (size_t) sl * dpeer.blob,
-                                               head_->dev_, dpeer.blob, p.copy));
+                                               owner_st->dev_, dpeer.blob, p.copy));
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + (size_t) p.stage_idx[e] * blob, store_->blob(il, e), blob, cudaMemcpyHostToDevice, p.copy));
             }
@@ -757,10 +871,7 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
         const Set & s = sets[n_fixed + w];
         CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[b], 0));
-        if (s.nbl) {
-            moe_tc_gu(d_it, d_bl + s.bl0, s.nbl, pw ? dpeer : ds, p.xg, E, p.perm, p.hh, E, Fx, st_);
-            moe_tc_down(d_it, d_bl + s.bl0, s.nbl, pw ? dpeer : ds, p.hh, p.dd, E, Fx, st_);
-        }
+        run_set(s, pw ? dpeer : ds);
         CUDA_CHECK(cudaEventRecord(p.used[b], st_));
     }
     // the next layer's first waves meanwhile: the experts its guessed routing names, most-used first
@@ -799,8 +910,12 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         } else
             cpu_->run(il, N, p.h_x, cpu_tasks, p.h_cpu);
         const double ms = now_ms() - tc;
-        p.cpu_meas_ms = ms;
-        p.cpu_pred_ms = cpu_total;
+        // Only adapt single-GPU pf_cpu_scale_ when running without multi-stage mutex contention so the
+        // contention multiplier (or BNK_DS_PF_CPU_MULT) is never cancelled out by pf_update_costs().
+        if (contention <= 1.01) {
+            p.cpu_meas_ms = ms;
+            p.cpu_pred_ms = cpu_total;
+        }
         g_prof.cpu += ms;
         {
             std::lock_guard<std::mutex> lk(head_->stats_mu_);
@@ -935,6 +1050,12 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     if (cur_->pending_T) throw std::runtime_error("prefill_group: a verify window is pending");
     if (pos() + N > opt_.max_ctx) throw std::runtime_error("context full");
     const double t0 = now_ms();
+    struct ActiveGuard {
+        std::atomic<int> & c;
+        bool active;
+        ActiveGuard(std::atomic<int> & c_, bool a) : c(c_), active(a) { if (active) c.fetch_add(1, std::memory_order_relaxed); }
+        ~ActiveGuard() { if (active) c.fetch_sub(1, std::memory_order_relaxed); }
+    } active_guard(head_->pf_active_stages_, N >= 512);
     g_prof = PfProf{};
     { std::lock_guard<std::mutex> lk(head_->stats_mu_); pf_eg_ms_ = 0; }
     const int pos0 = pos();
@@ -956,22 +1077,24 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     // a skipped group: the layers before the skip layer, then its compressed KV only (yl < 0: as usual)
     const int yl = skip ? skip_layer() : -1;
     if (skip && yl < 0) throw std::runtime_error("prefill_group: a skipped group without a skip layer");
-    if (yl >= 0 && l0_ > yl) {
+    const bool stage_helps = use_helper && pl0_ >= 0 && help_on_ && (yl < 0 || pl0_ <= yl);
+    if (yl >= 0 && l0_ > yl && !stage_helps) {
         for (int l2 = l0_; l2 < l1_; ++l2) CUDA_CHECK(cudaMemsetAsync(cur_->ring[l2].p, 0, cur_->ring[l2].n * sizeof(half), st_));
         pf_push_kv(pos0, N, l0_);
         CUDA_CHECK(cudaStreamSynchronize(st_));
         cur_->pending_T = 0;
         return;
     }
-    // with the prompt helper a skipped group stops at hand_ on the first stage and starts there on the helper
-    const int lstart = use_helper ? pf_l0() : l0_;
-    const int hand = use_helper && head_->hand_ >= 0 && head_->hand_ > l0_ && head_->hand_ < l1_ ? head_->hand_ : -1;
-    const int lend = hand >= 0 ? hand : yl >= 0 ? std::min(l1_, yl + 1) : l1_;
+    // with the prompt helper a skipped group stops at hand_ on stages that hand off and starts at pl0_ on helper stages
+    const int lstart = stage_helps ? pl0_ : l0_;
+    const int hand = (use_helper && hand_ >= 0 && hand_ > lstart) ? hand_ : -1;
+    const int stage_top = stage_helps && l0_ > yl ? pl1_ : l1_;
+    const int lend = hand >= 0 ? hand : yl >= 0 ? std::min(stage_top, yl + 1) : l1_;
     const int cone_start = layer_cone && l1_ > skip_layer() ? skip_layer() : -1;
     if (cone_start >= 0 && env_int("BNK_DS_PF_CONE_TRACE", 0))
         fprintf(stderr, "bnk: DeepSeek prefill cone GPU %d: layer %d keeps %d rows, layer %d keeps %d rows\n",
                 dev_, cone_start, N, lend - 1, N - (lend - 1 - cone_start) * (c.window - 1));
-    pf_lend_ = hand >= 0 ? hand : yl >= 0 ? std::min(l1_, yl) : l1_;   // (pf_moe's guessed prefetch: none past this stage or into the skip layer)
+    pf_lend_ = hand >= 0 ? hand : yl >= 0 ? std::min(stage_top, yl) : l1_;   // (pf_moe's guessed prefetch: none past this stage or into the skip layer)
     // the chunks: pf_max_ rows each, the remainder last
     const int nc = (N + pf_max_ - 1) / pf_max_;
     std::vector<int> csz(nc), coff(nc);
@@ -999,12 +1122,24 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         std::sort(order.begin(), order.end(), [&](int a, int b) { return c.engram_layers[a] < c.engram_layers[b]; });
         if (!order.empty())
             eg_th = std::thread([&, order, N, nc]() {
-                for (int e : order)
-                    for (int i = 0; i < nc; ++i) {
-                        pf_engram_gather(N, e, coff[i], coff[i] + csz[i]);
-                        { std::lock_guard<std::mutex> lk(eg_mu); eg_ready[(size_t) e * nc + i] = 1; }
+                for (int e : order) {
+                    if (N <= 4096) {
+                        // Gather the entire group in ONE deduplicated, file-offset-sorted pass (eliminates
+                        // cross-chunk duplicate Engram lookups too!).
+                        pf_engram_gather(N, e, 0, N);
+                        {
+                            std::lock_guard<std::mutex> lk(eg_mu);
+                            for (int i = 0; i < nc; ++i) eg_ready[(size_t) e * nc + i] = 1;
+                        }
                         eg_cv.notify_all();
+                    } else {
+                        for (int i = 0; i < nc; ++i) {
+                            pf_engram_gather(N, e, coff[i], coff[i] + csz[i]);
+                            { std::lock_guard<std::mutex> lk(eg_mu); eg_ready[(size_t) e * nc + i] = 1; }
+                            eg_cv.notify_all();
+                        }
                     }
+                }
             });
     }
     auto eg_join = [&](int il, int i) {
@@ -1061,7 +1196,9 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         const DsLayer & L = model_.layers[il];
         if (il == yl) {   // the skipped rows' compressed KV and index keys; the window rings of the layers from here
                           // on hold no positions of them (zeroed: only rows within the cone read those slots)
-            for (int l2 = yl; l2 < l1_; ++l2) CUDA_CHECK(cudaMemsetAsync(cur_->ring[l2].p, 0, cur_->ring[l2].n * sizeof(half), st_));
+            for (int l2 = yl; l2 < l1_; ++l2)
+                if (cur_->ring[l2].p)
+                    CUDA_CHECK(cudaMemsetAsync(cur_->ring[l2].p, 0, cur_->ring[l2].n * sizeof(half), st_));
             for (int i = 0; i < nc; ++i) {
                 const int n = csz[i];
                 float * res_c = p.res.p + (size_t) coff[i] * HC, * pre_c = pre_ + (size_t) coff[i] * c.hc;
@@ -1112,8 +1249,8 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         g_prof.gather += prof_lap(st_, tl);
     }
     if (eg_th.joinable()) eg_th.join();
-    pf_push_kv(pos0, N, lend);
-    if (yl >= 0 && owns(yl)) {   // a skipped group ends at the skip layer: no logits, downstream stages skip layers
+    if (!(use_helper && hand >= 0)) pf_push_kv(pos0, N, lend);
+    if (yl >= 0 && ((owns(yl) && hand < 0) || (stage_helps && yl >= pl0_ && yl < pl1_))) {   // a skipped group ends at the skip layer: no logits, downstream stages skip layers
     } else if (last_) pf_head(N);
     else {
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
@@ -1144,62 +1281,69 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
 }
 
 // ------------------------------------------------------------------------------------------------ the helper
-// The helper's mirror of layers [pl0, l0) and the first stage's own state of them, for positions [0, n): each
-// layer's window ring, the kv sources' compressed KV and index keys (n / ratio rows) and open groups. Before a long
-// prompt's skipped groups the mirror takes the conversation so far; after them the first stage takes back what the
-// helper wrote (the tail and decode run there). Pushed by the source GPU's stream (peer writes are the fast way).
+// The helper stage's mirror of layers [pl0_, pl1_) and their owner stage's own state, for positions [0, n):
+// each layer's window ring, the kv sources' compressed KV and index keys (n / ratio rows) and open groups.
 void DsEngine::help_sync(bool to_helper, int n) {
-    DsEngine * h = helper();
-    if (!h || h == this) return;
     const DsConfig & c = model_.ds;
     const int D = c.head_dim, ID = c.idx_dim;
-    DsEngine * src = to_helper ? this : h, * dst = to_helper ? h : this;
-    if (to_helper) h->ensure_ctx_here(n + kMaxWindow);
-    DeviceScope dsc(src->dev_);
-    cudaStream_t st = src->st_;
-    auto copy = [&](void * d, const void * s, size_t bytes) {
-        if (bytes) CUDA_CHECK(cudaMemcpyPeerAsync(d, dst->dev_, s, src->dev_, bytes, st));
-    };
-    size_t total = 0;
-    for (int il = h->pl0_; il < h->l0_; ++il) {
-        Seq & a = *src->cur_, & b = *dst->cur_;
-        copy(b.ring[il].p, a.ring[il].p, (size_t) kDsRing * D * sizeof(half));
-        total += (size_t) kDsRing * D * sizeof(half);
-        if (!c.is_kv_src(il)) continue;
-        const size_t rows = (size_t) n / c.ratio[il];
-        if (kv_bnkv()) {
-            const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), D);
-            copy(b.ckc_q4[il].p, a.ckc_q4[il].p, rows * (D / 2));
-            if (kv_bnkv_zh()) copy(b.ckc_qh[il].p, a.ckc_qh[il].p, rows * qh_row_b);
-            copy(b.ckc_sc[il].p, a.ckc_sc[il].p, rows * 2 * sizeof(half));
-            if (!kv_bnkv_zh() && rows) CUDA_CHECK(cudaMemcpyAsync(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half), cudaMemcpyDefault, st));
-            total += rows * (D / 2 + qh_row_b + 4);
-        } else {
-            copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
-            total += rows * D * sizeof(half);
+    for (DsEngine * h = next_.get(); h; h = h->next_.get()) {
+        if (h->pl0_ < 0 || h->pl1_ <= h->pl0_ || !h->help_on_) continue;
+        if (to_helper) h->ensure_ctx_here(n + kMaxWindow);
+        const double t0 = now_ms();
+        size_t total = 0;
+        for (int il = h->pl0_; il < h->pl1_; ++il) {
+            DsEngine * own = owner_of(il);
+            if (!own || own == h) continue;
+            DsEngine * src = to_helper ? own : h, * dst = to_helper ? h : own;
+            DeviceScope dsc(src->dev_);
+            cudaStream_t st = src->st_;
+            auto copy = [&](void * d, const void * s, size_t bytes) {
+                if (bytes) CUDA_CHECK(cudaMemcpyPeerAsync(d, dst->dev_, s, src->dev_, bytes, st));
+            };
+            Seq & a = *src->cur_, & b = *dst->cur_;
+            copy(b.ring[il].p, a.ring[il].p, (size_t) kDsRing * D * sizeof(half));
+            total += (size_t) kDsRing * D * sizeof(half);
+            if (!c.is_kv_src(il)) continue;
+            const size_t rows = (size_t) n / c.ratio[il];
+            if (kv_bnkv()) {
+                const size_t qh_row_b = ds_bnkv_qh_row_bytes(kv_mode(), D);
+                copy(b.ckc_q4[il].p, a.ckc_q4[il].p, rows * (D / 2));
+                if (kv_bnkv_zh()) copy(b.ckc_qh[il].p, a.ckc_qh[il].p, rows * qh_row_b);
+                copy(b.ckc_sc[il].p, a.ckc_sc[il].p, rows * 2 * sizeof(half));
+                if (!kv_bnkv_zh() && rows) CUDA_CHECK(cudaMemcpyAsync(b.ckc_host[il], a.ckc_host[il], rows * D * sizeof(half), cudaMemcpyDefault, st));
+                total += rows * (D / 2 + qh_row_b + 4);
+            } else {
+                copy(b.ckc[il].p, a.ckc[il].p, rows * D * sizeof(half));
+                total += rows * D * sizeof(half);
+            }
+            copy(b.ikc[il].p, a.ikc[il].p, rows * ID * sizeof(half));
+            total += rows * ID * sizeof(half);
+            if (c.ratio[il] > 1) {
+                copy(b.st_kv[il].p, a.st_kv[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));
+                copy(b.st_sc[il].p, a.st_sc[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));
+            }
         }
-        copy(b.ikc[il].p, a.ikc[il].p, rows * ID * sizeof(half));
-        total += rows * ID * sizeof(half);
-        if (c.ratio[il] > 1) {
-            copy(b.st_kv[il].p, a.st_kv[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));
-            copy(b.st_sc[il].p, a.st_sc[il].p, (size_t) (c.ratio[il] - 1) * D * sizeof(float));
+        for (DsEngine * st_sync = this; st_sync; st_sync = st_sync->next_.get()) {
+            DeviceScope dsc(st_sync->dev_);
+            CUDA_CHECK(cudaStreamSynchronize(st_sync->st_));
         }
-    }
-    const double t0 = now_ms();
-    CUDA_CHECK(cudaStreamSynchronize(st));
-    if (kv_bnkv() && !to_helper) {
-        DeviceScope dsd(dst->dev_);
-        for (int il = h->pl0_; il < h->l0_; ++il)
-            if (c.is_kv_src(il) && dst->cur_->ckc_cache_tag[il].p)
+        if (kv_bnkv() && !to_helper) {
+            for (int il = h->pl0_; il < h->pl1_; ++il) {
+                DsEngine * dst = owner_of(il);
+                if (!dst || !c.is_kv_src(il) || !dst->cur_->ckc_cache_tag[il].p) continue;
+                DeviceScope dsd(dst->dev_);
                 ds_bnkv_cache_reset(DsBnkvCache{dst->cur_->ckc_cache[il].p, dst->cur_->ckc_cache_tag[il].p,
                                                 dst->cur_->ckc_cache_stamp[il].p, dst->bnkv_miss_tok_.p,
                                                 dst->bnkv_miss_cnt_.p, dst->bnkv_miss_bits_.p, dst->bnkv_step_ctr_.p},
                                     dst->st_);
-        CUDA_CHECK(cudaStreamSynchronize(dst->st_));
+                CUDA_CHECK(cudaStreamSynchronize(dst->st_));
+            }
+        }
+        if (g_pf_prof)
+            fprintf(stderr, "bnk: GPU %d prompt helper: layers %d-%d's state for %d positions %s (%.1f MiB) in %.1f ms\n",
+                    h->dev_, h->pl0_, h->pl1_ - 1, n, to_helper ? "to helper" : "back to owner",
+                    total / 1048576.0, now_ms() - t0);
     }
-    if (g_pf_prof)
-        fprintf(stderr, "bnk: prompt helper: layers %d-%d's state for %d positions %s (%.1f MiB) in %.1f ms\n", h->pl0_, h->l0_ - 1, n,
-                to_helper ? "to the helper" : "back to the first stage", total / 1048576.0, now_ms() - t0);
 }
 
 // ------------------------------------------------------------------------------------------------ the prompt
@@ -1235,11 +1379,18 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         static const bool cone = env_int("BNK_DS_PF_LAYER_CONE", 0) != 0;
         // Shrink only a single, full exact-retention tail. Earlier groups still build every shared latent.
         const bool use_cone = cone && cut && env_int("BNK_DS_SKIP_KEEP", -1) == 0 && keep <= (size_t) pf_group_;
-        // groups of even size (a read of a group and a bit would leave a tiny last group to overlap with)
-        auto group_of = [&](size_t len) {
+        const DsConfig & dc = model_.ds;
+        static const int warmup_swaps = env_int("BNK_DS_WARMUP_SWAPS", 3);
+        const bool do_warmup = warmup_swaps > 0 && adapt_every_ > 0 && n >= 512;
+        if (do_warmup) pf_prompt_counts_.assign((size_t) dc.n_layer * dc.n_expert, 0u);
+        else pf_prompt_counts_.clear();
+        // groups of even size: on 3-stage pipelines with len >= 12K, split into at least 3 groups so all 3 GPUs stay
+        // filled (e.g. 16K runs 3 x 5440 instead of 2 x 8128 where GPU 2 sat idle waiting for 2 full groups!).
+        auto group_of = [&](size_t len, bool is_3gpu) {
             size_t group = pf_group_;
             if (pipeline && len > (size_t) pf_group_) {
-                const size_t parts = (len + pf_group_ - 1) / pf_group_;
+                size_t parts = (len + pf_group_ - 1) / pf_group_;
+                if (is_3gpu && parts < 3 && len >= 12288) parts = 3;
                 group = (len + parts - 1) / parts;
                 group = std::min<size_t>(pf_group_, (group + 63) / 64 * 64);
             }
@@ -1253,15 +1404,62 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             try { pf_wait_all(); } catch (...) {}
             posted = false;
         };
-        // the prompt helper: its mirror takes the conversation so far before the skipped groups (BNK_DS_PF_HELP)
+        // the prompt helper(s): acquire in parallel across GPU 1 & GPU 2 so cache lending runs concurrently (~200 ms vs 1.1 s)!
         static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
-        bool help = cut && n >= (size_t) help_min && hand_ >= 0 && helper();
-        if (help) help = helper()->help_acquire(pos() + (int) n + kMaxWindow);   // (an elastic helper borrows VRAM now)
-        bool helped = help;   // the helper's VRAM to give back
+        bool help = cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
+        std::vector<DsEngine *> acquired;
+        std::vector<std::pair<DsEngine *, int>> saved_hands;
+        if (help) {
+            std::vector<DsEngine *> helpers;
+            for (DsEngine * s = next_.get(); s; s = s->next_.get())
+                if (s->pl0_ >= 0) helpers.push_back(s);
+            std::vector<char> ok(helpers.size(), 0);
+            const int cells_need = pos() + (int) n + kMaxWindow;
+            if (helpers.size() > 1) {
+                std::vector<std::thread> th;
+                for (size_t hi = 0; hi < helpers.size(); ++hi)
+                    th.emplace_back([&, hi]() { ok[hi] = helpers[hi]->help_acquire(cells_need) ? 1 : 0; });
+                for (auto & t : th) t.join();
+            } else if (!helpers.empty()) {
+                ok[0] = helpers[0]->help_acquire(cells_need) ? 1 : 0;
+            }
+            for (size_t hi = 0; hi < helpers.size(); ++hi) {
+                DsEngine * s = helpers[hi];
+                if (ok[hi]) {
+                    acquired.push_back(s);
+                } else {
+                    for (size_t hj = hi + 1; hj < helpers.size(); ++hj)
+                        if (ok[hj]) helpers[hj]->help_release();
+                    if (!acquired.empty() && s->prev_) {
+                        saved_hands.push_back({s->prev_, s->prev_->hand_});
+                        s->prev_->hand_ = -1;
+                        if (opt_.verbose)
+                            fprintf(stderr, "bnk: GPU %d prompt helper unavailable; continuing with earlier helper stage(s)\n", s->dev_);
+                        break;
+                    }
+                    help = false;
+                    break;
+                }
+            }
+            if (!help) {
+                for (DsEngine * s : acquired) s->help_release();
+                acquired.clear();
+            }
+        }
+        bool helped = help;   // the helpers' VRAM to give back
         auto release = [&]() {
             if (!helped) return;
             helped = false;
-            helper()->help_release();
+            for (auto & [st_h, old_h] : saved_hands) st_h->hand_ = old_h;
+            saved_hands.clear();
+            if (acquired.size() > 1) {
+                std::vector<std::thread> th;
+                for (DsEngine * s : acquired) th.emplace_back([s]() { s->help_release(); });
+                for (auto & t : th) t.join();
+            } else {
+                for (DsEngine * s : acquired) s->help_release();
+            }
+            acquired.clear();
         };
         try {
             if (help) help_sync(true, pos());
@@ -1280,7 +1478,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     release();
                 }
                 const size_t end = skip ? cut : n, min_left = skip ? 1 : (size_t) std::max(1, opt_.prefill_min);
-                const size_t group = group_of(end - i);
+                const size_t group = group_of(end - i, use_helper && acquired.size() >= 2);
                 while (end - i >= min_left || (!skip && i < img_end)) {
                     const int N = (int) std::min(group, end - i);
                     const int32_t * tk = tokens.data() + i;
@@ -1315,6 +1513,23 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             throw;
         }
         release();
+        if (do_warmup && !pf_prompt_counts_.empty()) {
+            const double tw0 = now_ms();
+            std::atomic<int> total_sw{0};
+            std::vector<std::thread> th;
+            for (DsEngine * st = this; st; st = st->next_.get()) {
+                th.emplace_back([this, st, &total_sw]() {
+                    DeviceScope ds(st->dev_);
+                    total_sw.fetch_add(st->cache_.warmup_from_counts(pf_prompt_counts_, warmup_swaps, st->st_, *store_, &stats_mu_),
+                                       std::memory_order_relaxed);
+                });
+            }
+            for (auto & t : th) t.join();
+            pf_prompt_counts_.clear();
+            if (total_sw.load() > 0 && opt_.verbose)
+                fprintf(stderr, "bnk: prompt-seeded expert cache warmup: %d direct-DMA swaps across %d GPUs in %.0f ms\n",
+                        total_sw.load(), stages(), now_ms() - tw0);
+        }
         last_T = 1;
     }
     for (; i < n; i += kMaxWindow) {

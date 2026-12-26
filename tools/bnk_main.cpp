@@ -808,17 +808,23 @@ int main(int argc, char ** argv) {
                     go.min_p = std::stof(one.substr(one.find(':') + 1));
                     Generator g3(eng, eng.mtp(), go);
                     std::vector<int> o3{g3.start(fu, run_sp, ckpt(fu))};
-                    const int64_t n0 = eng.times.misses;
+                    const int64_t n0 = eng.times.misses, sw_b0 = eng.cache_swaps();
+                    const double ce0 = eng.times.cpu_experts_ms, wt0 = eng.times.wait_ms;
+                    const int c0 = eng.times.calls;
                     const double a0 = now_ms();
                     while ((int) o3.size() < max_new && o3.back() != c.eos_token)
                         for (int t : g3.next()) o3.push_back(t);
                     const double a1 = now_ms();
                     const auto & s3 = g3.stats;
-                    printf("  draft %d / %.2f: %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round%s\n", go.max_draft,
-                           go.min_p, (o3.size() - 1) / ((a1 - a0) / 1000), (double) s3.emitted / std::max<int64_t>(1, s3.rounds),
+                    const int nc = std::max(1, eng.times.calls - c0);
+                    printf("  draft %d / %.2f: %7.1f tok/s  %.2f tok/round, verify %.2f draft %.2f ms/round (cpu %.2f wait %.2f ms/fwd, swaps %lld)%s\n",
+                           go.max_draft, go.min_p, (o3.size() - 1) / ((a1 - a0) / 1000), (double) s3.emitted / std::max<int64_t>(1, s3.rounds),
                            s3.verify_ms / std::max<int64_t>(1, s3.rounds), s3.draft_ms / std::max<int64_t>(1, s3.rounds),
+                           (eng.times.cpu_experts_ms - ce0) / nc, (eng.times.wait_ms - wt0) / nc,
+                           (long long) (eng.cache_swaps() - sw_b0),
                            o3 == out ? "" : " (tokens differ)");
-                    printf("       expert misses %lld\n", (long long) (eng.times.misses - n0));
+                    printf("       expert misses %lld (%.1f/fwd)\n", (long long) (eng.times.misses - n0),
+                           (double) (eng.times.misses - n0) / nc);
                     fflush(stdout);
                 }
             }

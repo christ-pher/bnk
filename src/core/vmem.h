@@ -22,6 +22,9 @@ size_t vmem_granularity();
 size_t vmem_bulk_piece();
 // BNK_PF_TIMING: the VMM time per buffer name since the last report ("" when off)
 std::string vmem_timing_report();
+// Register a P2P peer device so ElasticBuf::ensure() grants CU_MEM_ACCESS_FLAGS_PROT_READWRITE to peer GPUs too
+// (cudaDeviceEnablePeerAccess alone does NOT grant peer access to CUDA VMM allocations!).
+void vmem_register_peer(int dev, int peer);
 inline size_t vmem_round(size_t b) {
     const size_t g = vmem_granularity();
     return (b + g - 1) / g * g;

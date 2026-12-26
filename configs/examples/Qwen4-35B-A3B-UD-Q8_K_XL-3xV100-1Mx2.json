@@ -8,7 +8,7 @@
   "counts_from": "Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2",
   "source": {
     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
     "files": [
       "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
       "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
@@ -37,6 +37,8 @@
   "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
   "engine_env": {
     "BNK_HCQ8": "none",
-    "BNK_KV_TYPE": "bnkv"
+    "BNK_KV_TYPE": "bnkv",
+    "BNK_BNKV_ULTRA_SETS": "16384",
+    "BNK_QSA_SCORE_TC": "1"
   }
 }

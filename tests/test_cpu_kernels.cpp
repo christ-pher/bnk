@@ -83,8 +83,10 @@ int test_mdot(const char * path) {
         const size_t yrb = ggml_row_size(tr->vec_dot_type, n), rb = t.row_bytes();
         double maxd = 0, maxd_sep = 0;
         const bool is_q8 = (t.type == GGML_TYPE_Q8_0);
-        const RLayout rl = is_q8 ? r_layout(F_Q8_0, n) : RLayout{};
-        std::vector<uint8_t> rrow(is_q8 ? rl.row_bytes : 1);
+        const bool is_mx = (t.type == GGML_TYPE_MXFP4);
+        const bool has_sep = is_q8 || is_mx;
+        const RLayout rl = is_q8 ? r_layout(F_Q8_0, n) : is_mx ? r_layout(F_MXFP4, n) : RLayout{};
+        std::vector<uint8_t> rrow(has_sep ? rl.row_bytes : 1);
         for (int T = 1; T <= 7; ++T) {
             std::vector<std::vector<uint8_t>> yq(T, std::vector<uint8_t>(yrb));
             std::vector<const void *> yp(T);
@@ -97,7 +99,7 @@ int test_mdot(const char * path) {
                 for (auto & v : x) v = nd(rng);
                 ty->from_float(x.data(), yq[k].data(), n);
                 yp[k] = yq[k].data();
-                if (is_q8) {
+                if (has_sep) {
                     quantize_sep_q8_0(x.data(), n, sq[k].data(), sd[k].data());
                     sqp[k] = sq[k].data();
                     sdp[k] = sd[k].data();
@@ -107,21 +109,22 @@ int test_mdot(const char * path) {
                 const uint8_t * row = t.data + (size_t) (r * 97 % t.nrows()) * rb;
                 float out[8], outs[8];
                 mdot(t.type, n, row, yp.data(), T, out);
-                if (is_q8) {
+                if (has_sep) {
                     rfmt_repack_row(rl, row, rrow.data());
-                    mdot_sep_q8_0(n, rrow.data(), rl.off_b, sqp.data(), sdp.data(), T, outs);
+                    if (is_mx) mdot_sep_mxfp4(n, rrow.data(), rl.off_b, sqp.data(), sdp.data(), T, outs);
+                    else mdot_sep_q8_0(n, rrow.data(), rl.off_b, sqp.data(), sdp.data(), T, outs);
                 }
                 for (int k = 0; k < T; ++k) {
                     float ref;
                     tr->vec_dot(n, &ref, 0, row, 0, yp[k], 0, 1);
                     maxd = std::max(maxd, (double) fabsf(out[k] - ref) / (fabsf(ref) + 1e-3));
-                    if (is_q8) maxd_sep = std::max(maxd_sep, (double) fabsf(outs[k] - ref) / (fabsf(ref) + 1.0));
+                    if (has_sep) maxd_sep = std::max(maxd_sep, (double) fabsf(outs[k] - ref) / (fabsf(ref) + 1.0));
                 }
             }
         }
-        const bool ok = maxd < 1e-4 && (!is_q8 || maxd_sep < 5e-3);
+        const bool ok = maxd < 1e-4 && (!has_sep || maxd_sep < 5e-3);
         printf("mdot %-8s %-36s max rel diff vs ggml %.2e%s %s\n", ggml_type_name(t.type), t.name.c_str(), maxd,
-               is_q8 ? (std::string(" (sep_q8 ") + std::to_string(maxd_sep) + ")").c_str() : "", ok ? "OK" : "FAIL");
+               has_sep ? (std::string(is_mx ? " (sep_mxfp4 " : " (sep_q8 ") + std::to_string(maxd_sep) + ")").c_str() : "", ok ? "OK" : "FAIL");
         fails += !ok;
     }
     return fails;
@@ -152,8 +155,9 @@ void bench_mdot(const char * path) {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 20 / rows * 1000;
         };
         float out[4], acc = 0;
-        if (t.type == GGML_TYPE_Q8_0) {
-            const RLayout rl = r_layout(F_Q8_0, n);
+        if (t.type == GGML_TYPE_Q8_0 || t.type == GGML_TYPE_MXFP4) {
+            const bool is_mx = (t.type == GGML_TYPE_MXFP4);
+            const RLayout rl = r_layout(is_mx ? F_MXFP4 : F_Q8_0, n);
             std::vector<uint8_t> rbuf((size_t) rows * rl.row_bytes);
             r_repack(rl, t.data, rb, rows, rbuf.data());
             std::vector<std::vector<int8_t>> sq(4, std::vector<int8_t>(n));
@@ -161,12 +165,16 @@ void bench_mdot(const char * path) {
             std::vector<const int8_t *> sqp(4);
             std::vector<const float *> sdp(4);
             for (int k = 0; k < 4; ++k) { quantize_sep_q8_0(x.data(), n, sq[k].data(), sd[k].data()); sqp[k] = sq[k].data(); sdp[k] = sd[k].data(); }
-            printf("%-8s n=%d ns/row (ggml / mdot / sep_q8):", ggml_type_name(t.type), n);
+            printf("%-8s n=%d ns/row (ggml / mdot / %s):", ggml_type_name(t.type), n, is_mx ? "sep_mxfp4" : "sep_q8");
             for (int T = 1; T <= 4; ++T) {
                 const double gt = time([&] { for (int r = 0; r < rows; ++r) for (int k = 0; k < T; ++k) { tr->vec_dot(n, out, 0, t.data + r * rb, 0, yp[k], 0, 1); acc += out[0]; } });
                 const double mt = time([&] { for (int r = 0; r < rows; ++r) { mdot(t.type, n, t.data + r * rb, yp.data(), T, out); acc += out[0]; } });
-                const double st = time([&] { for (int r = 0; r < rows; ++r) { mdot_sep_q8_0(n, rbuf.data() + (size_t) r * rl.row_bytes, rl.off_b, sqp.data(), sdp.data(), T, out); acc += out[0]; } });
-                printf("  T%d %.0f / %.0f / %.0f (%.2fx)", T, gt, mt, st, mt / st);
+                const double st = time([&] { for (int r = 0; r < rows; ++r) {
+                    if (is_mx) mdot_sep_mxfp4(n, rbuf.data() + (size_t) r * rl.row_bytes, rl.off_b, sqp.data(), sdp.data(), T, out);
+                    else mdot_sep_q8_0(n, rbuf.data() + (size_t) r * rl.row_bytes, rl.off_b, sqp.data(), sdp.data(), T, out);
+                    acc += out[0];
+                } });
+                printf("  T%d %.0f / %.0f / %.0f (%.2fx vs ggml, %.2fx vs mdot)", T, gt, mt, st, gt / st, mt / st);
             }
             printf(" (%g)\n", acc * 0);
         } else {

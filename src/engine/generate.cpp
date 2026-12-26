@@ -107,14 +107,15 @@ int LookupIndex::find(const std::vector<int32_t> & seq, int * context) const {
 }
 
 // ---------------------------------------------------------------------------------------------- drafting
-void Generator::lookup_drafts(int32_t bonus) {
+void Generator::lookup_drafts(int32_t bonus, int hist_len) {
     lookup_.clear();
     lookup_ctx_ = 0;
     probing_ = getenv("BNK_LA_PROBE") != nullptr;
     if (!oracle_.empty()) {   // the bench: the reference sequence's next tokens, while the sequence follows it
         const auto & h = eng_.history();
-        const size_t n = h.size() + 1;   // the sequence with the bonus token
-        if (n <= oracle_.size() && oracle_[n - 1] == bonus && (n < 2 || oracle_[n - 2] == h.back())) {
+        const size_t hlen = hist_len >= 0 ? std::min<size_t>(hist_len, h.size()) : h.size();
+        const size_t n = hlen + 1;   // the sequence with the bonus token
+        if (n <= oracle_.size() && oracle_[n - 1] == bonus && (n < 2 || oracle_[n - 2] == h[hlen - 1])) {
             const size_t L = std::min<size_t>(std::min(eng_.max_window(), oracle_w_) - 1, oracle_.size() - n);
             lookup_.assign(oracle_.begin() + n, oracle_.begin() + n + L);
             lookup_ctx_ = 1 << 20;   // over any drafter's opinion
@@ -123,7 +124,8 @@ void Generator::lookup_drafts(int32_t bonus) {
     }
     if (opt_.lookup_n <= 0 || opt_.lookup_max <= 0) return;
     const auto & h = eng_.history();
-    seq_.assign(h.begin(), h.end());
+    const size_t hlen = hist_len >= 0 ? std::min<size_t>(hist_len, h.size()) : h.size();
+    seq_.assign(h.begin(), h.begin() + hlen);
     seq_.push_back(bonus);
     index_.sync(seq_);   // the n-gram ending at the bonus token is now the latest occurrence of itself: find() looks before it
     int ctx = 0;
@@ -650,7 +652,8 @@ std::vector<int32_t> Generator::next_lookahead() {
     // the chain-ahead: what the drafter proposes after this window's last draft, T' = the window length the next
     // round would use (the lookup's continuation when the drafts came from it, else the MTP chain)
     std::vector<int32_t> la_lookup;
-    static const double la_min = getenv("BNK_LA_MIN") ? atof(getenv("BNK_LA_MIN")) : la_threshold_;
+    static const char * la_min_env = getenv("BNK_LA_MIN");
+    const double la_min = la_min_env ? atof(la_min_env) : (eng_.lookahead_free() ? 0.05 : la_threshold_);
     static const bool smart_la = !getenv("BNK_MTP_OLD_LA");
     // At T > 0, casual 3-gram lookup matches only hit full-window lookahead ~5-13% of the time (well below the ~50%
     // break-even); restrict lookup lookahead under sampling to active verbatim copy streaks / long context matches.
@@ -738,13 +741,11 @@ std::vector<int32_t> Generator::next_lookahead() {
     const std::vector<int32_t> nxt_rows(win_.begin() + 1, win_.begin() + 1 + a);
     const float * R = eng_.residual_dev() + (size_t) r0 * eng_.res_dim();
     if (spec && a == T - 1 && !spec_tokens.empty() && spec_tokens[0] == bonus) {
-        // the speculation held: the second stage commits this window, the first already holds the next one
+        // the speculation held: run the tail-GPU drafter FIRST so its ~2 ms overlaps the tail of stage 0/1's
+        // speculative forward before spec_confirm() joins and promotes the shadows.
         stats.la_hits++;
         stats.la_rounds++;
         double t1 = now_ms();
-        eng_.spec_confirm();
-        stats.commit_ms += now_ms() - t1;
-        t1 = now_ms();
         // the drafter: K/V for this window's rows from the main residuals, then through the speculative tokens
         // so its chain continues after them
         std::vector<int32_t> nxt = nxt_rows;
@@ -767,6 +768,9 @@ std::vector<int32_t> Generator::next_lookahead() {
         la_cell_ = cell;
         la_last_ = spec_tokens.back();
         stats.draft_ms += now_ms() - t1;
+        t1 = now_ms();
+        eng_.spec_confirm();
+        stats.commit_ms += now_ms() - t1;
         pending_ = spec_tokens[0];
         drafts_.assign(spec_tokens.begin() + 1, spec_tokens.end());
         drafts_from_lookup_ = spec_from_lookup;
@@ -777,13 +781,6 @@ std::vector<int32_t> Generator::next_lookahead() {
         probe_ = -1;
         return out;
     }
-    if (spec) {
-        stats.la_rounds++;
-        eng_.spec_discard();
-    }
-    double t1 = now_ms();
-    if (T > 1) eng_.commit(a + 1);
-    stats.commit_ms += now_ms() - t1;
     pending_ = bonus;
     drafts_.clear();
     drafts_from_lookup_ = false;
@@ -791,9 +788,11 @@ std::vector<int32_t> Generator::next_lookahead() {
     la_stage0_done_ = false;
     la_spec_.clear();
     la_dists_.clear();
-    if (mtp_ && opt_.max_draft > 0) lookup_drafts(bonus);
+    // Run the tail-GPU drafter BEFORE spec_discard() so GPU 2's ~2 ms drafting overlaps any in-flight
+    // stage 0/1 speculative forward before joining and rewinding their history.
+    if (mtp_ && opt_.max_draft > 0) lookup_drafts(bonus, P + a + 1);
     if (mtp_) {
-        t1 = now_ms();
+        double t1 = now_ms();
         std::vector<int32_t> nxt = nxt_rows;
         nxt.push_back(bonus);
         float pr = 0.f;
@@ -820,6 +819,13 @@ std::vector<int32_t> Generator::next_lookahead() {
         la_last_ = drafts_.empty() ? bonus : drafts_.back();
         stats.draft_ms += now_ms() - t1;
     }
+    if (spec) {
+        stats.la_rounds++;
+        eng_.spec_discard();
+    }
+    double t1 = now_ms();
+    if (T > 1) eng_.commit(a + 1);
+    stats.commit_ms += now_ms() - t1;
     return out;
 }
 

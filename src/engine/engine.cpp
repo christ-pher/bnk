@@ -327,10 +327,11 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
         const int same = (int) std::count(gpus.begin(), gpus.end(), gpus[k]);
         cap[k] = std::max(1.0, (double) fr / same - fixed);
     }
+    static const bool embd_host = !getenv("BNK_EMBD_HOST") || atoi(getenv("BNK_EMBD_HOST")) != 0;
     auto extra = [&](int k) {
         double e = 0;
-        if (k == 0) e += embd;
-        if (k == S - 1) e += head + (mtp_bytes > 0 ? embd + mtp_bytes : 0);
+        if (k == 0 && !embd_host) e += embd;
+        if (k == S - 1) e += head + (mtp_bytes > 0 ? (embd_host ? 0.0 : embd) + mtp_bytes : 0);
         return e;
     };
     // best[k][i]: the smallest worst load ratio of stages k.. over layers i..L-1 (and where stage k ends)
@@ -351,6 +352,40 @@ std::vector<int> Engine::plan_split(const std::string & path, const EngineOption
                 }
             }
         }
+    // When every stage fits with comfortable VRAM headroom (< 78% full), balance compute across GPUs (subject to
+    // <= 85% VRAM ratio per stage) so 3-GPU pipelines balance attention layers, PLE, and lm_head evenly.
+    static const bool mem_only = getenv("BNK_SPLIT_MEM_ONLY") && atoi(getenv("BNK_SPLIT_MEM_ONLY")) != 0;
+    if (!mem_only && S >= 3 && best[0][0] < 0.78) {
+        std::vector<double> comp(L, 1.0);
+        for (int il = 0; il < L; ++il)
+            if (c.is_attn(il)) comp[il] = 1.25;
+        auto comp_extra = [&](int k) {
+            double e = 0.0;
+            if (k == 0 && c.ple_layer >= 0) e += 0.7;
+            if (k == S - 1) e += 0.5;
+            return e;
+        };
+        std::vector<std::vector<double>> cbest(S + 1, std::vector<double>(L + 1, 1e300));
+        std::vector<std::vector<int>> ccut(S + 1, std::vector<int>(L + 1, -1));
+        cbest[S][L] = 0.0;
+        for (int k = S - 1; k >= 0; --k)
+            for (int i = 0; i < L; ++i) {
+                double msum = extra(k), csum = comp_extra(k);
+                for (int j = i + 1; j <= L - (S - 1 - k); ++j) {
+                    msum += lay[j - 1];
+                    csum += comp[j - 1];
+                    if (k == S - 1 && j != L) continue;
+                    if (j < L && no_cut[j]) continue;
+                    if (msum / cap[k] > 0.85) continue;
+                    const double v = std::max(csum, cbest[k + 1][j]);
+                    if (v < cbest[k][i]) {
+                        cbest[k][i] = v;
+                        ccut[k][i] = j;
+                    }
+                }
+            }
+        if (ccut[0][0] >= 0) cut = std::move(ccut);
+    }
     for (int k = 0, i = 0; k < S; ++k) {
         i = cut[k][i];
         if (i < 0) throw std::runtime_error("cannot split the layers over the GPUs");
@@ -422,9 +457,41 @@ void Engine::load(const std::string & path, const EngineOptions & opt) {
         }
         s->load_stage(path, so);
         if (prev) {
-            for (int l = 0; l < kLanes; ++l) prev->xfer_out_[l] = s->xfer_in_[l];
-            prev->pf_xfer_out_[0] = s->pf_xfer_in_[0];
-            prev->pf_xfer_out_[1] = s->pf_xfer_in_[1];
+            static const bool allow_p2p = !getenv("BNK_NO_P2P") || atoi(getenv("BNK_NO_P2P")) == 0;
+            bool p2p = false;
+            if (allow_p2p && prev->dev_ != s->dev_) {
+                int can_ab = 0, can_ba = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ab, prev->dev_, s->dev_));
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ba, s->dev_, prev->dev_));
+                if (can_ab && can_ba) {
+                    {
+                        DeviceScope dp(prev->dev_);
+                        cudaError_t e = cudaDeviceEnablePeerAccess(s->dev_, 0);
+                        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                        else p2p = true;
+                    }
+                    if (p2p) {
+                        DeviceScope ds2(s->dev_);
+                        cudaError_t e = cudaDeviceEnablePeerAccess(prev->dev_, 0);
+                        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); p2p = false; }
+                    }
+                }
+            }
+            prev->p2p_next_ = p2p;
+            s->p2p_prev_ = p2p;
+            if (p2p) {
+                DeviceScope ds2(s->dev_);
+                const size_t W = kMaxWindow, HC = s->model_.cfg.hc_dim();
+                for (int l = 0; l < kLanes; ++l) {
+                    s->xfer_dev_in_[l].alloc(W * HC);
+                    prev->xfer_out_[l] = s->xfer_dev_in_[l].p;
+                }
+                if (opt.verbose)
+                    fprintf(stderr, "bnk: direct GPU %d -> GPU %d P2P enabled\n", prev->dev_, s->dev_);
+            } else {
+                for (int l = 0; l < kLanes; ++l) prev->xfer_out_[l] = s->xfer_in_[l];
+            }
+            for (int b = 0; b < kPfBufs; ++b) prev->pf_xfer_out_[b] = s->pf_xfer_in_[b];
         }
         if (k + 1 < gpus.size()) {
             prev = s;
@@ -812,9 +879,9 @@ void Engine::alloc_seq(Seq & q) {
         }
     }
     if (c.ple_layer >= 0 && owns(c.ple_layer)) q.ple_hist.alloc((size_t) ((c.ple_conv - 1) * c.ple_ngram + W) * HC);
-    // lookahead shadows (the first stage of a pipeline, unless BNK_LOOKAHEAD=0)
+    // lookahead shadows (every non-tail stage of a pipeline so 3+ GPU pipelines can speculate 2 stages ahead)
     static const bool la = !getenv("BNK_LOOKAHEAD") || atoi(getenv("BNK_LOOKAHEAD")) != 0;
-    if (la && first() && !last_) {
+    if (la && !last_) {
         q.ssm_shadow.resize(n_state_);
         q.conv_shadow.resize(n_state_);
         for (int s : states_)
@@ -1473,8 +1540,9 @@ void Engine::swap_shadow(Seq & q) {
 // The first stage: the shadow state becomes the real one with the pending window (the one the second stage is
 // verifying) committed in full, and the window that would follow is run against it in `lane`, its
 // intermediates in that lane's buffers. The real state and the pending window's intermediates stay untouched.
-void Engine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane) {
+void Engine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane, cudaEvent_t after) {
     DeviceScope ds(dev_);
+    join_commit_here();
     const Config & c = model_.cfg;
     if (q != cur_) throw std::runtime_error("lookahead: the speculative window must be the current slot's");
     if (!q->conv_ptrs_shadow.p) {   // the shadow conv buffers' pointer table, once (they never move)
@@ -1505,7 +1573,7 @@ void Engine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane) 
     try {
         const BatchWin w{current_slot(), tokens.data(), (int) tokens.size(), false};
         fwd_prepare({w}, lane, true);
-        fwd_launch(nullptr);
+        fwd_launch(after);
     } catch (...) {
         swap_shadow(*q);
         spec_ = false;
@@ -1523,14 +1591,23 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
     const double t0 = now_ms();
     static const bool dbg = getenv("BNK_LA_DEBUG") != nullptr;
     auto say = [&](const char * what) { if (dbg) fprintf(stderr, "la %7.1f ms: %s (pos %d pending %d spec %d)\n", now_ms() - t0, what, pos(), cur_->pending_T, cur_->spec_T); };
+    const int skip = stage0_done ? std::max(1, la_done_stages_) : 0;
+    static const bool allow_2stage = !getenv("BNK_LA_2STAGE") || atoi(getenv("BNK_LA_2STAGE")) != 0;
+    const bool can_2stage = allow_2stage && next_ && next_->next_ && !next_->seqs_[0]->ssm_shadow.empty() && lookahead_free();
+    Engine * s1 = next_.get();
+    Engine * s2 = s1 ? s1->next_.get() : nullptr;
     const std::vector<BatchWin> batch{win};
-    if (!stage0_done) fwd_prepare(batch, lane);
-    for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_prepare(batch, lane);
-    say("prepared");
-    if (!stage0_done) fwd_launch(nullptr);
     {
-        cudaEvent_t after = stage0_done ? nullptr : ev_out_;
-        for (Engine * s = next_.get(); s; s = s->next_.get()) {
+        int idx = 0;
+        for (Engine * s = this; s; s = s->next_.get(), ++idx)
+            if (idx >= skip) s->fwd_prepare(batch, lane);
+    }
+    say("prepared");
+    {
+        int idx = 0;
+        cudaEvent_t after = nullptr;
+        for (Engine * s = this; s; s = s->next_.get(), ++idx) {
+            if (idx < skip) continue;
             s->fwd_launch(after);
             after = s->ev_out_;
         }
@@ -1545,9 +1622,13 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
     if (!svc_) svc_ = std::make_unique<Worker>();
     if (!la_worker_) la_worker_ = std::make_unique<Worker>();
     static const bool seq_svc = getenv("BNK_LA_SEQ_SVC") != nullptr;
-    if (!seq_svc)
-        svc_->post([&]() {
-            for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
+    // When 2-stage lookahead is active and stage 1 is running `win` (skip <= 1), the main thread finishes
+    // stage 1 so it can immediately launch stage 1's speculative window behind stage 0; svc_ handles stages >= 2.
+    const bool main_finishes_s1 = can_2stage && skip <= 1;
+    Engine * svc_from = main_finishes_s1 ? s2 : (skip >= 2 ? s2 : s1);
+    if (!seq_svc && svc_from)
+        svc_->post([svc_from, &say]() {
+            for (Engine * s = svc_from; s; s = s->next_.get()) s->fwd_service();
             say("worker: tail stages serviced");
         });
     la_worker_->post([&]() {
@@ -1564,103 +1645,135 @@ void Engine::forward_lookahead(const BatchWin & win, int lane, const std::functi
         }
         cv.notify_all();
     });
+    spec_stages_ = 0;
     std::exception_ptr err;
     try {
-        if (!stage0_done) {
+        if (skip == 0) {
             fwd_service();
             say("stage 0 serviced");
-            fwd_end();   // the first stage's half is done: its rows wait in the hand-off buffer, the window is pending
+            fwd_end();   // the first stage's part is done: its rows wait in the hand-off buffer, the window is pending
             say("stage 0 done");
         }
-        if (seq_svc) for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
+        if (seq_svc && svc_from) for (Engine * s = svc_from; s; s = s->next_.get()) s->fwd_service();
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [&]() { return chained; });
         }
         say("chain received");
-        if (nspec > 0 && nspec <= kMaxWindow && pos() + nspec + kMaxWindow <= opt_.max_ctx) {
+        if (nspec >= 2 && nspec <= kMaxWindow && pos() + nspec + kMaxWindow <= opt_.max_ctx) {
             spec.resize(nspec);
-            spec_begin(q, spec, 1 - lane);
-            say("spec launched");
+            spec_begin(q, spec, 1 - lane, nullptr);
+            say("spec stage 0 launched");
             if (!spec_worker_) spec_worker_ = std::make_unique<Worker>();
             spec_inflight_ = true;
+            spec_stages_ = 1;
             spec_worker_->post([this]() {
                 fwd_service();
                 fwd_end();   // records spec_T
                 spec_ = false;
             });
         }
+        if (main_finishes_s1) {
+            s1->fwd_service();
+            s1->fwd_end();   // stage 1's part of `win` is done (stage 2 already runs `win` on GPU 2)
+            say("stage 1 done");
+            if (spec_stages_ == 1) {
+                s1->spec_begin(s1->cur_, spec, 1 - lane, ev_out_);
+                say("spec stage 1 launched");
+                if (!s1->spec_worker_) s1->spec_worker_ = std::make_unique<Worker>();
+                s1->spec_inflight_ = true;
+                spec_stages_ = 2;
+                s1->spec_worker_->post([s1]() {
+                    s1->fwd_service();
+                    s1->fwd_end();
+                    s1->spec_ = false;
+                });
+            }
+        }
     } catch (...) {
         err = std::current_exception();
     }
     la_worker_->wait();
-    svc_->wait();
+    if (!seq_svc && svc_from) svc_->wait();
     say("workers joined");
     if (err) {
         spec_join();
         std::rethrow_exception(err);
     }
-    for (Engine * s = next_.get(); s; s = s->next_.get()) s->fwd_end();
+    for (Engine * s = svc_from; s; s = s->next_.get()) s->fwd_end();
     say("tail stages done");
     times.total_ms += now_ms() - t0;
     times.calls++;
 }
 
 void Engine::spec_join() {
-    if (!spec_inflight_) return;
-    spec_worker_->wait();
-    spec_inflight_ = false;
+    for (Engine * s = this; s && !s->last_; s = s->next_.get()) {
+        if (!s->spec_inflight_) continue;
+        s->spec_worker_->wait();
+        s->spec_inflight_ = false;
+    }
 }
 
 // The speculation held: the shadow (the pending window committed in full, then the speculative window's inputs)
-// is the real state now, the speculative window is the pending one on this stage; the second stage commits
-// the window it verified. Nothing to replay anywhere.
+// is the real state now on every stage that speculated, and the remaining stages commit the window they verified.
 void Engine::spec_confirm() {
     spec_join();
-    Seq * q = cur_;
-    if (!q->spec_T) throw std::runtime_error("lookahead: nothing to confirm");
-    {
-        DeviceScope ds(dev_);
-        join_commit_here();
-        const Config & c = model_.cfg;
-        for (int s : states_)
-            if (!c.is_attn(phys_[s])) {
-                CUDA_CHECK(cudaMemcpyAsync(q->ssm_state[s].p, q->ssm_shadow[s].p, q->ssm_state[s].n * 4, cudaMemcpyDeviceToDevice, st_));
-                CUDA_CHECK(cudaMemcpyAsync(q->conv_buf[s].p, q->conv_shadow[s].p, q->conv_buf[s].n * 4, cudaMemcpyDeviceToDevice, st_));
-            }
-        if (q->ple_hist.p) CUDA_CHECK(cudaMemcpyAsync(q->ple_hist.p, q->ple_shadow.p, q->ple_hist.n * 4, cudaMemcpyDeviceToDevice, st_));
-        q->pending_T = q->spec_T;
-        q->last_r0 = q->spec_r0;
-        q->last_lane = q->spec_lane;
-        q->spec_T = 0;
-        q->spec_lane = -1;
+    if (spec_stages_ <= 0 || !cur_->spec_T) throw std::runtime_error("lookahead: nothing to confirm");
+    const int n_spec = spec_stages_;
+    int idx = 0;
+    for (Engine * s = this; s; s = s->next_.get(), ++idx) {
+        if (idx < n_spec) {
+            Seq * q = s->cur_;
+            DeviceScope ds(s->dev_);
+            s->join_commit_here();
+            const Config & c = s->model_.cfg;
+            for (int st : s->states_)
+                if (!c.is_attn(s->phys_[st])) {
+                    CUDA_CHECK(cudaMemcpyAsync(q->ssm_state[st].p, q->ssm_shadow[st].p, q->ssm_state[st].n * 4, cudaMemcpyDeviceToDevice, s->st_));
+                    CUDA_CHECK(cudaMemcpyAsync(q->conv_buf[st].p, q->conv_shadow[st].p, q->conv_buf[st].n * 4, cudaMemcpyDeviceToDevice, s->st_));
+                }
+            if (q->ple_hist.p) CUDA_CHECK(cudaMemcpyAsync(q->ple_hist.p, q->ple_shadow.p, q->ple_hist.n * 4, cudaMemcpyDeviceToDevice, s->st_));
+            q->pending_T = q->spec_T;
+            q->last_r0 = q->spec_r0;
+            q->last_lane = q->spec_lane;
+            q->spec_T = 0;
+            q->spec_lane = -1;
+        } else {
+            s->commit_here(s->cur_->pending_T);
+        }
     }
-    for (Engine * s = next_.get(); s; s = s->next_.get()) s->commit_here(s->cur_->pending_T);
+    la_done_stages_ = n_spec;
+    spec_stages_ = 0;
 }
 
 void Engine::spec_abort() {
     spec_join();
     spec_discard();
-    Seq * q = cur_;
-    if (!q->pending_T || !first() || last_) return;
-    DeviceScope ds(dev_);
-    join_commit_here();
-    CUDA_CHECK(cudaStreamSynchronize(st_));
-    // the pending half window: its tokens leave the history (the second stage never ran it; this stage's state
-    // is the shadow promoted at the confirmation, i.e. every verified window committed)
-    q->history.resize(q->history.size() - q->pending_T);
-    q->pending_T = 0;
+    for (Engine * s = this; s && !s->last_; s = s->next_.get()) {
+        Seq * q = s->cur_;
+        if (!q->pending_T) continue;
+        DeviceScope ds(s->dev_);
+        s->join_commit_here();
+        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        q->history.resize(q->history.size() - q->pending_T);
+        q->pending_T = 0;
+    }
+    la_done_stages_ = 0;
 }
 
 void Engine::spec_discard() {
     spec_join();
-    Seq * q = cur_;
-    if (!q->spec_T) return;
-    DeviceScope ds(dev_);
-    CUDA_CHECK(cudaStreamSynchronize(st_));
-    q->history.resize(q->history.size() - q->spec_T);   // the speculative tokens; the real state was never touched
-    q->spec_T = 0;
-    q->spec_lane = -1;
+    for (Engine * s = this; s && !s->last_; s = s->next_.get()) {
+        Seq * q = s->cur_;
+        if (!q->spec_T) continue;
+        DeviceScope ds(s->dev_);
+        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        q->history.resize(q->history.size() - q->spec_T);   // the speculative tokens; the real state was never touched
+        q->spec_T = 0;
+        q->spec_lane = -1;
+    }
+    spec_stages_ = 0;
+    la_done_stages_ = 0;
 }
 
 void Engine::join_commit() {
@@ -1869,7 +1982,10 @@ bool Engine::all_res_fast() const {
     static const bool svc_prof = getenv("BNK_SVC_PROF") != nullptr;
     static const bool pstats = getenv("BNK_PREDICT_STATS") != nullptr;
     static const bool force_mail = getenv("BNK_FORCE_MAILBOX") != nullptr;
-    return total_exp > 0 && cache_.resident() == total_exp && !route_log_ && opt_.counts_out.empty() &&
+    static const bool force_counts = getenv("BNK_FORCE_COUNTS") && atoi(getenv("BNK_FORCE_COUNTS")) != 0;
+    // When 100% of this stage's experts are resident in VRAM, adaptive ranking/eviction is a no-op,
+    // so skip host mailboxes even when --counts is passed by run.sh (unless BNK_FORCE_COUNTS=1).
+    return total_exp > 0 && cache_.resident() == total_exp && !route_log_ && (!force_counts || opt_.counts_out.empty()) &&
            !svc_prof && !pstats && !force_mail;
 }
 
@@ -2001,6 +2117,8 @@ void Engine::enqueue_forward(int T) {
     if (first()) {
         dequant_gather(model_.tok_embd, h_tok_, T, x_, st_);
         hc_init(x_, res_, T, c.hc, c.n_embd, st_);
+    } else if (p2p_prev_) {
+        CUDA_CHECK(cudaMemcpyAsync(res_.p, xfer_dev_in_[lane_].p, rows, cudaMemcpyDeviceToDevice, st_));
     } else {
         CUDA_CHECK(cudaMemcpyAsync(res_.p, xfer_in_[lane_], rows, cudaMemcpyHostToDevice, st_));
     }
@@ -2011,7 +2129,8 @@ void Engine::enqueue_forward(int T) {
     }
     si_ = 0;
     if (last_) head(T);
-    else CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_], res_.p, rows, cudaMemcpyDeviceToHost, st_));
+    else CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_], res_.p, rows,
+                                    p2p_next_ ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, st_));
 }
 
 void Engine::write_route_log(int T, int pos0, bool commit_all, double t0, double t1) {
@@ -2275,6 +2394,73 @@ void Engine::forward_pipe(const std::vector<BatchWin> & first_in, int first_lane
     times.calls++;
 }
 
+void Engine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
+                                  const std::vector<BatchWin> & second_in, int second_lane) {
+    if (!mtp_overlaps_stage1() || second_in.empty()) {
+        auto first = build_first ? build_first() : std::vector<BatchWin>{};
+        forward_pipe(first, first_lane, second_in, second_lane);
+        return;
+    }
+    if (first_lane == second_lane) throw std::runtime_error("forward_pipe_overlap: distinct lanes required");
+    auto sorted = [](std::vector<BatchWin> b) {
+        std::sort(b.begin(), b.end(), [](const BatchWin & x, const BatchWin & y) { return x.slot < y.slot; });
+        return b;
+    };
+    const std::vector<BatchWin> b = sorted(second_in);
+    const double t0 = now_ms();
+    // 1. Launch Stage 1 (GPU 1) on `second` IMMEDIATELY while GPU 2 (last stage) is completely idle and its
+    //    res_ (which MTP reads) is untouched!
+    Engine * s1 = next_.get();
+    s1->fwd_prepare(b, second_lane);
+    s1->fwd_launch(nullptr);
+    if (!svc_) svc_ = std::make_unique<Worker>();
+    svc_->post([s1]() { s1->fwd_service(); });
+    // 2. Concurrently with GPU 1 running Stage 1: run deferred MTP drafting on GPU 2 and assemble `first`.
+    std::vector<BatchWin> a;
+    try {
+        a = sorted(build_first ? build_first() : std::vector<BatchWin>{});
+    } catch (...) {
+        svc_->wait();
+        s1->fwd_end();
+        throw;
+    }
+    for (const auto & w : a)
+        for (const auto & v : b)
+            if (w.slot == v.slot) {
+                svc_->wait();
+                s1->fwd_end();
+                throw std::runtime_error("forward_pipe_overlap: a slot in both batches");
+            }
+    // 3. MTP is done reading GPU 2's res_: now launch Stage 0 (GPU 0) on `first` AND Stage 2..N-1 (GPU 2+) on `second`!
+    if (!a.empty()) fwd_prepare(a, first_lane);
+    for (Engine * s = s1->next_.get(); s; s = s->next_.get()) s->fwd_prepare(b, second_lane);
+    if (!a.empty()) fwd_launch(nullptr);
+    {
+        cudaEvent_t after = s1->ev_out_;
+        for (Engine * s = s1->next_.get(); s; s = s->next_.get()) {
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+    }
+    // 4. Wait for Stage 1 service, then service Stage 0 (main thread) and Stage 2..N-1 (worker) concurrently.
+    svc_->wait();
+    svc_->post([s1]() {
+        for (Engine * s = s1->next_.get(); s; s = s->next_.get()) s->fwd_service();
+    });
+    std::exception_ptr err;
+    try {
+        if (!a.empty()) fwd_service();
+    } catch (...) {
+        err = std::current_exception();
+    }
+    svc_->wait();
+    if (err) std::rethrow_exception(err);
+    if (!a.empty()) fwd_end();
+    for (Engine * s = s1; s; s = s->next_.get()) s->fwd_end();
+    times.total_ms += now_ms() - t0;
+    times.calls++;
+}
+
 void Engine::fwd_service() {
     if (!fwd_graph_) return;
     if (fwd_all_res_) {
@@ -2424,9 +2610,20 @@ void Engine::group_xfer_ensure() {
     const size_t bytes = (size_t) pf_group_tokens_ * model_.cfg.hc_dim() * 4;
     for (Engine * s = this; s && s->next_; s = s->next_.get()) {
         Engine * n = s->next_.get();
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < kPfBufs; ++b) {
             if (!n->pf_gxfer_in_[b]) CUDA_CHECK(cudaHostAlloc((void **) &n->pf_gxfer_in_[b], bytes, cudaHostAllocPortable));
             s->pf_gxfer_out_[b] = n->pf_gxfer_in_[b];
+        }
+    }
+}
+
+void Engine::pf_mirror_release() {
+    for (Engine * s = this; s; s = s->next_.get()) {
+        DeviceScope d2(s->dev_);
+        if (s->pf_mirror_cap_ > 0) {
+            for (auto & eb : s->pf_mirror_k_) eb.shrink_to(0);
+            for (auto & eb : s->pf_mirror_v_) eb.shrink_to(0);
+            s->pf_mirror_cap_ = 0;
         }
     }
 }
@@ -2444,7 +2641,10 @@ void Engine::pf_wait_all() {
 }
 
 void Engine::pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, double c0, bool final_chunk) {
-    prefill_chunk_here(tokens, N, buf, final_chunk);
+    static const bool old_feed = getenv("BNK_MTP_FEED_OLD") != nullptr;
+    const bool skip_sync = !next_ && !old_feed && mtp_.loaded() && (N - 1 > kMaxWindow) && pf_max_ >= N &&
+                           pf_.qfull.p && pf_.qfull.n >= (size_t) model_.cfg.hc_dim();
+    prefill_chunk_here(tokens, N, buf, final_chunk, !skip_sync);
     if (next_) {
         next_->worker_->wait();
         next_->worker_->post([next = next_.get(), tokens, N, pos0, buf, c0, final_chunk]() {
@@ -2452,6 +2652,10 @@ void Engine::pf_post_chunk(const int32_t * tokens, int N, int pos0, int buf, dou
         });
     } else {
         mtp_feed(pf_.res, tokens, N, pos0);
+        if (skip_sync) {
+            DeviceScope ds(dev_);
+            CUDA_CHECK(cudaStreamSynchronize(st_));
+        }
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
         head_->pstats.ms += now_ms() - c0;
         head_->pstats.tokens += N;
@@ -2573,6 +2777,46 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         if (tgt > 0) parts = std::max({parts, target < 0 ? 2 : 1, (n + tgt - 1) / tgt});
         chunk = std::max(opt_.prefill_min, (n + parts - 1) / parts);
     }
+    // Elastic Temporary FP16 Prefill Mirror for long cold bnkv prompts (> kQsaBnkvStageToks = 32K, where bnkv
+    // otherwise falls back to tiled staged dequant; for <= 32K bnkv_single_stage is already faster than VMM).
+    static const bool allow_mirror = !getenv("BNK_NO_PF_MIRROR") || atoi(getenv("BNK_NO_PF_MIRROR")) == 0;
+    static const int mirror_min = getenv("BNK_PF_MIRROR_MIN") ? atoi(getenv("BNK_PF_MIRROR_MIN")) : (kQsaBnkvStageToks + 1);
+    if (allow_mirror && kv_bnkv() && pos() == 0 && pf_max_ > 0 && n >= mirror_min) {
+        const Config & c = model_.cfg;
+        const size_t row_b = (size_t) c.n_head_kv * c.head_dim * sizeof(half);
+        const size_t layer_b = vmem_round((size_t) n * row_b);
+        bool all_ok = true;
+        for (Engine * s = this; s; s = s->next_.get()) {
+            int n_att = 0;
+            for (int st_i : s->states_) if (c.is_attn(s->phys_[st_i])) ++n_att;
+            const size_t need = (size_t) n_att * 2 * layer_b;
+            if (need == 0 || s->budget_.free() < need + (1536ull << 20)) { all_ok = false; break; }
+        }
+        if (all_ok) {
+            try {
+                for (Engine * s = this; s; s = s->next_.get()) {
+                    DeviceScope d2(s->dev_);
+                    if ((int) s->pf_mirror_k_.size() != s->n_state_) {
+                        s->pf_mirror_k_.resize(s->n_state_);
+                        s->pf_mirror_v_.resize(s->n_state_);
+                        for (int st_i : s->states_)
+                            if (c.is_attn(s->phys_[st_i])) {
+                                s->pf_mirror_k_[st_i].reserve((size_t) opt_.max_ctx * row_b, &s->budget_, "bnkv prefill mirror");
+                                s->pf_mirror_v_[st_i].reserve((size_t) opt_.max_ctx * row_b, &s->budget_, "bnkv prefill mirror");
+                            }
+                    }
+                    for (int st_i : s->states_)
+                        if (c.is_attn(s->phys_[st_i])) {
+                            s->pf_mirror_k_[st_i].ensure((size_t) n * row_b);
+                            s->pf_mirror_v_[st_i].ensure((size_t) n * row_b);
+                        }
+                    s->pf_mirror_cap_ = n;
+                }
+            } catch (...) {
+                pf_mirror_release();
+            }
+        }
+    }
     // layer-major groups of chunks when the read streams whole layers of non-resident experts (docs/
     // FLASH-NEXT-PREFILL-PLAN.md: a 64K Q8 read copied 1,386 GB, 94% of it an expert already copied for an earlier
     // chunk at the same layer): up to pf_group_tokens_ tokens a group, each layer's experts staged once for it
@@ -2633,7 +2877,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
                         next->pf_post_group(tk, sizes, total, pos0, b, c0);
                     });
                     posted = true;
-                    buf ^= 1;
+                    buf = (buf + 1) % kPfBufs;
                 } else {
                     drain();
                     for (Engine * s = this; s; s = s->next_.get()) s->prefill_group_here(tk, sizes, 0);
@@ -2663,7 +2907,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
                 next->pf_post_chunk(tk, N, pos0, b, c0, final_chunk);
             });
             posted = true;
-            buf ^= 1;
+            buf = (buf + 1) % kPfBufs;
             i += N;
             handed = i;
             continue;
@@ -2684,12 +2928,14 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         if (on_prefill_progress) on_prefill_progress(i, tokens.size());
     } catch (...) {
         settle();
+        pf_mirror_release();
         throw;
     }
     if (posted) {
         pf_wait_all();
         if (on_prefill_progress) on_prefill_progress(handed, tokens.size());
     }
+    pf_mirror_release();
     // the first token's logits are the last stage's last rows: other conversations decoded between the chunks may
     // have run through the first stages after this read's last chunk did
     for (Engine * s = this; s; s = s->next_.get()) s->last_T = t->last_T;

@@ -1,18 +1,23 @@
 {
-  "notes": "Three-V100 (96 GB VRAM) preset for native MXFP4 DeepSeek-V4.1-Flash-1214 converted via tools/convert_deepseek41.py. Auto-splits 14/14/12 layers (GPU 0: 0-13, GPU 1: 14-27, GPU 2: 28-39 + LM head + DSpark) with remote KV+candidate mirroring for layer 20, 3-PCIe-link pipelined prefill, bnkv6 zero-host compressed KV, and multi-token AVX2 MXFP4 CPU experts. Update 'model' to point to shard 1 of your converted GGUF.",
+  "notes": "Three-V100 (96 GB VRAM) preset for native full-precision MXFP4 DeepSeek-V4.1-Flash-1214 converted via tools/convert_deepseek41.py + tools/convert_ds_engram (lossless MXFP4 experts, Q8_0 dense, Q8_0 1214 Engram tables on NVMe, 1214 DSpark drafter, and 1214 BF16 vision encoder + exp_probs_b_vl.f32). Auto-splits 14/14/12 layers (GPU 0: 0-13, GPU 1: 14-27, GPU 2: 28-39 + LM head + DSpark) with separated MXFP4 R-layout host store + AVX2 kernels, 3-GPU balanced elastic prefill helper (8/6/6+L20), direct P2P decode, bnkv6 zero-host compressed KV, and overlapped DSpark-1214.",
   "aliases": [
     "ds-mxfp4-3gpu",
-    "deepseek-mxfp4"
+    "deepseek-mxfp4",
+    "ds-1214-3gpu"
   ],
-  "variant": "3xV100 (96 GB): native MXFP4, 14/14/12 split, bnkv6, DSpark",
-  "counts_from": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS",
+  "variant": "3xV100 (96 GB): native MXFP4, 14/14/12 split, bnkv6, DSpark-1214",
   "engine_env": {
     "BNK_KV_TYPE": "bnkv6",
     "BNK_DS_INDEX_TC": "1",
-    "BNK_DS_INDEX_MASK_SCORES": "1"
+    "BNK_DS_INDEX_MASK_SCORES": "1",
+    "BNK_DS_PF_HELP": "8,14",
+    "BNK_DS_PF_HELP_MIN": "8192"
   },
-  "model": "/root/.cache/bnk/DeepSeek-V4.1-Flash-1214-MXFP4/DeepSeek-V4.1-Flash-1214-MXFP4-00001-of-00007.gguf",
-  "mtp": "dspark/DeepSeek-V4.1-Flash-1017-DSpark.gguf",
+  "source": {
+    "path": "/mnt/pve/nvme/models/bnk/DeepSeek-V4.1-Flash-1214-MXFP4/DeepSeek-V4.1-Flash-1214-MXFP4-00001-of-00007.gguf",
+    "mmproj_path": "/mnt/pve/nvme/models/bnk/DeepSeek-V4.1-Flash-1214-MXFP4/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+  },
+  "mtp": "dspark/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
   "sampling": {
     "temperature": 1.0,
     "top_p": 1.0,
@@ -31,12 +36,12 @@
     "--ctx",
     "262144",
     "--draft",
-    "5"
+    "4"
   ],
   "engine_args": [
     "--gpus",
     "0,1,2",
     "--vram-reserve-gib",
-    "1.0"
+    "0.6"
   ]
 }

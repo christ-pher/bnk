@@ -92,6 +92,19 @@ public:
     // whose slots the hit kernels address like any other (base + slot * blob). spare_slot(il, p) is slot p of them.
     void reserve_spare(int il, int n);
     int spare_slot(int il, int p) const { return (int) slot_expert_[il].size() + p; }
+    // Free the init-time ggml staging buffer (safe for engines like DsEngine that never call grow() after init).
+    void release_init_stage();
+
+    // Temporarily lend `need` bytes of VRAM from tail cache pages to pinned host RAM (e.g. for a 3-GPU prompt
+    // helper on a stage whose owned layers are idle during skipped prefill groups), then restore losslessly to
+    // the exact same virtual addresses so CUDA graphs and resident counts remain untouched.
+    struct LentLayer { int il; size_t orig, kept, len; size_t buf_off; };
+    size_t lend(size_t need, std::vector<LentLayer> & out, cudaStream_t s);
+    void restore_lent(std::vector<LentLayer> & in, cudaStream_t s);
+    // Prompt-seeded direct-DMA cache warmup: promotes up to `max_per_layer` prompt-hot non-resident experts per
+    // owned layer into VRAM via direct VRAM->RAM D2H + RAM->VRAM H2D (zero NVMe I/O when store.is_rlay(il)).
+    int warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
+                           ExpertStore & store, std::mutex * store_mu = nullptr);
 
     // Adaptive tier. Call between forwards on the compute stream: finishes copies that are done, then
     // plans new swaps from routing counts (device [n_layer][n_expert], cumulative) and starts their
@@ -167,8 +180,11 @@ private:
         int il, slot, in, out, blob, stage;
         std::atomic<int> host_done{0};
         bool gpu_started = false;
+        cudaEvent_t d2h_done = nullptr;
         cudaEvent_t done = nullptr;
     };
+    uint8_t * lend_pool_ = nullptr;
+    size_t lend_pool_cap_ = 0;
     std::vector<std::unique_ptr<Exchange>> xs_;
     std::vector<int> stage_free_;          // swap_stage_ slots not in use
     std::thread copier_;

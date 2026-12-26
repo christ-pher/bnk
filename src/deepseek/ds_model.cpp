@@ -207,7 +207,7 @@ size_t DsModel::park_prompt_layers() {
     // every matrix of the layers; a stacked one's halves (qmat_rows views) lie inside another matrix's allocation
     struct M { QMat * m; uintptr_t p; size_t n; };
     std::vector<M> ms;
-    for (int il = x0; il < l0; ++il) {
+    for (int il = x0; il < x1; ++il) {
         DsLayer & L = layers[il];
         for (QMat * m : {&L.attn_norm, &L.ffn_norm, &L.sinks, &L.q_a, &L.q_a_norm, &L.q_b, &L.kv, &L.kv_norm, &L.o_a, &L.o_b,
                          &L.comp_kv, &L.comp_gate, &L.comp_norm, &L.idx_k, &L.idx_k_norm, &L.idx_q_b, &L.idx_proj,
@@ -280,7 +280,7 @@ DsModel::~DsModel() {
 }
 
 void DsModel::load(const std::string & path, const std::string & engram_path, bool verbose, int first, int end, bool embd,
-                   bool head, int extra0) {
+                   bool head, int extra0, int extra1) {
     gguf.open(path);
     gguf.prefetch({"_exps"});   // the weights uploaded below (the experts: ExpertStore)
     ds = load_ds_config(gguf);
@@ -288,7 +288,8 @@ void DsModel::load(const std::string & path, const std::string & engram_path, bo
     l0 = first;
     l1 = end < 0 ? c.n_layer : end;
     x0 = extra0 >= 0 && extra0 < l0 ? extra0 : -1;
-    auto loads = [&](int il) { return (il >= l0 && il < l1) || (x0 >= 0 && il >= x0 && il < l0); };
+    x1 = x0 >= 0 ? (extra1 > x0 && extra1 <= l0 ? extra1 : l0) : -1;
+    auto loads = [&](int il) { return (il >= l0 && il < l1) || (x0 >= 0 && il >= x0 && il < x1); };
     // the shared Config: what the generator, the server and the expert machinery read
     cfg = Config{};
     cfg.n_layer = c.n_layer; cfg.n_embd = c.n_embd; cfg.n_vocab = c.n_vocab;

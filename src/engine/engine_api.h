@@ -125,6 +125,9 @@ public:
     // sharing a prefix that ends inside a message resumes near its end instead of reading it all again
     virtual int snap_every() const { return 0; }
     virtual bool lookahead_ok() const { return false; }
+    // True when speculation runs on otherwise-idle pipeline stages with zero CPU-expert contention (e.g., 3+ GPUs
+    // with 100% resident experts): misses are free, so lookahead can trigger at a much lower confidence threshold.
+    virtual bool lookahead_free() const { return false; }
     // `win` through both stages; `chain` is called on a worker thread while the GPUs work and may fill the
     // tokens of the window that would follow full acceptance (returns their count, 0 = none), which the first
     // stage then runs speculatively. stage0_done: `win`'s first-stage half was last round's confirmed

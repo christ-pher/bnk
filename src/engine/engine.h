@@ -171,6 +171,16 @@ public:
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane);
     bool supports_pipe_decode() const override { return stages() >= 2; }
+    // On 3+ GPUs, MTP lives on the last GPU (GPU 2), which is completely idle while Stage 1 (GPU 1) runs `second`!
+    // Overlapping MTP drafting with Stage 1 hides 100% of draft latency in 2-slot pipelined decode.
+    bool mtp_overlaps_stage1() const override {
+        if (stages() < 3) return false;
+        const Engine * s = this;
+        while (s->next_) s = s->next_.get();
+        return s->mtp_.loaded();
+    }
+    void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
+                              const std::vector<BatchWin> & second, int second_lane) override;
     int row0_of(int slot) const;   // where that slot's rows started in the last forward
     void commit(int c);
     // The commit (the DeltaNet recurrence over the kept rows) runs on its own stream, overlapping the drafter;
@@ -229,6 +239,12 @@ public:
     float slot_ablit() const override { return cur_->ablit_alpha; }
     bool can_fork() const override;
     bool lookahead_ok() const override { return first() && !last_ && next_ && !seqs_.empty() && !seqs_[0]->ssm_shadow.empty(); }
+    bool lookahead_free() const override {
+        if (!lookahead_ok() || stages() < 3) return false;
+        for (const Engine * s = this; s; s = s->next_.get())
+            if (!s->all_res_fast()) return false;
+        return true;
+    }
     void forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
                            bool stage0_done) override;
     bool spec_pending() const override { return spec_inflight_ || cur_->spec_T > 0; }
@@ -277,8 +293,14 @@ private:
     // the residual rows between stages: pinned, portable host memory written by this stage, read by the next one
     // (xfer_out_ is the next stage's xfer_in_); decode windows and prompt chunks have their own, prompt chunks two
     // (the first stage writes the next chunk's while the later stages read this one's)
-    float * xfer_in_[kLanes] = {}, * pf_xfer_in_[2] = {nullptr, nullptr};
-    float * xfer_out_[kLanes] = {}, * pf_xfer_out_[2] = {nullptr, nullptr};
+    static constexpr int kPfBufs = 3;
+    float * xfer_in_[kLanes] = {}, * pf_xfer_in_[kPfBufs] = {};
+    float * xfer_out_[kLanes] = {}, * pf_xfer_out_[kPfBufs] = {};
+    DevBuf<float> xfer_dev_in_[kLanes];             // direct P2P decode receive buffers (when p2p_prev_)
+    bool p2p_prev_ = false, p2p_next_ = false;
+    int pf_mirror_cap_ = 0;                         // temporary FP16 KV mirror capacity (tokens) during cold bnkv prefill
+    std::vector<ElasticBuf> pf_mirror_k_, pf_mirror_v_;  // per state slot, 0 bytes mapped outside cold bnkv prefill
+    void pf_mirror_release();
     int lane_ = 0;   // the lane of the forward this stage is preparing / running
     // Prompt reads pipelined over the stages: the first stage works on chunk k+1 (on the caller's thread) while
     // this worker runs chunk k through the later ones. Between chunks both are idle (the caller's progress hook
@@ -304,6 +326,8 @@ private:
     std::unique_ptr<Worker> la_worker_;   // lookahead: the drafter's chain-ahead (the service must run beside it)
     std::unique_ptr<Worker> spec_worker_;  // lookahead: the speculative forward's CPU experts and its end, while the verdict is processed
     bool spec_inflight_ = false;
+    int la_done_stages_ = 0;               // head: how many leading stages (0, 1, or 2) already ran the current window
+    int spec_stages_ = 0;                  // head: how many leading stages (0, 1, or 2) ran/are running the speculative window
     void spec_join();                      // waits for the speculative forward (its end records spec_T)
     std::mutex stats_mu_;   // the first stage's counters, updated by the prompt path of every stage
     cudaEvent_t ev_out_ = nullptr;   // this stage's part of the forward is done (the next stage's stream waits)
@@ -325,7 +349,7 @@ private:
     bool spec_ = false;   // the forward being prepared / ended is a speculative one
     struct Seq;
     void swap_shadow(Seq & q);   // the slot's recurrent state pointers <-> its shadows (around a speculative forward)
-    void spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane);   // first stage: shadow := real + the pending window committed in full, then the speculative forward launched
+    void spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane, cudaEvent_t after = nullptr);   // shadow := real + the pending window committed in full, then the speculative forward launched
     void fwd_launch(cudaEvent_t after);
     bool fwd_graph_ = true;   // the forward in flight runs as a graph (else eagerly, the CPU part inside)
     bool fwd_all_res_ = false;   // the forward in flight is 100%-resident and skips host mailboxes
@@ -334,7 +358,7 @@ private:
     bool all_res_fast() const;
     void fwd_service();
     void fwd_end();
-    void prefill_chunk_here(const int32_t * tokens, int N, int buf = 0, bool need_head = true);
+    void prefill_chunk_here(const int32_t * tokens, int N, int buf = 0, bool need_head = true, bool sync = true);
     // layer-major prompt groups (BNK_PF_GROUP_TOKENS, docs/FLASH-NEXT-PREFILL-PLAN.md): several chunks through each of
     // this stage's layers in turn, so a layer's non-resident experts cross PCIe once for the group, not once a chunk
     void prefill_group_here(const int32_t * tokens, const std::vector<int> & sizes, int buf);
@@ -621,7 +645,7 @@ private:
     ElasticBuf pf_arena_, pf_stage_b_[2];
     ElasticBuf pf_group_;                 // a group's residual rows, chunk after chunk (mapped while a read uses it)
     int pf_group_tokens_ = 0;             // the most tokens a group holds (0: no groups)
-    float * pf_gxfer_in_[2] = {nullptr, nullptr}, * pf_gxfer_out_[2] = {nullptr, nullptr};   // pinned: a group's rows
+    float * pf_gxfer_in_[kPfBufs] = {}, * pf_gxfer_out_[kPfBufs] = {};   // pinned: a group's rows
     WinParams * h_gpar_ = nullptr, * d_gpar_ = nullptr;   // a group's chunks' parameters (kMaxGroupChunks)
     int pf_pos0_ = -1;                    // while a group runs: the current chunk's first position (else pos() - N)
     static constexpr int kMaxGroupChunks = 256;
@@ -654,6 +678,7 @@ private:
         DevBuf<int32_t> ids, perm, inv, tok;
         DevBuf<half> xg, gu, hh, dd, wexp;
         uint8_t * ple_rows = nullptr;            // pinned host
+        DevBuf<uint8_t> ple_rows_dev;            // device staging for bulk H2D DMA (avoids zero-copy PCIe dequant)
         int32_t * h_ids = nullptr, * h_perm = nullptr, * h_inv = nullptr;
         float * h_w = nullptr;
         uint8_t * stage[2] = {nullptr, nullptr};  // non-resident experts of a layer, streamed over PCIe

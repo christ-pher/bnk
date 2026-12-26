@@ -1,0 +1,42 @@
+{
+  "notes": "Three-V100 (96 GB VRAM) non-bnkv preset for Qwen4-35B-A3B UD-Q8_K_XL using pure lossless FP16 KV cache: compute-balanced 13/14/13 layer split across GPUs 0,1,2 (100% resident experts, direct P2P decode, 2-stage lookahead, overlapped 2-slot MTP), 2 slots x 524,288 (1M total FP16 context), MTP drafter, and vision encoder. Switch freely with qwen4-3gpu (bnkv) or qwen4-3gpu-q8kv (Q8 KV).",
+  "variant": "3xV100 (96 GB): 2 slots x 524,288 (FP16 KV)",
+  "aliases": [
+    "qwen4-3gpu-fp16",
+    "qwen4-fp16-3gpu"
+  ],
+  "counts_from": "Qwen4-35B-A3B-UD-Q8_K_XL-384Kx2",
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "files": [
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+    ],
+    "mmproj": "mmproj-BF16.gguf"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Qwen4-35B-A3B",
+    "--slots",
+    "2",
+    "--ctx",
+    "524288"
+  ],
+  "engine_args": [
+    "--gpus",
+    "0,1,2"
+  ],
+  "mtp": "mtp/mtp-qwen4-35b-a3b-q8_0.gguf",
+  "engine_env": {
+    "BNK_HCQ8": "none",
+    "BNK_QSA_SCORE_TC": "1"
+  }
+}

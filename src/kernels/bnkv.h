@@ -280,10 +280,12 @@ void bnkv_copy_f32_to_f16(const float * src_k, const float * src_v, half * dst_k
 void bnkv_store_kv(const float * k, const float * v, const BnkvLayerBuf & lb, int T, int Hkv, int D,
                    const int * pos0_dev, int pos0_val, cudaStream_t s, int64_t ldk = 0, int64_t ldv = 0);
 
-// Reconstruct n_tok FP16 K/V rows [pos0 .. pos0 + n_tok) directly in VRAM (for zero-host prefill staging).
-// Reads exact rotated FP16 from cache_k/v on sink/local hits and E8-DSO on cold tokens, then applies rht_inv / bw + mu.
+// Reconstruct n_tok FP16 K/V rows [pos0 .. pos0 + n_tok) directly in VRAM (for zero-host & ULTRA prefill staging).
+// Reads exact rotated FP16 from cache_k/v on sink/local hits and E8-DSO / ULTRA on cold tokens, then applies rht_inv / bw + mu.
+// When blk_mask is non-null, skips tokens with pos < tail_from whose block ((pos - pos0) / mask_ratio) is unmarked.
 void bnkv_dequant_to_f16(const BnkvLayerBuf & lb, int Hkv, int D, int pos0, int n_tok,
-                         half * dst_k, half * dst_v, cudaStream_t s);
+                         half * dst_k, half * dst_v, cudaStream_t s,
+                         const uint32_t * blk_mask = nullptr, int mask_ratio = 1, int tail_from = 0);
 
 // Optional architecture-specific attention modifiers (e.g. Inkling relative bias + virtual zero sink + strided Q,
 // or Qwen interleaved q|gate layout [T][H][2*D]).

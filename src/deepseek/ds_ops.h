@@ -55,7 +55,8 @@ void ds_rope_kv_prep(float * q, int H, const float * kv, const float * w, half *
 // removed. H % 8 == 0, D == 512.
 void ds_attention(const float * q, const half * ring, const half * comp, const int32_t * idx, int k_sel,
                   const float * sinks, float * out, int T, int H, int D, int W, int n_rot, const int * pos0,
-                  const float * inv_freq, float scale, cudaStream_t s, int origin = -1);
+                  const float * inv_freq, float scale, cudaStream_t s, int origin = -1,
+                  float * part_o = nullptr, float * part_ml = nullptr, ActQ8 * q_out = nullptr, int q_row0 = 0);
 // the DSpark drafter's block: T rows at positions pos0..pos0+T-1 whose keys are in the ring, every row attending to
 // the W positions before pos0 (none below p_lo: unfed ring slots) and to all T block rows (not causal), with the sinks;
 // the output de-rotated per row

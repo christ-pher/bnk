@@ -117,6 +117,15 @@ public:
     void forward_pipe(const std::vector<BatchWin> & first, int first_lane, const std::vector<BatchWin> & second,
                       int second_lane) override;
     bool supports_pipe_decode() const override { return stages() >= 2; }
+    // On 3+ GPUs, DSpark lives on GPU 2 (last stage), which is idle while Stage 1 (GPU 1) runs `second`!
+    bool mtp_overlaps_stage1() const override {
+        if (stages() < 3) return false;
+        const DsEngine * s = this;
+        while (s->next_) s = s->next_.get();
+        return s->spark_ != nullptr;
+    }
+    void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
+                              const std::vector<BatchWin> & second, int second_lane) override;
     int row0_of(int slot) const override { return seqs_.at(slot)->last_r0; }
     void commit(int c) override;
     const float * residual_dev() const override { return next_ ? next_->residual_dev() : res_.p; }
@@ -148,34 +157,43 @@ private:
     bool last_ = true;
     DsEngine * head_ = this;
     std::unique_ptr<DsEngine> next_;
+    DsEngine * prev_ = nullptr;
     bool first() const { return l0_ == 0; }
     bool owns(int il) const { return il >= l0_ && il < l1_; }
-    // the prompt helper (docs/PREFILL-SKIP-PLAN.md item 2b, BNK_DS_PF_HELP=s): the last stage also holds layers
-    // [s, l0_)'s dense weights and a mirror of their state, and runs them for a long prompt's skipped groups (the
-    // first stage stops at s for those: GPU 1 otherwise idles through them); decode keeps the split as it is
-    int pl0_ = -1;    // this stage's first prompt-only layer (-1: none)
-    int hand_ = -1;   // the first stage: where its skipped groups hand over (-1: no helper)
+    DsEngine * owner_of(int il) const {
+        for (DsEngine * s = head_; s; s = s->next_.get()) if (s->owns(il)) return s;
+        return nullptr;
+    }
+    // the prompt helper (docs/PREFILL-SKIP-PLAN.md item 2b, BNK_DS_PF_HELP=s or s1,s2 for 3 GPUs):
+    // helper stages also hold layers [pl0_, pl1_)'s dense weights (elastically in pinned RAM) and a mirror of their
+    // state, and run them for a long prompt's skipped groups so all GPUs & PCIe links stay balanced.
+    int pl0_ = -1, pl1_ = -1;   // this stage's prompt-only layers [pl0_, pl1_) (-1: none)
+    int hand_ = -1;             // where this stage's skipped groups hand over to next_ (-1: no handover)
     int pf_l0() const { return pl0_ >= 0 ? pl0_ : l0_; }
-    bool pf_owns(int il) const { return il >= pf_l0() && il < l1_; }
-    DsEngine * helper() { for (DsEngine * s = this; s; s = s->next_.get()) if (s->pl0_ >= 0) return s; return nullptr; }
-    // the mirror's state for positions [0, n): from the first stage (before the skipped groups) / back to it (after)
+    int pf_end() const { return pl0_ >= 0 ? (pl1_ >= 0 ? pl1_ : l0_) : -1; }
+    bool is_pf_only(int il) const { return pl0_ >= 0 && il >= pl0_ && il < pf_end(); }
+    bool pf_owns(int il) const { return owns(il) || is_pf_only(il); }
+    bool has_helpers() const {
+        for (const DsEngine * s = head_; s; s = s->next_.get()) if (s->pl0_ >= 0) return true;
+        return false;
+    }
+    // the mirror's state for positions [0, n): from the owner stage(s) (before skipped groups) / back to them (after)
     void help_sync(bool to_helper, int n);
-    // Elastic helper (BNK_DS_PF_HELP_ELASTIC, default on; docs/PREFILL-V2.md item 3): the helper's weights wait in
-    // pinned host memory and its mirror holds no VRAM between long prompts, so decode keeps the expert cache it
-    // would have without a helper. help_acquire (the helper stage, before a read's skipped groups) borrows the
-    // weights' and the mirror's VRAM from the budget's headroom (false: not enough now, the read runs without the
-    // helper); help_release gives it back after the skipped groups.
     bool help_elastic_ = false, help_on_ = true;
     ElasticBuf help_arena_;
+    size_t help_saved_stage_ = 0;       // pf_.stage_bytes saved when help_acquire borrows VRAM from pf_.stage_b
+    std::vector<ExpertCache::LentLayer> help_lent_;  // tail cache pages temporarily lent during skipped prefill groups
     const void * help_seq_ = nullptr;   // the conversation the helper reads for (its mirror maps; the others' do not)
     bool help_acquire(int cells);
     void help_release();
-    // the layers whose context map_ctx maps: an elastic helper's mirror only for the conversation it reads for
-    int ctx_l0() const { return !help_elastic_ ? pf_l0() : help_on_ && (const void *) cur_ == help_seq_ ? pf_l0() : l0_; }
+    bool help_map_active() const { return pl0_ >= 0 && (!help_elastic_ || (help_on_ && (const void *) cur_ == help_seq_)); }
     void load_stage(const std::string & path, const EngineOptions & opt);
     void init_cache(const Ranking & rank);
-    // the residual rows (hc * E floats) and the pending pre-mix (hc floats) per row between stages: pinned host
+    // the residual rows (hc * E floats) and the pending pre-mix (hc floats) per row between stages: pinned host,
+    // or direct device P2P receive buffers (xfer_dev_in_) when peer access is available
     float * xfer_in_[kLanes] = {}, * xfer_out_[kLanes] = {};
+    DevBuf<float> xfer_dev_in_[kLanes];
+    bool p2p_prev_ = false, p2p_next_ = false;
     // multi-stage remote KV & candidate-mask mirroring: when a stage boundary falls inside a KV source's consumer
     // span (e.g. 3-GPU 14/14/12 split where stage 2 owns layers 28-39 whose kv_src=20 and cand_src=20 live on stage 1),
     // the consumer stage keeps a local mirror of ckc/ikc (and BNKV buffers) for each ks in remote_kv_srcs_ and
@@ -186,7 +204,9 @@ private:
     bool need_cand_in_ = false, send_cand_out_ = false;
     DsKvXferLayout kv_xfer_lay_;
     std::vector<uint8_t *> kv_xfer_in_[kLanes], kv_xfer_out_[kLanes];
+    std::vector<DevBuf<uint8_t>> kv_xfer_dev_in_[kLanes];
     uint32_t * cand_xfer_in_[kLanes] = {}, * cand_xfer_out_[kLanes] = {};
+    DevBuf<uint32_t> cand_xfer_dev_in_[kLanes];
     DevBuf<uint8_t> kv_stage_;
     bool has_kv_src(int ks) const;
     bool map_has_kv_src(int ks) const;
@@ -217,7 +237,7 @@ private:
     void ensure_ctx_here(int cells);
     void map_ctx(int cells);
     int ctx_bucket(int cells) const;
-    void fwd_prepare(const std::vector<BatchWin> & batch, int lane = 0);
+    void fwd_prepare(const std::vector<BatchWin> & batch, int lane = 0, bool do_engram = true);
     void fwd_launch(cudaEvent_t after);
     void fwd_service();
     void fwd_end();
@@ -256,8 +276,9 @@ private:
     CpuExpertPool * cpu_ = &own_cpu_;
     EngineOptions opt_;
     VramBudget budget_;
-    cudaStream_t st_ = nullptr, st_commit_ = nullptr;
+    cudaStream_t st_ = nullptr, st_commit_ = nullptr, st_aux_ = nullptr;
     cudaEvent_t ev_verified_ = nullptr, ev_committed_ = nullptr;
+    cudaEvent_t ev_aux0_ = nullptr, ev_aux1_ = nullptr;
     bool commit_inflight_ = false;
 
     // the decode forward
@@ -269,7 +290,8 @@ private:
     void head(int T);
     void service_cpu(uint32_t seq, int T);
     void enqueue_commit(int c);
-    void engram_gather();
+    void engram_advise();
+    void engram_gather(bool do_advise = true, bool use_pool = true);
     void engram_hash(int e, const std::vector<int32_t> & hist, int p, uint64_t * rows) const;
     void quantize_rows(const float * x, int64_t ldx, int T, int64_t cols, ActQ8 & a) { quantize_act(x, ldx, T, cols, a, st_); }
 
@@ -535,8 +557,17 @@ private:
     // CPU pool is shared, its scale lives on the first stage)
     double pf_pcie_us_mb_ = 0;
     double pf_cpu_scale_ = 1.0;
+    std::atomic<int> pf_active_stages_{0};
+    std::vector<uint32_t> pf_prompt_counts_;   // [n_layer * n_expert] routing histogram collected during prefill()
+    struct OpProf {
+        double engram = 0, hc_attn = 0, attn_qkv = 0, attn_idx = 0, attn_sdpa = 0, attn_o = 0;
+        double hc_ffn = 0, moe_route = 0, moe_cpu = 0, moe_shared = 0, moe_hits = 0, moe_reduce = 0, xfer = 0;
+        int steps = 0;
+    } op_prof_;
     static constexpr int kPfWaves = 32;
     struct {
+        // Shared backing slab aliasing non-overlapping Phase A (attention/engram/shared) and Phase B (MoE) scratch
+        DevBuf<uint8_t> scratch;
         // group-sized (pf_group_ rows)
         DevBuf<float> res, xn, pre_a, pre_b, post, comb, shared, moe, cpu, rlog, w, w2;
         DevBuf<int32_t> ids, perm, inv, ids2;    // ids2: the next layer's routing guessed from this layer's input

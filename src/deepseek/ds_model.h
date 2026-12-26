@@ -75,10 +75,10 @@ struct DsModel {
     // dense weights of layers [l0, l1) to the current device; the token table with `embd`, the head with `head`;
     // every layer's expert sources either way. engram_path: the tables' GGUF (empty: beside the model, named
     // by deepseek41.engram.file).
-    // x0 >= 0: also the dense weights of layers [x0, l0) (a stage's prompt-only layers, docs/PREFILL-SKIP-PLAN.md 2b)
+    // x0 >= 0: also the dense weights of layers [x0, x1) (x1 < 0 defaults to l0; prompt-only helper layers)
     void load(const std::string & path, const std::string & engram_path, bool verbose, int l0 = 0, int l1 = -1,
-              bool embd = true, bool head = true, int x0 = -1);
-    int x0 = -1;   // the prompt-only layers [x0, l0) (-1: none)
+              bool embd = true, bool head = true, int x0 = -1, int x1 = -1);
+    int x0 = -1, x1 = -1;   // the prompt-only layers [x0, x1) (-1: none)
     ~DsModel();
 
     // The prompt-only layers' weights kept in pinned host memory between long prompts (docs/PREFILL-V2.md, item 3):

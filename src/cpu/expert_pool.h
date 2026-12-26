@@ -155,11 +155,13 @@ private:
     std::vector<uint8_t> xq_;      // per used token: x quantized for the gate/up vec_dot type
     std::vector<int8_t> xq_sep_;   // separated Q8_0 activations: contiguous int8 quants [nu * E]
     std::vector<float> xd_sep_;    // separated Q8_0 activations: pre-converted fp32 scales [nu * (E/32)]
+    std::vector<int32_t> xs12_sep_;// separated Q8_0 bias-12 block sums [nu * (E/32)] for MXFP4
     std::vector<int> tok_slot_;    // token -> its row of xq_ (-1: no task)
     std::vector<float> gu_;        // per task: [2*n_ff]
     std::vector<uint8_t> hq_;      // per task: h quantized for the down product
     std::vector<int8_t> hq_sep_;   // separated Q8_0 hidden activations [nt * F]
     std::vector<float> hd_sep_;    // separated Q8_0 hidden scales [nt * (F/32)]
+    std::vector<int32_t> hs12_sep_;// separated Q8_0 hidden bias-12 block sums [nt * (F/32)] for MXFP4
     std::unique_ptr<std::atomic<int>[]> rows_done_;
     std::vector<std::vector<int>> groups_;   // tasks of the same expert
     std::vector<int> exp_grp_;               // expert -> group index (-1 when absent), O(1) grouping

@@ -103,9 +103,11 @@ void Engine::prefill_alloc(int N) {
     // fp16 copies of a group of experts' gate/up/down (the grouped-GEMM path)
     p.wexp_experts = 32;
     if (!pf_tc_) p.wexp.alloc((size_t) p.wexp_experts * 3 * F * E);
-    if (c.ple_layer >= 0 && owns(c.ple_layer))
-        CUDA_CHECK(cudaHostAlloc((void **) &p.ple_rows, (size_t) N * c.ple_heads() * model_.ple_table->row_bytes(),
-                                 cudaHostAllocMapped));
+    if (c.ple_layer >= 0 && owns(c.ple_layer)) {
+        const size_t ple_b = (size_t) N * c.ple_heads() * model_.ple_table->row_bytes();
+        CUDA_CHECK(cudaHostAlloc((void **) &p.ple_rows, ple_b, cudaHostAllocMapped));
+        p.ple_rows_dev.alloc(ple_b);
+    }
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_ids, (size_t) N * k * 4, 0));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_perm, (size_t) N * k * 4, 0));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_inv, (size_t) N * k * 4, 0));
@@ -287,35 +289,75 @@ void Engine::pf_ple(int il, int N) {
     auto & p = pf_;
     const TensorRef & tab = *model_.ple_table;
     const size_t rb = tab.row_bytes();
-    // host: the n-gram rows of the chunk
+    // host: the n-gram rows of the chunk — parallelized across the spinning CPU pool with software prefetching
+    // to eliminate single-threaded TLB/DRAM stall on 38 GiB BF16 PLE tables.
     const double t0 = now_ms();
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
-    for (int t = 0; t < N; ++t) {
-        const int ps = pos0 + t;
-        int64_t ctx[8];
-        ctx[0] = vocab_id(cur_->history[ps]);
-        bool cut = false;
-        for (int s = 1; s < c.ple_ngram; ++s) {
-            const int q = ps - s;
-            const int64_t tok = (cut || q < 0) ? -1 : vocab_id(cur_->history[q]);
-            cut = cut || tok < 0 || tok == c.ple_eos;
-            ctx[s] = cut ? c.ple_eos : tok;
-        }
-        for (int n = 2; n <= c.ple_ngram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * c.ple_mult[0];
-            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * c.ple_mult[j];
-            for (int g = 0; g < c.ple_heads_per_ngram; ++g) {
-                const int h = (n - 2) * c.ple_heads_per_ngram + g;
-                const uint64_t row = mixed % c.ple_vocab[h] + c.ple_offset[h];
-                memcpy(p.ple_rows + ((size_t) t * ph + h) * rb, tab.data + row * rb, rb);
+    auto gather_range = [&](int t_beg, int t_end) {
+        for (int t = t_beg; t < t_end; ++t) {
+            const int ps = pos0 + t;
+            int64_t ctx[8];
+            ctx[0] = vocab_id(cur_->history[ps]);
+            bool cut = false;
+            for (int s = 1; s < c.ple_ngram; ++s) {
+                const int q = ps - s;
+                const int64_t tok = (cut || q < 0) ? -1 : vocab_id(cur_->history[q]);
+                cut = cut || tok < 0 || tok == c.ple_eos;
+                ctx[s] = cut ? c.ple_eos : tok;
+            }
+            // Prefetch next token's n-gram rows while copying this token's rows
+            if (t + 2 < t_end) {
+                const int ps2 = pos0 + t + 2;
+                int64_t ctx2[8];
+                ctx2[0] = vocab_id(cur_->history[ps2]);
+                bool cut2 = false;
+                for (int s = 1; s < c.ple_ngram; ++s) {
+                    const int q = ps2 - s;
+                    const int64_t tok = (cut2 || q < 0) ? -1 : vocab_id(cur_->history[q]);
+                    cut2 = cut2 || tok < 0 || tok == c.ple_eos;
+                    ctx2[s] = cut2 ? c.ple_eos : tok;
+                }
+                for (int n = 2; n <= c.ple_ngram; ++n) {
+                    uint64_t mixed = (uint64_t) ctx2[0] * c.ple_mult[0];
+                    for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx2[j] * c.ple_mult[j];
+                    for (int g = 0; g < c.ple_heads_per_ngram; ++g) {
+                        const int h = (n - 2) * c.ple_heads_per_ngram + g;
+                        const uint64_t row = mixed % c.ple_vocab[h] + c.ple_offset[h];
+                        __builtin_prefetch(tab.data + row * rb, 0, 0);
+                    }
+                }
+            }
+            for (int n = 2; n <= c.ple_ngram; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * c.ple_mult[0];
+                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * c.ple_mult[j];
+                for (int g = 0; g < c.ple_heads_per_ngram; ++g) {
+                    const int h = (n - 2) * c.ple_heads_per_ngram + g;
+                    const uint64_t row = mixed % c.ple_vocab[h] + c.ple_offset[h];
+                    memcpy(p.ple_rows + ((size_t) t * ph + h) * rb, tab.data + row * rb, rb);
+                }
             }
         }
+    };
+    if (N >= 64 && cpu_->threads() > 1) {
+        cpu_->parallel([&](int part, int nparts) {
+            const int tb = (int) ((int64_t) N * part / nparts);
+            const int te = (int) ((int64_t) N * (part + 1) / nparts);
+            gather_range(tb, te);
+        });
+    } else {
+        gather_range(0, N);
     }
     {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
         head_->times.ple_ms += now_ms() - t0;
     }
-    QMat rows{p.ple_rows, (int) tab.type, (int64_t) N * ph, tab.ne[0], rb};
+    const size_t ple_bytes = (size_t) N * ph * rb;
+    const uint8_t * ple_dev_src = p.ple_rows;
+    if (p.ple_rows_dev.p && p.ple_rows_dev.n >= ple_bytes) {
+        CUDA_CHECK(cudaMemcpyAsync(p.ple_rows_dev.p, p.ple_rows, ple_bytes, cudaMemcpyHostToDevice, st_));
+        ple_dev_src = p.ple_rows_dev.p;
+    }
+    QMat rows{ple_dev_src, (int) tab.type, (int64_t) N * ph, tab.ne[0], rb};
     rows.scale = model_.ple_scale;
     dequant_rows(rows, 0, (int64_t) N * ph, p.ple_emb, st_);
     const int D = ph * c.ple_dim;
@@ -358,10 +400,16 @@ void Engine::pf_attn(int il, int N) {
     auto & p = pf_;
     const int pos0 = pf_pos0_ >= 0 ? pf_pos0_ : pos() - N;
     const int n_tot = pos0 + N;
-    const bool bnkv_single_stage = kv_bnkv() && n_tot <= kQsaBnkvStageToks;
-    const bool bnkv_tiled_stage = kv_bnkv() && n_tot > kQsaBnkvStageToks;
-    const half * kc_pf = bnkv_single_stage ? p.bnkv_stage_k.p : (kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p);
-    const half * vc_pf = bnkv_single_stage ? p.bnkv_stage_v.p : (kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p);
+    const bool use_mirror = kv_bnkv() && pf_mirror_cap_ >= n_tot && si_ < (int) pf_mirror_k_.size() &&
+                            pf_mirror_k_[si_].mapped() >= (size_t) n_tot * Hkv * D * sizeof(half);
+    const bool bnkv_single_stage = !use_mirror && kv_bnkv() && n_tot <= kQsaBnkvStageToks;
+    const bool bnkv_tiled_stage = !use_mirror && kv_bnkv() && n_tot > kQsaBnkvStageToks;
+    const half * kc_pf = use_mirror ? pf_mirror_k_[si_].as<half>()
+                         : bnkv_single_stage ? p.bnkv_stage_k.p
+                         : (kv_bnkv() ? cur_->bnkv[si_].host_k : cur_->kc[si_].p);
+    const half * vc_pf = use_mirror ? pf_mirror_v_[si_].as<half>()
+                         : bnkv_single_stage ? p.bnkv_stage_v.p
+                         : (kv_bnkv() ? cur_->bnkv[si_].host_v : cur_->vc[si_].p);
     auto attention_prefill_rows = [&](int t0, int t1) {
         CUDA_CHECK(cudaMemsetAsync(p.nsel.p, 0, 64 * 4, st_));
         if (bnkv_tiled_stage)
@@ -396,7 +444,11 @@ void Engine::pf_attn(int il, int N) {
                                      bnkv_sc_.sal_scratch, st_);
         }
         if (lb.needs_dequant_prefill()) { lb.pf_k = p.k; lb.pf_v = p.v; lb.pf_pos0 = pos0; lb.pf_n = N; lb.pf_ldk = 0; lb.pf_ldv = 0; }
-        if (bnkv_single_stage) {
+        if (use_mirror) {
+            const size_t off = (size_t) pos0 * Hkv * D;
+            bnkv_copy_f32_to_f16(p.k, p.v, pf_mirror_k_[si_].as<half>() + off, pf_mirror_v_[si_].as<half>() + off,
+                                 N, Hkv, D, st_);
+        } else if (bnkv_single_stage) {
             if (lb.needs_dequant_prefill()) {
                 bnkv_dequant_to_f16(lb, Hkv, D, 0, n_tot, p.bnkv_stage_k.p, p.bnkv_stage_v.p, st_);
             } else {
@@ -809,7 +861,7 @@ void Engine::prefill_chunk(const int32_t * tokens, int N, bool need_head) {
 
 // This stage's part of a prompt chunk: embeddings (first stage) or the previous stage's residual rows, its layers,
 // then the head on the last token (last stage) or the rows out to the next stage.
-void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool need_head) {
+void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool need_head, bool sync) {
     DeviceScope ds(dev_);
     const double t0 = now_ms();
     join_commit_here();
@@ -884,7 +936,7 @@ void Engine::prefill_chunk_here(const int32_t * tokens, int N, int buf, bool nee
     } else {
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
     }
-    CUDA_CHECK(cudaStreamSynchronize(st_));
+    if (sync) CUDA_CHECK(cudaStreamSynchronize(st_));
     last_T = 1;
     pf_ms_ += now_ms() - t0;
     pf_tokens_ += N;
