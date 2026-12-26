@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <sys/mman.h>
 
 #include "core/util.h"
 #include "ggml.h"
@@ -222,6 +223,52 @@ void ExpertCache::fill_blobs(const std::vector<uint8_t *> & dst, const std::vect
     }
 }
 
+ExpertCache::LentSet::~LentSet() {
+    if (pool) {
+        if (pinned) cudaHostUnregister(pool);
+        munmap(pool, cap);
+        pool = nullptr;
+        cap = 0;
+        pinned = false;
+    }
+}
+
+bool ExpertCache::LentSet::prealloc(size_t bytes, bool pin) {
+    if (bytes == 0) return true;
+    const size_t alloc_b = (bytes + (16ull << 20) - 1) & ~((16ull << 20) - 1);
+    if (pool && cap >= alloc_b && (!pin || pinned)) return true;
+    if (pool) {
+        if (pinned) cudaHostUnregister(pool);
+        munmap(pool, cap);
+        pool = nullptr;
+        cap = 0;
+        pinned = false;
+    }
+    void * p = mmap(nullptr, alloc_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    madvise(p, alloc_b, MADV_NOHUGEPAGE);
+    constexpr int kTouchTh = 16;
+    std::vector<std::thread> th;
+    th.reserve(kTouchTh);
+    for (int t = 0; t < kTouchTh; ++t) {
+        const size_t a = (alloc_b * (size_t) t / kTouchTh) & ~(size_t) 4095;
+        const size_t b = (alloc_b * (size_t) (t + 1) / kTouchTh) & ~(size_t) 4095;
+        th.emplace_back([p, a, b]() {
+            volatile uint8_t * q = (volatile uint8_t *) p;
+            for (size_t off = a; off < b; off += 4096) q[off] = 0;
+        });
+    }
+    for (auto & t : th) t.join();
+    pool = (uint8_t *) p;
+    cap = alloc_b;
+    pinned = false;
+    if (pin) {
+        if (cudaHostRegister(pool, cap, cudaHostRegisterPortable) == cudaSuccess) pinned = true;
+        else cudaGetLastError();
+    }
+    return true;
+}
+
 ExpertCache::~ExpertCache() {
     if (copier_.joinable()) {
         {
@@ -232,17 +279,23 @@ ExpertCache::~ExpertCache() {
         copier_.join();
     }
     if (copy_) cudaStreamSynchronize(copy_);
+    if (copy_d2h_) cudaStreamSynchronize(copy_d2h_);
     if (xchg_done_) cudaEventDestroy(xchg_done_);
     for (auto & x : xs_) {
         if (x->d2h_done) cudaEventDestroy(x->d2h_done);
         if (x->done) cudaEventDestroy(x->done);
     }
-    if (lend_pool_) std::free(lend_pool_);
+    if (counts_host_) cudaFreeHost(counts_host_);
+    for (int i = 0; i < 2; ++i) {
+        if (lend_bounce_[i]) cudaFreeHost(lend_bounce_[i]);
+        if (lend_ev_[i]) cudaEventDestroy(lend_ev_[i]);
+    }
     if (swap_stage_) cudaFree(swap_stage_);
     if (swap_ptrs_) cudaFree(swap_ptrs_);
     if (stage_) cudaFree(stage_);
     if (dst_ptrs_) cudaFree(dst_ptrs_);
     for (auto & p : pending_) cudaEventDestroy(p.done);
+    if (copy_d2h_) cudaStreamDestroy(copy_d2h_);
     if (copy_) cudaStreamDestroy(copy_);
     if (slot_of_dev_) cudaFree(slot_of_dev_);
 }
@@ -284,6 +337,8 @@ void ExpertCache::adapt_init(int max_swaps) {
     if (copy_) return;
     const size_t NN = (size_t) n_layer_ * n_expert_;
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_d2h_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaHostAlloc((void **) &counts_host_, NN * sizeof(uint32_t), cudaHostAllocDefault));
     // the staging for swaps in flight is allocated outside the VRAM budget: skipped completely when every owned
     // layer is already stored in R-layout inside st_ (zero-repack direct DMA into the cache slot)
     swap_n_ = std::max(max_swaps, 1);
@@ -304,14 +359,14 @@ void ExpertCache::adapt_init(int max_swaps) {
 // decayed routing frequency: what the cache follows
 void ExpertCache::update_scores(const uint32_t * counts_dev, cudaStream_t s) {
     const size_t NN = (size_t) n_layer_ * n_expert_;
-    std::vector<uint32_t> now(NN);
-    CUDA_CHECK(cudaMemcpyAsync(now.data(), counts_dev, NN * 4, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(counts_host_, counts_dev, NN * 4, cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     for (size_t i = 0; i < NN; ++i) {
-        const uint32_t d = now[i] - last_counts_[i];
+        const uint32_t v = counts_host_[i];
+        const uint32_t d = v - last_counts_[i];
         score_[i] = score_[i] * 0.97f + (float) d;
+        last_counts_[i] = v;
     }
-    last_counts_.swap(now);
 }
 
 // per layer: the hottest non-resident expert vs the coldest resident one (an empty slot first), best gains first
@@ -437,7 +492,7 @@ void ExpertCache::copier_main() {
 }
 
 int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int max_swaps, ExpertStore & store) {
-    if (lent_) throw std::runtime_error("expert cache: adapt_exchange called while cache pages are lent");
+    if (lent_depth_ > 0) throw std::runtime_error("expert cache: adapt_exchange called while cache pages are lent");
     adapt_init(max_swaps);
     xstore_ = &store;
     if (!copier_.joinable()) copier_ = std::thread([this] { copier_main(); });
@@ -486,7 +541,8 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         if (!src) throw std::runtime_error("expert cache: the incoming expert has no host copy");
         uint8_t * dst = layer_base_[x.il] + (size_t) x.slot * sb_[x.il];
         if (store.is_rlay(x.il)) {
-            moe_copy_direct(dst, src, sb_[x.il], copy_);
+            // Single full-speed H2D DMA on copy_ (no chunk-yield kernel bubbles: wait_exchanges guards overlap).
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, sb_[x.il], cudaMemcpyHostToDevice, copy_));
         } else {
             const Config & cf = m_->cfg;
             const LayerWeights & L = m_->layers[x.il];
@@ -520,12 +576,12 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         if (out >= 0) {
             busy_[(size_t) c.il * n_expert_ + out] = 1;
             if (store.is_rlay(c.il)) {
-                // Direct VRAM -> pinned RAM D2H copy (identical R-layout: 1.4 ms PCIe vs 20+ ms NVMe + CPU repack!)
+                // Direct VRAM -> pinned RAM D2H copy on dedicated copy_d2h_ stream (full-duplex with Step 2 H2D!).
                 const uint8_t * vsrc = layer_base_[c.il] + (size_t) c.slot * sb_[c.il];
                 uint8_t * hdst = store.blob_mut(c.il, blob);
-                CUDA_CHECK(cudaMemcpyAsync(hdst, vsrc, sb_[c.il], cudaMemcpyDeviceToHost, copy_));
+                CUDA_CHECK(cudaMemcpyAsync(hdst, vsrc, sb_[c.il], cudaMemcpyDeviceToHost, copy_d2h_));
                 CUDA_CHECK(cudaEventCreateWithFlags(&x->d2h_done, cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventRecord(x->d2h_done, copy_));
+                CUDA_CHECK(cudaEventRecord(x->d2h_done, copy_d2h_));
             } else {
                 std::lock_guard<std::mutex> lk(hq_mu_);
                 hq_.push_back(x.get());
@@ -735,6 +791,14 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
     CUDA_CHECK(cudaMalloc(&slot_of_dev_, slot_of_host_.size() * 4));
     CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_, slot_of_host_.data(), slot_of_host_.size() * 4, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
+    active_slots_.resize(n_layer_, 0);
+    lent_blob_of_.assign(n_layer_, {});
+    lent_pinned_of_.assign(n_layer_, {});
+    for (int l = 0; l < n_layer_; ++l) {
+        active_slots_[l] = (int) slot_expert_[l].size();
+        lent_blob_of_[l].assign(slot_expert_[l].size(), nullptr);
+        lent_pinned_of_[l].assign(slot_expert_[l].size(), 0);
+    }
     if (profile_fill)
         fprintf(stderr, "bnk: expert cache fill layers %d-%d: %.3f s\n",
                 l0_, l1_ - 1, (now_ms() - fill_start) / 1000.0);
@@ -776,7 +840,7 @@ MoeLayerDesc ExpertCache::desc_cold(int il, int g) const {
 }
 
 size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
-    if (lent_) throw std::runtime_error("expert cache: shrink called while cache pages are lent");
+    if (lent_depth_ > 0) throw std::runtime_error("expert cache: shrink called while cache pages are lent");
     static const bool tm = getenv("BNK_PF_TIMING") != nullptr;
     const double t0 = tm ? now_ms() : 0;
     finish_pending(s, true);
@@ -999,14 +1063,18 @@ void ExpertCache::reserve_spare(int il, int n) {
     layer_buf_[il].ensure((slot_expert_[il].size() + n) * sb_[il]);
 }
 
-size_t ExpertCache::lend(size_t need, std::vector<LentLayer> & out, cudaStream_t s) {
+size_t ExpertCache::lend(size_t need, LentSet & out, cudaStream_t s) {
     if (need == 0) return 0;
     wait_exchanges(s);
     finish_pending(s, true);
     if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));
+    if (copy_d2h_) CUDA_CHECK(cudaStreamSynchronize(copy_d2h_));
     CUDA_CHECK(cudaStreamSynchronize(s));
-    size_t freed = 0;
+    size_t freed = 0, total_save = 0;
     const size_t piece = vmem_bulk_piece();
+    // Always lend from l1_-1 down:
+    //  - GPU 0 (0..13): lends from layers 13, 12 (helper GPU 1's slack layers), keeping bottleneck layers 0..7 100% resident!
+    //  - GPU 1 (14..27) & GPU 2 (28..39): lends exclusively from skipped layers (21..39), zero active prefill layers touched!
     for (int il = l1_ - 1; il >= l0_ && freed < need; --il) {
         const size_t mapped = layer_buf_[il].mapped();
         const size_t keep_min = vmem_round(sb_[il]);
@@ -1020,52 +1088,131 @@ size_t ExpertCache::lend(size_t need, std::vector<LentLayer> & out, cudaStream_t
         }
         if (actual_kept >= mapped) continue;
         const size_t want = mapped - actual_kept;
-        out.push_back(LentLayer{il, mapped, actual_kept, want, freed});
+        const int new_active = std::min(active_slots_[il], (int) (actual_kept / sb_[il]));
+        const size_t save_from = std::min(actual_kept, (size_t) new_active * sb_[il]);
+        const size_t save_len = mapped - save_from;
+        out.layers.push_back(LentLayer{il, mapped, actual_kept, save_from, save_len, total_save, active_slots_[il]});
         freed += want;
+        total_save += save_len;
     }
     if (freed == 0) return 0;
-    if (freed > lend_pool_cap_) {
-        if (lend_pool_) std::free(lend_pool_);
-        lend_pool_ = (uint8_t *) std::malloc(freed);
-        if (!lend_pool_) { lend_pool_cap_ = 0; out.clear(); return 0; }
-        lend_pool_cap_ = freed;
-        // Pre-fault all 4 KiB pages in parallel across 16 threads (~10 ms vs ~600 ms serialized in CUDA driver)
-        const int nth = 16;
-        std::vector<std::thread> th;
-        th.reserve(nth);
-        for (int t = 0; t < nth; ++t) {
-            const size_t b0 = (freed * (size_t) t) / nth;
-            const size_t b1 = (freed * (size_t) (t + 1)) / nth;
-            th.emplace_back([&, b0, b1]() {
-                for (size_t off = b0; off < b1; off += 4096) lend_pool_[off] = 0;
-            });
+    if (total_save > out.cap) {
+        if (!out.prealloc(total_save, out.pinned)) {
+            out.layers.clear();
+            return 0;
         }
-        for (auto & t : th) t.join();
     }
-    for (const LentLayer & L : out)
-        CUDA_CHECK(cudaMemcpyAsync(lend_pool_ + L.buf_off, layer_buf_[L.il].as<uint8_t>() + L.kept, L.len,
-                                   cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    for (const LentLayer & L : out) layer_buf_[L.il].shrink_to(L.kept);
-    lent_ = true;
+    if (out.pinned) {
+        // Fast path: pre-pinned pool -> direct 12.5 GB/s GPU->Host DMA with zero bounce memcpy!
+        for (const LentLayer & L : out.layers) {
+            const uint8_t * dbase = layer_buf_[L.il].as<uint8_t>() + L.save_from;
+            CUDA_CHECK(cudaMemcpyAsync(out.pool + L.buf_off, dbase, L.save_len, cudaMemcpyDeviceToHost, s));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    } else {
+        // Fallback: unpinned anonymous mmap streamed through a tiny 2x16 MiB pinned DMA bounce buffer.
+        constexpr size_t kBounce = 16ull << 20;
+        for (int i = 0; i < 2; ++i) {
+            if (!lend_bounce_[i]) CUDA_CHECK(cudaHostAlloc((void **) &lend_bounce_[i], kBounce, cudaHostAllocPortable));
+            if (!lend_ev_[i]) CUDA_CHECK(cudaEventCreateWithFlags(&lend_ev_[i], cudaEventDisableTiming));
+        }
+        struct Seg { uint8_t * dst; const uint8_t * src; size_t len; };
+        std::vector<Seg> segs;
+        for (const LentLayer & L : out.layers) {
+            const uint8_t * dbase = layer_buf_[L.il].as<uint8_t>() + L.save_from;
+            for (size_t off = 0; off < L.save_len; off += kBounce) {
+                const size_t n = std::min(kBounce, L.save_len - off);
+                segs.push_back({out.pool + L.buf_off + off, dbase + off, n});
+            }
+        }
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const int b = (int) (i & 1);
+            CUDA_CHECK(cudaMemcpyAsync(lend_bounce_[b], segs[i].src, segs[i].len, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaEventRecord(lend_ev_[b], s));
+            if (i > 0) {
+                const int pb = (int) ((i - 1) & 1);
+                CUDA_CHECK(cudaEventSynchronize(lend_ev_[pb]));
+                memcpy(segs[i - 1].dst, lend_bounce_[pb], segs[i - 1].len);
+            }
+        }
+        if (!segs.empty()) {
+            const int lb = (int) ((segs.size() - 1) & 1);
+            CUDA_CHECK(cudaEventSynchronize(lend_ev_[lb]));
+            memcpy(segs.back().dst, lend_bounce_[lb], segs.back().len);
+        }
+    }
+    for (const LentLayer & L : out.layers) {
+        layer_buf_[L.il].shrink_to(L.kept);
+        const int new_active = (int) (L.save_from / sb_[L.il]);
+        for (int sl = new_active; sl < L.prev_active; ++sl) {
+            lent_blob_of_[L.il][sl] = out.pool + L.buf_off + ((size_t) sl * sb_[L.il] - L.save_from);
+            lent_pinned_of_[L.il][sl] = out.pinned ? 1 : 0;
+        }
+        active_slots_[L.il] = new_active;
+    }
+    ++lent_depth_;
     return freed;
 }
 
-void ExpertCache::restore_lent(std::vector<LentLayer> & in, cudaStream_t s) {
-    if (in.empty()) return;
-    for (const LentLayer & L : in) {
+void ExpertCache::restore_lent(LentSet & in, cudaStream_t s) {
+    if (in.layers.empty()) return;
+    if (in.pinned) {
+        for (auto it = in.layers.rbegin(); it != in.layers.rend(); ++it) {
+            const LentLayer & L = *it;
+            layer_buf_[L.il].ensure(L.orig);
+            const size_t off_in_save = L.kept - L.save_from;
+            const size_t copy_len = L.orig - L.kept;
+            uint8_t * dbase = layer_buf_[L.il].as<uint8_t>() + L.kept;
+            const uint8_t * sbase = in.pool + L.buf_off + off_in_save;
+            CUDA_CHECK(cudaMemcpyAsync(dbase, sbase, copy_len, cudaMemcpyHostToDevice, s));
+            const int old_active = (int) (L.save_from / sb_[L.il]);
+            for (int sl = old_active; sl < L.prev_active; ++sl) {
+                lent_blob_of_[L.il][sl] = nullptr;
+                lent_pinned_of_[L.il][sl] = 0;
+            }
+            active_slots_[L.il] = L.prev_active;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        in.layers.clear();
+        if (lent_depth_ > 0) --lent_depth_;
+        return;
+    }
+    constexpr size_t kBounce = 16ull << 20;
+    struct Seg { uint8_t * dst; const uint8_t * src; size_t len; };
+    std::vector<Seg> segs;
+    for (auto it = in.layers.rbegin(); it != in.layers.rend(); ++it) {
+        const LentLayer & L = *it;
         layer_buf_[L.il].ensure(L.orig);
-        CUDA_CHECK(cudaMemcpyAsync(layer_buf_[L.il].as<uint8_t>() + L.kept, lend_pool_ + L.buf_off, L.len,
-                                   cudaMemcpyHostToDevice, s));
+        const size_t off_in_save = L.kept - L.save_from;
+        const size_t copy_len = L.orig - L.kept;
+        uint8_t * dbase = layer_buf_[L.il].as<uint8_t>() + L.kept;
+        const uint8_t * sbase = in.pool + L.buf_off + off_in_save;
+        for (size_t off = 0; off < copy_len; off += kBounce) {
+            const size_t n = std::min(kBounce, copy_len - off);
+            segs.push_back({dbase + off, sbase + off, n});
+        }
+        const int old_active = (int) (L.save_from / sb_[L.il]);
+        for (int sl = old_active; sl < L.prev_active; ++sl) {
+            lent_blob_of_[L.il][sl] = nullptr;
+            lent_pinned_of_[L.il][sl] = 0;
+        }
+        active_slots_[L.il] = L.prev_active;
+    }
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const int b = (int) (i & 1);
+        if (i >= 2) CUDA_CHECK(cudaEventSynchronize(lend_ev_[b]));
+        memcpy(lend_bounce_[b], segs[i].src, segs[i].len);
+        CUDA_CHECK(cudaMemcpyAsync(segs[i].dst, lend_bounce_[b], segs[i].len, cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaEventRecord(lend_ev_[b], s));
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
-    in.clear();
-    lent_ = false;
+    in.layers.clear();
+    if (lent_depth_ > 0) --lent_depth_;
 }
 
 int ExpertCache::warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
                                     ExpertStore & store, std::mutex * store_mu) {
-    if (lent_) throw std::runtime_error("expert cache: warmup_from_counts called while cache pages are lent");
+    if (lent_depth_ > 0) throw std::runtime_error("expert cache: warmup_from_counts called while cache pages are lent");
     if (max_per_layer <= 0 || counts.size() < (size_t) n_layer_ * n_expert_) return 0;
     wait_exchanges(s);
     finish_pending(s, true);

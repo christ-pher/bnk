@@ -62,6 +62,44 @@ __device__ __forceinline__ void mma_weights_u(const Unpacked & u, uint32_t (&w)[
     }
 }
 
+// Direct zero-LUT MXFP4 (E2M1 + E8M0) -> 16 FP16 pairs (half2):
+// Every 4-bit E2M1 nibble n in [0..15] satisfies ((n & 8) << 12) | ((n & 7) << 9) == E2M1(n) * 2^-14 as an exact
+// IEEE-754 FP16 value (including 0.0 and subnormal 0.5*2^-14). Multiplying by 2^(e - 127 + 14) = 2^(e - 113)
+// recovers E2M1(n) * 2^(e - 127) with zero LUTs, zero int8 intermediates, and 3.6x fewer instructions.
+__device__ __forceinline__ void mma_weights_mxfp4_raw(uint4 q, uint32_t e, uint32_t (&w)[16]) {
+    const uint32_t x[4] = {q.x, q.y, q.z, q.w};
+    const bool normal = (e >= 99u && e <= 128u);
+    const uint32_t dh = normal ? ((e - 98u) << 10) : (e > 128u ? 0x7400u : 0u);   // 2^(e-113) or 2^14 or 0
+    const uint32_t dh2 = dh | (dh << 16);
+    const half2 d = *(const half2 *) &dh2;
+    const uint32_t d_hi_bits = e > 128u ? (e < 143u ? ((e - 112u) << 10) : 0x7bffu) : 0x3c00u;
+    const uint32_t d_hi2 = d_hi_bits | (d_hi_bits << 16);
+    const half2 d_hi = *(const half2 *) &d_hi2;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t u01 = __byte_perm(x[i], 0u, 0x4140u);
+        const uint32_t u23 = __byte_perm(x[i], 0u, 0x4342u);
+        const uint32_t l0 = ((u01 & 0x00080008u) << 12) | ((u01 & 0x00070007u) << 9);
+        const uint32_t l1 = ((u23 & 0x00080008u) << 12) | ((u23 & 0x00070007u) << 9);
+        const uint32_t h0 = ((u01 & 0x00800080u) << 8)  | ((u01 & 0x00700070u) << 5);
+        const uint32_t h1 = ((u23 & 0x00800080u) << 8)  | ((u23 & 0x00700070u) << 5);
+        half2 fl0 = __hmul2(*(const half2 *) &l0, d);
+        half2 fl1 = __hmul2(*(const half2 *) &l1, d);
+        half2 fh0 = __hmul2(*(const half2 *) &h0, d);
+        half2 fh1 = __hmul2(*(const half2 *) &h1, d);
+        if (e > 128u) {
+            fl0 = __hmul2(fl0, d_hi);
+            fl1 = __hmul2(fl1, d_hi);
+            fh0 = __hmul2(fh0, d_hi);
+            fh1 = __hmul2(fh1, d_hi);
+        }
+        w[2 * i]     = h2u(fl0);
+        w[2 * i + 1] = h2u(fl1);
+        w[8 + 2 * i]     = h2u(fh0);
+        w[8 + 2 * i + 1] = h2u(fh1);
+    }
+}
+
 // a row's sub-block sb (R layout, or plain fp16 rows for QT_F16) as A fragments
 template <int FMT>
 __device__ __forceinline__ void mma_weights(const uint8_t * row, const ROff & o, int sb, uint32_t (&w)[16]) {
@@ -69,6 +107,10 @@ __device__ __forceinline__ void mma_weights(const uint8_t * row, const ROff & o,
         const uint4 * wp = (const uint4 *) (row + (size_t) sb * 64);
 #pragma unroll
         for (int i = 0; i < 4; ++i) ((uint4 *) w)[i] = __ldg(wp + i);
+    } else if constexpr (FMT == QT_MXFP4) {
+        const uint4 q = __ldg((const uint4 *) (row + o.a + 16 * sb));
+        const uint32_t e = (uint32_t) __ldg(row + o.b + sb);
+        mma_weights_mxfp4_raw(q, e, w);
     } else if constexpr (FMT == QT_Q8_0) {
         const uint4 a = __ldg((const uint4 *) (row + o.a + 32 * sb));
         const uint4 b = __ldg((const uint4 *) (row + o.a + 32 * sb + 16));

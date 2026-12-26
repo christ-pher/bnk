@@ -95,13 +95,41 @@ public:
     // Free the init-time ggml staging buffer (safe for engines like DsEngine that never call grow() after init).
     void release_init_stage();
 
-    // Temporarily lend `need` bytes of VRAM from tail cache pages to pinned host RAM (e.g. for a 3-GPU prompt
-    // helper on a stage whose owned layers are idle during skipped prefill groups), then restore losslessly to
-    // the exact same virtual addresses so CUDA graphs and resident counts remain untouched.
-    struct LentLayer { int il; size_t orig, kept, len; size_t buf_off; };
-    size_t lend(size_t need, std::vector<LentLayer> & out, cudaStream_t s);
-    void restore_lent(std::vector<LentLayer> & in, cudaStream_t s);
-    bool is_lent() const { return lent_; }
+    // Temporarily lend `need` bytes of VRAM from tail cache pages to pinned host RAM (e.g. for elastic prefill
+    // workspaces or 3-GPU prompt helpers), then restore losslessly to the exact same virtual addresses so CUDA
+    // graphs and resident counts remain untouched. Supports nested LentSets (e.g. pf_lent_ + help_lent_) and
+    // exposes complete R-layout host blobs for lent slots so prefill can stream them seamlessly over PCIe.
+    struct LentLayer { int il; size_t orig, kept, save_from, save_len, buf_off; int prev_active; };
+    struct LentSet {
+        std::vector<LentLayer> layers;
+        uint8_t * pool = nullptr;
+        size_t cap = 0;
+        bool pinned = false;
+        ~LentSet();
+        bool prealloc(size_t bytes, bool pin);
+        bool empty() const { return layers.empty(); }
+        size_t bytes() const { size_t b = 0; for (const auto & L : layers) b += L.orig - L.kept; return b; }
+    };
+    size_t lend(size_t need, LentSet & out, cudaStream_t s);
+    void restore_lent(LentSet & in, cudaStream_t s);
+    bool is_lent() const { return lent_depth_ > 0; }
+    // Whether expert e's slot is currently mapped in VRAM (false if not resident OR currently lent out).
+    bool is_resident_now(int il, int e) const {
+        const int sl = slot_of_host_[(size_t) il * n_expert_ + e];
+        return sl >= 0 && (active_slots_.empty() || sl < active_slots_[il]);
+    }
+    // If expert e is resident in this cache but its slot is currently lent to host RAM, returns its complete
+    // contiguous R-layout blob in host RAM; otherwise nullptr.
+    const uint8_t * lent_blob(int il, int e) const {
+        const int sl = slot_of_host_[(size_t) il * n_expert_ + e];
+        if (sl < 0 || active_slots_.empty() || sl < active_slots_[il]) return nullptr;
+        return (size_t) sl < lent_blob_of_[il].size() ? lent_blob_of_[il][sl] : nullptr;
+    }
+    bool lent_blob_pinned(int il, int e) const {
+        const int sl = slot_of_host_[(size_t) il * n_expert_ + e];
+        if (sl < 0 || active_slots_.empty() || sl < active_slots_[il]) return false;
+        return (size_t) sl < lent_pinned_of_[il].size() && lent_pinned_of_[il][sl] != 0;
+    }
     // Prompt-seeded direct-DMA cache warmup: promotes up to `max_per_layer` prompt-hot non-resident experts per
     // owned layer into VRAM via direct VRAM->RAM D2H + RAM->VRAM H2D (zero NVMe I/O when store.is_rlay(il)).
     int warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
@@ -154,6 +182,8 @@ private:
     int32_t * slot_of_dev_ = nullptr;
     // adaptive state
     cudaStream_t copy_ = nullptr;
+    cudaStream_t copy_d2h_ = nullptr;   // separate D2H copy stream so V100 dual copy engines run H2D + D2H full-duplex
+    uint32_t * counts_host_ = nullptr;  // pinned host buffer for update_scores() (zero pageable bounce / heap alloc)
     std::vector<uint32_t> last_counts_;
     std::vector<float> score_;
     struct Pending { int il, slot, expert; bool was_empty; cudaEvent_t done; };
@@ -184,9 +214,12 @@ private:
         cudaEvent_t d2h_done = nullptr;
         cudaEvent_t done = nullptr;
     };
-    uint8_t * lend_pool_ = nullptr;
-    size_t lend_pool_cap_ = 0;
-    bool lent_ = false;
+    int lent_depth_ = 0;
+    uint8_t * lend_bounce_[2] = {nullptr, nullptr};   // 2 x 16 MiB pinned DMA bounce for stall-free lend/restore
+    cudaEvent_t lend_ev_[2] = {nullptr, nullptr};
+    std::vector<int> active_slots_;                        // per layer: slots currently backed by VRAM
+    std::vector<std::vector<const uint8_t *>> lent_blob_of_; // [il][sl]: R-layout host blob while lent
+    std::vector<std::vector<uint8_t>> lent_pinned_of_;       // [il][sl]: 1 if lent_blob_of_ is CUDA-pinned
     std::vector<std::unique_ptr<Exchange>> xs_;
     std::vector<int> stage_free_;          // swap_stage_ slots not in use
     std::thread copier_;

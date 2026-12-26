@@ -96,7 +96,8 @@ void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q
 void ds_bnkv6_dequant_to_f16(const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, int from_row,
                              int n_rows, half * dst_f16, cudaStream_t s, int zh_mode = 1);
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
-                        const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo = 0);
+                        const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo = 0,
+                        const int * d_p_lo = nullptr);
 // after a prompt chunk: positions [p_from, p_to) of the linear window buffer (row p - origin) into the ring
 void ds_ring_fill(const half * win, int origin, half * ring, int p_from, int p_to, int D, cudaStream_t s);
 // h[n][f] = silu(min(g, limit)) * clamp(u, -limit, limit) from gu [n][2F] (gate | up); limit <= 0: no clamp
@@ -195,6 +196,13 @@ void ds_copy_from_host(const void * src, void * dst, size_t bytes, cudaStream_t 
 void ds_rows_from_host(const float * src, const int32_t * map, float * dst, int N, int E, cudaStream_t s);
 // xc[m][:] = x[tok[m]][:] for m < M (tok: host-mapped): the rows the CPU needs, compact, before their copy out
 void ds_rows_gather(const float * x, const int32_t * tok, float * xc, int M, int E, cudaStream_t s);
+// DSpark fused Markov greedy argmax (logits[v] + bias[v] -> out_tok & next_id in one pass, zero mrow writeback)
+// and GPU confidence head (sigmoid(dot(conf_w[0:E], mixed) + dot(conf_w[E:E+RK], w1))).
+void ds_spark_markov_argmax(const float * logits, const float * bias, int V, int32_t * out_tok, int32_t * next_id,
+                            float * part_val, int32_t * part_idx, cudaStream_t s);
+void ds_spark_conf(const float * mixed_row, const float * w1_row, const float * conf_w, int E, int RK,
+                   float * out_conf, cudaStream_t s);
+
 void ds_zero_half(half * p, size_t n, cudaStream_t s);
 // y[i] = a[i] + b[i]
 void ds_add(const float * a, const float * b, float * y, size_t n, cudaStream_t s);

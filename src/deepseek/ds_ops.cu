@@ -608,7 +608,7 @@ __global__ void __launch_bounds__(256) attention_split_k(const float * __restric
                                                          const half * __restrict__ comp, const int32_t * __restrict__ idx,
                                                          int k_sel, const float * __restrict__ sinks, float * out, int H, int W,
                                                          int n_rot, const int * pos0p, const float * inv_freq, float scale,
-                                                         int origin, int blk = 0, int p_lo = 0) {
+                                                         int origin, int blk = 0, int p_lo = 0, const int * p_lo_dev = nullptr) {
     constexpr int D = 512, NW = 8;
     __shared__ float s_acc[NW][D];
     __shared__ float s_m[NW], s_l[NW];
@@ -620,7 +620,8 @@ __global__ void __launch_bounds__(256) attention_split_k(const float * __restric
     for (int d = 0; d < 16; ++d) { qv[d] = qp[d] * scale; acc[d] = 0.f; }
     float m = -1e30f, l = 0.f;
     // blk > 0 (the DSpark drafter's block): every row sees the W positions before the block and all blk block rows
-    const int p_first = blk ? max(p_lo, *pos0p - W) : pos - min(W, pos + 1) + 1;
+    const int plo = p_lo_dev ? *p_lo_dev : p_lo;
+    const int p_first = blk ? max(plo, *pos0p - W) : pos - min(W, pos + 1) + 1;
     const int n_win = blk ? *pos0p + blk - p_first : min(W, pos + 1);
     const int n_keys = n_win + (idx ? k_sel : 0);
     // BNK_DS_ATTN_ILP (default on): KB keys a step per warp: their row loads, dots and warp reductions are independent,
@@ -966,10 +967,10 @@ static void attention_tc_ready() {
 }
 
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
-                        const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo) {
+                        const int * pos0, const float * inv_freq, float scale, cudaStream_t s, int p_lo, const int * d_p_lo) {
     if (D != 512 || T > 16) throw std::runtime_error("ds_attention_block: D must be 512 and T at most 16");
-    if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
-    else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo);
+    if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo, d_p_lo);
+    else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, nullptr, nullptr, 0, sinks, out, H, W, n_rot, pos0, inv_freq, scale, -1, T, p_lo, d_p_lo);
 }
 
 // Split-K FP16 Tensor Core MLA attention for decode/verify windows (T = 1..8, H % 16 == 0, D = 512):
@@ -4470,6 +4471,114 @@ __global__ void hc_mean_ring_k(const float * res, float * ring, int64_t ldo, int
 }
 void ds_hc_mean_ring(const float * res, float * ring, int64_t ldo, int T, int hc, int E, const int * pos0, int nslots, cudaStream_t s) {
     hc_mean_ring_k<<<dim3((E + 255) / 256, T), 256, 0, s>>>(res, ring, ldo, hc, E, pos0, nslots);
+}
+
+__global__ void spark_markov_argmax_p1_k(const float * __restrict__ logits, const float * __restrict__ bias, int V,
+                                         float * __restrict__ part_val, int32_t * __restrict__ part_idx) {
+    constexpr int T = 256;
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int stride = gridDim.x * T;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    const int v4 = V & ~3;
+    for (int i = (blockIdx.x * T + tid) * 4; i < v4; i += stride * 4) {
+        const float4 lg = *(const float4 *) (logits + i);
+        const float4 bi = *(const float4 *) (bias + i);
+        const float s0 = lg.x + bi.x, s1 = lg.y + bi.y, s2 = lg.z + bi.z, s3 = lg.w + bi.w;
+        if (s0 > best_v) { best_v = s0; best_i = i; }
+        if (s1 > best_v) { best_v = s1; best_i = i + 1; }
+        if (s2 > best_v) { best_v = s2; best_i = i + 2; }
+        if (s3 > best_v) { best_v = s3; best_i = i + 3; }
+    }
+    if (blockIdx.x == 0) {
+        for (int i = v4 + tid; i < V; i += T) {
+            const float s = logits[i] + bias[i];
+            if (s > best_v) { best_v = s; best_i = i; }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { sv[w] = best_v; si[w] = best_i; }
+    __syncthreads();
+    if (w == 0) {
+        best_v = lane < 8 ? sv[lane] : -1e38f;
+        best_i = lane < 8 ? si[lane] : 0;
+#pragma unroll
+        for (int off = 4; off; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) { part_val[blockIdx.x] = best_v; part_idx[blockIdx.x] = best_i; }
+    }
+}
+
+__global__ void spark_markov_argmax_p2_k(const float * __restrict__ part_val, const int32_t * __restrict__ part_idx, int n,
+                                         int32_t * __restrict__ out_tok, int32_t * __restrict__ next_id) {
+    __shared__ float sv[4];
+    __shared__ int32_t si[4];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    float best_v = tid < n ? part_val[tid] : -1e38f;
+    int32_t best_i = tid < n ? part_idx[tid] : 0;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { sv[w] = best_v; si[w] = best_i; }
+    __syncthreads();
+    if (w == 0) {
+        best_v = lane < 4 ? sv[lane] : -1e38f;
+        best_i = lane < 4 ? si[lane] : 0;
+#pragma unroll
+        for (int off = 2; off; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) {
+            if (out_tok) *out_tok = best_i;
+            if (next_id) *next_id = best_i;
+        }
+    }
+}
+
+void ds_spark_markov_argmax(const float * logits, const float * bias, int V, int32_t * out_tok, int32_t * next_id,
+                            float * part_val, int32_t * part_idx, cudaStream_t s) {
+    constexpr int kBlocks = 80;
+    spark_markov_argmax_p1_k<<<kBlocks, 256, 0, s>>>(logits, bias, V, part_val, part_idx);
+    spark_markov_argmax_p2_k<<<1, 128, 0, s>>>(part_val, part_idx, kBlocks, out_tok, next_id);
+}
+
+__global__ void spark_conf_k(const float * __restrict__ mixed_row, const float * __restrict__ w1_row,
+                             const float * __restrict__ conf_w, int E, int RK, float * __restrict__ out_conf) {
+    __shared__ double sm[8];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    double a = 0.0;
+    for (int e = tid; e < E; e += 256) a += (double) conf_w[e] * (double) mixed_row[e];
+    for (int r = tid; r < RK; r += 256) a += (double) conf_w[E + r] * (double) w1_row[r];
+#pragma unroll
+    for (int off = 16; off; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+    if (lane == 0) sm[w] = a;
+    __syncthreads();
+    if (w == 0) {
+        double s = lane < 8 ? sm[lane] : 0.0;
+#pragma unroll
+        for (int off = 4; off; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) *out_conf = 1.f / (1.f + expf((float) -s));
+    }
+}
+
+void ds_spark_conf(const float * mixed_row, const float * w1_row, const float * conf_w, int E, int RK,
+                   float * out_conf, cudaStream_t s) {
+    spark_conf_k<<<1, 256, 0, s>>>(mixed_row, w1_row, conf_w, E, RK, out_conf);
 }
 
 void ds_zero_half(half * p, size_t n, cudaStream_t s) { zero_half_k<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, s>>>(p, n); }

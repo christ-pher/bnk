@@ -679,6 +679,7 @@ std::vector<int32_t> Generator::next_lookahead() {
     const bool worth = spec_from_lookup || la_conf_ >= la_min;
     const int cur_slot = eng_.current_slot();
     std::vector<std::vector<std::pair<int32_t, float>>> chain_dists;
+    double chain_conf = 1.0;
     auto chain = [&](std::vector<int32_t> & out) -> int {
         if (T <= 1 || !la_on_ || !worth) return 0;   // a window with no drafts: a speculation would need the bonus token
         if (!la_lookup.empty()) {
@@ -689,8 +690,9 @@ std::vector<int32_t> Generator::next_lookahead() {
         int cell = la_cell_;
         float pr = 0.f;
         int32_t d = la_last_;
+        chain_conf = 1.0;
         for (int i = 0; i < chain_T; ++i) {
-            d = mtp_->step(d, cell++, &pr);
+            d = mtp_->chain_step(d, cell++, &pr);
             if (d < 0) break;
             if (i == 0 && !sp_.greedy()) {
                 // spec_tokens[0] is only confirmed if it equals the independently sampled bonus token: picking
@@ -699,6 +701,7 @@ std::vector<int32_t> Generator::next_lookahead() {
             }
             out.push_back(d);
             if (i >= 1) {
+                chain_conf *= step_accept_est(i - 1, pr);
                 const auto * ld = mtp_->last_dist(cur_slot);
                 chain_dists.emplace_back(ld ? *ld : std::vector<std::pair<int32_t, float>>{});
             }
@@ -751,11 +754,11 @@ std::vector<int32_t> Generator::next_lookahead() {
         std::vector<int32_t> nxt = nxt_rows;
         nxt.push_back(bonus);
         float pr = 0.f;
-        const bool need_draft = !spec_from_lookup;
+        const bool need_draft = !spec_from_lookup && !mtp_->is_block_drafter();
         int d = mtp_->run(R, nxt.data(), a + 1, P, need_draft, &pr);
         eng_.set_mtp_pending(R + (size_t) a * eng_.res_dim(), P + a);
         int cell = P + a + 1;
-        la_conf_ = 1.0;
+        la_conf_ = spec_from_lookup ? 1.0 : (mtp_->is_block_drafter() ? chain_conf : 1.0);
         if (need_draft) {
             for (size_t i = 1; i < spec_tokens.size(); ++i) {
                 d = mtp_->step(spec_tokens[i], cell++, &pr);

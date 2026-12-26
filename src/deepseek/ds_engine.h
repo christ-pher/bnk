@@ -126,6 +126,14 @@ public:
     }
     void forward_pipe_overlap(const std::function<std::vector<BatchWin>()> & build_first, int first_lane,
                               const std::vector<BatchWin> & second, int second_lane) override;
+    bool lookahead_ok() const override { return first() && !last_ && next_ && la_on_ && !seqs_.empty() && !seqs_[0]->ring_shadow.empty(); }
+    bool lookahead_free() const override { return false; }
+    void forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
+                           bool stage0_done) override;
+    bool spec_pending() const override { return spec_inflight_ || cur_->spec_T > 0; }
+    int spec_lane() const override { return spec_inflight_ || cur_->spec_T > 0 ? cur_->spec_lane : -1; }
+    void spec_confirm() override;
+    void spec_discard() override;
     int row0_of(int slot) const override { return seqs_.at(slot)->last_r0; }
     void commit(int c) override;
     const float * residual_dev() const override { return next_ ? next_->residual_dev() : res_.p; }
@@ -182,10 +190,16 @@ private:
     bool help_elastic_ = false, help_on_ = true;
     ElasticBuf help_arena_;
     size_t help_saved_stage_ = 0;       // pf_.stage_bytes saved when help_acquire borrows VRAM from pf_.stage_b
-    std::vector<ExpertCache::LentLayer> help_lent_;  // tail cache pages temporarily lent during skipped prefill groups
+    ExpertCache::LentSet help_lent_;    // tail cache pages temporarily lent during skipped prefill groups
     const void * help_seq_ = nullptr;   // the conversation the helper reads for (its mirror maps; the others' do not)
     bool help_acquire(int cells);
     void help_release();
+    bool pf_elastic_ = false, pf_on_ = true;
+    ExpertCache::LentSet pf_lent_;      // tail cache pages lent while elastic prefill workspace + staging are mapped
+    size_t pf_stage_target_ = 0;
+    size_t pf_carve(int N, int G, uint8_t * base);
+    void pf_acquire(int G_use, size_t stage_override = 0, int N_use = 0);
+    void pf_release();
     bool help_map_active() const { return pl0_ >= 0 && (!help_elastic_ || (help_on_ && (const void *) cur_ == help_seq_)); }
     void load_stage(const std::string & path, const EngineOptions & opt);
     void init_cache(const Ranking & rank);
@@ -211,7 +225,8 @@ private:
     bool has_kv_src(int ks) const;
     bool map_has_kv_src(int ks) const;
     void pf_push_kv(int pos0, int N, int lend);
-    void pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone);
+    void pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone,
+                       bool release_after = false);
     void pf_wait_all();
     bool other_busy() const {
         const int cur = current_slot();
@@ -289,7 +304,7 @@ private:
     void moe(int il, int T);
     void head(int T);
     void service_cpu(uint32_t seq, int T);
-    void enqueue_commit(int c);
+    void enqueue_commit(int c, bool shadow = false);
     void engram_advise();
     void engram_gather(bool do_advise = true, bool use_pool = true);
     void engram_hash(int e, const std::vector<int32_t> & hist, int p, uint64_t * rows) const;
@@ -317,6 +332,10 @@ private:
         std::vector<DevBuf<int32_t>> ckc_cache_tag;
         std::vector<DevBuf<uint32_t>> ckc_cache_stamp;
         std::vector<DevBuf<float>> st_kv, st_sc; // kv-source layers with ratio > 1: the open group's raw rows
+        // lookahead shadows (non-last stages): ~1.95 MiB ring shadow + 4 KB compressor state shadow per slot
+        std::vector<DevBuf<half>> ring_shadow;
+        std::vector<DevBuf<float>> st_kv_shadow, st_sc_shadow;
+        int spec_T = 0, spec_r0 = 0, spec_lane = -1;
         int ctx_mapped = 0;
         // by lane, the window's index in its batch (the graph reads that window's d_par_ entry), first row, count
         cudaGraphExec_t commit_graphs[kLanes][kMaxSlots][kMaxWindow][kMaxWindow + 1] = {};
@@ -335,7 +354,14 @@ private:
     uint64_t fwd_graph_age_ = 0;
     int64_t graph_captures_ = 0;
     size_t graph_bytes_ = 0;
-    static constexpr int kMaxFwdGraphs = 32;
+    static constexpr int kMaxFwdGraphs = 48;
+    bool la_on_ = false;
+    bool spec_ = false;
+    bool spec_inflight_ = false;
+    int spec_stages_ = 0, la_done_stages_ = 0;
+    void swap_shadow(Seq & q);
+    void spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane, cudaEvent_t after);
+    void spec_join();
     static constexpr size_t kGraphBytesEst = 24ull << 20;
     static constexpr int kCtxStep = 8192, kCtxBaseline = 16384;
     int ctx_grid_ = 0;   // the context bucket the graph being captured / run sizes its grids for (cells)
@@ -501,6 +527,8 @@ private:
     // exchanges in flight per stage; BNK_DS_ADAPT=N sets the interval (0 off), BNK_DS_ADAPT_SWAPS the count
     int adapt_every_ = 0, adapt_swaps_ = 0;
     int64_t fwd_count_ = 0;
+    bool adapt_deferred_ = false;
+    void run_deferred_adapt();
     uint8_t * mail_ = nullptr;
     size_t mail_stride_ = 0;
     MoeMsg * msg(int il) const { return (MoeMsg *) (mail_ + (size_t) il * mail_stride_); }
@@ -548,8 +576,16 @@ private:
         void wait();
     };
     std::unique_ptr<Worker> pf_worker_;
+    std::unique_ptr<Worker> la_svc_, la_worker_, spec_worker_;
     float * pf_xfer_in_[2] = {nullptr, nullptr}, * pf_xfer_out_[2] = {nullptr, nullptr};
     uint32_t * pf_cand_in_[2] = {nullptr, nullptr}, * pf_cand_out_[2] = {nullptr, nullptr};
+    // Zero-buffer direct P2P prefill stage-to-stage transfer (copies directly into next_->pf_.res/pre_a after
+    // next_->pf_worker_->wait() -> 0 bytes extra VRAM, 13.2 GB/s P2P, zero receiver HBM copy!)
+    bool pf_p2p_ = false;
+    bool pf_p2p_pending_ = false;
+    int pf_p2p_N_ = 0;
+    const float * pf_p2p_pre_ = nullptr;
+    void pf_send_p2p();
     std::vector<std::vector<int>> pf_rank_;      // per layer: this stage's non-resident experts, hottest first
     double pf_ms_ = 0;
     int64_t pf_tokens_ = 0;
@@ -566,7 +602,10 @@ private:
     } op_prof_;
     static constexpr int kPfWaves = 32;
     struct {
-        // Shared backing slab aliasing non-overlapping Phase A (attention/engram/shared) and Phase B (MoE) scratch
+        // Elastic backing slab holding all group-sized + Phase A/B scratch buffers (0 bytes during decode when pf_elastic_)
+        ElasticBuf arena_b;
+        size_t arena_max_bytes = 0;
+        // Shared backing view aliasing non-overlapping Phase A (attention/engram/shared) and Phase B (MoE) scratch
         DevBuf<uint8_t> scratch;
         // group-sized (pf_group_ rows)
         DevBuf<float> res, xn, pre_a, pre_b, post, comb, shared, moe, cpu, rlog, w, w2;
@@ -602,6 +641,10 @@ private:
         int max_blocks = 0;
         ElasticBuf stage_b[2];
         uint8_t * stage[2] = {nullptr, nullptr};
+        uint8_t * lent_pin[2] = {nullptr, nullptr};   // lazy pinned H2D bounce so unpinned lent_blob never sync-stalls p.copy
+        size_t lent_pin_cap = 0;
+        cudaEvent_t lent_copied[2] = {nullptr, nullptr};
+        bool lent_pin_busy[2] = {false, false};
         size_t stage_bytes = 0;
         std::vector<int> stage_idx;              // [n_expert] -> index in its stage buffer (-1: not staged), this layer
         std::vector<char> stage_buf;             // [n_expert] -> which buffer

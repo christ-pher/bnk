@@ -465,7 +465,7 @@ __device__ __forceinline__ uint32_t pack_tokens(uint32_t mask, int & n) {
 
 // gate and up rows of every hit expert (gu_out[ent][t][2F]); activations read through L1
 template <int FMT, int NT, int LPR>
-__global__ void __launch_bounds__(256) moe_gu_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
+__global__ void __launch_bounds__(256, 4) moe_gu_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
                                                   size_t blob, size_t up_off, size_t grow, ROff o, int F, int E,
                                                   const int8_t * __restrict__ aq, const float * __restrict__ ad,
                                                   int64_t cols_pad, float * __restrict__ gu_out, int slot_lo, int slot_hi) {
@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(256) moe_gu_r_k(const HitList * __restrict__ h
 
 // down rows of every hit expert over its tokens' activated hidden rows (part[ent][t][E])
 template <int FMT, int NT, int LPR>
-__global__ void __launch_bounds__(256) moe_down_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
+__global__ void __launch_bounds__(256, 4) moe_down_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
                                                     size_t blob, size_t down_off, size_t drow, ROff o, int F, int E,
                                                     const int8_t * __restrict__ hq, const float * __restrict__ hd,
                                                     float * __restrict__ part, int slot_lo, int slot_hi) {
@@ -717,7 +717,9 @@ static void hits_launch_r(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & 
         static const int lpr_env = getenv("BNK_MOE_LPR")                         ? atoi(getenv("BNK_MOE_LPR"))
                                    : getenv("BNK_EXACT") && atoi(getenv("BNK_EXACT")) ? std::min(8, lpr_for(E / 32))
                                                                                      : 0;
-        switch (lpr_env ? lpr_env : NT == 1 ? lpr_for(E / 32) : std::min(8, lpr_for(E / 32))) {
+        const int def_lpr = (FMT == QT_MXFP4 && NT > 1 && E >= 4096) ? 16
+                          : (NT == 1 ? lpr_for(E / 32) : std::min(8, lpr_for(E / 32)));
+        switch (lpr_env ? lpr_env : def_lpr) {
             case 32: L.template operator()<32>(); break;
             case 16: L.template operator()<16>(); break;
             case 8: L.template operator()<8>(); break;
@@ -733,7 +735,8 @@ static void hits_launch_r(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & 
                 s.hits, d.base, d.blob, d.gate_bytes + d.up_bytes, d.drow, dof, F, E, s.hq, s.hd, s.part, d.slot_lo, d.slot_hi);
         };
         static const int dlpr_env = getenv("BNK_MOE_DLPR") ? atoi(getenv("BNK_MOE_DLPR")) : 0;   // experiments
-        switch (dlpr_env ? dlpr_env : lpr_for(F / 32)) {
+        const int def_dlpr = (FMT == QT_MXFP4 && NT > 1 && F <= 2560) ? 8 : lpr_for(F / 32);
+        switch (dlpr_env ? dlpr_env : def_dlpr) {
             case 32: L.template operator()<32>(); break;
             case 16: L.template operator()<16>(); break;
             case 8: L.template operator()<8>(); break;

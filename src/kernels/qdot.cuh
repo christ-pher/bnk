@@ -12,11 +12,20 @@ __device__ __forceinline__ float qdot_sub(const Unpacked & u, const int4 a0, con
     i0 = __dp4a(u.w[1], a0.y, i0);
     i0 = __dp4a(u.w[2], a0.z, i0);
     i0 = __dp4a(u.w[3], a0.w, i0);
-    int i1 = __dp4a(u.w[4], a1.x, 0);
-    i1 = __dp4a(u.w[5], a1.y, i1);
-    i1 = __dp4a(u.w[6], a1.z, i1);
-    i1 = __dp4a(u.w[7], a1.w, i1);
-    float v = u.d0 * (float) i0 + u.d1 * (float) i1;
+    float v;
+    if constexpr (FMT == QT_Q8_0 || FMT == QT_IQ4_NL || FMT == QT_MXFP4) {
+        i0 = __dp4a(u.w[4], a1.x, i0);
+        i0 = __dp4a(u.w[5], a1.y, i0);
+        i0 = __dp4a(u.w[6], a1.z, i0);
+        i0 = __dp4a(u.w[7], a1.w, i0);
+        v = u.d0 * (float) i0;
+    } else {
+        int i1 = __dp4a(u.w[4], a1.x, 0);
+        i1 = __dp4a(u.w[5], a1.y, i1);
+        i1 = __dp4a(u.w[6], a1.z, i1);
+        i1 = __dp4a(u.w[7], a1.w, i1);
+        v = u.d0 * (float) i0 + u.d1 * (float) i1;
+    }
     if constexpr (MIN) {
         int s0 = __dp4a(a0.x, 0x01010101, 0);
         s0 = __dp4a(a0.y, 0x01010101, s0);

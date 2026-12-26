@@ -11,8 +11,10 @@
 // pool (MXFP4 bit-exact); the dense weights on this GPU.
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <cuda_fp16.h>
@@ -22,6 +24,7 @@
 #include "deepseek/ds_model.h"
 #include "engine/engine_api.h"
 #include "kernels/gemv.h"
+#include "kernels/moe.h"
 
 namespace bnk {
 
@@ -67,10 +70,13 @@ public:
     // is spent or the confidence says stop).
     int run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob) override;
     int step(int32_t tok, int cell, float * prob) override;
+    int chain_step(int32_t tok, int cell, float * prob) override;
+    bool is_block_drafter() const override { return true; }
     void run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out) override;
     void step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out) override;
     void set_temperature(float t) override { temperature_ = t; }
     const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override;
+    const std::vector<std::pair<int32_t, float>> * last_dist(int slot) const override;
     // Feed actual target verify timings (T rows, wall ms) so DSpark adapts round_ms_ / row_ms_ dynamically to
     // the hardware and model quant (e.g. MXFP4 vs IQ2_XS, cold vs warm cache) unless pinned by env vars.
     void observe_verify(int T, double ms);
@@ -96,8 +102,7 @@ private:
     // BNK_DS_SPARK_PMIN) is a floor on the product on top of that.
     float p_min_ = 0.f;
     float round_ms_ = 40.f, row_ms_ = 10.f, draft_ms_ = 12.f;
-    float verify_ms_[9] = {};    // per-T EMA of observed target verify latency (ms)
-    int verify_n_[9] = {};       // observation count per T (1..8)
+    int verify_obs_ = 0;         // observation count for unified base round_ms_ EMA
     size_t vram_bytes_ = 0;
     const float * targets_dev_ = nullptr;
     int nslots_ = 0;
@@ -110,7 +115,7 @@ private:
     // work buffers (T = block_ rows; the feed up to kMaxWindow rows)
     DevBuf<float> x_, res_blk_, mixed_, xn_, out_, pre_a_, pre_b_, attn_pre_, post_, comb_, mix_scratch_;
     DevBuf<float> qr_, qrn_, q_, kvr_, attn_o_, oa_;
-    DevBuf<float> rlogits_, rw_, sg_, su_, shared_out_, cpu_out_, moe_out_, logits_, bias_, w1_row_, main_x_, main_xn_;
+    DevBuf<float> rlogits_, rw_, sg_, su_, shared_out_, cpu_out_, moe_out_, ones_, logits_, bias_, w1_row_, main_x_, main_xn_;
     DevBuf<int32_t> rids_, ids_, pos_;
     // the Markov step on the GPU: a position's logits + bias, its top kDraftK (the draft is sampled from them)
     static constexpr int kDraftK = 64;
@@ -121,13 +126,45 @@ private:
     DevBuf<int8_t> actq_, actq2_;
     DevBuf<half> acth_, acth2_;
     DevBuf<float> actd_, actd2_;
+    DevBuf<int16_t> acts_, acts2_;
     ActQ8 act_, act2_;
     std::vector<ExpertTask> tasks_;
     float * h_xp_ = nullptr, * h_outp_ = nullptr, * h_rwp_ = nullptr;   // pinned DMA buffers
     int32_t * h_ridsp_ = nullptr;
     std::vector<float> h_logits_, h_bias_, h_mixed_, h_w1_;
     std::vector<int32_t> h_ids_;
-    void stage_forward(int il, int T);      // one stage on the block rows (res_blk_, pre_)
+    void stage_forward(int il, int T);      // legacy non-graphed stage
+    // CUDA-graphed mailbox execution (all 3 stages + head + optional greedy 5-step Markov chain in 1 graph!)
+    bool use_graph_ = true;
+    std::vector<DevBuf<int32_t>> vslot_of_dev_;   // [stage][n_expert] device mirror of vslot_of_
+    int32_t * h_vslot_of_ = nullptr;              // pinned [stage * n_expert] for async 4-byte slot updates
+    std::vector<MoeLayerDesc> vdesc_;             // [stage] MoE descriptors for moe_route_plan_ds / moe_hits
+    DevBuf<uint32_t> vcounts_;                    // [stage * n_expert] device routing counts
+    uint32_t * h_vcounts_ = nullptr;              // pinned readback of vcounts_
+    std::vector<uint32_t> last_vcounts_;
+    MoeScratch moes_;
+    DevBuf<uint8_t> hits_buf_;
+    DevBuf<float> gu_buf_, hd_buf_, part_buf_;
+    DevBuf<int8_t> hq_buf_;
+    uint8_t * mail_ = nullptr;
+    size_t mail_stride_ = 0;
+    MoeMsg * msg(int il) const { return (MoeMsg *) (mail_ + (size_t) il * mail_stride_); }
+    uint32_t spark_seq_ = 0;
+    uint32_t * h_spark_seq_ = nullptr;
+    DevBuf<uint32_t> d_spark_seq_;
+    int32_t * h_pos_ = nullptr, * h_fed_lo_ = nullptr, * h_ids_p_ = nullptr, * h_prev_p_ = nullptr;
+    int32_t * h_feed_pos_ = nullptr;   // 128-entry pinned ring for feed() so draft_block() never races on h_pos_
+    int feed_pos_idx_ = 0;
+    DevBuf<int32_t> d_fed_lo_;
+    DevBuf<float> mk_part_val_, d_mk_confs_;
+    DevBuf<int32_t> mk_part_idx_, d_mk_toks_;
+    int32_t * h_mk_toks_p_ = nullptr, * h_mk_ids_p_ = nullptr;
+    float * h_mk_confs_p_ = nullptr, * h_mk_vals_p_ = nullptr;
+    std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs_;   // (slot, T, greedy_markov)
+    void stage_forward_graphed(int il, int T);
+    void enqueue_graph_block(int T, bool greedy_markov);
+    void service_mailboxes(uint32_t seq, int T);
+    void sync_vcounts();
     // BNK_DS_SPARK_DUMP=prefix: the first dumps_left_ draft calls' inputs and intermediates to prefix.N.* (the NumPy
     // reference tools/dspark_ref.py checks them against the checkpoint's math)
     int dumps_left_ = 0, dump_n_ = 0;
@@ -155,7 +192,8 @@ private:
     std::vector<std::vector<double>> vhits_;    // [stage][expert] decayed routing counts
     cudaStream_t vcp_st_ = nullptr;
     cudaEvent_t vcp_ev_ = nullptr, vdone_ev_ = nullptr;
-    int vpend_stage_ = -1, vpend_slot_ = -1, vpend_exp_ = -1;
+    struct PendingCopy { int stage, slot, exp; };
+    std::vector<PendingCopy> vpend_;
     long vblocks_ = 0;
     size_t vram_experts_bytes_ = 0;
     DevBuf<float> vgu_, vdn_, vout_, vw_;
@@ -173,10 +211,13 @@ private:
         int next = 0;
     };
     std::vector<Block> blocks_;
+    std::vector<Block> spec_blocks_;
+    bool last_from_spec_ = false;
+    bool la_chain_ = true;
 
     QMat upload(const std::string & name, bool required = true);
     void feed(int pos0, int n);   // the capture ring's rows at positions pos0..pos0+n-1 into the stages' rings
-    void draft_block(int32_t anchor, int pos);                  // the block after the anchor at position pos
+    void draft_block(int32_t anchor, int pos, Block * out_blk = nullptr);  // the block after the anchor at position pos
 };
 
 }  // namespace bnk

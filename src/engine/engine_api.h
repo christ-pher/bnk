@@ -49,6 +49,9 @@ public:
     virtual int run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob) = 0;
     // One more draft from the last residual, pairing it with `tok` at `cell`.
     virtual int step(int32_t tok, int cell, float * prob) = 0;
+    // Lookahead chain step (called only by Generator::next_lookahead() to speculate Window k+1 while Stage 0 runs Window k).
+    virtual int chain_step(int32_t tok, int cell, float * prob) { return step(tok, cell, prob); }
+    virtual bool is_block_drafter() const { return false; }
     // Batched drafting: several conversations' drafter passes in one forward. run_multi is run() for every item;
     // step_multi is step() for the items given by index into the last run_multi/step_multi.
     struct RunItem { int slot; const float * R_rows; const int32_t * tokens; int n; int cell0; };

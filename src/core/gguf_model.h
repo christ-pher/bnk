@@ -61,6 +61,9 @@ public:
 
     // Advise the kernel about a byte range (MADV_WILLNEED / MADV_SEQUENTIAL ...).
     void advise(const TensorRef & t, int advice) const;
+    // Evict this model's shard files from the OS page cache (frees ~80-95 GiB after VRAM cache upload
+    // before allocating a ~194 GiB MADV_HUGEPAGE host expert arena, preventing Linux THP compaction stalls).
+    void drop_page_cache() const;
 
 private:
     struct Map { void * base = nullptr; size_t size = 0; int fd = -1; };

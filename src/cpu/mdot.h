@@ -15,9 +15,14 @@ void mdot(int ggml_type, int n, const void * row, const void * const * y, int T,
 
 // Separated Q8_0 (SoA / R-layout): contiguous 32-byte aligned int8 quants [0..n) + contiguous fp16 scales at off_d
 // for weights, and contiguous int8 quants + pre-converted fp32 scales for activations.
+// When s12 != nullptr and (n % 64) == 0 (separated MXFP4 fast path), qs is packed in 2-block pairs
+// ([b0_lo|b1_lo], [b0_hi|b1_hi]) so the AVX2 MXFP4 kernel loads 2 blocks (64 weights) per 256-bit load with zero vinserti128.
 // Toggle with BNK_SEP_Q8=0 (default on = 1).
 bool sep_q8_enabled();
 void quantize_sep_q8_0(const float * x, int n, int8_t * qs, float * ds, int32_t * s12 = nullptr);
+// Fused AVX2 SwiGLU (+ optional clamp) -> separated Q8_0 quantization (eliminates scalar expf + gu_ round-trip).
+void silu_mul_quant_sep_q8_0(const float * gate, const float * up, int n, float sg, float su, float lim,
+                             int8_t * qs, float * ds, int32_t * s12 = nullptr);
 void mdot_sep_q8_0(int n, const uint8_t * row, size_t off_d, const int8_t * const * aq, const float * const * ad, int T, float * s);
 
 // Separated MXFP4 (SoA / R-layout): contiguous 16-byte aligned nibble blocks [0..n/2) + contiguous E8M0 scale bytes

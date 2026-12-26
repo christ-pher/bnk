@@ -380,6 +380,13 @@ bool stream_mapped(const void * p, size_t len, void * buf, size_t buf_bytes,
     return true;
 }
 
+void GgufModel::drop_page_cache() const {
+    for (const auto & m : maps_) {
+        if (m.base && m.size) madvise(m.base, m.size, MADV_DONTNEED);
+        if (m.fd >= 0) posix_fadvise(m.fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
 double resident_share(const void * p, size_t len) {
     if (!len) return 1.0;
     const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;

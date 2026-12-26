@@ -16,6 +16,7 @@
 namespace bnk {
 
 DsSpark::~DsSpark() {
+    for (auto & kv : graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
     if (vcp_ev_) cudaEventDestroy(vcp_ev_);
     if (vdone_ev_) cudaEventDestroy(vdone_ev_);
     if (vcp_st_) cudaStreamDestroy(vcp_st_);
@@ -23,6 +24,19 @@ DsSpark::~DsSpark() {
     if (h_outp_) cudaFreeHost(h_outp_);
     if (h_rwp_) cudaFreeHost(h_rwp_);
     if (h_ridsp_) cudaFreeHost(h_ridsp_);
+    if (mail_) cudaFreeHost(mail_);
+    if (h_vslot_of_) cudaFreeHost(h_vslot_of_);
+    if (h_vcounts_) cudaFreeHost(h_vcounts_);
+    if (h_spark_seq_) cudaFreeHost(h_spark_seq_);
+    if (h_pos_) cudaFreeHost(h_pos_);
+    if (h_feed_pos_) cudaFreeHost(h_feed_pos_);
+    if (h_fed_lo_) cudaFreeHost(h_fed_lo_);
+    if (h_ids_p_) cudaFreeHost(h_ids_p_);
+    if (h_prev_p_) cudaFreeHost(h_prev_p_);
+    if (h_mk_toks_p_) cudaFreeHost(h_mk_toks_p_);
+    if (h_mk_confs_p_) cudaFreeHost(h_mk_confs_p_);
+    if (h_mk_ids_p_) cudaFreeHost(h_mk_ids_p_);
+    if (h_mk_vals_p_) cudaFreeHost(h_mk_vals_p_);
 }
 
 QMat DsSpark::upload(const std::string & name, bool required) {
@@ -150,6 +164,10 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         }
     }
     blocks_.resize(slots_.size());
+    spec_blocks_.resize(slots_.size());
+    // Stale-latent DSpark lookahead chaining has low full-window hit rate vs CPU expert cost; keep off by default
+    // (lookahead still runs on prompt-lookup copy streaks & leftover non-stale block tokens).
+    la_chain_ = env_int("BNK_DS_SPARK_LA_CHAIN", 0) != 0;
     // work buffers
     {
         const int T = block_, W = kMaxWindow, E = c_.n_embd, H = c_.n_head, D = c_.head_dim;
@@ -162,16 +180,18 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         attn_o_.alloc((size_t) T * HD); oa_.alloc((size_t) T * GO);
         rlogits_.alloc((size_t) T * c_.n_expert); rids_.alloc((size_t) T * c_.n_used); rw_.alloc((size_t) T * c_.n_used);
         sg_.alloc((size_t) T * c_.n_ff); su_.alloc((size_t) T * c_.n_ff); shared_out_.alloc((size_t) T * E); cpu_out_.alloc((size_t) T * E);
-        moe_out_.alloc((size_t) T * E); logits_.alloc((size_t) T * c_.n_vocab); bias_.alloc((size_t) c_.n_vocab);
+        moe_out_.alloc((size_t) T * E); ones_.alloc(W);
+        { std::vector<float> o(W, 1.f); CUDA_CHECK(cudaMemcpy(ones_.p, o.data(), W * sizeof(float), cudaMemcpyHostToDevice)); }
+        logits_.alloc((size_t) T * c_.n_vocab); bias_.alloc((size_t) c_.n_vocab);
         w1_row_.alloc((size_t) markov_w1_.cols); main_x_.alloc((size_t) W * E); main_xn_.alloc((size_t) W * E);
         ids_.alloc(T); pos_.alloc(1);
         mrow_.alloc((size_t) c_.n_vocab); mk_vals_.alloc(kDraftK); mk_ids_.alloc(kDraftK);
         h_mk_vals_.resize(kDraftK); h_mk_ids_.resize(kDraftK);
         const int64_t maxcols = std::max<int64_t>({(int64_t) E, (int64_t) c_.q_lora, HD, GO, (int64_t) c_.n_ff, NT});
-        actq_.alloc((size_t) W * maxcols); actd_.alloc((size_t) W * maxcols / 32); acth_.alloc((size_t) W * maxcols);
-        act_.q = actq_; act_.d = actd_; act_.h = acth_;
-        actq2_.alloc((size_t) W * maxcols); actd2_.alloc((size_t) W * maxcols / 32); acth2_.alloc((size_t) W * maxcols);
-        act2_.q = actq2_; act2_.d = actd2_; act2_.h = acth2_;
+        actq_.alloc((size_t) W * maxcols); actd_.alloc((size_t) W * maxcols / 32); acts_.alloc((size_t) W * maxcols / 16); acth_.alloc((size_t) W * maxcols);
+        act_.q = actq_; act_.d = actd_; act_.s = acts_; act_.h = acth_;
+        actq2_.alloc((size_t) W * maxcols); actd2_.alloc((size_t) W * maxcols / 32); acts2_.alloc((size_t) W * maxcols / 16); acth2_.alloc((size_t) W * maxcols);
+        act2_.q = actq2_; act2_.d = actd2_; act2_.s = acts2_; act2_.h = acth2_;
         CUDA_CHECK(cudaHostAlloc((void **) &h_xp_, (size_t) T * E * sizeof(float), 0));
         CUDA_CHECK(cudaHostAlloc((void **) &h_outp_, (size_t) T * E * sizeof(float), 0));
         CUDA_CHECK(cudaHostAlloc((void **) &h_rwp_, (size_t) T * c_.n_used * sizeof(float), 0));
@@ -184,6 +204,38 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
             if (conf_proj_.type != GGML_TYPE_F32 || conf_proj_.cols != E + markov_w1_.cols)
                 throw std::runtime_error("dspark: confidence projection shape or type");
         }
+        // CUDA-graphed mailbox + fused GPU Markov scratch (~8 MiB VRAM total)
+        use_graph_ = env_int("BNK_DS_SPARK_GRAPH", 1) != 0 && c_.n_expert <= 512 && T <= 8;
+        const int max_ent = std::min(kMaxRouted, kMaxBlock * c_.n_used);
+        hits_buf_.alloc(sizeof(HitList));
+        gu_buf_.alloc((size_t) max_ent * W * 2 * c_.n_ff);
+        hq_buf_.alloc((size_t) max_ent * W * c_.n_ff);
+        hd_buf_.alloc((size_t) max_ent * W * c_.n_ff / 32);
+        part_buf_.alloc((size_t) max_ent * W * E);
+        vcounts_.alloc((size_t) c_.n_layer * c_.n_expert);
+        CUDA_CHECK(cudaMemset(vcounts_.p, 0, (size_t) c_.n_layer * c_.n_expert * 4));
+        moes_.hits = (HitList *) hits_buf_.p;
+        moes_.gu = gu_buf_; moes_.hq = hq_buf_; moes_.hd = hd_buf_; moes_.part = part_buf_; moes_.counts = vcounts_;
+        mail_stride_ = MoeMsg::bytes(E);
+        CUDA_CHECK(cudaHostAlloc((void **) &mail_, mail_stride_ * c_.n_layer, cudaHostAllocMapped));
+        memset(mail_, 0, mail_stride_ * c_.n_layer);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_vcounts_, (size_t) c_.n_layer * c_.n_expert * 4, 0));
+        memset(h_vcounts_, 0, (size_t) c_.n_layer * c_.n_expert * 4);
+        last_vcounts_.assign((size_t) c_.n_layer * c_.n_expert, 0u);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_spark_seq_, 4, 0));
+        d_spark_seq_.alloc(1);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_pos_, 4, 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_feed_pos_, 128 * sizeof(int32_t), 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_fed_lo_, 4, 0));
+        d_fed_lo_.alloc(1);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_ids_p_, (size_t) kMaxBlock * 4, 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_prev_p_, 4, 0));
+        mk_part_val_.alloc(128); mk_part_idx_.alloc(128);
+        d_mk_toks_.alloc(kMaxBlock); d_mk_confs_.alloc(kMaxBlock);
+        CUDA_CHECK(cudaHostAlloc((void **) &h_mk_toks_p_, (size_t) kMaxBlock * 4, 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_mk_confs_p_, (size_t) kMaxBlock * 4, 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_mk_ids_p_, (size_t) kDraftK * 4, 0));
+        CUDA_CHECK(cudaHostAlloc((void **) &h_mk_vals_p_, (size_t) kDraftK * 4, 0));
     }
     vram_init(verbose);
     CUDA_CHECK(cudaStreamSynchronize(st));
@@ -241,7 +293,9 @@ void DsSpark::feed(int pos0, int n) {
             dump(("feed" + std::to_string(feed_n) + ".rows").c_str(), rows, (size_t) m * NT * 4);
             ++feed_n;
         }
-        CUDA_CHECK(cudaMemcpyAsync(pos_.p, &p, 4, cudaMemcpyHostToDevice, st_));
+        const int fidx = feed_pos_idx_++ & 127;
+        h_feed_pos_[fidx] = p;
+        CUDA_CHECK(cudaMemcpyAsync(pos_.p, h_feed_pos_ + fidx, 4, cudaMemcpyHostToDevice, st_));
         quantize_act(rows, NT, m, NT, act_, st_);
         gemv(main_proj_, &act_, nullptr, 0, m, main_x_, E, false, st_);
         rmsnorm_rows(main_x_, F(main_norm_), main_xn_, m, E, E, E, c_.eps, st_);
@@ -406,16 +460,260 @@ void DsSpark::stage_forward(int il, int T) {
     std::swap(pre_, pre_next_);
 }
 
+void DsSpark::stage_forward_graphed(int il, int T) {
+    const DsLayer & L = stages_[il];
+    const int E = c_.n_embd, H = c_.n_head, D = c_.head_dim, QL = c_.q_lora, R = c_.n_rot, k = c_.n_used, Fx = c_.n_ff;
+    Slot & sl = slots_[cur_];
+    ds_hc_mixes(res_blk_, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), attn_pre_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
+                c_.sinkhorn, st_, mix_scratch_.p);
+    ds_hc_pre_norm_q(res_blk_, pre_, F(L.attn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    gemv(L.q_a, &act_, nullptr, 0, T, qr_, QL, false, st_);
+    rmsnorm_rows(qr_, F(L.q_a_norm), qrn_, T, QL, QL, QL, c_.eps, st_);
+    quantize_act(qrn_, QL, T, QL, act2_, st_);
+    gemv(L.q_b, &act2_, nullptr, 0, T, q_, (int64_t) H * D, false, st_);
+    gemv(L.kv, &act_, nullptr, 0, T, kvr_, D, false, st_);
+    ds_rope_kv_prep(q_, H, kvr_, F(L.kv_norm), sl.ring[il].p, T, D, R, pos_.p, rope_, c_.eps, st_);
+    ds_attention_block(q_, sl.ring[il].p, F(L.sinks), attn_o_, T, H, D, c_.window, R, pos_.p, rope_, 1.f / sqrtf((float) D), st_, 0, d_fed_lo_.p);
+    const int G = c_.o_groups, GW = H * D / G, OL = c_.o_lora;
+    if (L.o_a.layout == 1 && OL % 16 == 0) {
+        quantize_act(attn_o_, (int64_t) H * D, T, (int64_t) H * D, act2_, st_);
+        ActQ8 av = act2_;
+        av.cols = GW;
+        GemvSplit sp;
+        sp.grp_rows = OL;
+        sp.grp_cols = GW;
+        gemv(L.o_a, &av, nullptr, 0, T, oa_, (int64_t) G * OL, false, st_, sp);
+    } else {
+        for (int g = 0; g < G; ++g) {
+            quantize_act(attn_o_.p + (size_t) g * GW, (int64_t) H * D, T, GW, act2_, st_);
+            gemv(qmat_rows(L.o_a, (int64_t) g * OL, OL), &act2_, nullptr, 0, T, oa_.p + (size_t) g * OL, (int64_t) G * OL, false, st_);
+        }
+    }
+    quantize_act(oa_, (int64_t) G * OL, T, (int64_t) G * OL, act2_, st_);
+    gemv(L.o_b, &act2_, nullptr, 0, T, out_, E, false, st_);
+    ds_hc_post(out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
+    // FFN: fused route+plan+mailbox, fused resident moe_hits, shared expert, fused wait+reduce!
+    ds_hc_mixes(res_blk_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
+                c_.sinkhorn, st_, mix_scratch_.p);
+    ds_hc_pre_norm_q(res_blk_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    gemv(L.router, nullptr, xn_, E, T, rlogits_, c_.n_expert, false, st_);
+    moe_route_plan_ds(rlogits_, F(L.probs_b), c_.n_expert, k, c_.route_scale, c_.route_norm, rids_, rw_, T,
+                      vdesc_[il], moes_, msg(il), xn_, E, d_spark_seq_.p, vcounts_.p + (size_t) il * c_.n_expert, st_);
+    moe_hits(vdesc_[il], moes_, act_, T, k, E, Fx, st_);
+    if (L.sh_gu.valid()) gemv(L.sh_gu, &act_, nullptr, 0, T, sg_, Fx, false, st_, GemvSplit{Fx, su_, Fx});
+    else {
+        gemv(L.sh_gate, &act_, nullptr, 0, T, sg_, Fx, false, st_);
+        gemv(L.sh_up, &act_, nullptr, 0, T, su_, Fx, false, st_);
+    }
+    quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
+    gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
+    moe_reduce(moes_, msg(il), shared_out_, ones_, moe_out_, T, k, E, st_, d_spark_seq_.p, false);
+    ds_hc_post(moe_out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
+    std::swap(pre_, pre_next_);
+}
+
+void DsSpark::enqueue_graph_block(int T, bool greedy_markov) {
+    const int E = c_.n_embd, V = c_.n_vocab, RK = (int) markov_w1_.cols;
+    CUDA_CHECK(cudaMemcpyAsync(ids_.p, h_ids_p_, (size_t) T * 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(pos_.p, h_pos_, 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(d_fed_lo_.p, h_fed_lo_, 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(d_spark_seq_.p, h_spark_seq_, 4, cudaMemcpyHostToDevice, st_));
+    dequant_gather(tok_embd_, ids_.p, T, x_, st_);
+    hc_init(x_, res_blk_, T, c_.hc, E, st_);
+    pre_ = pre_a_;
+    pre_next_ = pre_b_;
+    ds_onehot(pre_, T, c_.hc, st_);
+    for (int il = 0; il < c_.n_layer; ++il) stage_forward_graphed(il, T);
+    ds_hc_pre_norm_q(res_blk_, pre_, F(out_norm_), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    gemv(main_->output, &act_, nullptr, 0, T, logits_, V, false, st_);
+    CUDA_CHECK(cudaMemcpyAsync(h_vcounts_, vcounts_.p, (size_t) c_.n_layer * c_.n_expert * 4, cudaMemcpyDeviceToHost, st_));
+    if (greedy_markov) {
+        // Entire T-step greedy Markov chain + GPU confidence head fused inside the same CUDA graph!
+        for (int i = 0; i < T; ++i) {
+            dequant_gather(markov_w1_, ids_.p, 1, w1_row_, st_);
+            quantize_act(w1_row_, RK, 1, RK, act2_, st_);
+            gemv(markov_w2_, &act2_, nullptr, 0, 1, bias_, V, false, st_);
+            ds_spark_markov_argmax(logits_.p + (size_t) i * V, bias_.p, V, d_mk_toks_.p + i, ids_.p,
+                                   mk_part_val_.p, mk_part_idx_.p, st_);
+            if (conf_proj_.valid())
+                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p + i, st_);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_mk_toks_p_, d_mk_toks_.p, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
+        if (conf_proj_.valid())
+            CUDA_CHECK(cudaMemcpyAsync(h_mk_confs_p_, d_mk_confs_.p, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
+    }
+}
+
+void DsSpark::service_mailboxes(uint32_t seq, int T) {
+    const int E = c_.n_embd;
+    for (int il = 0; il < c_.n_layer; ++il) {
+        MoeMsg * m = msg(il);
+        const double t0 = now_ms();
+        for (uint64_t spins = 0; __atomic_load_n(&m->seq_req, __ATOMIC_ACQUIRE) != seq; ++spins) {
+            __builtin_ia32_pause();
+            if ((spins & 0xfffff) == 0 && now_ms() - t0 > 30000) {
+                const cudaError_t q = cudaStreamQuery(st_), last = cudaGetLastError();
+                throw std::runtime_error("dspark: stage " + std::to_string(il) + " mailbox stalled (stream " +
+                                         cudaGetErrorString(q) + ", last " + cudaGetErrorString(last) + ")");
+            }
+        }
+        const int n = m->n_miss;
+        if (n > 0) {
+            tasks_.clear();
+            for (int i = 0; i < n; ++i) tasks_.push_back({m->miss_t[i], 0, m->miss_e[i], m->miss_w[i]});
+            pool_->run(ev_, store_, il, T, m->x(), tasks_, m->out(E));
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            m->seq_done = seq;
+        }
+    }
+}
+
+void DsSpark::sync_vcounts() {
+    if (vk_.empty()) return;
+    const int NE = c_.n_expert;
+    for (int il = 0; il < c_.n_layer; ++il) {
+        for (int e = 0; e < NE; ++e) {
+            const size_t idx = (size_t) il * NE + e;
+            const uint32_t cur = h_vcounts_[idx];
+            const uint32_t d = cur - last_vcounts_[idx];
+            if (d) {
+                vhits_[il][e] += (double) d;
+                last_vcounts_[idx] = cur;
+            }
+        }
+    }
+}
+
 // the block after `anchor` at position `pos`: embed anchor + noise, the stages, the head, the Markov chain and the
 // confidence head on the host
-void DsSpark::draft_block(int32_t anchor, int pos) {
+void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
     // BNK_DS_SPARK_ROWS=n: draft blocks of n rows instead of the model's block size (the schedule keeps ~2.5 drafts a
     // round, and each row costs its routed experts on the CPU; drafts need not be exact, only their distribution known)
     static const int rows_env = env_int("BNK_DS_SPARK_ROWS", 0);
     const int T = rows_env >= 2 && rows_env < block_ ? rows_env : block_, E = c_.n_embd, V = c_.n_vocab, RK = (int) markov_w1_.cols;
     const double t_draft0 = now_ms();
-    Block & b = blocks_[cur_];
+    Block & b = out_blk ? *out_blk : blocks_[cur_];
     b = Block{};
+    static const bool host_draft = env_int("BNK_DS_SPARK_HOST_DRAFT", 0) != 0;
+    static const bool trace = env_int("BNK_DS_SPARK_TRACE", 0) != 0;
+    static const int profile = env_int("BNK_DS_SPARK_PHASES", 0);
+    // Fast CUDA-graphed mailbox path (1 graph launch for all 3 stages + head + optional full 5-step greedy Markov!)
+    if (use_graph_ && dumps_left_ <= 0 && !host_draft && !trace) {
+        const bool greedy_markov = (temperature_ <= 0.f);
+        h_ids_p_[0] = anchor;
+        for (int i = 1; i < T; ++i) h_ids_p_[i] = noise_id_;
+        *h_pos_ = pos;
+        *h_fed_lo_ = slots_[cur_].fed_lo;
+        const uint32_t seq = ++spark_seq_;
+        *h_spark_seq_ = seq;
+        const auto key = std::make_tuple(cur_, T, greedy_markov ? 1 : 0);
+        cudaGraphExec_t & exec = graphs_[key];
+        if (!exec) {
+            cudaGraph_t g;
+            CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            enqueue_graph_block(T, greedy_markov);
+            CUDA_CHECK(cudaStreamEndCapture(st_, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
+            cudaGraphDestroy(g);
+        }
+        CUDA_CHECK(cudaGraphLaunch(exec, st_));
+        service_mailboxes(seq, T);
+        if (greedy_markov) {
+            CUDA_CHECK(cudaStreamSynchronize(st_));
+            sync_vcounts();
+            vram_step();
+            // Monotonic sub-linear marginal row cost scaled to the current unified base round_ms_ EMA:
+            // avoids cross-request stale per-T bucket subtraction (cold short vs warm 32K) that can trap
+            // drafting at 1 token/round. Extra tokens share DDR4/HBM expert reads so marginal cost drops with i.
+            static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+            static constexpr float kMarg[6] = {0.22f, 0.17f, 0.14f, 0.12f, 0.11f, 0.10f};
+            auto row_cost = [&](int idx) -> float {
+                return pin_row ? row_ms_ : (kMarg[std::min(idx, 5)] * round_ms_);
+            };
+            float survival = 1.f, expected = 1.f, cum_row = 0.f;
+            for (int i = 0; i < T; ++i) {
+                const float conf = conf_proj_.valid() ? h_mk_confs_p_[i] : 1.f;
+                const float rc = row_cost(i);
+                survival *= conf;
+                const float avg = expected / (round_ms_ + draft_ms_ + cum_row);
+                if (i > 0 && (survival < p_min_ || survival < rc * avg)) break;
+                expected += survival;
+                cum_row += rc;
+                b.toks.push_back(h_mk_toks_p_[i]);
+                b.conf.push_back(conf);
+                b.dist.emplace_back();
+            }
+            const double done = now_ms();
+            draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (done - t_draft0);
+            if (profile > 0) {
+                static thread_local int blocks = 0;
+                if (++blocks % profile == 0)
+                    fprintf(stderr, "dspark graph(greedy): %zu kept in %.3f ms\n", b.toks.size(), done - t_draft0);
+            }
+            return;
+        }
+        // Sampling mode (T > 0): stages + head already launched in 1 graph; run GPU Markov + GPU conf per step!
+        static thread_local std::mt19937_64 rng{0x5eed};
+        static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+        static constexpr float kMarg[6] = {0.22f, 0.17f, 0.14f, 0.12f, 0.11f, 0.10f};
+        auto row_cost = [&](int idx) -> float {
+            return pin_row ? row_ms_ : (kMarg[std::min(idx, 5)] * round_ms_);
+        };
+        int32_t prev = anchor;
+        float survival = 1.f, expected = 1.f, cum_row = 0.f;
+        for (int i = 0; i < T; ++i) {
+            *h_prev_p_ = prev;
+            CUDA_CHECK(cudaMemcpyAsync(ids_.p, h_prev_p_, 4, cudaMemcpyHostToDevice, st_));
+            dequant_gather(markov_w1_, ids_.p, 1, w1_row_, st_);
+            quantize_act(w1_row_, RK, 1, RK, act2_, st_);
+            gemv(markov_w2_, &act2_, nullptr, 0, 1, bias_, V, false, st_);
+            if (conf_proj_.valid()) {
+                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p, st_);
+                CUDA_CHECK(cudaMemcpyAsync(h_mk_confs_p_, d_mk_confs_.p, 4, cudaMemcpyDeviceToHost, st_));
+            }
+            ds_add(logits_.p + (size_t) i * V, bias_.p, mrow_.p, (size_t) V, st_);
+            topk_rows(mrow_.p, 1, V, kDraftK, mk_ids_.p, mk_vals_.p, st_);
+            CUDA_CHECK(cudaMemcpyAsync(h_mk_ids_p_, mk_ids_.p, kDraftK * 4, cudaMemcpyDeviceToHost, st_));
+            CUDA_CHECK(cudaMemcpyAsync(h_mk_vals_p_, mk_vals_.p, kDraftK * 4, cudaMemcpyDeviceToHost, st_));
+            CUDA_CHECK(cudaStreamSynchronize(st_));
+            if (i == 0) sync_vcounts();   // h_vcounts_ was copied at the end of the graph, guaranteed settled here!
+            const float conf = conf_proj_.valid() ? h_mk_confs_p_[0] : 1.f;
+            int best = 0;
+            for (int j = 1; j < kDraftK; ++j)
+                if (h_mk_vals_p_[j] > h_mk_vals_p_[best]) best = j;
+            const float inv = 1.f / temperature_, top = h_mk_vals_p_[best];
+            double z = 0;
+            double e[kDraftK];
+            for (int j = 0; j < kDraftK; ++j) { e[j] = std::exp((double) (h_mk_vals_p_[j] - top) * inv); z += e[j]; }
+            const double u = std::uniform_real_distribution<double>(0, 1)(rng) * z;
+            double acc = 0;
+            int pick = kDraftK - 1;
+            for (int j = 0; j < kDraftK; ++j) { acc += e[j]; if (acc >= u) { pick = j; break; } }
+            const int32_t tok = h_mk_ids_p_[pick];
+            std::vector<std::pair<int32_t, float>> dist;
+            dist.reserve(kDraftK);
+            for (int j = 0; j < kDraftK; ++j) dist.push_back({h_mk_ids_p_[j], (float) (e[j] / z)});
+            const float rc = row_cost(i);
+            survival *= conf;
+            const float avg = expected / (round_ms_ + draft_ms_ + cum_row);
+            if (i > 0 && (survival < p_min_ || survival < rc * avg)) break;
+            expected += survival;
+            cum_row += rc;
+            b.toks.push_back(tok);
+            b.conf.push_back(conf);
+            b.dist.push_back(std::move(dist));
+            prev = tok;
+        }
+        vram_step();
+        const double done = now_ms();
+        draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (done - t_draft0);
+        if (profile > 0) {
+            static thread_local int blocks = 0;
+            if (++blocks % profile == 0)
+                fprintf(stderr, "dspark graph(sample): %zu kept in %.3f ms\n", b.toks.size(), done - t_draft0);
+        }
+        return;
+    }
     h_ids_[0] = anchor;
     for (int i = 1; i < T; ++i) h_ids_[i] = noise_id_;
     CUDA_CHECK(cudaMemcpyAsync(ids_.p, h_ids_.data(), T * 4, cudaMemcpyHostToDevice, st_));
@@ -435,7 +733,6 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
         dump(("res" + std::to_string(il)).c_str(), res_blk_.p, (size_t) T * c_.hc_dim() * 4);
     }
     vram_step();
-    static const int profile = env_int("BNK_DS_SPARK_PHASES", 0);
     // The resident stages and head still have work queued here. Report host elapsed time, including waits below.
     const double head_start = profile > 0 ? now_ms() : 0;
     // the head: collapse with the last FFN's pre-mix (no head mixer), norm, the target's output matrix
@@ -444,11 +741,6 @@ void DsSpark::draft_block(int32_t anchor, int pos) {
     dump("mixed", mixed_.p, (size_t) T * E * 4);
     dump("logits", logits_.p, (size_t) T * V * 4);
     if (dumps_left_ > 0) { --dumps_left_; ++dump_n_; }
-    // BNK_DS_SPARK_HOST_DRAFT=1: the Markov step on the host over the whole vocabulary (as before 2026-11-25); else on
-    // the GPU: each position's logits + bias, its top kDraftK, and the draft drawn from those (renormalized), so only
-    // kDraftK values a position cross PCIe instead of the 129K-float row (and the host's 129K expf and partial sort)
-    static const bool host_draft = env_int("BNK_DS_SPARK_HOST_DRAFT", 0) != 0;
-    static const bool trace = env_int("BNK_DS_SPARK_TRACE", 0) != 0;
     if (host_draft || trace)
         CUDA_CHECK(cudaMemcpyAsync(h_logits_.data(), logits_.p, (size_t) T * V * 4, cudaMemcpyDeviceToHost, st_));
     if (!conf_w_.empty() || trace)
@@ -577,31 +869,15 @@ void DsSpark::observe_verify(int T, double ms) {
     static const bool pin_round = getenv("BNK_DS_SPARK_ROUND_MS") != nullptr;
     static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
     if (pin_round && pin_row) return;
-    if (verify_n_[T] == 0) verify_ms_[T] = (float) ms;
-    else verify_ms_[T] = 0.85f * verify_ms_[T] + 0.15f * (float) ms;
-    verify_n_[T]++;
-    // Fit empirical intercept (round_ms_) and marginal slope (row_ms_) using the highest two observed T buckets
-    // when available (captures real marginal cost at multi-token verify windows instead of under-estimating from T=1).
-    int t_hi = 0, t_prev = 0;
-    for (int t = 8; t >= 1; --t) {
-        if (verify_n_[t] >= 2) {
-            if (!t_hi) t_hi = t;
-            else { t_prev = t; break; }
-        }
-    }
-    if (t_hi > 0 && t_prev > 0 && t_hi > t_prev) {
-        const float slope = std::max(1.0f, std::min(30.0f, (verify_ms_[t_hi] - verify_ms_[t_prev]) / (float) (t_hi - t_prev)));
-        const float base = std::max(10.0f, std::min(verify_ms_[t_prev], verify_ms_[t_prev] - slope * (float) (t_prev - 1)));
-        if (!pin_round) round_ms_ = base;
-        if (!pin_row) row_ms_ = slope;
-    } else {
-        // Before two distinct T values have >= 2 samples, scale round_ms_ and row_ms_ proportionally (marginal ~18%
-        // of base round cost per extra verify row, matching MoE shared-expert sub-linear scaling).
-        const float base = (float) ms / (1.0f + 0.18f * (float) (T - 1));
-        const float slope = std::max(1.0f, 0.18f * base);
-        if (!pin_round) round_ms_ = 0.85f * round_ms_ + 0.15f * base;
-        if (!pin_row) row_ms_ = 0.85f * row_ms_ + 0.15f * slope;
-    }
+    // Unified sub-linear MoE verify scaling (T=1 -> 1.00, T=2 -> 1.22, T=3 -> 1.39, T=4 -> 1.53, T=5 -> 1.65, T=6 -> 1.76):
+    // normalizes any observed verify window size to the current base round latency in 3-5 rounds, adapting smoothly
+    // across cold vs warm cache without noisy cross-request bucket differences.
+    static constexpr float kMult[9] = {1.f, 1.f, 1.22f, 1.39f, 1.53f, 1.65f, 1.76f, 1.86f, 1.96f};
+    const float base = std::max(10.0f, (float) ms / kMult[T]);
+    const float alpha = verify_obs_ < 4 ? 0.4f : 0.15f;
+    ++verify_obs_;
+    if (!pin_round) round_ms_ = (verify_obs_ == 1) ? base : ((1.f - alpha) * round_ms_ + alpha * base);
+    if (!pin_row) row_ms_ = std::max(1.5f, 0.15f * round_ms_);
 }
 
 void DsSpark::vram_init(bool verbose) {
@@ -622,24 +898,62 @@ void DsSpark::vram_init(bool verbose) {
     vk_.assign(c_.n_layer, 0);
     vslab_.resize(c_.n_layer);
     vslot_of_.assign(c_.n_layer, std::vector<int>(c_.n_expert, -1));
+    vslot_of_dev_.resize(c_.n_layer);
+    vdesc_.resize(c_.n_layer);
+    CUDA_CHECK(cudaHostAlloc((void **) &h_vslot_of_, (size_t) c_.n_layer * c_.n_expert * 4, 0));
+    std::fill_n(h_vslot_of_, (size_t) c_.n_layer * c_.n_expert, -1);
     vexp_in_.resize(c_.n_layer);
     vhits_.assign(c_.n_layer, std::vector<double>(c_.n_expert, 0.0));
     for (int il = 0; il < c_.n_layer; ++il) {
+        vslot_of_dev_[il].alloc(c_.n_expert);
+        CUDA_CHECK(cudaMemset(vslot_of_dev_[il].p, 0xff, (size_t) c_.n_expert * 4));
         const LayerWeights & W = ev_.layers[il];
         // gate | up as one 2F-row matrix: the same format and row size
         if (W.gate_type != W.up_type || W.gate_bytes != W.up_bytes || W.gate_type == GGML_TYPE_F32 || W.gate_type == GGML_TYPE_F16 ||
             W.gate_type == GGML_TYPE_BF16)
             continue;
         vk_[il] = std::min(k[il], c_.n_expert);
-        if (!vk_[il]) continue;
-        vslab_[il].alloc((size_t) vk_[il] * store_.blob_bytes(il));
-        vexp_in_[il].assign(vk_[il], -1);
-        vram_experts_bytes_ += (size_t) vk_[il] * store_.blob_bytes(il);
+        if (vk_[il]) {
+            vslab_[il].alloc((size_t) vk_[il] * store_.blob_bytes(il));
+            vexp_in_[il].assign(vk_[il], -1);
+            vram_experts_bytes_ += (size_t) vk_[il] * store_.blob_bytes(il);
+        }
+    }
+    // Populate MoeLayerDesc for every stage so moe_route_plan_ds / moe_hits work inside the CUDA graph even if vk_[il]==0!
+    for (int il = 0; il < c_.n_layer; ++il) {
+        const LayerWeights & W = ev_.layers[il];
+        const bool is_r = store_.is_rlay(il);
+        MoeLayerDesc & d = vdesc_[il];
+        d = MoeLayerDesc{};
+        d.slot_of = vslot_of_dev_[il].p;
+        d.base = vslab_[il].p;
+        d.blob = store_.blob_bytes(il);
+        d.gate_type = W.gate_type;
+        d.down_type = W.down_type;
+        if (is_r) {
+            const RLayout & gl = store_.gate_layout(il), & dl = store_.down_layout(il);
+            d.rlay = 1;
+            d.gate_bytes = store_.gate_bytes(il);
+            d.up_bytes = store_.up_bytes(il);
+            d.grow = gl.row_bytes;
+            d.drow = dl.row_bytes;
+            const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e};
+            const uint32_t d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
+            for (int q = 0; q < 5; ++q) { d.go[q] = g5[q]; d.dof[q] = d5[q]; }
+        } else {
+            d.rlay = 0;
+            d.gate_bytes = W.gate_bytes;
+            d.up_bytes = W.up_bytes;
+            d.grow = ggml_row_size((ggml_type) W.gate_type, c_.n_embd);
+            d.drow = ggml_row_size((ggml_type) W.down_type, c_.n_ff);
+        }
     }
     if (!vram_experts_bytes_) { vk_.clear(); return; }
     const int T = block_, E = c_.n_embd, F = c_.n_ff;
-    vgu_.alloc((size_t) T * 2 * F); vdn_.alloc((size_t) T * E); vout_.alloc((size_t) T * E);
-    vw_.alloc((size_t) c_.n_used * T * T);
+    if (!use_graph_) {
+        vgu_.alloc((size_t) T * 2 * F); vdn_.alloc((size_t) T * E); vout_.alloc((size_t) T * E);
+        vw_.alloc((size_t) c_.n_used * T * T);
+    }
     CUDA_CHECK(cudaStreamCreateWithFlags(&vcp_st_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&vcp_ev_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&vdone_ev_, cudaEventDisableTiming));
@@ -647,57 +961,86 @@ void DsSpark::vram_init(bool verbose) {
     if (verbose) {
         std::string ks;
         for (int il = 0; il < c_.n_layer; ++il) ks += (il ? "," : "") + std::to_string(vk_[il]);
-        fprintf(stderr, "bnk: DSpark drafter: %s hot experts a stage resident in VRAM (%.2f GiB, filled as the routing shows them)\n",
-                ks.c_str(), vram_experts_bytes_ / 1073741824.0);
+        fprintf(stderr, "bnk: DSpark drafter: %s hot experts a stage resident in VRAM (%.2f GiB, filled as the routing shows them%s)\n",
+                ks.c_str(), vram_experts_bytes_ / 1073741824.0, use_graph_ ? ", CUDA-graphed" : "");
     }
 }
 
-// One copy at a time on its own stream: an expert's blob from the (pinned) store into a slot, after the blocks
-// already queued are done with whatever the slot held. A slot leaves the routing the moment its copy is decided
-// and joins it once the copy has landed.
+// Batch up to 6 empty-slot fills (fast Turn-1 warmup in ~15 rounds instead of 96!) or 1 hot-swap eviction per block
+// on vcp_st_, overlapped asynchronously with the target forward.
 void DsSpark::vram_step() {
     if (vk_.empty()) return;
     ++vblocks_;
     if (vblocks_ % 4096 == 0)
         for (auto & h : vhits_) for (double & v : h) v *= 0.5;
-    if (vpend_stage_ >= 0) {
+    if (!vpend_.empty()) {
         if (cudaEventQuery(vcp_ev_) == cudaErrorNotReady) return;
-        vexp_in_[vpend_stage_][vpend_slot_] = vpend_exp_;
-        vslot_of_[vpend_stage_][vpend_exp_] = vpend_slot_;
-        vpend_stage_ = -1;
-    }
-    // the stage whose hottest non-resident expert most outweighs what it would replace
-    int best_il = -1, best_slot = -1, best_e = -1;
-    double best_gain = 0.0;
-    for (int il = 0; il < c_.n_layer; ++il) {
-        if (!vk_[il]) continue;
-        int hot = -1;
-        for (int e = 0; e < c_.n_expert; ++e)
-            if (vslot_of_[il][e] < 0 && vhits_[il][e] > 0 && (hot < 0 || vhits_[il][e] > vhits_[il][hot])) hot = e;
-        if (hot < 0) continue;
-        int slot = -1;
-        double cold = 0.0;
-        for (int sl = 0; sl < vk_[il]; ++sl) {
-            const int e = vexp_in_[il][sl];
-            const double h = e < 0 ? -1.0 : vhits_[il][e];
-            if (slot < 0 || h < cold) { slot = sl; cold = h; }
+        for (const auto & pc : vpend_) {
+            vexp_in_[pc.stage][pc.slot] = pc.exp;
+            vslot_of_[pc.stage][pc.exp] = pc.slot;
+            if (h_vslot_of_ && pc.stage < (int) vslot_of_dev_.size()) {
+                const size_t idx = (size_t) pc.stage * c_.n_expert + pc.exp;
+                h_vslot_of_[idx] = pc.slot;
+                CUDA_CHECK(cudaMemcpyAsync(vslot_of_dev_[pc.stage].p + pc.exp, h_vslot_of_ + idx, 4, cudaMemcpyHostToDevice, st_));
+            }
         }
-        // an empty slot takes any expert; an occupied one only for a clearly hotter one (no churn between equals)
-        const double gain = cold < 0 ? vhits_[il][hot] + 1e9 : vhits_[il][hot] - 1.25 * cold - 2.0;
-        if (gain > best_gain) { best_gain = gain; best_il = il; best_slot = slot; best_e = hot; }
+        vpend_.clear();
     }
-    if (best_il < 0) return;
-    const uint8_t * src = store_.blob(best_il, best_e);
-    if (!src) return;
-    const int old = vexp_in_[best_il][best_slot];
-    if (old >= 0) vslot_of_[best_il][old] = -1;
-    vexp_in_[best_il][best_slot] = -1;
-    const size_t blob = store_.blob_bytes(best_il);
-    CUDA_CHECK(cudaEventRecord(vdone_ev_, st_));   // the blocks queued so far may still read the old expert
+    // Check if any empty slots can be warm-filled in a batch (up to 16 experts per block, hidden in target forward!)
+    std::vector<PendingCopy> batch;
+    std::vector<std::vector<char>> picked(c_.n_layer, std::vector<char>(c_.n_expert, 0));
+    constexpr int kMaxWarmBatch = 16;
+    for (int iter = 0; iter < kMaxWarmBatch; ++iter) {
+        int best_il = -1, best_slot = -1, best_e = -1;
+        double best_gain = 0.0;
+        for (int il = 0; il < c_.n_layer; ++il) {
+            if (!vk_[il]) continue;
+            int hot = -1;
+            for (int e = 0; e < c_.n_expert; ++e)
+                if (vslot_of_[il][e] < 0 && !picked[il][e] && vhits_[il][e] > 0 &&
+                    (hot < 0 || vhits_[il][e] > vhits_[il][hot]))
+                    hot = e;
+            if (hot < 0) continue;
+            int slot = -1;
+            double cold = 0.0;
+            for (int sl = 0; sl < vk_[il]; ++sl) {
+                const int e = vexp_in_[il][sl];
+                if (e == -2) continue;   // reserved in this batch
+                const double h = e < 0 ? -1.0 : vhits_[il][e];
+                if (slot < 0 || h < cold) { slot = sl; cold = h; }
+            }
+            if (slot < 0) continue;
+            if (iter > 0 && cold >= 0.0) continue;   // only batch empty-slot fills; evictions run 1 at a time
+            const double gain = cold < 0 ? vhits_[il][hot] + 1e9 : vhits_[il][hot] - 1.25 * cold - 2.0;
+            if (gain > best_gain) { best_gain = gain; best_il = il; best_slot = slot; best_e = hot; }
+        }
+        if (best_il < 0) break;
+        if (!store_.blob(best_il, best_e)) break;
+        const int old = vexp_in_[best_il][best_slot];
+        if (old >= 0) {
+            vslot_of_[best_il][old] = -1;
+            if (h_vslot_of_ && best_il < (int) vslot_of_dev_.size()) {
+                const size_t idx = (size_t) best_il * c_.n_expert + old;
+                h_vslot_of_[idx] = -1;
+                CUDA_CHECK(cudaMemcpyAsync(vslot_of_dev_[best_il].p + old, h_vslot_of_ + idx, 4, cudaMemcpyHostToDevice, st_));
+            }
+        }
+        vexp_in_[best_il][best_slot] = -2;
+        picked[best_il][best_e] = 1;
+        batch.push_back({best_il, best_slot, best_e});
+        if (old >= 0) break;   // single eviction per block
+    }
+    if (batch.empty()) return;
+    CUDA_CHECK(cudaEventRecord(vdone_ev_, st_));   // the blocks queued so far may still read any evicted slot
     CUDA_CHECK(cudaStreamWaitEvent(vcp_st_, vdone_ev_, 0));
-    CUDA_CHECK(cudaMemcpyAsync(vslab_[best_il].p + (size_t) best_slot * blob, src, blob, cudaMemcpyHostToDevice, vcp_st_));
+    for (const auto & pc : batch) {
+        const size_t blob = store_.blob_bytes(pc.stage);
+        CUDA_CHECK(cudaMemcpyAsync(vslab_[pc.stage].p + (size_t) pc.slot * blob, store_.blob(pc.stage, pc.exp),
+                                   blob, cudaMemcpyHostToDevice, vcp_st_));
+        vexp_in_[pc.stage][pc.slot] = -1;
+    }
     CUDA_CHECK(cudaEventRecord(vcp_ev_, vcp_st_));
-    vpend_stage_ = best_il; vpend_slot_ = best_slot; vpend_exp_ = best_e;
+    vpend_ = std::move(batch);
 }
 
 int DsSpark::run(const float * R_rows, const int32_t * next_tokens, int n, int cell0, bool draft, float * prob) {
@@ -706,6 +1049,8 @@ int DsSpark::run(const float * R_rows, const int32_t * next_tokens, int n, int c
     DeviceScope dsc(dev_);
     (void) R_rows;   // the rows come from the capture ring by position
     feed(cell0, n);
+    spec_blocks_[cur_] = Block{};
+    last_from_spec_ = false;
     if (!draft) return -1;
     draft_block(next_tokens[n - 1], cell0 + n);
     Block & b = blocks_[cur_];
@@ -717,10 +1062,31 @@ int DsSpark::run(const float * R_rows, const int32_t * next_tokens, int n, int c
 
 int DsSpark::step(int32_t, int, float * prob) {
     Block & b = blocks_[cur_];
+    last_from_spec_ = false;
     if (prob) *prob = 0.f;
     if (b.next >= (int) b.toks.size()) return -1;
     if (prob) *prob = b.conf.empty() ? 1.f : b.conf[b.next];
     return b.toks[b.next++];
+}
+
+int DsSpark::chain_step(int32_t tok, int cell, float * prob) {
+    Block & b = blocks_[cur_];
+    if (b.next < (int) b.toks.size()) return step(tok, cell, prob);
+    if (!la_chain_) {
+        if (prob) *prob = 0.f;
+        return -1;
+    }
+    Block & sb = spec_blocks_[cur_];
+    if (sb.toks.empty()) {
+        DeviceScope dsc(dev_);
+        draft_block(tok, cell, &sb);
+        sb.next = 0;
+    }
+    last_from_spec_ = true;
+    if (prob) *prob = 0.f;
+    if (sb.next >= (int) sb.toks.size()) return -1;
+    if (prob) *prob = sb.conf.empty() ? 1.f : sb.conf[sb.next];
+    return sb.toks[sb.next++];
 }
 
 void DsSpark::run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out) {
@@ -752,6 +1118,13 @@ const std::vector<std::pair<int32_t, float>> * DsSpark::draft_dist(int slot, int
     const Block & b = blocks_[slot];
     if (i < 0 || i >= (int) b.dist.size() || b.dist[i].empty()) return nullptr;
     return &b.dist[i];
+}
+
+const std::vector<std::pair<int32_t, float>> * DsSpark::last_dist(int slot) const {
+    const Block & b = last_from_spec_ ? spec_blocks_[slot] : blocks_[slot];
+    const int idx = b.next - 1;
+    if (idx < 0 || idx >= (int) b.dist.size() || b.dist[idx].empty()) return nullptr;
+    return &b.dist[idx];
 }
 
 }  // namespace bnk

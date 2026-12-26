@@ -13,12 +13,13 @@
 using namespace bnk;
 
 int test_mdot(const char * path);
+int test_sep_mxfp4_synth();
 void bench_mdot(const char * path);
 int main(int argc, char ** argv) {
     ggml_cpu_init();
     if (getenv("BENCH")) { for (int i = 1; i < argc; ++i) bench_mdot(argv[i]); return 0; }
     if (getenv("MDOT_ONLY")) {
-        int f = 0;
+        int f = test_sep_mxfp4_synth();
         for (int i = 1; i < argc; ++i) f += test_mdot(argv[i]);
         printf(f ? "mdot FAILURES\n" : "mdot all OK\n");
         return f;
@@ -66,6 +67,83 @@ int main(int argc, char ** argv) {
 #include "cpu/mdot.h"
 #include "kernels/rfmt.h"
 #include "kernels/rfmt_impl.h"
+
+int test_sep_mxfp4_synth() {
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.f, 1.5f);
+    std::uniform_int_distribution<int> u8(0, 255), ue(112, 134);
+    int fails = 0;
+    for (int n : {2304, 5120}) {
+        const RLayout rl = r_layout(F_MXFP4, n);
+        const int nb = n / 32;
+        std::vector<uint8_t> rows(4 * rl.row_bytes);
+        for (int r = 0; r < 4; ++r) {
+            uint8_t * dst = rows.data() + (size_t) r * rl.row_bytes;
+            for (int i = 0; i < nb * 16; ++i) dst[i] = (uint8_t) u8(rng);
+            for (int i = 0; i < nb; ++i) dst[rl.off_b + i] = (uint8_t) ue(rng);
+        }
+        double max1 = 0, max2 = 0, max4 = 0;
+        for (int T = 1; T <= 7; ++T) {
+            std::vector<std::vector<int8_t>> q_ref(T, std::vector<int8_t>(n)), q_pair(T, std::vector<int8_t>(n));
+            std::vector<std::vector<float>> d_ref(T, std::vector<float>(nb)), d_pair(T, std::vector<float>(nb));
+            std::vector<std::vector<int32_t>> s12(T, std::vector<int32_t>(nb));
+            std::vector<const int8_t *> qp_ref(T), qp_pair(T);
+            std::vector<const float *> dp_ref(T), dp_pair(T);
+            std::vector<const int32_t *> sp(T);
+            std::vector<float> x(n);
+            for (int t = 0; t < T; ++t) {
+                for (auto & v : x) v = nd(rng);
+                quantize_sep_q8_0(x.data(), n, q_ref[t].data(), d_ref[t].data(), nullptr);
+                quantize_sep_q8_0(x.data(), n, q_pair[t].data(), d_pair[t].data(), s12[t].data());
+                qp_ref[t] = q_ref[t].data(); dp_ref[t] = d_ref[t].data();
+                qp_pair[t] = q_pair[t].data(); dp_pair[t] = d_pair[t].data(); sp[t] = s12[t].data();
+            }
+            float ref[4][8], o1[4][8], o2[4][8], o4[4][8];
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t * wr = rows.data() + (size_t) r * rl.row_bytes;
+                mdot_sep_mxfp4(n, wr, rl.off_b, qp_ref.data(), dp_ref.data(), T, ref[r], nullptr);
+                mdot_sep_mxfp4(n, wr, rl.off_b, qp_pair.data(), dp_pair.data(), T, o1[r], sp.data());
+            }
+            mdot_sep_mxfp4_2rows(n, rows.data(), rows.data() + rl.row_bytes, rl.off_b, qp_pair.data(), dp_pair.data(), T, o2[0], o2[1], sp.data());
+            mdot_sep_mxfp4_2rows(n, rows.data() + 2 * rl.row_bytes, rows.data() + 3 * rl.row_bytes, rl.off_b, qp_pair.data(), dp_pair.data(), T, o2[2], o2[3], sp.data());
+            mdot_sep_mxfp4_4rows(n, rows.data(), rl.row_bytes, rl.off_b, qp_pair.data(), dp_pair.data(), sp.data(), T, o4[0], o4[1], o4[2], o4[3]);
+            for (int r = 0; r < 4; ++r)
+                for (int t = 0; t < T; ++t) {
+                    max1 = std::max(max1, (double) fabsf(o1[r][t] - ref[r][t]));
+                    max2 = std::max(max2, (double) fabsf(o2[r][t] - ref[r][t]));
+                    max4 = std::max(max4, (double) fabsf(o4[r][t] - ref[r][t]));
+                }
+        }
+        const bool ok = max1 < 1e-4 && max2 < 1e-4 && max4 < 1e-4;
+        printf("sep_mxfp4_pair n=%d max abs diff: 1row=%.2e 2rows=%.2e 4rows=%.2e %s\n", n, max1, max2, max4, ok ? "OK" : "FAIL");
+        fails += !ok;
+    }
+    // Check fused AVX2 silu_mul_quant_sep_q8_0 vs scalar silu + clamp + quantize_sep_q8_0
+    {
+        const int F = 2304, nb = F / 32;
+        std::vector<float> g(F), u(F), ref_h(F);
+        for (int i = 0; i < F; ++i) { g[i] = nd(rng) * 8.f; u[i] = nd(rng) * 8.f; }
+        g[0] = -100.f; g[1] = 25.f; u[2] = -25.f; u[3] = 25.f;
+        const float lim = 10.f;
+        for (int i = 0; i < F; ++i) {
+            const float gv = std::min(g[i], lim), uv = std::min(std::max(u[i], -lim), lim);
+            ref_h[i] = (gv / (1.f + expf(-gv))) * uv;
+        }
+        std::vector<int8_t> q0(F), q1(F);
+        std::vector<float> d0(nb), d1(nb);
+        std::vector<int32_t> s0(nb), s1(nb);
+        quantize_sep_q8_0(ref_h.data(), F, q0.data(), d0.data(), s0.data());
+        silu_mul_quant_sep_q8_0(g.data(), u.data(), F, 1.f, 1.f, lim, q1.data(), d1.data(), s1.data());
+        double md = 0;
+        int mq = 0;
+        for (int i = 0; i < nb; ++i) md = std::max(md, (double) fabsf(d0[i] - d1[i]) / (fabsf(d0[i]) + 1e-6));
+        for (int i = 0; i < F; ++i) mq = std::max(mq, std::abs((int) q0[i] - (int) q1[i]));
+        const bool ok = md < 1e-5 && mq <= 1;
+        printf("silu_mul_quant_sep_q8_0 max rel scale diff=%.2e max q diff=%d %s\n", md, mq, ok ? "OK" : "FAIL");
+        fails += !ok;
+    }
+    return fails;
+}
 int test_mdot(const char * path) {
     GgufModel g;
     g.open(path);

@@ -111,6 +111,10 @@ DsEngine::~DsEngine() {
     if (h_ablit_scales_) cudaFreeHost(h_ablit_scales_);
     if (d_ablit_scales_) cudaFree(d_ablit_scales_);
     for (auto p : h_eg_rows_) cudaFreeHost(p);
+    for (int i = 0; i < 2; ++i) {
+        if (pf_.lent_copied[i]) cudaEventDestroy(pf_.lent_copied[i]);
+        if (pf_.lent_pin[i]) cudaFreeHost(pf_.lent_pin[i]);
+    }
     if (!first()) for (float * b : xfer_in_) if (b) cudaFreeHost(b);
 }
 
@@ -363,9 +367,9 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
         last->spark_->bind(last->tgt_.p, kDsRing, last->rope_win_.p, model_.tok_embd);
     }
     // the adaptive exchange: resident experts follow the routing while serving (docs/DEEPSEEK.md); the store keeps
-    // spare blobs for the experts on their way out of VRAM. On 3+ GPUs with direct VRAM->RAM D2H swaps (1.4 ms/swap),
-    // 4 swaps every 4 rows (~5.7 ms H2D) adapts ~400 experts/turn (cutting misses >50%) while hiding behind DSpark's 5.4 ms draft!
-    const int def_adapt = (opt.adapt_every == 1 && gpus.size() >= 3) ? 4 : opt.adapt_every;
+    // spare blobs for the experts on their way out of VRAM. On 3+ GPUs with full-duplex dual copy engines and
+    // inter-stage overlapped fwd_end(), 4 swaps every 2 rows are 100% hidden in the 18-35 ms inter-stage idle window!
+    const int def_adapt = (gpus.size() >= 3) ? std::min(opt.adapt_every, 2) : opt.adapt_every;
     const int def_swaps = (gpus.size() >= 3) ? std::min(opt.adapt_swaps, 4) : std::min(opt.adapt_swaps, 8);
     const int adapt_every = env_int("BNK_DS_ADAPT", def_adapt), adapt_swaps = env_int("BNK_DS_ADAPT_SWAPS", def_swaps);
     const int spare = adapt_every > 0 && adapt_swaps > 0 ? 2 : 0;
@@ -375,14 +379,85 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     }
     std::vector<char> skip((size_t) c.n_layer * c.n_expert, 0);
     int resident = 0;
-    for (DsEngine * st = this; st; st = st->next_.get()) {
-        st->init_cache(rank);
-        {
-            DeviceScope d2(st->dev_);
-            st->cache_.release_init_stage();   // DsEngine never calls grow(); free init staging buffer immediately
+    {
+        std::vector<DsEngine *> sts;
+        for (DsEngine * st = this; st; st = st->next_.get()) sts.push_back(st);
+        const bool par_init = sts.size() > 1 && env_int("BNK_DS_PAR_CACHE_INIT", 1) != 0;
+        if (par_init) {
+            std::exception_ptr ep;
+            std::mutex ep_mu;
+            std::vector<std::thread> th;
+            for (DsEngine * st : sts) {
+                th.emplace_back([&, st]() {
+                    try {
+                        st->init_cache(rank);
+                        DeviceScope d2(st->dev_);
+                        st->cache_.release_init_stage();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(ep_mu);
+                        if (!ep) ep = std::current_exception();
+                    }
+                });
+            }
+            for (auto & t : th) t.join();
+            if (ep) std::rethrow_exception(ep);
+        } else {
+            for (DsEngine * st : sts) {
+                st->init_cache(rank);
+                DeviceScope d2(st->dev_);
+                st->cache_.release_init_stage();
+            }
         }
-        for (int il = st->l0_; il < st->l1_; ++il)
-            for (int e : st->cache_.slot_experts(il)) { skip[(size_t) il * c.n_expert + e] = 1; ++resident; }
+        for (DsEngine * st : sts)
+            for (int il = st->l0_; il < st->l1_; ++il)
+                for (int e : st->cache_.slot_experts(il)) { skip[(size_t) il * c.n_expert + e] = 1; ++resident; }
+    }
+    // Evict the ~80-95 GiB of shard pages cached during ExpertCache::init() BEFORE allocating pinned lent pools
+    // and ExpertStore::build() (~194 GiB MADV_HUGEPAGE host RAM) to prevent Linux THP compaction stalls!
+    for (DsEngine * st = this; st; st = st->next_.get()) st->model_.gguf.drop_page_cache();
+    // Pre-allocate and pin elastic prefill / prompt-helper LentSet host pools ONCE at startup (when host RAM has
+    // ample headroom) so lend/restore run at full 12.5 GB/s DMA (~150-280 ms vs 2-3 s) and pf_moe/pf_prefetch
+    // stream lent experts directly with zero bounce memcpy and zero runtime cudaHostAlloc stalls!
+    if (env_int("BNK_DS_LENT_PIN", 1) != 0 && pf_max_ > 0) {
+        size_t store_est = 0;
+        for (int il = 0; il < c.n_layer; ++il) {
+            int rem = 0;
+            for (int e = 0; e < c.n_expert; ++e) rem += !skip[(size_t) il * c.n_expert + e];
+            store_est += (size_t) (rem + spare) * store_->blob_bytes(il);
+        }
+        size_t need_pin = 0;
+        std::vector<std::pair<ExpertCache::LentSet *, size_t>> plans;
+        for (DsEngine * st = this; st; st = st->next_.get()) {
+            if (st->pf_elastic_) {
+                const size_t pf_need = vmem_round(st->pf_.arena_max_bytes + 2 * st->pf_stage_target_ + (128ull << 20));
+                plans.push_back({&st->pf_lent_, pf_need});
+                need_pin += pf_need;
+            }
+            if (st->help_elastic_ && st->pl0_ >= 0) {
+                const size_t h_need = vmem_round(st->model_.prompt_layer_bytes() + (256ull << 20));
+                plans.push_back({&st->help_lent_, h_need});
+                need_pin += h_need;
+            }
+        }
+        size_t mem_avail = 0;
+        if (FILE * fm = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), fm)) {
+                unsigned long long kb = 0;
+                if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { mem_avail = (size_t) kb * 1024; break; }
+            }
+            fclose(fm);
+        }
+        const bool can_pin = !plans.empty() && mem_avail > store_est + need_pin + (12ull << 30);
+        if (can_pin) {
+            const double tp0 = now_ms();
+            size_t pinned_b = 0;
+            for (auto & [ls, sz] : plans)
+                if (ls->prealloc(sz, true) && ls->pinned) pinned_b += ls->cap;
+            if (opt.verbose && pinned_b > 0)
+                fprintf(stderr, "bnk: pre-pinned %.2f GiB elastic prefill/helper lend pools in %.2f s\n",
+                        pinned_b / 1073741824.0, (now_ms() - tp0) / 1000.0);
+        }
     }
     store_->build(model_.ev, std::min(opt.cpu_threads, 16), opt.verbose, &skip, spare);
     if (opt.verbose && spare)
@@ -409,13 +484,20 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
         }
     }
     if (env_int("BNK_DS_LOOKUP", 1) != 0) lookup_drafter_ = std::make_unique<LookupOnlyDrafter>();
-    if (pf_max_ > 0 && next_) {   // per-stage double-buffered transfer buffers so all N stages pipeline simultaneously
+    if (pf_max_ > 0 && next_) {   // zero-buffer direct P2P when available, else double-buffered pinned host fallback
+        static const bool pf_p2p = env_int("BNK_DS_PF_P2P", 1) != 0;
         for (DsEngine * prev_st = this, * st = next_.get(); st; prev_st = st, st = st->next_.get()) {
+            DeviceScope ds2(st->dev_);
+            const size_t xbytes = (size_t) pf_group_ * (c.hc * model_.ds.n_embd + model_.ds.hc) * 4;
+            if (pf_p2p && st->p2p_prev_) {
+                st->pf_p2p_ = true;
+            } else {
+                for (int b = 0; b < 2; ++b) {
+                    CUDA_CHECK(cudaHostAlloc((void **) &st->pf_xfer_in_[b], xbytes, cudaHostAllocPortable));
+                    prev_st->pf_xfer_out_[b] = st->pf_xfer_in_[b];
+                }
+            }
             for (int b = 0; b < 2; ++b) {
-                CUDA_CHECK(cudaHostAlloc((void **) &st->pf_xfer_in_[b],
-                                         (size_t) pf_group_ * (c.hc * model_.ds.n_embd + model_.ds.hc) * 4,
-                                         cudaHostAllocPortable));
-                prev_st->pf_xfer_out_[b] = st->pf_xfer_in_[b];
                 if (st->need_cand_in_ && st->n_blocks_max_ > 0) {
                     CUDA_CHECK(cudaHostAlloc((void **) &st->pf_cand_in_[b],
                                              (size_t) pf_group_ * ds_candidate_words(st->n_blocks_max_) * sizeof(uint32_t),
@@ -425,18 +507,22 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
             }
         }
     }
-    // the prompt path's prefetch order: each layer's non-resident experts, hottest first (the ranking, then the rest)
+    // the prompt path's prefetch order: each layer's non-resident experts, hottest first (the ranking, then the rest).
+    // Include helper layers (pf_owns) so GPU 1 & GPU 2 prefetch their first helper layer during attention too!
     for (DsEngine * st = this; st; st = st->next_.get()) {
         st->pf_rank_.assign(c.n_layer, {});
         std::vector<char> seen((size_t) c.n_layer * c.n_expert, 0);
         for (const auto & le : rank)
-            if (st->owns(le.first) && st->cache_.slot_of(le.first, le.second) < 0) {
+            if (st->pf_owns(le.first) && (!st->owns(le.first) || st->cache_.slot_of(le.first, le.second) < 0)) {
                 st->pf_rank_[le.first].push_back(le.second);
                 seen[(size_t) le.first * c.n_expert + le.second] = 1;
             }
-        for (int il = st->l0_; il < st->l1_; ++il)
+        for (int il = 0; il < c.n_layer; ++il) {
+            if (!st->pf_owns(il)) continue;
             for (int e = 0; e < c.n_expert; ++e)
-                if (!seen[(size_t) il * c.n_expert + e] && st->cache_.slot_of(il, e) < 0) st->pf_rank_[il].push_back(e);
+                if (!seen[(size_t) il * c.n_expert + e] && (!st->owns(il) || st->cache_.slot_of(il, e) < 0))
+                    st->pf_rank_[il].push_back(e);
+        }
     }
     if (opt.verbose)
         fprintf(stderr, "bnk: experts: %d of %d resident in VRAM (no host copy), %d in RAM\n", resident, c.n_layer * c.n_expert,
@@ -610,24 +696,28 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
         if (owns(c.engram_layers[e]))
             CUDA_CHECK(cudaHostAlloc((void **) &h_eg_rows_[e], (size_t) W * c.eg_cols() * model_.engram_tab[e]->row_bytes(),
                                      cudaHostAllocMapped));
-    // the prompt path's buffers (before the budget is measured: they are not elastic)
+    // the VRAM budget: measured BEFORE elastic prefill buffers so elastic mode gives +~2.9 GiB/GPU (~500 extra
+    // resident experts across 3 GPUs!) to ExpertCache during decode and lends/restores on demand for prompts!
     pf_max_ = std::max(0, std::min(opt.prefill_chunk, opt.prefill_chunk_max));
-    if (pf_max_ > 0) {   // BNK_DS_PF_CHUNKS chunks run layer-major as one group (its MoE buffers grow with it)
-        // Default 4 chunks (8192 tokens/group) halves PCIe + P2P expert traffic per token across 3 GPUs
-        // (16K: 836 -> 1010+ tok/s, 32K: 1033 -> 1394+ tok/s for only ~0.5% VRAM cache difference).
-        const int G = std::max(1, std::min(64, env_int("BNK_DS_PF_CHUNKS", 4)));
-        pf_group_ = pf_max_ * G;
-        prefill_alloc(pf_max_, G);
-    }
-    // the VRAM budget: what is free now less the reserve; the context's compressed caches draw on it as a
-    // conversation grows, so the full context of every slot is kept out of the expert cache's share (a resident
-    // expert has no host copy: the cache never shrinks)
+    const bool multi3 = (head_->stages() >= 3 || opt.gpus.size() >= 3);
+    la_on_ = !last_ && (opt.gpus.size() >= 2 || head_->stages() >= 2) && (env_int("BNK_DS_LA", 1) != 0);
+    pf_elastic_ = pf_max_ > 0 && (env_int("BNK_DS_PF_ELASTIC", multi3 ? 1 : 0) != 0);
+    pf_on_ = !pf_elastic_;
     size_t free_b, total_b;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     const size_t reserve = (size_t) (opt.vram_reserve_gib * 1073741824.0);
     budget_.set_limit(free_b > reserve ? free_b - reserve : 0);
     budget_.set_reserve(reserve);
-    if (pf_max_ > 0) {   // the expert staging arena: elastic, charged to the budget before the cache takes the rest
+    if (pf_max_ > 0) {   // BNK_DS_PF_CHUNKS chunks run layer-major as one group (its MoE buffers grow with it)
+        // With elastic prefill buffers (0 GiB during decode!), G=6 (12,288 tok/group) cuts 32K PCIe traffic further
+        // at zero decode VRAM cost; non-elastic keeps G=4 (8,192 tok/group). Override with BNK_DS_PF_CHUNKS.
+        const int def_chunks = pf_elastic_ && multi3 ? 6 : 4;
+        const int G = std::max(1, std::min(64, env_int("BNK_DS_PF_CHUNKS", def_chunks)));
+        pf_group_ = pf_max_ * G;
+        prefill_alloc(pf_max_, G);
+        // Re-sync budget after fixed small prefill allocations (gemm_ workspace, items, pos, tok, d_par)
+        budget_.sync();
+        // the expert staging arena: elastic, 16 MiB bulk pieces to trade handles with ExpertCache via VramBudget pool
         const DsConfig & cc = model_.ds;
         size_t worst = 0;
         for (int il = 0; il < cc.n_layer; ++il) {
@@ -635,19 +725,17 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
             const LayerWeights & Lw = model_.ev.layers[il];
             worst = std::max(worst, (size_t) cc.n_expert * ((Lw.gate_bytes + Lw.up_bytes + Lw.down_bytes + 63) / 64 * 64));
         }
-        // a whole layer's outside experts would be ~6 GiB per buffer here: 1 GiB each on 2 GPUs, or 384 MiB each
-        // on 3+ GPUs (21 MXFP4 / 40 IQ2_XS experts per wave, saturating PCIe 3.0 x16 while returning +1.25 GiB/GPU
-        // to the resident expert cache and still letting help_acquire borrow 512 MiB; override with BNK_DS_STAGE_MIB).
-        const int def_stage_mib = (head_->stages() >= 3 || (opt.gpus.size() >= 3)) ? 384 : 1024;
+        const int def_stage_mib = multi3 ? 384 : 1024;
         const size_t small = std::min(worst, vmem_round((size_t) env_int("BNK_DS_STAGE_MIB", def_stage_mib) << 20));
+        pf_stage_target_ = small;
         for (int i = 0; i < 2; ++i) {
-            pf_.stage_b[i].reserve(worst, &budget_, "expert staging", false);
-            pf_.stage_b[i].ensure(small);
+            pf_.stage_b[i].reserve(worst, &budget_, "expert staging", false, vmem_bulk_piece());
+            if (!pf_elastic_) pf_.stage_b[i].ensure(small);
             pf_.stage[i] = pf_.stage_b[i].as<uint8_t>();
         }
-        pf_.stage_bytes = small;
+        pf_.stage_bytes = pf_elastic_ ? 0 : small;
     }
-    if (help_elastic_) help_arena_.reserve(vmem_round(std::max<size_t>(model_.prompt_layer_bytes(), 1)), &budget_, "prompt helper weights", false);
+    if (help_elastic_) help_arena_.reserve(vmem_round(std::max<size_t>(model_.prompt_layer_bytes(), 1)), &budget_, "prompt helper weights", false, vmem_bulk_piece());
     seqs_.clear();
     for (int i = 0; i < std::max(1, opt.slots); ++i) {
         seqs_.push_back(std::make_unique<Seq>());
@@ -780,6 +868,11 @@ void DsEngine::alloc_seq(Seq & q) {
     q.ckc_cache_stamp.resize(c.n_layer);
     q.st_kv.resize(c.n_layer);
     q.st_sc.resize(c.n_layer);
+    if (la_on_ && !last_) {
+        q.ring_shadow.resize(c.n_layer);
+        q.st_kv_shadow.resize(c.n_layer);
+        q.st_sc_shadow.resize(c.n_layer);
+    }
     if (!bnkv_part_o_.p) {
         const int splits = use_bnkv ? kDsBnkvMaxSplits : 10;
         bnkv_part_o_.alloc((size_t) splits * kMaxWindow * c.n_head * c.head_dim);
@@ -795,8 +888,10 @@ void DsEngine::alloc_seq(Seq & q) {
         CUDA_CHECK(cudaMemsetAsync(bnkv_miss_bits_.p, 0, kDsBnkvMissBitWords * sizeof(uint32_t), st_));
         CUDA_CHECK(cudaMemsetAsync(bnkv_step_ctr_.p, 0, sizeof(uint32_t), st_));
     }
-    for (int il = 0; il < c.n_layer; ++il)
+    for (int il = 0; il < c.n_layer; ++il) {
         if (pf_owns(il)) q.ring[il].alloc((size_t) kDsRing * c.head_dim);
+        if (la_on_ && !last_ && owns(il)) q.ring_shadow[il].alloc((size_t) kDsRing * c.head_dim);
+    }
     for (int il = 0; il < c.n_layer; ++il) {
         if (!has_kv_src(il)) continue;
         const size_t rows = (size_t) opt_.max_ctx / c.ratio[il] + kMaxWindow;
@@ -827,6 +922,10 @@ void DsEngine::alloc_seq(Seq & q) {
         if (c.ratio[il] > 1 && pf_owns(il)) {
             q.st_kv[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
             q.st_sc[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
+            if (la_on_ && !last_ && owns(il)) {
+                q.st_kv_shadow[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
+                q.st_sc_shadow[il].alloc((size_t) (c.ratio[il] - 1) * c.head_dim);
+            }
         }
     }
 }
@@ -1095,6 +1194,8 @@ bool DsEngine::help_acquire(int cells) {
         }
     const size_t need = vmem_round(model_.prompt_layer_bytes()) + mirror + (64u << 20);
     budget_.sync();
+    budget_.begin_pool();
+    struct PoolDrain { VramBudget & b; ~PoolDrain() { b.drain_pool(); } } pool_guard{budget_};
     // Prefer borrowing from this stage's idle expert cache BEFORE shrinking pf_.stage_b so helper GPUs keep full
     // 384 MiB staging buffers and prefetch 3x more experts during attention (zero permanent decode expert loss!).
     help_saved_stage_ = 0;
@@ -1171,6 +1272,8 @@ void DsEngine::help_release() {
     if (!help_elastic_ || !help_on_) return;
     DeviceScope ds(dev_);
     CUDA_CHECK(cudaStreamSynchronize(st_));
+    budget_.begin_pool();
+    struct PoolDrain { VramBudget & b; ~PoolDrain() { b.drain_pool(); } } pool_guard{budget_};
     model_.unplace_prompt_layers();
     help_arena_.shrink_to(0);
     help_on_ = false;
@@ -1196,8 +1299,7 @@ void DsEngine::help_release() {
     }
     if (!help_lent_.empty()) {
         const double tl0 = now_ms();
-        size_t bytes = 0;
-        for (const auto & L : help_lent_) bytes += L.len;
+        const size_t bytes = help_lent_.bytes();
         cache_.restore_lent(help_lent_, st_);
         if (opt_.verbose)
             fprintf(stderr, "bnk: GPU %d prompt helper: restored %.2f GiB to expert cache in %.0f ms\n",
@@ -1210,6 +1312,10 @@ void DsEngine::reset_here() {
     join_commit_here();
     cur_->history.clear();
     cur_->pending_T = 0;
+    cur_->spec_T = 0;
+    cur_->spec_lane = -1;
+    spec_stages_ = 0;
+    la_done_stages_ = 0;
     for (auto & k : cur_->ckpts) k.pos = -1;
     each_state([&](float * d, size_t n) { CUDA_CHECK(cudaMemsetAsync(d, 0, n * 4, st_)); });
     if (kv_bnkv()) {
@@ -1982,6 +2088,7 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
             try {
                 cudaEvent_t after = ev0;
                 for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
+                    s->run_deferred_adapt();
                     s->engram_gather(false, false);
                     s->fwd_launch(after);
                     after = s->ev_out_;
@@ -2000,8 +2107,13 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
     if (launch_th.joinable()) launch_th.join();
     if (svc0_err) std::rethrow_exception(svc0_err);
     if (launch_err) std::rethrow_exception(launch_err);
-    for (DsEngine * s = next_.get(); s; s = s->next_.get()) s->fwd_service();
-    for (DsEngine * s = this; s; s = s->next_.get()) s->fwd_end();
+    // Start Stage 0's fwd_end() + full-duplex adapt_exchange() IMMEDIATELY while GPU 1 & GPU 2 run (~35 ms!),
+    // then each downstream stage's fwd_end() right after its own fwd_service() so exchanges never stall the pipeline!
+    fwd_end();
+    for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
+        s->fwd_service();
+        s->fwd_end();
+    }
     const double elapsed = now_ms() - t0;
     times.total_ms += elapsed;
     times.calls++;
@@ -2055,12 +2167,14 @@ void DsEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()>
     {
         cudaEvent_t after = s1->ev_out_;
         for (DsEngine * s = s1->next_.get(); s; s = s->next_.get()) {
+            s->run_deferred_adapt();
             s->fwd_launch(after);
             after = s->ev_out_;
         }
     }
     s1_th.join();
     if (s1_err) std::rethrow_exception(s1_err);
+    s1->fwd_end();   // GPU 1's adapt_exchange runs in parallel with GPU 0 & GPU 2!
     std::exception_ptr tail_err;
     std::thread tail_th([&]() {
         try {
@@ -2079,7 +2193,7 @@ void DsEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>()>
     if (s0_err) std::rethrow_exception(s0_err);
     if (tail_err) std::rethrow_exception(tail_err);
     if (!a.empty()) fwd_end();
-    for (DsEngine * s = s1; s; s = s->next_.get()) s->fwd_end();
+    for (DsEngine * s = s1->next_.get(); s; s = s->next_.get()) s->fwd_end();
     times.total_ms += now_ms() - t0;
     times.calls++;
 }
@@ -2104,6 +2218,7 @@ void DsEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first_la
     if (!b.empty()) {
         cudaEvent_t after = nullptr;
         for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
+            s->run_deferred_adapt();
             s->fwd_launch(after);
             after = s->ev_out_;
         }
@@ -2153,7 +2268,7 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool d
     int max_cells = 0;
     for (const auto & b : batch) {
         Seq * q = seqs_.at(b.slot).get();
-        if (q->pending_T) throw std::runtime_error("forward: the previous verify window was not committed");
+        if (!spec_ && q->pending_T) throw std::runtime_error("forward: the previous verify window was not committed");
         for (const Win & w : wins_)
             if (w.q == q) throw std::runtime_error("forward: a slot twice in one batch");
         if (q->ablit_alpha != 0.f) {
@@ -2168,9 +2283,14 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool d
         const int r0 = wins_.empty() ? 0 : wins_.back().r0 + wins_.back().T;
         wins_.push_back(Win{q, r0, b.T, pos(), b.commit_all});
         q->history.insert(q->history.end(), b.tokens, b.tokens + b.T);
-        q->last_r0 = r0;
-        q->last_lane = lane;
-        q->last_wi = (int) wins_.size() - 1;
+        if (spec_) {
+            q->spec_r0 = r0;
+            q->spec_lane = lane;
+        } else {
+            q->last_r0 = r0;
+            q->last_lane = lane;
+            q->last_wi = (int) wins_.size() - 1;
+        }
         for (int j = 0; j < b.T; ++j) {
             // (image cells go through the prompt path only: as a token here, a placeholder id would index the embeddings
             // out of bounds)
@@ -2184,6 +2304,7 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool d
     key.push_back(lane);
     key.push_back(max_cells);
     key.push_back(any_ablit ? 1 : 0);
+    if (spec_) key.push_back(1);
     fwd_any_ablit_ = any_ablit;
     lane_wins_[lane] = wins_;
     use(keep);
@@ -2250,15 +2371,25 @@ void DsEngine::fwd_end() {
     } else {
         cudaGetLastError();
     }
+    if (spec_) {
+        for (const Win & w : wins_) w.q->spec_T = w.T;
+        return;
+    }
     for (const Win & w : wins_) w.q->pending_T = w.commit ? 0 : w.T;
     // the adaptive exchange, between forwards (the CPU pool and the prompt path are idle here)
     // the adaptive exchange, between forwards (the CPU pool and the prompt path are idle here); counted in window rows,
     // so a drafted forward of several tokens adapts the cache as fast per token as plain decoding
     if (adapt_every_ > 0 && !pull_P_ && (fwd_count_ += last_T) >= adapt_every_) {
         fwd_count_ = 0;
-        sync_debug("before adapt_exchange", dev_, 2);
-        cache_.adapt_exchange(counts_.p, st_, adapt_swaps_, *store_);
-        sync_debug("after adapt_exchange", dev_, 2);
+        if (last_ && spark_ && prev_) {
+            // Defer the last stage's adapt_exchange until the next forward starts (while GPU 0 & GPU 1 run for
+            // ~28 ms) so its 72 MiB background DMA never collides with DSpark on the same GPU!
+            adapt_deferred_ = true;
+        } else {
+            sync_debug("before adapt_exchange", dev_, 2);
+            cache_.adapt_exchange(counts_.p, st_, adapt_swaps_, *store_);
+            sync_debug("after adapt_exchange", dev_, 2);
+        }
     }
     if (pull_P_) {
         uint32_t v[3];
@@ -2269,6 +2400,15 @@ void DsEngine::fwd_end() {
         head_->times.pull_late += v[2] - pull_stats_seen_[2];
         for (int i = 0; i < 3; ++i) pull_stats_seen_[i] = v[i];
     }
+}
+
+void DsEngine::run_deferred_adapt() {
+    if (!adapt_deferred_ || cache_.is_lent() || adapt_every_ <= 0 || pull_P_) return;
+    adapt_deferred_ = false;
+    DeviceScope ds(dev_);
+    sync_debug("before deferred adapt_exchange", dev_, 2);
+    cache_.adapt_exchange(counts_.p, st_, adapt_swaps_, *store_);
+    sync_debug("after deferred adapt_exchange", dev_, 2);
 }
 
 // ------------------------------------------------------------------------------------------------ the PCIe lane
@@ -2379,8 +2519,233 @@ void DsEngine::pull_launch(int il) {
     CUDA_CHECK(cudaEventRecord(ev_pull_join_, st_pull_));
 }
 
+// ------------------------------------------------------------------------------------------------ lookahead
+void DsEngine::swap_shadow(Seq & q) {
+    const DsConfig & c = model_.ds;
+    for (int il = l0_; il < l1_; ++il) {
+        std::swap(q.ring[il].p, q.ring_shadow[il].p);
+        if (c.is_kv_src(il) && c.ratio[il] > 1) {
+            std::swap(q.st_kv[il].p, q.st_kv_shadow[il].p);
+            std::swap(q.st_sc[il].p, q.st_sc_shadow[il].p);
+        }
+    }
+}
+
+void DsEngine::spec_begin(Seq * q, const std::vector<int32_t> & tokens, int lane, cudaEvent_t after) {
+    DeviceScope ds(dev_);
+    join_commit_here();
+    const DsConfig & c = model_.ds;
+    if (q != cur_) throw std::runtime_error("lookahead: the speculative window must be the current slot's");
+    // Copy ring (~1.95 MiB = 1.9 us HBM) and open compressor state (4 KB) into shadows, then commit pending_T into shadow.
+    for (int il = l0_; il < l1_; ++il) {
+        CUDA_CHECK(cudaMemcpyAsync(q->ring_shadow[il].p, q->ring[il].p, q->ring[il].n * sizeof(half), cudaMemcpyDeviceToDevice, st_));
+        if (c.is_kv_src(il) && c.ratio[il] > 1) {
+            CUDA_CHECK(cudaMemcpyAsync(q->st_kv_shadow[il].p, q->st_kv[il].p, q->st_kv[il].n * sizeof(float), cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(q->st_sc_shadow[il].p, q->st_sc[il].p, q->st_sc[il].n * sizeof(float), cudaMemcpyDeviceToDevice, st_));
+        }
+    }
+    if (q->pending_T > 0) enqueue_commit(q->pending_T, true);
+    spec_ = true;
+    swap_shadow(*q);
+    try {
+        const BatchWin w{current_slot(), tokens.data(), (int) tokens.size(), false};
+        fwd_prepare({w}, lane, false);
+        engram_gather(true, false);   // lightweight I/O threads: never contend on CpuExpertPool with la_svc_!
+        fwd_launch(after);
+    } catch (...) {
+        swap_shadow(*q);
+        spec_ = false;
+        throw;
+    }
+    swap_shadow(*q);
+}
+
+void DsEngine::forward_lookahead(const BatchWin & win, int lane, const std::function<int(std::vector<int32_t> &)> & chain,
+                                 bool stage0_done) {
+    if (!lookahead_ok()) throw std::runtime_error("lookahead: needs a multi-stage pipeline with shadows");
+    Seq * q = seqs_.at(win.slot).get();
+    if (q != cur_) select(win.slot);
+    if (q->spec_T) throw std::runtime_error("lookahead: a speculative window is still pending");
+    const double t0 = now_ms();
+    const int skip = stage0_done ? std::max(1, la_done_stages_) : 0;
+    static const bool allow_2stage = env_int("BNK_DS_LA_2STAGE", 0) != 0;
+    const bool can_2stage = allow_2stage && next_ && next_->next_ && !next_->seqs_[0]->ring_shadow.empty();
+    DsEngine * s1 = next_.get();
+    DsEngine * s2 = s1 ? s1->next_.get() : nullptr;
+    const std::vector<BatchWin> batch{win};
+    {
+        int idx = 0;
+        for (DsEngine * s = this; s; s = s->next_.get(), ++idx)
+            if (idx >= skip) s->fwd_prepare(batch, lane, false);
+    }
+    {
+        int idx = 0;
+        for (DsEngine * s = this; s; s = s->next_.get(), ++idx)
+            if (idx >= skip) s->engram_advise();
+    }
+    if (skip == 0) {
+        engram_gather(false, true);
+        fwd_launch(nullptr);
+    }
+    std::vector<int32_t> spec;
+    int nspec = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool chained = false;
+    if (!la_svc_) la_svc_ = std::make_unique<Worker>();
+    if (!la_worker_) la_worker_ = std::make_unique<Worker>();
+    const bool main_finishes_s1 = can_2stage && skip <= 1;
+    DsEngine * svc_from = main_finishes_s1 ? s2 : (skip >= 2 ? s2 : s1);
+    std::atomic<bool> s1_launched{true};
+    if (main_finishes_s1) {
+        cudaEvent_t after = (skip == 0) ? ev_out_ : nullptr;
+        for (DsEngine * s = s1; s; s = s->next_.get()) {
+            s->run_deferred_adapt();
+            s->engram_gather(false, false);
+            s->fwd_launch(after);
+            after = s->ev_out_;
+        }
+        if (svc_from)
+            la_svc_->post([svc_from]() {
+                for (DsEngine * s = svc_from; s; s = s->next_.get()) s->fwd_service();
+            });
+    } else if (svc_from) {
+        s1_launched.store(false, std::memory_order_relaxed);
+        cudaEvent_t after0 = (skip == 0) ? ev_out_ : nullptr;
+        la_svc_->post([svc_from, after0, &s1_launched]() {
+            cudaEvent_t after = after0;
+            for (DsEngine * s = svc_from; s; s = s->next_.get()) {
+                s->run_deferred_adapt();
+                s->engram_gather(false, false);
+                s->fwd_launch(after);
+                after = s->ev_out_;
+            }
+            s1_launched.store(true, std::memory_order_release);
+            for (DsEngine * s = svc_from; s; s = s->next_.get()) s->fwd_service();
+        });
+    }
+    la_worker_->post([&]() {
+        try { nspec = chain(spec); } catch (...) { nspec = 0; }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            chained = true;
+        }
+        cv.notify_all();
+    });
+    spec_stages_ = 0;
+    std::exception_ptr err;
+    try {
+        if (skip == 0) {
+            fwd_service();
+            fwd_end();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return chained; });
+        }
+        if (nspec >= 2 && nspec <= kMaxWindow && pos() + nspec + kMaxWindow <= opt_.max_ctx) {
+            while (!s1_launched.load(std::memory_order_acquire)) __builtin_ia32_pause();
+            spec.resize(nspec);
+            spec_begin(q, spec, 1 - lane, nullptr);
+            if (!spec_worker_) spec_worker_ = std::make_unique<Worker>();
+            spec_inflight_ = true;
+            spec_stages_ = 1;
+            spec_worker_->post([this]() {
+                fwd_service();
+                fwd_end();
+                spec_ = false;
+            });
+        }
+        if (main_finishes_s1) {
+            s1->fwd_service();
+            s1->fwd_end();
+            if (spec_stages_ == 1) {
+                s1->spec_begin(s1->cur_, spec, 1 - lane, ev_out_);
+                if (!s1->spec_worker_) s1->spec_worker_ = std::make_unique<Worker>();
+                s1->spec_inflight_ = true;
+                spec_stages_ = 2;
+                s1->spec_worker_->post([s1]() {
+                    s1->fwd_service();
+                    s1->fwd_end();
+                    s1->spec_ = false;
+                });
+            }
+        }
+    } catch (...) {
+        err = std::current_exception();
+    }
+    la_worker_->wait();
+    if (svc_from) la_svc_->wait();
+    if (err) {
+        spec_join();
+        std::rethrow_exception(err);
+    }
+    for (DsEngine * s = svc_from; s; s = s->next_.get()) s->fwd_end();
+    const double elapsed = now_ms() - t0;
+    times.total_ms += elapsed;
+    times.calls++;
+    DsEngine * last = this;
+    while (last->next_) last = last->next_.get();
+    if (last->spark_ && !stage0_done) last->spark_->observe_verify(win.T, elapsed);
+}
+
+void DsEngine::spec_join() {
+    for (DsEngine * s = this; s && !s->last_; s = s->next_.get()) {
+        if (!s->spec_inflight_) continue;
+        s->spec_worker_->wait();
+        s->spec_inflight_ = false;
+    }
+}
+
+void DsEngine::spec_confirm() {
+    spec_join();
+    if (spec_stages_ <= 0 || !cur_->spec_T) throw std::runtime_error("lookahead: nothing to confirm");
+    const int n_spec = spec_stages_;
+    int idx = 0;
+    for (DsEngine * s = this; s; s = s->next_.get(), ++idx) {
+        if (idx < n_spec) {
+            Seq * q = s->cur_;
+            DeviceScope ds(s->dev_);
+            s->join_commit_here();
+            const DsConfig & c = s->model_.ds;
+            for (int il = s->l0_; il < s->l1_; ++il) {
+                CUDA_CHECK(cudaMemcpyAsync(q->ring[il].p, q->ring_shadow[il].p, q->ring[il].n * sizeof(half), cudaMemcpyDeviceToDevice, s->st_));
+                if (c.is_kv_src(il) && c.ratio[il] > 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(q->st_kv[il].p, q->st_kv_shadow[il].p, q->st_kv[il].n * sizeof(float), cudaMemcpyDeviceToDevice, s->st_));
+                    CUDA_CHECK(cudaMemcpyAsync(q->st_sc[il].p, q->st_sc_shadow[il].p, q->st_sc[il].n * sizeof(float), cudaMemcpyDeviceToDevice, s->st_));
+                }
+            }
+            q->pending_T = q->spec_T;
+            q->last_r0 = q->spec_r0;
+            q->last_lane = q->spec_lane;
+            q->last_wi = 0;
+            q->spec_T = 0;
+            q->spec_lane = -1;
+        } else if (s->cur_->pending_T > 0) {
+            s->commit_here(s->cur_->pending_T);
+        }
+    }
+    la_done_stages_ = n_spec;
+    spec_stages_ = 0;
+}
+
+void DsEngine::spec_discard() {
+    spec_join();
+    for (DsEngine * s = this; s && !s->last_; s = s->next_.get()) {
+        Seq * q = s->cur_;
+        if (!q->spec_T) continue;
+        DeviceScope ds(s->dev_);
+        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        q->history.resize(q->history.size() - q->spec_T);
+        q->spec_T = 0;
+        q->spec_lane = -1;
+    }
+    spec_stages_ = 0;
+    la_done_stages_ = 0;
+}
+
 // ------------------------------------------------------------------------------------------------ commit
-void DsEngine::enqueue_commit(int cnt) {
+void DsEngine::enqueue_commit(int cnt, bool shadow) {
     const DsConfig & c = model_.ds;
     const int D = c.head_dim, ln = cur_->last_lane;
     const size_t r0 = (size_t) cur_->last_r0;
@@ -2392,8 +2757,10 @@ void DsEngine::enqueue_commit(int cnt) {
     if (wi == lw.size()) throw std::runtime_error("commit: the slot was not in its lane's last forward");
     for (int il = l0_; il < l1_; ++il)
         if (c.is_kv_src(il) && c.ratio[il] > 1)
-            ds_compress_commit(ckv_raw_[ln][il].p + r0 * D, sc_raw_[ln][il].p + r0 * D, cur_->st_kv[il], cur_->st_sc[il], cnt,
-                               c.ratio[il], D, &par[wi].pos0, st_);
+            ds_compress_commit(ckv_raw_[ln][il].p + r0 * D, sc_raw_[ln][il].p + r0 * D,
+                               shadow ? cur_->st_kv_shadow[il] : cur_->st_kv[il],
+                               shadow ? cur_->st_sc_shadow[il] : cur_->st_sc[il],
+                               cnt, c.ratio[il], D, &par[wi].pos0, st_);
 }
 
 void DsEngine::join_commit() {

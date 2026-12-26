@@ -94,19 +94,162 @@ void DsEngine::Worker::wait() {
 }
 
 // ------------------------------------------------------------------------------------------------ buffers
-void DsEngine::prefill_alloc(int N, int G) {
+size_t DsEngine::pf_carve(int N, int G, uint8_t * base) {
     const DsConfig & c = model_.ds;
     const int E = c.n_embd, HC = c.hc_dim(), H = c.n_head, D = c.head_dim, QL = c.q_lora, OG = c.o_groups, OL = c.o_lora;
     const int IH = c.idx_heads, ID = c.idx_dim, Fx = c.n_ff, k = c.n_used, NE = c.n_expert;
     const int NG = N * G, P = NG * k;
     auto & p = pf_;
-    p.n_chunks_max = G;
+    bool cand_here = false;
+    for (int il = 0; il < c.n_layer; ++il)
+        if (pf_owns(il)) cand_here |= c.cand_src >= 0 && il >= c.cand_src;
+    int n_eg = 0;
+    for (int il : c.engram_layers) n_eg += pf_owns(il);
+    auto align256 = [](size_t x) { return (x + 255) & ~(size_t) 255; };
+    size_t off = 0;
+    auto put = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
+        off = align256(off);
+        if (base) b.view((T *) (base + off), cnt);
+        off += cnt * sizeof(T);
+    };
     // Persistent group-sized buffers (live across both Phase A attention/shared and Phase B MoE)
-    p.res.alloc((size_t) NG * HC); p.xn.alloc((size_t) NG * E);
-    p.pre_a.alloc((size_t) NG * c.hc); p.pre_b.alloc((size_t) NG * c.hc); p.post.alloc((size_t) NG * c.hc);
-    p.comb.alloc((size_t) NG * c.hc * c.hc);
-    p.shared.alloc((size_t) NG * E);
-    p.vl.alloc((size_t) NG);
+    put(p.res, (size_t) NG * HC);
+    put(p.xn, (size_t) NG * E);
+    put(p.pre_a, (size_t) NG * c.hc);
+    put(p.pre_b, (size_t) NG * c.hc);
+    put(p.post, (size_t) NG * c.hc);
+    put(p.comb, (size_t) NG * c.hc * c.hc);
+    put(p.shared, (size_t) NG * E);
+    put(p.vl, (size_t) NG);
+    if (n_blocks_max_ && cand_here) put(p.cand, (size_t) NG * ds_candidate_words(n_blocks_max_));
+    put(p.idx, (size_t) NG * c.idx_topk);
+
+    // Alias non-overlapping Phase A (attention/engram/shared loop) and Phase B (pf_moe + hc_post) scratch buffers
+    // inside a single slab at the tail of arena_b!
+    const size_t scratch_off = align256(off);
+    const int xc_rows = std::max(1, NG / 4);
+    if (base) p.xc_rows = xc_rows;
+    auto carve_phase_a = [&](uint8_t * sb) {
+        size_t o = 0;
+        auto s = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
+            o = align256(o);
+            if (sb) b.view((T *) (sb + o), cnt);
+            o += cnt * sizeof(T);
+        };
+        s(p.mixed, (size_t) N * E); s(p.xnc, (size_t) N * E); s(p.out, (size_t) N * E);
+        s(p.attn_pre, (size_t) N * c.hc); s(p.postc, (size_t) N * c.hc); s(p.combc, (size_t) N * c.hc * c.hc);
+        s(p.qr, (size_t) N * QL); s(p.qrn, (size_t) N * QL); s(p.q, (size_t) N * H * D); s(p.kvr, (size_t) N * D);
+        s(p.attn_o, (size_t) N * H * D); s(p.oa, (size_t) N * OG * OL); s(p.ckv, (size_t) N * D); s(p.sc, (size_t) N * D);
+        s(p.kwin, (size_t) (N + c.window) * D);
+        s(p.iq, (size_t) N * IH * ID); s(p.iw, (size_t) N * IH);
+        s(p.scores, (size_t) p.score_rows * lds_);
+        if (n_blocks_max_) s(p.cand_scratch, (size_t) p.score_rows * n_blocks_max_);
+        s(p.sg, (size_t) N * 2 * Fx); s(p.sh, (size_t) N * Fx);
+        if (n_eg) {
+            const int64_t cols = (int64_t) c.eg_cols() * c.eg_dim;
+            s(p.eg_emb, (size_t) N * cols);
+            s(p.eg_kv, (size_t) N * (c.hc + 1) * E);
+        }
+        return align256(o);
+    };
+    auto carve_phase_b = [&](uint8_t * sb) {
+        size_t o = 0;
+        auto s = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
+            o = align256(o);
+            if (sb) b.view((T *) (sb + o), cnt);
+            o += cnt * sizeof(T);
+        };
+        s(p.moe, (size_t) NG * E); s(p.cpu, (size_t) NG * E);
+        s(p.rlog, (size_t) NG * NE); s(p.w, P); s(p.w2, P); s(p.ids, P); s(p.ids2, P);
+        s(p.perm, P + 4); s(p.inv, P + 4);
+        s(p.xg, (size_t) NG * E); s(p.hh, (size_t) P * Fx); s(p.dd, (size_t) (P + 1) * E);
+        s(p.xc, (size_t) xc_rows * E);
+        return align256(o);
+    };
+    const size_t scratch_bytes = std::max(carve_phase_a(nullptr), carve_phase_b(nullptr));
+    if (base) {
+        uint8_t * sb = base + scratch_off;
+        p.scratch.view(sb, scratch_bytes);
+        carve_phase_a(sb);
+        carve_phase_b(sb);
+    }
+    return align256(scratch_off + scratch_bytes);
+}
+
+void DsEngine::pf_acquire(int G_use, size_t stage_override, int N_use) {
+    if (!pf_elastic_ || pf_on_) return;
+    DeviceScope ds(dev_);
+    auto & p = pf_;
+    G_use = std::max(1, std::min(p.n_chunks_max, G_use));
+    // For single-chunk prompts/tails (G_use == 1, e.g. GPU 2's 128-token tail on 4K), carve arena_b to the actual
+    // row count N_use instead of full pf_max_=2048 so GPU 2 needs ~0.2 GiB and lends 0 bytes from its expert cache!
+    const int carve_N = (G_use == 1 && N_use > 0 && N_use < pf_max_) ? std::max(64, (N_use + 63) / 64 * 64) : pf_max_;
+    const size_t arena_need = vmem_round(pf_carve(carve_N, G_use, nullptr));
+    const size_t stage_need = stage_override > 0 ? std::min(pf_stage_target_, vmem_round(stage_override)) : pf_stage_target_;
+    const size_t total_need = arena_need + 2 * stage_need + (64ull << 20);
+    budget_.sync();
+    budget_.begin_pool();
+    struct PoolDrain { VramBudget & b; ~PoolDrain() { b.drain_pool(); } } pool_guard{budget_};
+    if (budget_.free() < total_need) {
+        const size_t deficit = total_need - budget_.free() + (32ull << 20);
+        const double tl0 = now_ms();
+        const size_t lent = cache_.lend(deficit, pf_lent_, st_);
+        budget_.sync();
+        if (lent > 0 && opt_.verbose)
+            fprintf(stderr, "bnk: GPU %d elastic prefill (G=%d): lent %.2f GiB from expert cache in %.0f ms (%.2f GiB free)\n",
+                    dev_, G_use, lent / 1073741824.0, now_ms() - tl0, budget_.free() / 1073741824.0);
+    }
+    try {
+        p.arena_b.ensure(arena_need);
+        pf_carve(carve_N, G_use, p.arena_b.as<uint8_t>());
+        for (int i = 0; i < 2; ++i) {
+            p.stage_b[i].ensure(stage_need);
+            p.stage[i] = p.stage_b[i].as<uint8_t>();
+        }
+        p.stage_bytes = p.stage_b[0].mapped();
+        pf_p2p_pending_ = false;
+        pf_on_ = true;
+    } catch (...) {
+        pf_on_ = true;
+        pf_release();
+        throw;
+    }
+}
+
+void DsEngine::pf_release() {
+    if (!pf_elastic_ || !pf_on_) return;
+    DeviceScope ds(dev_);
+    auto & p = pf_;
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    if (p.copy) CUDA_CHECK(cudaStreamSynchronize(p.copy));
+    budget_.begin_pool();
+    struct PoolDrain { VramBudget & b; ~PoolDrain() { b.drain_pool(); } } pool_guard{budget_};
+    p.arena_b.shrink_to(0);
+    for (int i = 0; i < 2; ++i) p.stage_b[i].shrink_to(0);
+    p.stage_bytes = 0;
+    pf_p2p_pending_ = false;
+    cache_.restore_lent(pf_lent_, st_);
+    pf_on_ = false;
+}
+
+void DsEngine::pf_send_p2p() {
+    if (!pf_p2p_pending_ || !next_ || !next_->pf_p2p_) return;
+    pf_p2p_pending_ = false;
+    DeviceScope ds(dev_);
+    const DsConfig & c = model_.ds;
+    const size_t N = (size_t) pf_p2p_N_, HC = (size_t) c.hc_dim();
+    CUDA_CHECK(cudaMemcpyPeerAsync(next_->pf_.res.p, next_->dev_, pf_.res.p, dev_, N * HC * 4, st_));
+    CUDA_CHECK(cudaMemcpyPeerAsync(next_->pf_.pre_a.p, next_->dev_, pf_p2p_pre_, dev_, N * (size_t) c.hc * 4, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+}
+
+void DsEngine::prefill_alloc(int N, int G) {
+    const DsConfig & c = model_.ds;
+    const int E = c.n_embd, H = c.n_head, D = c.head_dim, QL = c.q_lora, OG = c.o_groups, OL = c.o_lora;
+    const int Fx = c.n_ff, k = c.n_used, NE = c.n_expert;
+    const int NG = N * G, P = NG * k;
+    auto & p = pf_;
+    p.n_chunks_max = G;
     if (kv_bnkv()) {
         p.bnkv_stage_rows = std::min(opt_.max_ctx, 65536);
         p.bnkv_stage_ckc.alloc((size_t) p.bnkv_stage_rows * D);
@@ -117,10 +260,6 @@ void DsEngine::prefill_alloc(int N, int G) {
     // the indexer's scores for a piece of the chunk at a time: at most ~128 MiB
     p.score_rows = std::max(1, std::min(N, (int) ((128u << 20) / (lds_ * 4))));
     p.n_sub = (N + p.score_rows - 1) / p.score_rows;
-    bool cand_here = false;
-    for (int il = l0_; il < l1_; ++il) cand_here |= c.cand_src >= 0 && il >= c.cand_src;
-    if (n_blocks_max_ && cand_here) p.cand.alloc((size_t) NG * ds_candidate_words(n_blocks_max_));
-    p.idx.alloc((size_t) NG * c.idx_topk);
     p.pos.alloc((size_t) G * p.n_sub + 1);
     p.tok.alloc(N);
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_par, (size_t) G * sizeof(WinParams), cudaHostAllocDefault));
@@ -131,51 +270,14 @@ void DsEngine::prefill_alloc(int N, int G) {
         p.eg_rows_per_layer = (size_t) NG * c.eg_cols() * model_.engram_tab[0]->row_bytes();
         CUDA_CHECK(cudaHostAlloc((void **) &p.eg_rows, p.eg_rows_per_layer * c.engram_layers.size(), cudaHostAllocMapped));
     }
-    p.xc_rows = std::max(1, NG / 4);
-    // Alias non-overlapping Phase A (attention/engram/shared loop) and Phase B (pf_moe + hc_post) scratch buffers
-    // inside a single device slab -> reclaims ~1.1-1.3 GiB/GPU (~3.5+ GiB across 3 GPUs) for resident experts!
-    auto align256 = [](size_t x) { return (x + 255) & ~(size_t) 255; };
-    auto carve_phase_a = [&](uint8_t * base) {
-        size_t off = 0;
-        auto put = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
-            off = align256(off);
-            if (base) b.view((T *) (base + off), cnt);
-            off += cnt * sizeof(T);
-        };
-        put(p.mixed, (size_t) N * E); put(p.xnc, (size_t) N * E); put(p.out, (size_t) N * E);
-        put(p.attn_pre, (size_t) N * c.hc); put(p.postc, (size_t) N * c.hc); put(p.combc, (size_t) N * c.hc * c.hc);
-        put(p.qr, (size_t) N * QL); put(p.qrn, (size_t) N * QL); put(p.q, (size_t) N * H * D); put(p.kvr, (size_t) N * D);
-        put(p.attn_o, (size_t) N * H * D); put(p.oa, (size_t) N * OG * OL); put(p.ckv, (size_t) N * D); put(p.sc, (size_t) N * D);
-        put(p.kwin, (size_t) (N + c.window) * D);
-        put(p.iq, (size_t) N * IH * ID); put(p.iw, (size_t) N * IH);
-        put(p.scores, (size_t) p.score_rows * lds_);
-        if (n_blocks_max_) put(p.cand_scratch, (size_t) p.score_rows * n_blocks_max_);
-        put(p.sg, (size_t) N * 2 * Fx); put(p.sh, (size_t) N * Fx);
-        if (n_eg) {
-            const int64_t cols = (int64_t) c.eg_cols() * c.eg_dim;
-            put(p.eg_emb, (size_t) N * cols);
-            put(p.eg_kv, (size_t) N * (c.hc + 1) * E);
-        }
-        return align256(off);
-    };
-    auto carve_phase_b = [&](uint8_t * base) {
-        size_t off = 0;
-        auto put = [&]<typename T>(DevBuf<T> & b, size_t cnt) {
-            off = align256(off);
-            if (base) b.view((T *) (base + off), cnt);
-            off += cnt * sizeof(T);
-        };
-        put(p.moe, (size_t) NG * E); put(p.cpu, (size_t) NG * E);
-        put(p.rlog, (size_t) NG * NE); put(p.w, P); put(p.w2, P); put(p.ids, P); put(p.ids2, P);
-        put(p.perm, P + 4); put(p.inv, P + 4);
-        put(p.xg, (size_t) NG * E); put(p.hh, (size_t) P * Fx); put(p.dd, (size_t) (P + 1) * E);
-        put(p.xc, (size_t) p.xc_rows * E);
-        return align256(off);
-    };
-    const size_t scratch_bytes = std::max(carve_phase_a(nullptr), carve_phase_b(nullptr));
-    p.scratch.alloc(scratch_bytes);
-    carve_phase_a(p.scratch.p);
-    carve_phase_b(p.scratch.p);
+    // Reserve the entire group-sized + Phase A/B scratch arena as ONE elastic 16 MiB bulk VMM slab.
+    // When pf_elastic_ is enabled, 0 bytes stay mapped during decode -> +2.1-3.0 GiB/GPU for ExpertCache!
+    p.arena_max_bytes = vmem_round(pf_carve(N, G, nullptr));
+    p.arena_b.reserve(p.arena_max_bytes, &budget_, "prefill arena", false, vmem_bulk_piece());
+    if (!pf_elastic_) {
+        p.arena_b.ensure(p.arena_max_bytes);
+        pf_carve(N, G, p.arena_b.as<uint8_t>());
+    }
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_ids, (size_t) P * 4, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc((void **) &p.h_ids2, (size_t) P * 4, cudaHostAllocDefault));
     // the host side of the expert tables and the CPU answer: mapped, read by kernels (not copy-engine transfers: those
@@ -534,29 +636,65 @@ void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
     if (!pf_owns(il) || r.empty() || nbuf <= 0) return;
     const size_t blob = store_->blob_bytes(il);
     const size_t cap = blob ? p.stage_bytes / blob : 0;
-    // the ranked list was made at load: an expert the adaptive exchange has since made resident has no host copy
-    std::vector<int> rr;
-    for (int e : r) if (store_->blob(il, e)) rr.push_back(e);
-    const std::vector<int> & r2 = rr.size() == r.size() ? r : rr;
+    if (!cap) return;
+    const bool borrowed = is_pf_only(il);
+    DsEngine * owner_st = borrowed ? owner_of(il) : nullptr;
+    const MoeLayerDesc d_own = owns(il) ? cache_.desc(il) : MoeLayerDesc{};
+    const MoeLayerDesc dpeer = (borrowed && owner_st) ? owner_st->cache_.desc(il) : MoeLayerDesc{};
+    const bool rlay_match = store_->is_rlay(il) && (borrowed ? (dpeer.blob == blob) : (d_own.blob == blob));
+    static const bool peer_pre = env_int("BNK_DS_PF_PEER_PREFETCH", 1) != 0;
+    // Prefetch host store blobs, local lent R-layout blobs, and (on helper stages) owner-resident peer experts
+    // directly during attention so helper GPUs don't stall waiting for 2-3 peer waves after routing!
+    struct Src { int e; const uint8_t * ptr; int peer_dev; };
+    std::vector<Src> srcs;
+    srcs.reserve(std::min(r.size(), (size_t) nbuf * cap));
+    for (int e : r) {
+        if (srcs.size() >= (size_t) nbuf * cap) break;
+        if (owns(il) && cache_.is_resident_now(il, e)) continue;
+        if (const uint8_t * hb = store_->blob(il, e)) {
+            srcs.push_back({e, hb, -1});
+        } else if (owns(il) && rlay_match && cache_.lent_blob_pinned(il, e)) {
+            srcs.push_back({e, cache_.lent_blob(il, e), -1});
+        } else if (borrowed && peer_pre && rlay_match && owner_st) {
+            if (owner_st->cache_.is_resident_now(il, e)) {
+                const int sl = owner_st->cache_.slot_of(il, e);
+                srcs.push_back({e, dpeer.base + (size_t) sl * dpeer.blob, owner_st->dev_});
+            } else if (owner_st->cache_.lent_blob_pinned(il, e)) {
+                srcs.push_back({e, owner_st->cache_.lent_blob(il, e), -1});
+            }
+        }
+    }
     size_t at = 0;
-    for (int w = 0; w < nbuf && at < r2.size(); ++w) {
-        const size_t n = std::min(cap, r2.size() - at);
+    for (int w = 0; w < nbuf && at < srcs.size(); ++w) {
+        const size_t n = std::min(cap, srcs.size() - at);
         if (!n) break;
         const int b = p.toggle;
         p.toggle ^= 1;
         CUDA_CHECK(cudaStreamWaitEvent(p.copy, p.used[b], 0));
-        for (size_t i = 0; i < n; ++i)
-            CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + i * blob, store_->blob(il, r2[at + i]), blob, cudaMemcpyHostToDevice, p.copy));
+        size_t n_host = 0, n_peer_w = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const Src & s = srcs[at + i];
+            uint8_t * dst = p.stage[b] + i * blob;
+            if (s.peer_dev >= 0) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(dst, dev_, s.ptr, s.peer_dev, blob, p.copy));
+                ++n_peer_w;
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(dst, s.ptr, blob, cudaMemcpyHostToDevice, p.copy));
+                ++n_host;
+            }
+        }
         CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
         for (size_t i = 0; i < n; ++i) {
-            p.pre_list.push_back(r2[at + i]);
+            p.pre_list.push_back(srcs[at + i].e);
             p.pre_bufs.push_back((char) b);
             p.pre_pos.push_back((int) i);
         }
         at += n;
-        const double mib = n * blob / 1048576.0;
-        g_prof.copy_mb += mib;
-        if (g_pf_prof) g_prof.prefetch_mb += mib;
+        const double host_mib = n_host * blob / 1048576.0;
+        const double peer_mib = n_peer_w * blob / 1048576.0;
+        g_prof.copy_mb += host_mib;
+        g_prof.peer_mb += peer_mib;
+        if (g_pf_prof) g_prof.prefetch_mb += host_mib + peer_mib;
         p.link_free = std::max(now_ms(), p.link_free) + n * (pf_pcie_us_mb_ * blob / 1e6 / 1000.0);
     }
     if (p.pre_list.empty()) return;
@@ -648,22 +786,29 @@ void DsEngine::pf_moe(int il, int N, int row0) {
             pre[e] = 1;
             p.stage_idx[e] = p.pre_pos[i];
             p.stage_buf[e] = p.pre_bufs[i];
-            if (g_pf_prof && cnt[e] && cache_.slot_of(il, e) < 0) g_prof.prefetch_used_mb += blob / 1048576.0;
+            if (g_pf_prof && cnt[e] && !cache_.is_resident_now(il, e)) g_prof.prefetch_used_mb += blob / 1048576.0;
         }
     std::vector<int> nr;   // candidates for PCIe / CPU, most-used first
     for (int e = 0; e < NE; ++e)
-        if (cnt[e] && cache_.slot_of(il, e) < 0 && !pre[e]) nr.push_back(e);
-    // a prompt-only layer (the helper, il < l0_): the experts resident on its owner stage have no host copy; they
-    // come over from that stage's VRAM by peer copy (R layout), first and never to the CPU
+        if (cnt[e] && !cache_.is_resident_now(il, e) && !pre[e]) nr.push_back(e);
+    // Forced GPU experts (no host copy in store_):
+    //  - on a prompt-only helper layer (il < l0_): owner stage's resident experts (from owner VRAM via P2P, or
+    //    from owner's pinned lent_blob via H2D if the owner temporarily lent that tail slot!)
+    //  - on an owned layer: experts whose tail VRAM slot is currently lent to pinned RAM (cache_.lent_blob())
+    // All forced experts are R-layout (d_forced), streamed first and never routed to CPU.
     const bool borrowed = is_pf_only(il);
     DsEngine * owner_st = borrowed ? owner_of(il) : nullptr;
-    auto peer = [&](int e) { return borrowed && !store_->blob(il, e); };
-    std::sort(nr.begin(), nr.end(), [&](int a, int b) { return peer(a) != peer(b) ? peer(a) : cnt[a] > cnt[b]; });
-    size_t n_peer = 0;
-    while (n_peer < nr.size() && peer(nr[n_peer])) ++n_peer;
+    auto forced = [&](int e) {
+        return borrowed ? !store_->blob(il, e) : (cache_.lent_blob(il, e) != nullptr);
+    };
+    std::sort(nr.begin(), nr.end(), [&](int a, int b) { return forced(a) != forced(b) ? forced(a) : cnt[a] > cnt[b]; });
+    size_t n_forced = 0;
+    while (n_forced < nr.size() && forced(nr[n_forced])) ++n_forced;
+    const MoeLayerDesc d = cache_.desc(il);
     const MoeLayerDesc dpeer = (borrowed && owner_st) ? owner_st->cache_.desc(il) : MoeLayerDesc{};
-    const size_t cap_peer = borrowed && dpeer.blob ? p.stage_bytes / dpeer.blob : 0;
-    if (n_peer && !cap_peer) throw std::runtime_error("prefill: no staging room for the owner stage's experts");
+    const MoeLayerDesc & d_forced = borrowed ? dpeer : d;
+    const size_t cap_forced = d_forced.blob ? p.stage_bytes / d_forced.blob : 0;
+    if (n_forced && !cap_forced) throw std::runtime_error("prefill: no staging room for peer/lent experts");
     double cpu_scale;
     {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
@@ -671,22 +816,24 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     }
     static const double cpu_us = env_double("BNK_CPU_US_PER_EXPERT_TOKEN", opt_.cpu_us_per_expert_token);
     static const double cpu_mult_env = env_double("BNK_DS_PF_CPU_MULT", 0.0);
-    // When multiple stages pipeline concurrently, they share ONE CPU ExpertPool lock while each GPU has its own
-    // dedicated PCIe 3.0 x16 link. Scale t_tok by the active stage count so 3 GPUs don't 3x over-subscribe the CPU.
-    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (double) std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
+    // When multiple stages pipeline concurrently, balance CPU vs PCIe across N active stages so 3 GPUs neither
+    // starve the CPU (3.0x) nor saturate the shared CPU lock (1.7x -> 16.6s CPU stall on 16K); 1 + 0.65*(N-1)
+    // puts 3 GPUs at 2.30x right where CPU & PCIe finish together. Override with BNK_DS_PF_CPU_MULT.
+    const int act_s = std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
+    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (1.0 + 0.65 * (act_s - 1));
     const double t_pcie = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;              // ms per expert over PCIe
     const double t_tok = contention * cpu_scale * cpu_us * blob / 2.2e6 / 1000.0; // ms per (expert, token) on the CPU (the
                                                                               // constant was measured on 2.2 MB experts)
     auto t_cpu = [&](int e) { return t_tok * (cnt[e] + 1); };                 // one decode of the rows plus a dot per token
     double cpu_total = 0;
-    for (size_t i = n_peer; i < nr.size(); ++i) cpu_total += t_cpu(nr[i]);
-    size_t n_pcie = n_peer;
+    for (size_t i = n_forced; i < nr.size(); ++i) cpu_total += t_cpu(nr[i]);
+    size_t n_pcie = n_forced;
     // the link starts behind what it still has queued (the prefetched waves): the CPU and it finish together
     static const bool balance = env_int("BNK_DS_PF_BALANCE", 1) != 0;
-    double pcie_total = (balance ? std::max(0.0, p.link_free - tp) : 0) + n_peer * t_pcie;
-    const size_t peer_waves = cap_peer ? (n_peer + cap_peer - 1) / cap_peer : 0;
-    if (peer_waves >= (size_t) kPfWaves - 1) throw std::runtime_error("prefill: too many peer waves");
-    const size_t max_pcie = std::min(nr.size(), n_peer + cap * (size_t) (kPfWaves - 1 - peer_waves));
+    double pcie_total = (balance ? std::max(0.0, p.link_free - tp) : 0) + n_forced * t_pcie;
+    const size_t forced_waves = cap_forced ? (n_forced + cap_forced - 1) / cap_forced : 0;
+    if (forced_waves >= (size_t) kPfWaves - 1) throw std::runtime_error("prefill: too many peer/lent waves");
+    const size_t max_pcie = std::min(nr.size(), n_forced + cap * (size_t) (kPfWaves - 1 - forced_waves));
     while (n_pcie < max_pcie) {
         const double cpu_after = cpu_total - t_cpu(nr[n_pcie]);
         if (std::max(pcie_total + t_pcie, cpu_after) >= std::max(pcie_total, cpu_total)) break;
@@ -699,7 +846,7 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     std::vector<std::pair<size_t, size_t>> waves;   // [from, to) into nr
     std::vector<int> wave_buf;
     for (size_t i = 0; i < n_pcie;) {
-        const size_t wcap = i < n_peer ? cap_peer : cap, wend = i < n_peer ? n_peer : n_pcie;   // peer waves first
+        const size_t wcap = i < n_forced ? cap_forced : cap, wend = i < n_forced ? n_forced : n_pcie;   // forced waves first
         waves.push_back({i, std::min(wend, i + wcap)});
         i = waves.back().second;
         wave_buf.push_back(p.toggle);
@@ -743,7 +890,6 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     }
     // the GPU items: resident experts (R-layout cache slots) first, then the prefetched wave, then each PCIe wave;
     // the blocks of each set contiguous
-    const MoeLayerDesc d = cache_.desc(il);
     MoeLayerDesc ds = d;
     if (!store_->is_rlay(il)) {
         const LayerWeights & Lw = model_.ev.layers[il];
@@ -784,32 +930,34 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         Set s{n_bl, 0, 0, 0, buf};
         for (int e = 0; e < NE; ++e) {
             if (!cnt[e] || on_cpu[e] || !take(e) || (has_narrow && cnt[e] <= kTcNarrowTile)) continue;
-            const int sl = cache_.slot_of(il, e);
-            const size_t stride = peer(e) ? dpeer.blob : blob;
-            const uint8_t * src = sl >= 0 ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
+            const bool res_now = cache_.is_resident_now(il, e);
+            const int sl = res_now ? cache_.slot_of(il, e) : -1;
+            const size_t stride = (!pre[e] && forced(e)) ? d_forced.blob : blob;
+            const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
             h_it[n_it] = TcItem{src, off[e], cnt[e], e};
             for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) h_bl[n_bl++] = TcBlock{n_it, t0};
             ++n_it;
-            if (sl >= 0) g_prof.resident++; else g_prof.staged++;
+            if (res_now) g_prof.resident++; else g_prof.staged++;
         }
         s.nbl = n_bl - s.bl0;
         s.nbl0 = n_bl;
         if (has_narrow) {
             for (int e = 0; e < NE; ++e) {
                 if (!cnt[e] || on_cpu[e] || !take(e) || cnt[e] > kTcNarrowTile) continue;
-                const int sl = cache_.slot_of(il, e);
-                const size_t stride = peer(e) ? dpeer.blob : blob;
-                const uint8_t * src = sl >= 0 ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
+                const bool res_now = cache_.is_resident_now(il, e);
+                const int sl = res_now ? cache_.slot_of(il, e) : -1;
+                const size_t stride = (!pre[e] && forced(e)) ? d_forced.blob : blob;
+                const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
                 h_it[n_it] = TcItem{src, off[e], cnt[e], e};
                 h_bl[n_bl++] = TcBlock{n_it, 0};
                 ++n_it;
-                if (sl >= 0) g_prof.resident++; else g_prof.staged++;
+                if (res_now) g_prof.resident++; else g_prof.staged++;
             }
         }
         s.nnbl = n_bl - s.nbl0;
         sets.push_back(s);
     };
-    add_set([&](int e) { return cache_.slot_of(il, e) >= 0; }, -1);
+    add_set([&](int e) { return cache_.is_resident_now(il, e); }, -1);
     if (p.pre_layer == il)   // the prefetched sets, one per buffer, in the order they were copied
         for (int b : {p.pre_bufs.front(), (char) (p.pre_bufs.front() ^ 1)})
             if (std::find(p.pre_bufs.begin(), p.pre_bufs.end(), (char) b) != p.pre_bufs.end())
@@ -845,33 +993,82 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     // the PCIe waves: each one's copies after its buffer's last reader, its compute after its copies
     for (size_t w = 0; w < waves.size(); ++w) {
         const int b = wave_buf[w];
-        const bool pw = waves[w].first < n_peer;   // a peer wave: the first stage's resident experts, from its VRAM
+        const bool pw = waves[w].first < n_forced;   // forced wave: peer VRAM/lent (helper) or local lent (owned)
         CUDA_CHECK(cudaStreamWaitEvent(p.copy, p.used[b], 0));
         if (p.n_timed < kPfWaves && !pw) CUDA_CHECK(cudaEventRecord(p.wt0[p.n_timed], p.copy));
+        size_t n_peer_c = 0, n_host_c = 0;
+        // Only bounce through lent_pin if a lent_blob is NOT CUDA-pinned (when LentSet::pool is pre-pinned,
+        // cudaMemcpyAsync streams directly at 13.1 GB/s with zero host memcpy and zero allocation stall!).
+        bool wave_needs_bounce = false;
+        if (pw) {
+            for (size_t j = waves[w].first; j < waves[w].second; ++j) {
+                const int e = nr[j];
+                const ExpertCache & ec = borrowed ? owner_st->cache_ : cache_;
+                if (ec.lent_blob(il, e) != nullptr && !ec.lent_blob_pinned(il, e)) {
+                    wave_needs_bounce = true;
+                    break;
+                }
+            }
+        }
+        if (wave_needs_bounce) {
+            if (p.lent_pin_cap < p.stage_bytes) {
+                for (int i = 0; i < 2; ++i) {
+                    if (p.lent_pin[i]) { cudaFreeHost(p.lent_pin[i]); p.lent_pin[i] = nullptr; }
+                    CUDA_CHECK(cudaHostAlloc((void **) &p.lent_pin[i], p.stage_bytes, cudaHostAllocPortable));
+                    if (!p.lent_copied[i]) CUDA_CHECK(cudaEventCreateWithFlags(&p.lent_copied[i], cudaEventDisableTiming));
+                    p.lent_pin_busy[i] = false;
+                }
+                p.lent_pin_cap = p.stage_bytes;
+            }
+            if (p.lent_pin_busy[b]) CUDA_CHECK(cudaEventSynchronize(p.lent_copied[b]));
+        }
         for (size_t j = waves[w].first; j < waves[w].second; ++j) {
             const int e = nr[j];
             if (pw) {
-                const int sl = owner_st->cache_.slot_of(il, e);
-                if (sl < 0) throw std::runtime_error("prefill: an expert with neither a host copy nor a slot on its owner stage");
-                CUDA_CHECK(cudaMemcpyPeerAsync(p.stage[b] + (size_t) p.stage_idx[e] * dpeer.blob, dev_, dpeer.base + (size_t) sl * dpeer.blob,
-                                               owner_st->dev_, dpeer.blob, p.copy));
+                const size_t soff = (size_t) p.stage_idx[e] * d_forced.blob;
+                uint8_t * dst = p.stage[b] + soff;
+                const ExpertCache & ec = borrowed ? owner_st->cache_ : cache_;
+                const uint8_t * lb = ec.lent_blob(il, e);
+                if (lb) {
+                    if (ec.lent_blob_pinned(il, e)) {
+                        CUDA_CHECK(cudaMemcpyAsync(dst, lb, d_forced.blob, cudaMemcpyHostToDevice, p.copy));
+                    } else {
+                        uint8_t * pin_src = p.lent_pin[b] + soff;
+                        memcpy(pin_src, lb, d_forced.blob);
+                        CUDA_CHECK(cudaMemcpyAsync(dst, pin_src, d_forced.blob, cudaMemcpyHostToDevice, p.copy));
+                    }
+                    ++n_host_c;
+                } else {
+                    if (!borrowed) throw std::runtime_error("prefill: missing lent expert blob");
+                    const int sl = owner_st->cache_.slot_of(il, e);
+                    if (sl < 0 || !owner_st->cache_.is_resident_now(il, e))
+                        throw std::runtime_error("prefill: an expert with neither a host copy nor an active slot on its owner stage");
+                    CUDA_CHECK(cudaMemcpyPeerAsync(dst, dev_, dpeer.base + (size_t) sl * dpeer.blob,
+                                                   owner_st->dev_, dpeer.blob, p.copy));
+                    ++n_peer_c;
+                }
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + (size_t) p.stage_idx[e] * blob, store_->blob(il, e), blob, cudaMemcpyHostToDevice, p.copy));
+                ++n_host_c;
             }
+        }
+        if (wave_needs_bounce) {
+            CUDA_CHECK(cudaEventRecord(p.lent_copied[b], p.copy));
+            p.lent_pin_busy[b] = true;
         }
         if (p.n_timed < kPfWaves && !pw) {
             CUDA_CHECK(cudaEventRecord(p.wt1[p.n_timed], p.copy));
             p.timed_mb += (waves[w].second - waves[w].first) * blob / 1048576.0;
             ++p.n_timed;
         }
-        const double mib = (waves[w].second - waves[w].first) * (pw ? dpeer.blob : blob) / 1048576.0;
-        if (pw) g_prof.peer_mb += mib;
-        else g_prof.copy_mb += mib;
+        const size_t sb_w = pw ? d_forced.blob : blob;
+        g_prof.peer_mb += n_peer_c * sb_w / 1048576.0;
+        g_prof.copy_mb += n_host_c * sb_w / 1048576.0;
         if (!pw) p.link_free = std::max(now_ms(), p.link_free) + (waves[w].second - waves[w].first) * t_pcie;
         CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
         const Set & s = sets[n_fixed + w];
         CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[b], 0));
-        run_set(s, pw ? dpeer : ds);
+        run_set(s, pw ? d_forced : ds);
         CUDA_CHECK(cudaEventRecord(p.used[b], st_));
     }
     // the next layer's first waves meanwhile: the experts its guessed routing names, most-used first
@@ -886,7 +1083,7 @@ void DsEngine::pf_moe(int il, int N, int row0) {
         const int min_cnt = guess_all ? 1 : std::max(1, (int) std::ceil(t_pcie / std::max(1e-9, t_tok)) - 1);
         std::vector<int> order;
         for (int e = 0; e < NE; ++e)
-            if (cnt2[e] >= min_cnt && cache_.slot_of(il + 1, e) < 0) order.push_back(e);
+            if (cnt2[e] >= min_cnt && !cache_.is_resident_now(il + 1, e)) order.push_back(e);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return cnt2[a] > cnt2[b]; });
         pf_prefetch(il + 1, order, guess_bufs);
     } else {
@@ -1011,13 +1208,16 @@ void DsEngine::pf_push_kv(int pos0, int N, int lend) {
     }
 }
 
-void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone) {
+void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone,
+                             bool release_after) {
     prefill_group_here(tokens, N, buf, skip, use_helper, layer_cone);
     if (next_) {
         next_->pf_worker_->wait();
-        next_->pf_worker_->post([next = next_.get(), tokens, N, buf, c0, skip, use_helper, layer_cone]() {
-            next->pf_post_stage(tokens, N, buf, c0, skip, use_helper, layer_cone);
+        pf_send_p2p();
+        next_->pf_worker_->post([next = next_.get(), tokens, N, buf, c0, skip, use_helper, layer_cone, release_after]() {
+            next->pf_post_stage(tokens, N, buf, c0, skip, use_helper, layer_cone, release_after);
         });
+        if (release_after && pf_elastic_ && pf_on_) pf_release();
     } else {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);
         head_->times.total_ms += now_ms() - c0;
@@ -1032,8 +1232,10 @@ void DsEngine::pf_wait_all() {
 // ------------------------------------------------------------------------------------------------ a group
 void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone) {
     const double t0 = now_ms();
-    for (DsEngine * s = this; s; s = s->next_.get())
+    for (DsEngine * s = this; s; s = s->next_.get()) {
         s->prefill_group_here(tokens, N, 0, skip, use_helper, layer_cone);
+        s->pf_send_p2p();
+    }
     last_T = 1;
     std::lock_guard<std::mutex> lk(stats_mu_);
     times.total_ms += now_ms() - t0;
@@ -1174,6 +1376,12 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
             hc_init(p.mixed, p.res.p + (size_t) coff[i] * HC, csz[i], c.hc, E, st_);
         }
         ds_onehot(pre_, N, c.hc, st_);
+    } else if (pf_p2p_) {
+        // Zero-buffer direct P2P: previous stage already wrote directly into p.res and p.pre_a (pre_)!
+        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, st_));
     } else {
         CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_in_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(pre_, pf_xfer_in_[buf] + (size_t) pf_group_ * HC, (size_t) N * c.hc * 4, cudaMemcpyHostToDevice, st_));
@@ -1250,9 +1458,19 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     }
     if (eg_th.joinable()) eg_th.join();
     if (!(use_helper && hand >= 0)) pf_push_kv(pos0, N, lend);
+    pf_p2p_pending_ = false;
     if (yl >= 0 && ((owns(yl) && hand < 0) || (stage_helps && yl >= pl0_ && yl < pl1_))) {   // a skipped group ends at the skip layer: no logits, downstream stages skip layers
     } else if (last_) pf_head(N);
-    else {
+    else if (next_ && next_->pf_p2p_) {
+        // Zero-buffer direct P2P: pf_send_p2p() copies p.res + pre_ directly into next_->pf_.res/pre_a once next_ is idle!
+        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0)
+            CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, st_));
+        pf_p2p_pending_ = true;
+        pf_p2p_N_ = N;
+        pf_p2p_pre_ = pre_;
+    } else {
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf] + (size_t) pf_group_ * HC, pre_, (size_t) N * c.hc * 4, cudaMemcpyDeviceToHost, st_));
         if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0)
@@ -1404,9 +1622,78 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             try { pf_wait_all(); } catch (...) {}
             posted = false;
         };
-        // the prompt helper(s): acquire in parallel across GPU 1 & GPU 2 so cache lending runs concurrently (~200 ms vs 1.1 s)!
+        // Elastic prefill workspace & staging acquisition (0 bytes mapped during decode -> +2.9 GiB/GPU for ExpertCache!)
+        // Size arena_b + pf_xfer_dev_b_ to the actual max group chunks G_use needed by this prompt so short prompts
+        // lend a fraction of the VRAM while 32K prompts automatically expand up to G=6 (12,288 tok/group)!
+        // For very short prompts (< BNK_DS_PF_ELASTIC_MIN, default 256), decode windows beat lend/restore overhead.
+        static const int elastic_min = env_int("BNK_DS_PF_ELASTIC_MIN", 256);
+        const size_t pf_min_entry = pf_elastic_ ? (size_t) std::max(opt_.prefill_min, elastic_min) : (size_t) std::max(1, opt_.prefill_min);
+        const bool will_use_pf = (cut > 0) || (n >= pf_min_entry) || (img_end > 0);
+        // Once elastic prefill is already acquired (e.g. cut > 0), run the 128-token tail through pf_moe too
+        // (using opt_.prefill_min) so layers 20..39 also collect routing counts for prompt-seeded cache warmup!
+        const size_t pf_min_eff = will_use_pf ? (size_t) std::max(1, opt_.prefill_min) : pf_min_entry;
         static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
         bool help = cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
+        const int yl_skip = cut ? skip_layer() : -1;
+        size_t max_skip_N = 0, max_tail_N = 0;
+        if (will_use_pf) {
+            if (cut > 0) max_skip_N = std::min(cut, group_of(cut, help && stages() >= 3));
+            if (n - cut >= pf_min_eff || cut < img_end)
+                max_tail_N = std::min(n - cut, group_of(n - cut, false));
+        }
+        auto stage_g_use = [&](const DsEngine * s) -> std::tuple<int, size_t, int> {
+            // Stages past skip_layer() that are not helping never run the large skipped groups (e.g. GPU 2 on 4K):
+            // size them strictly to the tail so they lend 0 bytes from their expert cache!
+            const bool runs_skip = cut > 0 && (s->l0_ <= yl_skip || (help && s->pl0_ >= 0 && s->pl0_ <= yl_skip));
+            const size_t my_N = runs_skip ? std::max(max_skip_N, max_tail_N) : max_tail_N;
+            const int g = std::max(1, std::min(s->pf_.n_chunks_max, (int) ((my_N + pf_max_ - 1) / pf_max_)));
+            const size_t stg = (g == 1 && my_N <= 512) ? (128ull << 20)
+                             : (g <= 2)                ? (256ull << 20)
+                                                       : 0;
+            return {g, stg, (int) my_N};
+        };
+        bool pf_acquired = false;
+        auto pf_acquire_all = [&]() {
+            if (!pf_elastic_ || pf_acquired || !will_use_pf) return;
+            std::vector<DsEngine *> sts;
+            for (DsEngine * s = this; s; s = s->next_.get()) sts.push_back(s);
+            std::exception_ptr ep;
+            std::mutex ep_mu;
+            if (sts.size() > 1) {
+                std::vector<std::thread> th;
+                for (DsEngine * s : sts) {
+                    const auto [g, stg, my_n] = stage_g_use(s);
+                    th.emplace_back([&, s, g, stg, my_n]() {
+                        try { s->pf_acquire(g, stg, my_n); } catch (...) {
+                            std::lock_guard<std::mutex> lk(ep_mu);
+                            if (!ep) ep = std::current_exception();
+                        }
+                    });
+                }
+                for (auto & t : th) t.join();
+            } else {
+                const auto [g, stg, my_n] = stage_g_use(sts[0]);
+                sts[0]->pf_acquire(g, stg, my_n);
+            }
+            if (ep) {
+                for (DsEngine * s : sts) try { s->pf_release(); } catch (...) {}
+                std::rethrow_exception(ep);
+            }
+            pf_acquired = true;
+        };
+        auto pf_release_all = [&]() {
+            if (!pf_acquired) return;
+            pf_acquired = false;
+            std::vector<DsEngine *> sts;
+            for (DsEngine * s = this; s; s = s->next_.get()) sts.push_back(s);
+            if (sts.size() > 1) {
+                std::vector<std::thread> th;
+                for (DsEngine * s : sts) th.emplace_back([s]() { s->pf_release(); });
+                for (auto & t : th) t.join();
+            } else {
+                sts[0]->pf_release();
+            }
+        };
         std::vector<DsEngine *> acquired;
         std::vector<std::pair<DsEngine *, int>> saved_hands;
         bool helped = false;   // the helpers' VRAM to give back
@@ -1472,12 +1759,14 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             helped = true;
             return true;
         };
-        if (help) help = acquire_helpers();
-        // When another conversation is decoding concurrently, on_prefill_progress runs interleaved decode rounds
-        // (between_chunks -> forward_batch + adapt_exchange). Helper stages may have lent tail expert-cache pages,
-        // so we MUST sync and release helpers before invoking on_prefill_progress whenever another slot is busy!
-        static const int help_burst = std::max(1, env_int("BNK_DS_PF_HELP_BURST", 2));
+        // Acquire elastic prefill workspaces BEFORE helpers so nested LentSets release in strict LIFO order!
+        pf_acquire_all();
         try {
+            if (help) help = acquire_helpers();
+            // When another conversation is decoding concurrently, on_prefill_progress runs interleaved decode rounds
+            // (between_chunks -> forward_batch + adapt_exchange). Any lent tail expert-cache pages (helpers OR elastic
+            // prefill) MUST be restored before invoking on_prefill_progress whenever another slot is busy!
+            static const int help_burst = std::max(1, env_int("BNK_DS_PF_HELP_BURST", 2));
             if (help) help_sync(true, pos());
             // the skipped rows [0, cut) first, then the rest while at least prefill_min of it is left
             for (const bool skip : {true, false}) {
@@ -1491,18 +1780,22 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     }
                     help_sync(false, pos());
                     release();
+                    const bool more_pf = (n - i >= pf_min_eff) || (i < img_end);
                     if (handed > 0 && on_prefill_progress) {
+                        if (pf_acquired && (other_busy() || !more_pf)) pf_release_all();
                         on_prefill_progress(handed, n);
                         if (current_slot() != orig_slot) select(orig_slot);
+                        if (more_pf && !pf_acquired) pf_acquire_all();
                     }
                 }
-                const size_t end = skip ? cut : n, min_left = skip ? 1 : (size_t) std::max(1, opt_.prefill_min);
+                const size_t end = skip ? cut : n, min_left = skip ? 1 : pf_min_eff;
                 const size_t group = group_of(end - i, use_helper && acquired.size() >= 2);
                 int burst_cnt = 0;
                 while (end - i >= min_left || (!skip && i < img_end)) {
                     const int N = (int) std::min(group, end - i);
                     const int32_t * tk = tokens.data() + i;
-                    const bool busy_interleave = use_helper && on_prefill_progress && other_busy();
+                    const bool busy_interleave = (use_helper || pf_acquired) && on_prefill_progress && other_busy();
+                    const bool is_final_pf_group = !skip && (end - (i + (size_t) N) < min_left) && (i + (size_t) N >= img_end);
                     if (pipeline) {
                         const double c0 = now_ms();
                         prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
@@ -1513,9 +1806,15 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                             if (current_slot() != orig_slot) select(orig_slot);
                         }
                         const int b = buf;
-                        next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone]() {
-                            next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone);
+                        pf_send_p2p();
+                        // On the final prefill group (tail), release each upstream stage's elastic workspace &
+                        // restore its lent experts IMMEDIATELY while downstream stages finish the tail (~350-700 ms
+                        // of otherwise idle GPU time -> hides restore_lent completely!).
+                        const bool rel_pipe = is_final_pf_group && pf_elastic_ && !helped;
+                        next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe]() {
+                            next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe);
                         });
+                        if (rel_pipe && pf_on_) pf_release();
                         posted = true;
                         buf ^= 1;
                     } else {
@@ -1529,12 +1828,15 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                                 pf_wait_all();
                                 posted = false;
                             }
-                            help_sync(false, pos());
-                            release();
+                            if (helped) { help_sync(false, pos()); release(); }
+                            pf_release_all();
                             on_prefill_progress(handed, n);
                             if (current_slot() != orig_slot) select(orig_slot);
-                            help = acquire_helpers();
-                            if (help) help_sync(true, pos());
+                            pf_acquire_all();
+                            if (skip && help) {
+                                help = acquire_helpers();
+                                if (help) help_sync(true, pos());
+                            }
                             use_helper = help && skip;
                             burst_cnt = 0;
                         }
@@ -1548,6 +1850,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                 pf_wait_all();
                 posted = false;
                 if (helped) { help_sync(false, pos()); release(); }
+                pf_release_all();
                 if (on_prefill_progress) {
                     on_prefill_progress(handed, n);
                     if (current_slot() != orig_slot) select(orig_slot);
@@ -1556,9 +1859,11 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         } catch (...) {
             settle();
             try { release(); } catch (...) {}
+            try { pf_release_all(); } catch (...) {}
             throw;
         }
         release();
+        pf_release_all();
         if (do_warmup && !pf_prompt_counts_.empty()) {
             const double tw0 = now_ms();
             std::atomic<int> total_sw{0};

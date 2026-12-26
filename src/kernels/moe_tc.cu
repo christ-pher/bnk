@@ -31,6 +31,12 @@ constexpr int kTcRows = 8 * kTcWarps;   // rows per row group of a block
 // a row's sub-block as A fragments: R-layout rows (tables in shared memory when the format has them) or ggml rows
 template <int FMT, bool RL>
 __device__ __forceinline__ void tc_weights(const uint8_t * row, const ROff & o, int sb, uint32_t (&w)[16]) {
+    if constexpr (FMT == QT_MXFP4 && RL) {
+        const uint4 q = __ldg((const uint4 *) (row + o.a + 16 * sb));
+        const uint32_t e = (uint32_t) __ldg(row + o.b + sb);
+        mma_weights_mxfp4_raw(q, e, w);
+        return;
+    }
     Unpacked u;
     if constexpr (RL) {
         unpack_sm<FMT>(row, o, sb, u);
