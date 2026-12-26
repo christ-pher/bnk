@@ -1146,19 +1146,24 @@ bool DsEngine::help_acquire(int cells) {
     model_.place_prompt_layers(help_arena_.as<uint8_t>(), st_);
     help_on_ = true;
     help_seq_ = cur_;
-    for (int il = pl0_; il < pl1_; ++il)   // the current conversation's mirror as far as its own context is mapped
-        if (c.is_kv_src(il) && !is_perm_kv(il)) {
-            const size_t rows = (size_t) cur_->ctx_mapped / c.ratio[il] + kMaxWindow;
-            if (use_bnkv) {
-                cur_->ckv_buf[il].ensure(rows * (c.head_dim / 2));
-                if (use_zh) cur_->ckv_qh_buf[il].ensure(rows * qh_row_b);
-                cur_->ckv_sc_buf[il].ensure(rows * 2 * sizeof(half));
-            } else {
-                cur_->ckv_buf[il].ensure(rows * c.head_dim * sizeof(half));
+    try {
+        for (int il = pl0_; il < pl1_; ++il)   // the current conversation's mirror as far as its own context is mapped
+            if (c.is_kv_src(il) && !is_perm_kv(il)) {
+                const size_t rows = (size_t) cur_->ctx_mapped / c.ratio[il] + kMaxWindow;
+                if (use_bnkv) {
+                    cur_->ckv_buf[il].ensure(rows * (c.head_dim / 2));
+                    if (use_zh) cur_->ckv_qh_buf[il].ensure(rows * qh_row_b);
+                    cur_->ckv_sc_buf[il].ensure(rows * 2 * sizeof(half));
+                } else {
+                    cur_->ckv_buf[il].ensure(rows * c.head_dim * sizeof(half));
+                }
+                cur_->ikc_buf[il].ensure(rows * c.idx_dim * sizeof(half));
             }
-            cur_->ikc_buf[il].ensure(rows * c.idx_dim * sizeof(half));
-        }
-    CUDA_CHECK(cudaStreamSynchronize(st_));
+        CUDA_CHECK(cudaStreamSynchronize(st_));
+    } catch (const std::runtime_error &) {
+        help_release();
+        return false;
+    }
     return true;
 }
 
@@ -2124,6 +2129,8 @@ void DsEngine::forward_pipe(const std::vector<BatchWin> & first_in, int first_la
 }
 
 void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool do_engram) {
+    if (cache_.is_lent())
+        throw std::runtime_error("forward: GPU " + std::to_string(dev_) + " expert cache pages are currently lent to prompt helper");
     DeviceScope ds(dev_);
     join_commit_here();
     if (lane < 0 || lane >= kLanes || (lane > 0 && first() && last_))

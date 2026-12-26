@@ -1409,44 +1409,8 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         bool help = cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
         std::vector<DsEngine *> acquired;
         std::vector<std::pair<DsEngine *, int>> saved_hands;
-        if (help) {
-            std::vector<DsEngine *> helpers;
-            for (DsEngine * s = next_.get(); s; s = s->next_.get())
-                if (s->pl0_ >= 0) helpers.push_back(s);
-            std::vector<char> ok(helpers.size(), 0);
-            const int cells_need = pos() + (int) n + kMaxWindow;
-            if (helpers.size() > 1) {
-                std::vector<std::thread> th;
-                for (size_t hi = 0; hi < helpers.size(); ++hi)
-                    th.emplace_back([&, hi]() { ok[hi] = helpers[hi]->help_acquire(cells_need) ? 1 : 0; });
-                for (auto & t : th) t.join();
-            } else if (!helpers.empty()) {
-                ok[0] = helpers[0]->help_acquire(cells_need) ? 1 : 0;
-            }
-            for (size_t hi = 0; hi < helpers.size(); ++hi) {
-                DsEngine * s = helpers[hi];
-                if (ok[hi]) {
-                    acquired.push_back(s);
-                } else {
-                    for (size_t hj = hi + 1; hj < helpers.size(); ++hj)
-                        if (ok[hj]) helpers[hj]->help_release();
-                    if (!acquired.empty() && s->prev_) {
-                        saved_hands.push_back({s->prev_, s->prev_->hand_});
-                        s->prev_->hand_ = -1;
-                        if (opt_.verbose)
-                            fprintf(stderr, "bnk: GPU %d prompt helper unavailable; continuing with earlier helper stage(s)\n", s->dev_);
-                        break;
-                    }
-                    help = false;
-                    break;
-                }
-            }
-            if (!help) {
-                for (DsEngine * s : acquired) s->help_release();
-                acquired.clear();
-            }
-        }
-        bool helped = help;   // the helpers' VRAM to give back
+        bool helped = false;   // the helpers' VRAM to give back
+        const int orig_slot = current_slot();
         auto release = [&]() {
             if (!helped) return;
             helped = false;
@@ -1461,33 +1425,93 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             }
             acquired.clear();
         };
+        auto acquire_helpers = [&]() -> bool {
+            if (helped) return true;
+            std::vector<DsEngine *> helpers;
+            for (DsEngine * s = next_.get(); s; s = s->next_.get())
+                if (s->pl0_ >= 0) helpers.push_back(s);
+            if (helpers.empty()) return false;
+            std::vector<char> ok(helpers.size(), 0);
+            const int cells_need = pos() + (int) (n - i) + kMaxWindow;
+            if (helpers.size() > 1) {
+                std::vector<std::thread> th;
+                for (size_t hi = 0; hi < helpers.size(); ++hi)
+                    th.emplace_back([&, hi]() {
+                        try { ok[hi] = helpers[hi]->help_acquire(cells_need) ? 1 : 0; } catch (...) { ok[hi] = 0; }
+                    });
+                for (auto & t : th) t.join();
+            } else {
+                try { ok[0] = helpers[0]->help_acquire(cells_need) ? 1 : 0; } catch (...) { ok[0] = 0; }
+            }
+            bool any_ok = true;
+            for (size_t hi = 0; hi < helpers.size(); ++hi) {
+                DsEngine * s = helpers[hi];
+                if (ok[hi]) {
+                    acquired.push_back(s);
+                } else {
+                    for (size_t hj = hi + 1; hj < helpers.size(); ++hj)
+                        if (ok[hj]) helpers[hj]->help_release();
+                    if (!acquired.empty() && s->prev_) {
+                        saved_hands.push_back({s->prev_, s->prev_->hand_});
+                        s->prev_->hand_ = -1;
+                        if (opt_.verbose)
+                            fprintf(stderr, "bnk: GPU %d prompt helper unavailable; continuing with earlier helper stage(s)\n", s->dev_);
+                        break;
+                    }
+                    any_ok = false;
+                    break;
+                }
+            }
+            if (!any_ok || acquired.empty()) {
+                for (DsEngine * s : acquired) s->help_release();
+                acquired.clear();
+                for (auto & [st_h, old_h] : saved_hands) st_h->hand_ = old_h;
+                saved_hands.clear();
+                return false;
+            }
+            helped = true;
+            return true;
+        };
+        if (help) help = acquire_helpers();
+        // When another conversation is decoding concurrently, on_prefill_progress runs interleaved decode rounds
+        // (between_chunks -> forward_batch + adapt_exchange). Helper stages may have lent tail expert-cache pages,
+        // so we MUST sync and release helpers before invoking on_prefill_progress whenever another slot is busy!
+        static const int help_burst = std::max(1, env_int("BNK_DS_PF_HELP_BURST", 2));
         try {
             if (help) help_sync(true, pos());
             // the skipped rows [0, cut) first, then the rest while at least prefill_min of it is left
             for (const bool skip : {true, false}) {
                 if (skip && !cut) continue;
-                const bool use_helper = help && skip;
+                bool use_helper = help && skip;
                 const bool layer_cone = use_cone && !skip;
-                if (!skip && help) {   // the skipped groups are through the helper: the first stage takes their state back
+                if (!skip && helped) {   // the skipped groups are through the helper: restore helpers BEFORE progress/decode!
                     if (posted) {
                         pf_wait_all();
                         posted = false;
-                        if (on_prefill_progress) on_prefill_progress(handed, n);
                     }
                     help_sync(false, pos());
                     release();
+                    if (handed > 0 && on_prefill_progress) {
+                        on_prefill_progress(handed, n);
+                        if (current_slot() != orig_slot) select(orig_slot);
+                    }
                 }
                 const size_t end = skip ? cut : n, min_left = skip ? 1 : (size_t) std::max(1, opt_.prefill_min);
                 const size_t group = group_of(end - i, use_helper && acquired.size() >= 2);
+                int burst_cnt = 0;
                 while (end - i >= min_left || (!skip && i < img_end)) {
                     const int N = (int) std::min(group, end - i);
                     const int32_t * tk = tokens.data() + i;
+                    const bool busy_interleave = use_helper && on_prefill_progress && other_busy();
                     if (pipeline) {
                         const double c0 = now_ms();
                         prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
-                        if (on_prefill_progress && other_busy()) pf_wait_all();
+                        if (!busy_interleave && on_prefill_progress && other_busy()) pf_wait_all();
                         else next_->pf_worker_->wait();   // stage 1 finished the previous group and forwarded it downstream
-                        if (posted && on_prefill_progress) on_prefill_progress(handed, n);
+                        if (!busy_interleave && posted && on_prefill_progress) {
+                            on_prefill_progress(handed, n);
+                            if (current_slot() != orig_slot) select(orig_slot);
+                        }
                         const int b = buf;
                         next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone]() {
                             next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone);
@@ -1499,13 +1523,35 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     }
                     i += N;
                     handed = i;
-                    if (!pipeline && on_prefill_progress) on_prefill_progress(i, n);
+                    if (busy_interleave) {
+                        if (++burst_cnt >= help_burst && (end - i >= min_left || (!skip && i < img_end))) {
+                            if (posted) {
+                                pf_wait_all();
+                                posted = false;
+                            }
+                            help_sync(false, pos());
+                            release();
+                            on_prefill_progress(handed, n);
+                            if (current_slot() != orig_slot) select(orig_slot);
+                            help = acquire_helpers();
+                            if (help) help_sync(true, pos());
+                            use_helper = help && skip;
+                            burst_cnt = 0;
+                        }
+                    } else if (!pipeline && on_prefill_progress) {
+                        on_prefill_progress(i, n);
+                        if (current_slot() != orig_slot) select(orig_slot);
+                    }
                 }
             }
             if (posted) {
                 pf_wait_all();
                 posted = false;
-                if (on_prefill_progress) on_prefill_progress(handed, n);
+                if (helped) { help_sync(false, pos()); release(); }
+                if (on_prefill_progress) {
+                    on_prefill_progress(handed, n);
+                    if (current_slot() != orig_slot) select(orig_slot);
+                }
             }
         } catch (...) {
             settle();

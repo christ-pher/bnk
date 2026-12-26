@@ -1221,6 +1221,17 @@ static void attention_fp16_tc_split_ready() {
     done[dev] = true;
 }
 
+static void quantize_act_rows(const float * out, int T, int64_t cols, ActQ8 * q_out, int q_row0, cudaStream_t s) {
+    if (!q_out) return;
+    ActQ8 sub = *q_out;
+    const int64_t pad = (cols + 31) & ~31;
+    if (sub.q) sub.q += (int64_t) q_row0 * pad;
+    if (sub.d) sub.d += (int64_t) q_row0 * (pad / 32);
+    if (sub.s) sub.s += (int64_t) q_row0 * (pad / 16);
+    if (sub.h) sub.h += (int64_t) q_row0 * pad;
+    quantize_act(out, cols, T, cols, sub, s);
+}
+
 void ds_attention(const float * q, const half * ring, const half * comp, const int32_t * idx, int k_sel,
                   const float * sinks, float * out, int T, int H, int D, int W, int n_rot, const int * pos0,
                   const float * inv_freq, float scale, cudaStream_t s, int origin,
@@ -1244,13 +1255,14 @@ void ds_attention(const float * q, const half * ring, const half * comp, const i
     if (T <= 16 && !split_off) {
         if (ds_attn_ilp()) attention_split_k<true><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
         else attention_split_k<false><<<dim3(T, H), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
-        if (q_out) quantize_act(out, (int64_t) H * D, T, (int64_t) H * D, *q_out, s);
+        quantize_act_rows(out, T, (int64_t) H * D, q_out, q_row0, s);
         return;
     }
     static const bool tc = env_int("BNK_DS_ATTN_TC", 1) != 0;
     if (tc && H % kTcHeads == 0 && W + (idx ? k_sel : 0) <= kTcMax) {
         attention_tc_ready();
         attention_tc_k<><<<dim3(H / kTcHeads, T), kTcThreads, kTcSmem, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
+        quantize_act_rows(out, T, (int64_t) H * D, q_out, q_row0, s);
         return;
     }
     // BNK_DS_ATTN_BATCH=1: the batched-keys variant (slower on a V100: 52 vs 40 ms on a 2,048-token chunk with the
@@ -1258,6 +1270,7 @@ void ds_attention(const float * q, const half * ring, const half * comp, const i
     static const bool batched = getenv("BNK_DS_ATTN_BATCH") && atoi(getenv("BNK_DS_ATTN_BATCH")) != 0;
     if (batched) attention_k<<<dim3(T, H / 8), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
     else attention_k1<<<dim3(T, H / 8), 256, 0, s>>>(q, ring, comp, idx, k_sel, sinks, out, H, W, n_rot, pos0, inv_freq, scale, origin);
+    quantize_act_rows(out, T, (int64_t) H * D, q_out, q_row0, s);
 }
 
 void ds_attention_tc_i8(const float * q, const half * ring, const int8_t * comp, const float * scales, const int32_t * idx,
@@ -3799,11 +3812,11 @@ __global__ void __launch_bounds__(128) index_scores_tc_win_k(
                 uint16_t km = 0u;
                 if constexpr (CandidateBlock == 8) {
                     const int b0 = c0 >> 3;
-                    const uint32_t w0 = cand[(int64_t) t * ldc + (b0 >> 5)];
-                    const bool ok0 = (w0 & (1u << (b0 & 31))) != 0;
+                    const uint32_t w0 = (c0 < n_vis) ? cand[(int64_t) t * ldc + (b0 >> 5)] : 0u;
+                    const bool ok0 = (c0 < n_vis) && ((w0 & (1u << (b0 & 31))) != 0);
                     const int b1 = b0 + 1;
-                    const uint32_t w1 = ((b1 >> 5) == (b0 >> 5)) ? w0 : cand[(int64_t) t * ldc + (b1 >> 5)];
-                    const bool ok1 = (c0 + 8 < n_vis) && ((w1 & (1u << (b1 & 31))) != 0);
+                    const bool ok1 = (c0 + 8 < n_vis) &&
+                        ((((b1 >> 5) == (b0 >> 5) ? w0 : cand[(int64_t) t * ldc + (b1 >> 5)]) & (1u << (b1 & 31))) != 0);
                     if (ok0) km |= 0x00ffu;
                     if (ok1) km |= 0xff00u;
                     if (c0 + 16 > n_vis) {

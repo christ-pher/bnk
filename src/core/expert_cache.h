@@ -101,6 +101,7 @@ public:
     struct LentLayer { int il; size_t orig, kept, len; size_t buf_off; };
     size_t lend(size_t need, std::vector<LentLayer> & out, cudaStream_t s);
     void restore_lent(std::vector<LentLayer> & in, cudaStream_t s);
+    bool is_lent() const { return lent_; }
     // Prompt-seeded direct-DMA cache warmup: promotes up to `max_per_layer` prompt-hot non-resident experts per
     // owned layer into VRAM via direct VRAM->RAM D2H + RAM->VRAM H2D (zero NVMe I/O when store.is_rlay(il)).
     int warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
@@ -185,6 +186,7 @@ private:
     };
     uint8_t * lend_pool_ = nullptr;
     size_t lend_pool_cap_ = 0;
+    bool lent_ = false;
     std::vector<std::unique_ptr<Exchange>> xs_;
     std::vector<int> stage_free_;          // swap_stage_ slots not in use
     std::thread copier_;

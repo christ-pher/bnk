@@ -437,6 +437,7 @@ void ExpertCache::copier_main() {
 }
 
 int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int max_swaps, ExpertStore & store) {
+    if (lent_) throw std::runtime_error("expert cache: adapt_exchange called while cache pages are lent");
     adapt_init(max_swaps);
     xstore_ = &store;
     if (!copier_.joinable()) copier_ = std::thread([this] { copier_main(); });
@@ -775,6 +776,7 @@ MoeLayerDesc ExpertCache::desc_cold(int il, int g) const {
 }
 
 size_t ExpertCache::shrink(size_t need, cudaStream_t s) {
+    if (lent_) throw std::runtime_error("expert cache: shrink called while cache pages are lent");
     static const bool tm = getenv("BNK_PF_TIMING") != nullptr;
     const double t0 = tm ? now_ms() : 0;
     finish_pending(s, true);
@@ -1001,6 +1003,7 @@ size_t ExpertCache::lend(size_t need, std::vector<LentLayer> & out, cudaStream_t
     if (need == 0) return 0;
     wait_exchanges(s);
     finish_pending(s, true);
+    if (copy_) CUDA_CHECK(cudaStreamSynchronize(copy_));
     CUDA_CHECK(cudaStreamSynchronize(s));
     size_t freed = 0;
     const size_t piece = vmem_bulk_piece();
@@ -1044,6 +1047,7 @@ size_t ExpertCache::lend(size_t need, std::vector<LentLayer> & out, cudaStream_t
                                    cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     for (const LentLayer & L : out) layer_buf_[L.il].shrink_to(L.kept);
+    lent_ = true;
     return freed;
 }
 
@@ -1056,14 +1060,17 @@ void ExpertCache::restore_lent(std::vector<LentLayer> & in, cudaStream_t s) {
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     in.clear();
+    lent_ = false;
 }
 
 int ExpertCache::warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
                                     ExpertStore & store, std::mutex * store_mu) {
+    if (lent_) throw std::runtime_error("expert cache: warmup_from_counts called while cache pages are lent");
     if (max_per_layer <= 0 || counts.size() < (size_t) n_layer_ * n_expert_) return 0;
     wait_exchanges(s);
     finish_pending(s, true);
     CUDA_CHECK(cudaStreamSynchronize(s));
+    const bool drained_any = !xs_.empty();
     while (!xs_.empty()) {
         for (size_t i = 0; i < xs_.size();) {
             Exchange & x = *xs_[i];
@@ -1083,7 +1090,19 @@ int ExpertCache::warmup_from_counts(const std::vector<uint32_t> & counts, int ma
                 stage_free_.pop_back();
                 const uint8_t * src = store.blob(x.il, x.in);
                 uint8_t * dst = layer_base_[x.il] + (size_t) x.slot * sb_[x.il];
-                if (store.is_rlay(x.il)) moe_copy_direct(dst, src, sb_[x.il], copy_);
+                if (store.is_rlay(x.il)) {
+                    moe_copy_direct(dst, src, sb_[x.il], copy_);
+                } else {
+                    const Config & cf = m_->cfg;
+                    const LayerWeights & L = m_->layers[x.il];
+                    const size_t bb = store.blob_bytes(x.il);
+                    uint8_t * stg = swap_stage_ + (size_t) x.stage * stage_bytes_;
+                    CUDA_CHECK(cudaMemcpyAsync(stg, src, bb, cudaMemcpyHostToDevice, copy_));
+                    CUDA_CHECK(cudaMemcpyAsync(swap_ptrs_ + x.stage, &dst, sizeof(uint8_t *), cudaMemcpyHostToDevice, copy_));
+                    moe_repack_blobs(stg, bb, swap_ptrs_ + x.stage, 1, cf.n_ff_exp, cf.n_embd, L.gate_type,
+                                     ggml_row_size((ggml_type) L.gate_type, cf.n_embd), L.down_type,
+                                     ggml_row_size((ggml_type) L.down_type, cf.n_ff_exp), copy_);
+                }
                 CUDA_CHECK(cudaEventCreateWithFlags(&x.done, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventRecord(x.done, copy_));
                 slot_expert_[x.il][x.slot] = x.in;
@@ -1182,7 +1201,7 @@ int ExpertCache::warmup_from_counts(const std::vector<uint32_t> & counts, int ma
             ++total_swaps;
         }
     }
-    if (total_swaps > 0) {
+    if (total_swaps > 0 || drained_any) {
         CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_, slot_of_host_.data(), slot_of_host_.size() * 4, cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
