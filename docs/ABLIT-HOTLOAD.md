@@ -17,11 +17,11 @@ with a single shared unit vector $u \in \mathbb{R}^{n_{\text{embd}}}$ across all
 | Model | Patched tensors in GGUF | Layers | `n_embd` | `.bnka` size | `alpha` | Layer `min \|cos\|` | Runtime site |
 |---|---|---|---:|---:|---:|---:|---|
 | **Qwen4-35B-A3B** (`Engine`) | 87 tensors (`attn_output`, `ssm_out`, `ffn_down_shexp`, `ffn_down_exps`; 8.82 GB) | 3–31 (29) | 2048 | **8.0 KiB** | `1.600` | `0.999998` | `out_` + `moe_out_` |
-| **DeepSeek-V4.1-Flash** (`DsEngine`) | 18 tensors (`attn_output_b`, Q5_K; 36.8 GB shard copy) | 11–28 (18) | 5120 | **20.0 KiB** | `4.592` | `0.999912` | `out_` (`attn_output_b`) |
+| **DeepSeek-V4.1-Flash-1214** (`DsEngine`) | 42 tensors (`attn_output_b`, `ffn_down_shexp`, Q8_0; 5.4 GB XOR patch) | 8–28 (21) | 5120 | **20.0 KiB** | `4.297` | `0.999997` | `out_` + `shared_out_` |
 
 Applying $y \leftarrow y - \alpha (u \cdot y)\, u$ in FP32 right after the corresponding projection reproduces
 Huihui's abliteration directly on top of the base weights — without the re-quantization noise introduced by
-patching Q8_0 / Q5_K tensors in place (`~4.8%` on DeepSeek's Q5_K `attn_output_b`).
+patching Q8_0 tensors in place (`~0.75%` on DeepSeek-1214's Q8_0 dense weights).
 
 ## Properties
 
@@ -40,13 +40,13 @@ patching Q8_0 / Q5_K tensors in place (`~4.8%` on DeepSeek's Q5_K `attn_output_b
 ### 1. Automatic via `./run.sh` (all Qwen4 and DeepSeek configs)
 
 ```sh
-./run.sh qwen4-384k-ple16   # serves Qwen4-35B-A3B + hot-loadable Qwen4-35B-A3B-abliterated
-./run.sh ds-xs              # serves DeepSeek-V4.1-Flash + hot-loadable DeepSeek-V4.1-Flash-abliterated
+./run.sh qwen4-384k-ple16    # serves Qwen4-35B-A3B + hot-loadable Qwen4-35B-A3B-abliterated
+./run.sh ds-mxfp4-3gpu-fp16  # serves DeepSeek-V4.1-Flash-1214-MXFP4 + hot-loadable ...-abliterated
 ```
 
 On first run, `./run.sh` automatically extracts `~/.cache/bnk/ablit-qwen4-35b-a3b.bnka` or
-`~/.cache/bnk/ablit-deepseek-v4.1-flash.bnka` from your cached Huihui abliterated GGUF if missing (set
-`BNK_ABLIT=0` to disable).
+`~/.cache/bnk/huihui/ablit-deepseek-v4.1-flash-1214.bnka` from your cached Huihui abliterated GGUF / XOR patch
+if missing (set `BNK_ABLIT=0` to disable).
 
 Manual extraction:
 ```sh
@@ -59,10 +59,10 @@ Manual extraction:
 ### 2. Selecting regular vs abliterated per request
 
 Works across `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`:
-- Regular (default): `"model": "Qwen4-35B-A3B"` or `"DeepSeek-V4.1-Flash"` (or omitted)
+- Regular (default): `"model": "Qwen4-35B-A3B"` or `"DeepSeek-V4.1-Flash-1214-MXFP4"` (or omitted)
 - Abliterated (auto hot-loads on first call):
   - Qwen4: `"model": "Qwen4-35B-A3B-abliterated"` (aliases: `qwen4-abl`, `qwen4-huihui`)
-  - DeepSeek: `"model": "DeepSeek-V4.1-Flash-abliterated"` (aliases: `ds-xs-abl`, `deepseek-abliterated`, `deepseek-abl`)
+  - DeepSeek: `"model": "DeepSeek-V4.1-Flash-1214-MXFP4-abliterated"` (aliases: `ds-1214-abl`, `ds-mxfp4-abl`, `deepseek-abliterated`, `deepseek-abl`)
 - Optional per-request `"ablit_alpha"` overrides the projection strength.
 
 ### 3. Explicit runtime control API

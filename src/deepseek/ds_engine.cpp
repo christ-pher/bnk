@@ -708,6 +708,7 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     const size_t reserve = (size_t) (opt.vram_reserve_gib * 1073741824.0);
     budget_.set_limit(free_b > reserve ? free_b - reserve : 0);
     budget_.set_reserve(reserve);
+    budget_.reclaim = [this](size_t need) { return reclaim_vram_here(need); };
     if (pf_max_ > 0) {   // BNK_DS_PF_CHUNKS chunks run layer-major as one group (its MoE buffers grow with it)
         // With elastic prefill buffers (0 GiB during decode!), G=6 (12,288 tok/group) cuts 32K PCIe traffic further
         // at zero decode VRAM cost; non-elastic keeps G=4 (8,192 tok/group). Override with BNK_DS_PF_CHUNKS.
@@ -801,11 +802,14 @@ void DsEngine::init_cache(const Ranking & rank) {
     for (int il = l0_; il < l1_; ++il)
         if (c.ratio[il] > 1) ++n_r2;
     const size_t commit_graphs = n_r2 > 0 ? (size_t) seqs_.size() * kMaxWindow * kMaxWindow * (256ull << 10) : 0;
-    // Right-size graph holdback: 2-slot decode typically captures 6-12 graphs (~120-200 MiB, vs 832 MiB worst-case);
-    // override with BNK_DS_GRAPH_HOLD_MIB. Reclaims ~0.55 GiB/GPU (~1.65 GiB on 3 GPUs) for resident experts!
-    const int graph_hold_mib = env_int("BNK_DS_GRAPH_HOLD_MIB", 288);
+    // Right-size graph holdback: 2-slot decode typically captures 8-16 graphs (~150-250 MiB, vs 832 MiB worst-case);
+    // override with BNK_DS_GRAPH_HOLD_MIB. Active graph cache is capped to this budget and evicted on demand by
+    // budget_.reclaim so graphs can never starve compressed KV allocations on long prompts.
+    const int graph_hold_mib = env_int("BNK_DS_GRAPH_HOLD_MIB", 320);
     const size_t graphs = graph_hold_mib > 0 ? ((size_t) graph_hold_mib << 20)
                                              : ((size_t) kMaxFwdGraphs * kGraphBytesEst + commit_graphs);
+    ctx_full_bytes_ = ctx_full;
+    graph_hold_bytes_ = graphs;
     // the PCIe lane's staging slots (pull_init, after the cache): P slots a layer plus P blobs in flight
     size_t lane = 0;
     if (const int P = std::min(8, env_int("BNK_DS_PULL", 0)); P > 0 && l1_ - l0_ >= 2) {
@@ -1010,6 +1014,7 @@ void DsEngine::map_ctx(int cells) {
 }
 
 void DsEngine::reset() {
+    spec_join();
     for (DsEngine * s = this; s; s = s->next_.get()) s->reset_here();
 }
 
@@ -1020,16 +1025,89 @@ uint64_t DsEngine::ablit_tag_for(float alpha) const {
     return (ablit_info_.generation << 32) | (uint64_t) bits;
 }
 
+size_t DsEngine::ctx_mapped_bytes_here() const {
+    size_t mapped = 0;
+    for (const auto & q : seqs_) {
+        for (const auto & e : q->ckv_buf) mapped += e.mapped();
+        for (const auto & e : q->ckv_qh_buf) mapped += e.mapped();
+        for (const auto & e : q->ckv_sc_buf) mapped += e.mapped();
+        for (const auto & e : q->ikc_buf) mapped += e.mapped();
+    }
+    return mapped;
+}
+
+size_t DsEngine::ctx_unmapped_bytes_here() const {
+    const size_t mapped = ctx_mapped_bytes_here();
+    return ctx_full_bytes_ > mapped ? ctx_full_bytes_ - mapped : 0;
+}
+
+bool DsEngine::evict_lru_graph_here() {
+    auto lru = fwd_graphs_.end();
+    for (auto it = fwd_graphs_.begin(); it != fwd_graphs_.end(); ++it)
+        if (it->second.exec && (lru == fwd_graphs_.end() || it->second.used < lru->second.used)) lru = it;
+    if (lru == fwd_graphs_.end()) return false;
+    cudaGraphExecDestroy(lru->second.exec);
+    graph_bytes_ = graph_bytes_ > lru->second.bytes ? graph_bytes_ - lru->second.bytes : 0;
+    fwd_graphs_.erase(lru);
+    return true;
+}
+
+size_t DsEngine::reclaim_vram_here(size_t need) {
+    DeviceScope ds(dev_);
+    join_commit_here();
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    size_t f0 = 0, f1 = 0, tot = 0;
+    cudaMemGetInfo(&f0, &tot);
+    bool destroyed = false;
+    while (!fwd_graphs_.empty()) {
+        if (!evict_lru_graph_here()) break;
+        destroyed = true;
+        cudaDeviceGraphMemTrim(dev_);
+        cudaMemGetInfo(&f1, &tot);
+        if (f1 > f0 && f1 - f0 >= need) break;
+    }
+    cudaMemGetInfo(&f1, &tot);
+    if (f1 <= f0 || f1 - f0 < need) {
+        for (auto & q : seqs_)
+            for (auto & l : q->commit_graphs)
+                for (auto & w : l)
+                    for (auto & r : w)
+                        for (auto & g : r)
+                            if (g) {
+                                cudaGraphExecDestroy(g);
+                                g = nullptr;
+                                destroyed = true;
+                            }
+        if (last_ && spark_) {
+            spark_->clear_graphs();
+            destroyed = true;
+        }
+        if (destroyed) cudaDeviceGraphMemTrim(dev_);
+        cudaMemGetInfo(&f1, &tot);
+    }
+    const size_t got = f1 > f0 ? f1 - f0 : 0;
+    if (destroyed && opt_.verbose)
+        fprintf(stderr, "bnk: GPU %d reclaimed %.1f MiB from CUDA graphs for VRAM budget (need %.1f MiB, free %.1f MiB)\n",
+                dev_, got / 1048576.0, need / 1048576.0, f1 / 1048576.0);
+    return got;
+}
+
 void DsEngine::drop_ablit_graphs_here() {
     DeviceScope ds(dev_);
+    bool destroyed = false;
     for (auto it = fwd_graphs_.begin(); it != fwd_graphs_.end();) {
         if (it->second.has_ablit) {
-            if (it->second.exec) cudaGraphExecDestroy(it->second.exec);
+            if (it->second.exec) {
+                cudaGraphExecDestroy(it->second.exec);
+                graph_bytes_ = graph_bytes_ > it->second.bytes ? graph_bytes_ - it->second.bytes : 0;
+                destroyed = true;
+            }
             it = fwd_graphs_.erase(it);
         } else {
             ++it;
         }
     }
+    if (destroyed) cudaDeviceGraphMemTrim(dev_);
 }
 
 EngineApi::AblitInfo DsEngine::load_ablit(const std::string & path) {
@@ -1314,6 +1392,7 @@ void DsEngine::reset_here() {
     cur_->pending_T = 0;
     cur_->spec_T = 0;
     cur_->spec_lane = -1;
+    spec_ = false;
     spec_stages_ = 0;
     la_done_stages_ = 0;
     for (auto & k : cur_->ckpts) k.pos = -1;
@@ -1791,6 +1870,8 @@ void DsEngine::moe(int il, int T) {
     }
     quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
     gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
+    if (fwd_any_ablit_ && ablit_has_layer(il))
+        project_out_rows_per_row(shared_out_, ablit_vec_for(il), d_ablit_scales_, T, E, st_);
     lap(op_prof_.moe_shared, t_op);
     moe_hits(d, moes_, act_, T, k, E, Fx, st_);   // (a pulled expert sits in a spare slot of the same region)
     if (host_share256_ > 0) moe_hits(host_desc(il), moes_, act_, T, k, E, Fx, st_);   // the host share, over PCIe
@@ -2316,16 +2397,29 @@ void DsEngine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool d
     if (fwd_graph_) {
         FwdGraph & fg = fwd_graphs_[key];
         if (!fg.exec) {
-            while ((int) fwd_graphs_.size() > kMaxFwdGraphs) {
-                auto lru = fwd_graphs_.end();
-                for (auto it = fwd_graphs_.begin(); it != fwd_graphs_.end(); ++it)
-                    if (it->second.exec && (lru == fwd_graphs_.end() || it->second.used < lru->second.used)) lru = it;
-                if (lru == fwd_graphs_.end()) break;
-                cudaGraphExecDestroy(lru->second.exec);
-                fwd_graphs_.erase(lru);
+            bool evicted = false;
+            auto ensure_idle_for_evict = [&]() {
+                if (!evicted) {
+                    CUDA_CHECK(cudaStreamSynchronize(st_));
+                    evicted = true;
+                }
+            };
+            while ((int) fwd_graphs_.size() > kMaxFwdGraphs ||
+                   (graph_hold_bytes_ > 0 && graph_bytes_ + kGraphBytesEst > graph_hold_bytes_ && fwd_graphs_.size() > 1)) {
+                ensure_idle_for_evict();
+                if (!evict_lru_graph_here()) break;
             }
+            if (evicted) cudaDeviceGraphMemTrim(dev_);
             size_t f0 = 0, f1 = 0, tot = 0;
             cudaMemGetInfo(&f0, &tot);
+            // Never let captured CUDA graphs eat into the unmapped compressed-KV holdback
+            const size_t min_free = budget_.reserve() + ctx_unmapped_bytes_here() + kGraphBytesEst;
+            while (f0 < min_free && fwd_graphs_.size() > 1) {
+                ensure_idle_for_evict();
+                if (!evict_lru_graph_here()) break;
+                cudaDeviceGraphMemTrim(dev_);
+                cudaMemGetInfo(&f0, &tot);
+            }
             cudaGraph_t g;
             CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
             enqueue_forward(R);
@@ -2741,6 +2835,21 @@ void DsEngine::spec_discard() {
         q->spec_lane = -1;
     }
     spec_stages_ = 0;
+    la_done_stages_ = 0;
+}
+
+void DsEngine::spec_abort() {
+    spec_join();
+    spec_discard();
+    for (DsEngine * s = this; s && !s->last_; s = s->next_.get()) {
+        Seq * q = s->cur_;
+        if (!q->pending_T) continue;
+        DeviceScope ds(s->dev_);
+        s->join_commit_here();
+        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        q->history.resize(q->history.size() - q->pending_T);
+        q->pending_T = 0;
+    }
     la_done_stages_ = 0;
 }
 

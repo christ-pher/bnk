@@ -31,17 +31,24 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gc
 import json
 import os
+import shutil
 import struct
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+try:
+    from huggingface_hub import hf_hub_download as _hf_hub_download
+except ImportError:
+    _hf_hub_download = None
 
 try:
     import gguf
@@ -204,6 +211,9 @@ class SourceStore:
         self.base_url = f"https://huggingface.co/{hf_repo}/resolve/main/" if hf_repo else None
         self._headers: dict[str, SafetensorsHeader] = {}
         self._downloaded: set[str] = set()
+        self._dl_lock = threading.Lock()
+        self._dl_futures: dict[str, concurrent.futures.Future] = {}
+        self._dl_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2) if hf_repo else None
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.config = json.loads(self.read_meta_file("config.json"))
@@ -250,28 +260,59 @@ class SourceStore:
         except Exception:
             return False
 
+    def prefetch_shard(self, shard: str) -> None:
+        if self.hf_dir is not None or self._dl_pool is None:
+            return
+        with self._dl_lock:
+            if shard in self._dl_futures:
+                return
+            dst = self.cache_dir / shard if self.cache_dir else None
+            if dst and dst.is_file():
+                return
+            self._dl_futures[shard] = self._dl_pool.submit(self._download_shard_impl, shard)
+
     def _download_shard(self, shard: str) -> Path:
+        with self._dl_lock:
+            fut = self._dl_futures.get(shard)
+        if fut is not None:
+            p = fut.result()
+            with self._dl_lock:
+                self._dl_futures.pop(shard, None)
+            return p
+        return self._download_shard_impl(shard)
+
+    def _download_shard_impl(self, shard: str) -> Path:
         assert self.cache_dir is not None and self.base_url is not None
         dst = self.cache_dir / shard
         if dst.is_file():
             return dst
-        part = self.cache_dir / (shard + ".part")
-        url = self.base_url + shard
         print(f"  downloading {shard} ...", flush=True)
         t0 = time.time()
         for attempt in range(6):
             try:
-                req = urllib.request.Request(url)
-                if self.token:
-                    req.add_header("Authorization", f"Bearer {self.token}")
-                with urllib.request.urlopen(req, timeout=300) as r, open(part, "wb") as f:
-                    while True:
-                        chunk = r.read(8 * 1024 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                os.replace(part, dst)
-                self._downloaded.add(shard)
+                if _hf_hub_download is not None and self.hf_repo:
+                    out = _hf_hub_download(
+                        repo_id=self.hf_repo,
+                        filename=shard,
+                        local_dir=str(self.cache_dir),
+                        token=self.token,
+                    )
+                    dst = Path(out)
+                else:
+                    part = self.cache_dir / (shard + ".part")
+                    url = self.base_url + shard
+                    req = urllib.request.Request(url)
+                    if self.token:
+                        req.add_header("Authorization", f"Bearer {self.token}")
+                    with urllib.request.urlopen(req, timeout=300) as r, open(part, "wb") as f:
+                        while True:
+                            chunk = r.read(8 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    os.replace(part, dst)
+                with self._dl_lock:
+                    self._downloaded.add(shard)
                 dt = time.time() - t0
                 mb = dst.stat().st_size / 1048576.0
                 print(f"  downloaded {shard} ({mb:.0f} MiB in {dt:.1f}s, {mb/max(dt,1e-3):.0f} MiB/s)", flush=True)
@@ -540,7 +581,8 @@ def add_typed_tensor(writer: gguf.GGUFWriter, name: str, arr_f32: np.ndarray, qt
 
 def convert_layer(writer: gguf.GGUFWriter, store: SourceStore, tc: dict[str, Any],
                   block_size: tuple[int, int] | None, il: int,
-                  dense_qtype: gguf.GGMLQuantizationType, vl_bias_out: np.ndarray | None) -> None:
+                  dense_qtype: gguf.GGMLQuantizationType, vl_bias_out: np.ndarray | None,
+                  used_shards: set[str] | None = None) -> None:
     t0 = time.time()
     p = f"layers.{il}."
     b = f"blk.{il}."
@@ -655,8 +697,83 @@ def convert_layer(writer: gguf.GGUFWriter, store: SourceStore, tc: dict[str, Any
             _sh, raw = store.read_bf16_raw(p + hf_s, range_only=range_only)
             writer.add_tensor(b + gg_s, raw, raw_dtype=gguf.GGMLQuantizationType.BF16)
 
-    store.release_shards(layer_shards)
+    if used_shards is not None:
+        used_shards.update(layer_shards)
+    else:
+        store.release_shards(layer_shards)
     print(f"  layer {il:2d} converted in {time.time() - t0:.2f}s", flush=True)
+
+
+# --------------------------------------------------------------------------- Engram metadata builder
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def build_engram_meta_tensors(tc: dict[str, Any], meta_reader: gguf.GGUFReader | None) -> dict[str, tuple[np.ndarray, gguf.GGMLQuantizationType]] | None:
+    """Return the 4 bnk Engram metadata tensors (engram_token_map/primes/offsets/multipliers).
+
+    Accepts either an existing deepseek41 GGUF carrying those 4 tensors directly, or a newer llama.cpp/Unsloth
+    GGUF carrying the `deepseek41.engram.token_map` KV array (computing primes/offsets/multipliers deterministically
+    per DeepSeek's inference/engram.py).
+    """
+    eg_layers = [int(x) for x in tc.get("engram_layer_ids", [])]
+    if not eg_layers:
+        return None
+    eg_meta_names = ("engram_token_map.weight", "engram_primes.weight", "engram_offsets.weight", "engram_multipliers.weight")
+    if meta_reader is not None:
+        tmap = {t.name: t for t in meta_reader.tensors}
+        if all(n in tmap for n in eg_meta_names):
+            return {n: (np.array(tmap[n].data, copy=True), tmap[n].tensor_type) for n in eg_meta_names}
+        if "deepseek41.engram.token_map" in meta_reader.fields:
+            tm = np.array(meta_reader.fields["deepseek41.engram.token_map"].contents(), dtype=np.int32)
+            max_ngram = int(tc["engram_max_ngram_size"])
+            n_heads = int(tc["engram_n_heads"])
+            eg_vocab = int(tc.get("engram_vocab_size", 16000000))
+            comp_vocab = int(tc.get("engram_compressed_vocab_size", 0)) or int(tm.max()) + 1
+            seen: set[int] = set()
+            primes_rows = []
+            for _lid in eg_layers:
+                row = []
+                for _ in range(max_ngram - 1):
+                    cur = eg_vocab - 1
+                    for _ in range(n_heads):
+                        cur += 1
+                        while not _is_prime(cur) or cur in seen:
+                            cur += 1
+                        seen.add(cur)
+                        row.append(cur)
+                primes_rows.append(row)
+            primes = np.array(primes_rows, dtype=np.int64)
+            offsets = np.array([np.cumsum([0, *row[:-1]]) for row in primes_rows], dtype=np.int64)
+            max_long = np.iinfo(np.int64).max
+            mult_bound = max(1, (max_long // comp_vocab) // 2)
+            mult_rows = []
+            for lid in eg_layers:
+                gen = np.random.default_rng(10007 * lid)
+                vals = gen.integers(low=0, high=mult_bound, size=(max_ngram,), dtype=np.int64)
+                mult_rows.append(vals * 2 + 1)
+            mults = np.array(mult_rows, dtype=np.int64)
+            # Sanity check against config's engram_num_embeddings
+            want_rows = [int(x) for x in tc["engram_num_embeddings"]]
+            for i, want in enumerate(want_rows):
+                if int(primes[i].sum()) != want:
+                    raise RuntimeError(f"Engram prime sum mismatch for layer {eg_layers[i]}: {int(primes[i].sum())} != {want}")
+            return {
+                "engram_token_map.weight": (tm, gguf.GGMLQuantizationType.I32),
+                "engram_primes.weight": (primes, gguf.GGMLQuantizationType.I64),
+                "engram_offsets.weight": (offsets, gguf.GGMLQuantizationType.I64),
+                "engram_multipliers.weight": (mults, gguf.GGMLQuantizationType.I64),
+            }
+    return None
 
 
 # --------------------------------------------------------------------------- Main driver
@@ -674,7 +791,7 @@ def main() -> int:
     src.add_argument("--hf-dir", help="Local directory containing HF config.json and safetensors")
     src.add_argument("--hf-repo", help="HuggingFace repo ID (e.g. deepseek-ai/DeepSeek-V4.1-Flash-1214)")
     ap.add_argument("--out", required=True, help="Output GGUF path (or base path when multi-shard)")
-    ap.add_argument("--meta-from", default="", help="Copy tokenizer and Engram metadata tensors from an existing deepseek41 GGUF")
+    ap.add_argument("--meta-from", default="", help="Copy tokenizer and Engram metadata from an existing deepseek41 GGUF")
     ap.add_argument("--engram-file", default="", help="Override deepseek41.engram.file metadata string")
     ap.add_argument("--dense-type", default="q8_0", choices=["q8_0", "bf16", "f16"], help="Quantization for FP8 dense matrices (default: q8_0)")
     ap.add_argument("--embed-type", default="q8_0", choices=["q8_0", "bf16", "f16"], help="Quantization for token_embd & output (default: q8_0)")
@@ -711,14 +828,12 @@ def main() -> int:
     n_shards = len(shard_layers)
 
     # Count total tensors across all shards (for split.tensors.count)
-    eg_meta_names = ("engram_token_map.weight", "engram_primes.weight", "engram_offsets.weight", "engram_multipliers.weight")
-    has_eg_meta = bool(tc.get("engram_layer_ids")) and meta_reader is not None and all(
-        any(t.name == n for t in meta_reader.tensors) for n in eg_meta_names
-    )
+    eg_meta = build_engram_meta_tensors(tc, meta_reader)
+    has_eg_meta = eg_meta is not None
     if tc.get("engram_layer_ids") and not has_eg_meta:
         raise RuntimeError(
-            "Model config enables Engram layers, which require engram_token_map/primes/offsets/multipliers tensors. "
-            "Pass --meta-from pointing to an existing deepseek41 GGUF shard 1 (e.g. DeepSeek-V4.1-Flash-*-00001-of-*.gguf)."
+            "Model config enables Engram layers, which require engram_token_map/primes/offsets/multipliers. "
+            "Pass --meta-from pointing to an existing deepseek41 GGUF shard 1."
         )
     total_tensors = 3 + (4 if has_eg_meta else 0) + sum(layer_gguf_tensor_count(tc, il) for il in range(n_layer))
 
@@ -730,8 +845,12 @@ def main() -> int:
 
     for s_idx, layers in enumerate(shard_layers):
         dst = shard_path(args.out, s_idx, n_shards)
-        if args.resume and os.path.isfile(dst) and not args.vl_bias_out:
+        if args.resume and os.path.isfile(dst):
             print(f"[shard {s_idx + 1}/{n_shards}] exists, skipping: {dst}", flush=True)
+            if vl_bias is not None:
+                for il in layers:
+                    if store.has(f"layers.{il}.ffn.gate.bias_vl"):
+                        vl_bias[il] = store.read_as_f32(f"layers.{il}.ffn.gate.bias_vl", range_only=True)
             continue
         tmp = dst + ".tmp"
         print(f"[shard {s_idx + 1}/{n_shards}] writing {dst} (layers {layers[0]}-{layers[-1]})", flush=True)
@@ -741,21 +860,31 @@ def main() -> int:
             writer.add_uint16("split.count", n_shards)
             writer.add_int32("split.tensors.count", total_tensors)
 
+        shard_used: set[str] = set()
         if s_idx == 0:
             write_model_metadata(writer, store, model_name, meta_reader, args.engram_file or None)
-            if has_eg_meta and meta_reader is not None:
-                tmap = {t.name: t for t in meta_reader.tensors}
-                for name in eg_meta_names:
-                    t = tmap[name]
-                    writer.add_tensor(name, np.array(t.data, copy=True), raw_dtype=t.tensor_type)
+            if eg_meta is not None:
+                for name, (arr, qtype) in eg_meta.items():
+                    writer.add_tensor(name, arr, raw_dtype=qtype)
             emb_shard = store.weight_map["embed.weight"]
+            if layers:
+                store.prefetch_shard(store.weight_map[f"layers.{layers[0]}.ffn.experts.0.w1.weight"])
             emb = store.read_as_f32("embed.weight", block_size=block_size)
             add_typed_tensor(writer, "token_embd.weight", emb, embed_qtype)
             del emb
-            store.release_shards({emb_shard})
+            shard_used.add(emb_shard)
 
-        for il in layers:
-            convert_layer(writer, store, tc, block_size, il, dense_qtype, vl_bias)
+        for li, il in enumerate(layers):
+            # Prefetch up to 2 upcoming layer shards while converting current layer
+            for ahead in (1, 2):
+                nxt_il = il + ahead
+                if nxt_il < n_layer:
+                    k = f"layers.{nxt_il}.ffn.experts.0.w1.weight"
+                    if store.has(k):
+                        store.prefetch_shard(store.weight_map[k])
+                elif nxt_il == n_layer and store.has("head.weight"):
+                    store.prefetch_shard(store.weight_map["head.weight"])
+            convert_layer(writer, store, tc, block_size, il, dense_qtype, vl_bias, used_shards=shard_used)
 
         if s_idx == n_shards - 1:
             head_shards = {store.weight_map["norm.weight"], store.weight_map["head.weight"]}
@@ -763,13 +892,14 @@ def main() -> int:
             out_w = store.read_as_f32("head.weight", block_size=block_size)
             add_typed_tensor(writer, "output.weight", out_w, embed_qtype)
             del out_w
-            store.release_shards(head_shards)
+            shard_used.update(head_shards)
 
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
         writer.close()
         os.replace(tmp, dst)
+        store.release_shards(shard_used)
         gb = os.path.getsize(dst) / 1073741824.0
         print(f"[shard {s_idx + 1}/{n_shards}] done: {dst} ({gb:.2f} GiB)", flush=True)
         del writer
@@ -779,6 +909,11 @@ def main() -> int:
         os.makedirs(os.path.dirname(os.path.abspath(args.vl_bias_out)), exist_ok=True)
         vl_bias.tofile(args.vl_bias_out)
         print(f"wrote vision routing bias: {args.vl_bias_out} ({vl_bias.nbytes} bytes)", flush=True)
+
+    if store._dl_pool is not None:
+        store._dl_pool.shutdown(wait=True)
+    if args.delete_shards and args.cache_dir and os.path.isdir(args.cache_dir):
+        shutil.rmtree(args.cache_dir, ignore_errors=True)
 
     print("conversion complete!", flush=True)
     return 0

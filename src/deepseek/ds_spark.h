@@ -42,6 +42,13 @@ public:
     int n_targets() const { return (int) targets_.size(); }
     size_t vram_bytes() const { return vram_bytes_; }
     size_t host_bytes() const { return store_.total_bytes(); }
+    void clear_graphs() {
+        if (graphs_.empty()) return;
+        DeviceScope ds(dev_);
+        CUDA_CHECK(cudaStreamSynchronize(st_));
+        for (auto & kv : graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
+        graphs_.clear();
+    }
 
     // the target's rows: `targets` [kMaxWindow][n_targets * E] on this device (the engine's capture of the window's
     // rows at the target layers' attention input, mean over the hc copies; row i of the window), `res` / `res_dim` the

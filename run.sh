@@ -224,17 +224,19 @@ ARGS=(--model "$MODEL" --counts "$COUNTS" --log "$CACHE/engine-$NAME.log")
 if [[ "${BNK_ABLIT:-1}" != 0 && "$NAME" != *abliterated* ]]; then
   ABLIT_VEC=""
   ABLIT_GGUF=""
+  ABLIT_EXTRACT_ARGS=()
   if [[ "$NAME" == *Qwen4-35B-A3B* ]]; then
     ABLIT_VEC="${BNK_ABLIT_VEC:-$CACHE/ablit-qwen4-35b-a3b.bnka}"
     [[ "$NAME" == Qwen4-35B-A3B* ]] && ABLIT_GGUF="$CACHE/huihui/Qwen4-UD-Q8_K_XL-abliterated/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
   elif [[ "$NAME" == *DeepSeek-V4.1-Flash* ]]; then
-    ABLIT_VEC="${BNK_ABLIT_VEC:-$CACHE/ablit-deepseek-v4.1-flash.bnka}"
-    [[ "$NAME" == DeepSeek-V4.1-Flash* ]] && ABLIT_GGUF="$CACHE/huihui/IQ2_XS-abliterated/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf"
+    ABLIT_VEC="${BNK_ABLIT_VEC:-$CACHE/huihui/ablit-deepseek-v4.1-flash-1214.bnka}"
+    [[ "$NAME" == DeepSeek-V4.1-Flash* ]] && ABLIT_GGUF="$CACHE/huihui/deepseek-1214-patch/patch-unsloth/patch-unsloth-Q8"
+    ABLIT_EXTRACT_ARGS=(--start-layer 8 --end-layer 28)
   fi
   if [[ -n "$ABLIT_VEC" ]]; then
-    if [[ ! -f "$ABLIT_VEC" && -f "$ABLIT_GGUF" ]]; then
+    if [[ ! -f "$ABLIT_VEC" && -n "$ABLIT_GGUF" && -e "$ABLIT_GGUF" ]]; then
       echo "extracting hot-loadable abliteration vector ($ABLIT_VEC) ..."
-      "$HERE/.venv/bin/python" "$HERE/tools/extract_ablit.py" --base "$MODEL" --abl "$ABLIT_GGUF" --out "$ABLIT_VEC" || true
+      "$HERE/.venv/bin/python" "$HERE/tools/extract_ablit.py" --base "$MODEL" --abl "$ABLIT_GGUF" --out "$ABLIT_VEC" "${ABLIT_EXTRACT_ARGS[@]}" || true
     fi
     [[ -f "$ABLIT_VEC" ]] && ARGS+=(--ablit-vec "$ABLIT_VEC")
   fi

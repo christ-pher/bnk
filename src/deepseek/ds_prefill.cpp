@@ -593,6 +593,11 @@ void DsEngine::pf_shared(int il, int row0, int N) {
     }
     ds_silu_mul_clamp(p.sg, p.sh, N, Fx, c.swiglu_limit, st_);
     gemm_.run(L.sh_down, p.sh, Fx, N, p.shared.p + o * E, E);
+    const float ablit_a = cur_->ablit_alpha;
+    if (ablit_a != 0.f && ablit_has_layer(il)) {
+        if (!ablit_info_.loaded) throw std::runtime_error("abliteration vector is not loaded");
+        project_out_rows(p.shared.p + o * E, ablit_vec_for(il), N, E, ablit_a, st_);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ the experts
@@ -1568,7 +1573,11 @@ void DsEngine::help_sync(bool to_helper, int n) {
 void DsEngine::prefill(const std::vector<int32_t> & tokens) {
     const size_t n = tokens.size();
     if (n == 0) return;
-    if (on_prefill_progress) on_prefill_progress(0, n);
+    const int orig_slot = current_slot();
+    if (on_prefill_progress) {
+        on_prefill_progress(0, n);
+        if (current_slot() != orig_slot) select(orig_slot);
+    }
     if (pf_max_ <= 0 && std::any_of(tokens.begin(), tokens.end(), is_image_id))
         throw std::runtime_error("images need the prompt path (--prefill-chunk)");
     size_t i = 0;
@@ -1697,7 +1706,6 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         std::vector<DsEngine *> acquired;
         std::vector<std::pair<DsEngine *, int>> saved_hands;
         bool helped = false;   // the helpers' VRAM to give back
-        const int orig_slot = current_slot();
         auto release = [&]() {
             if (!helped) return;
             helped = false;

@@ -134,6 +134,7 @@ public:
     int spec_lane() const override { return spec_inflight_ || cur_->spec_T > 0 ? cur_->spec_lane : -1; }
     void spec_confirm() override;
     void spec_discard() override;
+    void spec_abort() override;
     int row0_of(int slot) const override { return seqs_.at(slot)->last_r0; }
     void commit(int c) override;
     const float * residual_dev() const override { return next_ ? next_->residual_dev() : res_.p; }
@@ -354,7 +355,13 @@ private:
     uint64_t fwd_graph_age_ = 0;
     int64_t graph_captures_ = 0;
     size_t graph_bytes_ = 0;
+    size_t graph_hold_bytes_ = 0;
+    size_t ctx_full_bytes_ = 0;
     static constexpr int kMaxFwdGraphs = 48;
+    size_t ctx_mapped_bytes_here() const;
+    size_t ctx_unmapped_bytes_here() const;
+    bool evict_lru_graph_here();
+    size_t reclaim_vram_here(size_t need);
     bool la_on_ = false;
     bool spec_ = false;
     bool spec_inflight_ = false;
@@ -445,7 +452,7 @@ private:
     WinParams * d_par_base_ = nullptr;
     int32_t * h_tok_ = nullptr;
     std::vector<uint8_t *> h_eg_rows_;   // per Engram layer: [W][cols] table rows, mapped
-    // hot-loadable rank-1 abliteration (attn_output_b projection on layers [layer_lo, layer_hi])
+    // hot-loadable rank-1 abliteration (attn_output_b + ffn_down_shexp projection on layers [layer_lo, layer_hi])
     AblitInfo ablit_info_;
     int ablit_n_vecs_ = 0;
     DevBuf<float> ablit_vecs_;

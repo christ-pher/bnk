@@ -213,7 +213,7 @@ class State:
             if "qwen4" in self.model_id.lower():
                 ab_aliases = ["qwen4-abl", "qwen4-huihui"]
             elif "deepseek" in self.model_id.lower():
-                ab_aliases = ["ds-xs-abl", "deepseek-abliterated", "deepseek-abl"]
+                ab_aliases = ["ds-1214-abl", "ds-mxfp4-abl", "deepseek-abliterated", "deepseek-abl"]
         ab_alpha = args.ablit_alpha if args.ablit_alpha is not None else ab_cfg.get("alpha")
         ab_preload = bool(args.ablit_preload or ab_cfg.get("preload", False))
         self.ablit_lock = threading.Lock()

@@ -643,7 +643,9 @@ std::vector<int32_t> Generator::next_lookahead() {
     const int T = (int) win_.size();
     use_slot();
     if (la_stage0_done_ && (int) la_spec_.size() != T) {
+        eng_.spec_abort();
         la_stage0_done_ = false;   // (the context limit truncated it)
+        la_spec_.clear();
         la_dists_.clear();
     }
     // the window's first position: after a confirmed speculation the engine's history already holds the window

@@ -18,6 +18,15 @@
     "mmproj_path": "/mnt/pve/nvme/models/bnk/DeepSeek-V4.1-Flash-1214-MXFP4/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
   },
   "mtp": "dspark/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+  "ablit": {
+    "path": "huihui/ablit-deepseek-v4.1-flash-1214.bnka",
+    "aliases": [
+      "ds-1214-abl",
+      "ds-mxfp4-abl",
+      "deepseek-abliterated",
+      "deepseek-abl"
+    ]
+  },
   "sampling": {
     "temperature": 1.0,
     "top_p": 1.0,

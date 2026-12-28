@@ -36,6 +36,7 @@ struct RunResult {
     std::vector<float> pipe_slot1_logits;
     std::vector<float> rollback_logits;
     std::vector<float> park_restore_logits;
+    std::vector<float> la_abort_prefill_logits;
 };
 
 static RunResult run_config(const std::string & path, const std::vector<int> & gpus, const std::vector<int> & split,
@@ -138,6 +139,28 @@ static RunResult run_config(const std::string & path, const std::vector<int> & g
         res.pipe_slot1_logits = eng.logits_host(1);
     }
 
+    // 8. Lookahead confirm -> spec_abort -> prefill continuation (regression test for
+    //    "prefill_group: a verify window is pending" when a request ends after spec_confirm)
+    eng.select(0);
+    const int pos_before_la = eng.pos();
+    int32_t la_w[2] = {81, 82};
+    std::vector<int32_t> cont32(32);
+    for (size_t i = 0; i < cont32.size(); ++i) cont32[i] = (int32_t) ((i * 29 + 5) % 256);
+    if (eng.lookahead_ok()) {
+        eng.forward_lookahead(EngineApi::BatchWin{0, la_w, 2, false}, 0,
+                              [](std::vector<int32_t> & out) { out = {91, 92, 93}; return 3; }, false);
+        if (!eng.spec_pending()) throw std::runtime_error("lookahead did not launch speculation");
+        eng.spec_confirm();
+        eng.spec_abort();
+        if (eng.pos() != pos_before_la + 2)
+            throw std::runtime_error("spec_abort pos mismatch: " + std::to_string(eng.pos()) +
+                                     " expected " + std::to_string(pos_before_la + 2));
+    } else {
+        eng.forward(la_w, 2, true);
+    }
+    eng.prefill(cont32);
+    res.la_abort_prefill_logits = eng.logits_host(0);
+
     return res;
 }
 
@@ -196,6 +219,7 @@ int main(int argc, char ** argv) {
         all_ok &= check_pair("forward_batch slot 1", r1.batch_slot1_logits, r2.batch_slot1_logits, tol);
         all_ok &= check_pair("forward_pipe slot 0", r1.pipe_slot0_logits, r2.pipe_slot0_logits, tol);
         all_ok &= check_pair("forward_pipe slot 1", r1.pipe_slot1_logits, r2.pipe_slot1_logits, tol);
+        all_ok &= check_pair("la spec_abort + prefill", r1.la_abort_prefill_logits, r2.la_abort_prefill_logits, tol);
 
         printf("-- 3-stage (0..1 | 2..5 | 6..7 remote kv=4 cand=4) vs 1-stage:\n");
         all_ok &= check_pair("prefill (skip+pipe)", r1.pf_logits, r3.pf_logits, tol);
@@ -207,6 +231,7 @@ int main(int argc, char ** argv) {
         all_ok &= check_pair("forward_batch slot 1", r1.batch_slot1_logits, r3.batch_slot1_logits, tol);
         all_ok &= check_pair("forward_pipe slot 0", r1.pipe_slot0_logits, r3.pipe_slot0_logits, tol);
         all_ok &= check_pair("forward_pipe slot 1", r1.pipe_slot1_logits, r3.pipe_slot1_logits, tol);
+        all_ok &= check_pair("la spec_abort + prefill", r1.la_abort_prefill_logits, r3.la_abort_prefill_logits, tol);
     }
 
     // Part 2: Hybrid GPU-resident + CPU-offloaded MXFP4 3-stage smoke check (FP16 + BNKV6), verifying
@@ -226,6 +251,7 @@ int main(int argc, char ** argv) {
         all_ok &= check_pair("forward_batch slot 1", r1.batch_slot1_logits, r3.batch_slot1_logits, tol);
         all_ok &= check_pair("forward_pipe slot 0", r1.pipe_slot0_logits, r3.pipe_slot0_logits, tol);
         all_ok &= check_pair("forward_pipe slot 1", r1.pipe_slot1_logits, r3.pipe_slot1_logits, tol);
+        all_ok &= check_pair("la spec_abort + prefill", r1.la_abort_prefill_logits, r3.la_abort_prefill_logits, tol);
     }
     printf("\n%s\n", all_ok ? "ALL 3-STAGE CHECKS PASSED" : "FAILURES DETECTED");
     return all_ok ? 0 : 1;

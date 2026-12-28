@@ -41,6 +41,7 @@ public:
     void sync();
     size_t limit() const { return limit_; }
     size_t used() const { return used_; }
+    size_t reserve() const { return reserve_; }
     size_t free() const { return limit_ > used_ ? limit_ - used_ : 0; }
     // the cache's hook: give back at least `bytes` (returns how many it freed)
     std::function<size_t(size_t)> reclaim;

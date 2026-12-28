@@ -158,6 +158,9 @@ add_executable(bnk tools/bnk_main.cpp)
 target_link_libraries(bnk PRIVATE bnk_core)
 add_executable(requant_experts tools/requant_experts.cpp)
 target_link_libraries(requant_experts PRIVATE bnk_core)
+add_executable(convert_ds_engram tools/convert_ds_engram.cpp)
+target_link_libraries(convert_ds_engram PRIVATE ggml-base Threads::Threads)
+target_compile_options(convert_ds_engram PRIVATE -O3 -march=native -Wall)
 target_compile_options(bnk PRIVATE -O2 -march=native)
 
 

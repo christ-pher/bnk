@@ -526,8 +526,10 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
     // a confirmed speculation leaves a request's next window half done on the first GPU: before anything else
     // runs on the engine (a batched round, a prompt read), that request's round is completed on its own
     auto la_drain = [&]() {
-        for (auto & a : active) {
-            if (!a->gen->lookahead_pending()) continue;
+        for (size_t i = 0; i < active.size();) {
+            auto & a = active[i];
+            if (!a->gen->lookahead_pending()) { ++i; continue; }
+            bool failed = false;
             try {
                 a->gen->set_lookahead(false);
                 a->out = a->gen->next_lookahead();
@@ -536,6 +538,14 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                 emit(JsonOut().kv("type", "error").kv("id", a->id).kv("message", e.what()).done());
                 exit_if_gpu_lost(eng);
                 try { eng.select(a->slot); eng.reset(); } catch (...) {}
+                failed = true;
+            }
+            if (failed || a->stop) {
+                if (!failed) finish_request(*a);
+                active.erase(active.begin() + (long) i);
+                mark_busy();
+            } else {
+                ++i;
             }
         }
     };
