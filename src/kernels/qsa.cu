@@ -8,6 +8,7 @@
 
 #include "core/util.h"
 #include "kernels/bnkv.h"
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/qsa.h"
 #include "kernels/kvq.cuh"
 #include "kernels/ops.h"
@@ -257,6 +258,7 @@ __global__ void qsa_topk_k(const float * scores, int max_blocks, int32_t * sel, 
 // Prompt rows: the same scores as a register-tiled fp32 product over 64 query rows x 64 blocks, the indexer heads'
 // relu summed in the epilogue. Each pooled key is read once per 64 queries instead of once per query.
 // 256 threads, each owning a 4 x 4 patch of the tile.
+namespace cutlass_opt {
 __global__ void __launch_bounds__(256) qsa_score_tiled_k(const float * __restrict__ q, const float * __restrict__ pooled,
                                                          float * __restrict__ scores, int T, int max_blocks, int ih,
                                                          int id, int r, int dense_cells, const int * pos0p, int t_off) {
@@ -312,6 +314,8 @@ __global__ void __launch_bounds__(256) qsa_score_tiled_k(const float * __restric
         }
     }
 }
+}  // namespace cutlass_opt
+using cutlass_opt::qsa_score_tiled_k;
 
 // A decode window (TT <= 8 rows, 4 indexer heads): each thread owns one pooled key and reads it once, 32 dims at a
 // time, accumulating every row x head of the window in registers; the queries sit in shared memory (broadcast).
@@ -810,7 +814,7 @@ __global__ void qsa_attn_prefill_k(const float * q, const half * kc, const half 
 constexpr int QA_KT = 32;   // keys per tile
 constexpr int QA_D = 256;   // head dim this kernel is built for
 constexpr int QA_LD = QA_D + 8;
-template <int Q8>
+template <int Q8, typename CutlassTag = cutlass_tag>
 __global__ void __launch_bounds__(128) qsa_attn_prefill_tc_k(const float * q, const half * kc, const half * vc,
                                                               const float * qfull, const int32_t * sel,
                                                               const int32_t * n_sel, float * out, int t0, int H,

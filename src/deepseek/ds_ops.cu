@@ -13,6 +13,7 @@
 #include "kernels/actq.cuh"
 #include "kernels/bnkv.cuh"
 #include "kernels/bnkv.h"
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/route.cuh"
 #include "kernels/ops.h"
 
@@ -531,6 +532,7 @@ __global__ void __launch_bounds__(256) attention_k(const float * __restrict__ q,
     for (int d = 0; d < 16; ++d) op[d] = acc[d];
 }
 // one key at a time (the default: see ds_attention)
+namespace cutlass_opt {
 __global__ void __launch_bounds__(256) attention_k1(const float * __restrict__ q, const half * __restrict__ ring,
                                                    const half * __restrict__ comp, const int32_t * __restrict__ idx,
                                                    int k_sel, const float * __restrict__ sinks, float * out, int H, int W,
@@ -600,6 +602,8 @@ __global__ void __launch_bounds__(256) attention_k1(const float * __restrict__ q
 #pragma unroll
     for (int d = 0; d < 16; ++d) op[d] = acc[d];
 }
+}  // namespace cutlass_opt
+using cutlass_opt::attention_k1;
 // Small windows: a block per (token, head), its 8 warps each taking every 8th key (one key at a time as above), the
 // eight partial softmax states merged through shared memory. One key at a time with 8 blocks for a token kept 8 SMs
 // busy for 0.5 ms per layer; this keeps 512.
@@ -2316,7 +2320,7 @@ attention_bnkv_tc_k(const float * __restrict__ q, const half * __restrict__ ring
 constexpr size_t kBnkvSpSmem = kBnkvTcQ + kBnkvTcK + kBnkvTcS + kBnkvTcP;   // 59,392 B (58.0 KB)
 static_assert(kBnkvTcQ + kBnkvTcK >= (size_t) kBnkvTcHeads * 512 * 4, "Os fits in Qs + Ks");
 
-template <int ZH_MODE>
+template <int ZH_MODE, typename CutlassTag = cutlass_tag>
 __global__ void __launch_bounds__(kBnkvTcThreads, 1)
 ds_bnkv_split_p01_k(const float * __restrict__ q, const half * __restrict__ ring,
                     const uint8_t * __restrict__ ckc_q4, const uint8_t * __restrict__ ckc_qh,

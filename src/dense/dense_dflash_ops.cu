@@ -71,6 +71,7 @@ void dflash_kv_store(const float * k, const float * v, half * kring, half * vrin
 // ---- the block's attention: R query rows (positions s..s+R-1) x H heads over the keys at positions lo..lo+nkeys-1
 // (context, then the block itself), all in the ring; key p visible to query q when |q - p| < win (not causal).
 // S[h][r][k] = q . k / sqrt(D): a warp per key, its 4 dims per lane, every (head of the group, row) pair in turn
+namespace cutlass_opt {
 __global__ void dflash_scores_k(const float * __restrict__ q, const half * __restrict__ kr, float * __restrict__ S,
                                 const DFlashParams * __restrict__ par, int R, int H, int HKV, int D, int ring, int win,
                                 int maxk, float scale) {
@@ -97,6 +98,8 @@ __global__ void dflash_scores_k(const float * __restrict__ q, const half * __res
         }
     }
 }
+}  // namespace cutlass_opt
+using cutlass_opt::dflash_scores_k;
 
 // each (head, row): softmax over its keys, in place
 __global__ void dflash_softmax_k(float * __restrict__ S, const DFlashParams * __restrict__ par, int maxk) {
@@ -127,6 +130,7 @@ __global__ void dflash_softmax_k(float * __restrict__ S, const DFlashParams * __
 }
 
 // out[r][h][d] = sum_k P[h][r][k] V[key k][kh][d]: a block per (head, row), a thread per dim
+namespace cutlass_opt {
 __global__ void dflash_pv_k(const float * __restrict__ S, const half * __restrict__ vr, float * __restrict__ out,
                             const DFlashParams * __restrict__ par, int R, int H, int HKV, int D, int ring, int maxk) {
     const int h = blockIdx.x / R, r = blockIdx.x % R, d = threadIdx.x, kh = h / (H / HKV);
@@ -139,6 +143,8 @@ __global__ void dflash_pv_k(const float * __restrict__ S, const half * __restric
     }
     out[((size_t) r * H + h) * D + d] = acc;
 }
+}  // namespace cutlass_opt
+using cutlass_opt::dflash_pv_k;
 
 void dflash_attention(const float * q, const half * kring, const half * vring, float * S, float * out,
                       const DFlashParams * par_dev, int R, int H, int HKV, int D, int ring, int win, int maxk,

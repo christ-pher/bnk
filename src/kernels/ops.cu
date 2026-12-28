@@ -1106,6 +1106,7 @@ __global__ void __launch_bounds__(1024) topk_rows_k(const float * x, int n, int 
 
 // two stages for long rows: G blocks a row each select their chunk's top K (fewer than K: all of it, padded with
 // -inf), then one block selects the row's top K from the G K candidates
+namespace cutlass_opt {
 __global__ void __launch_bounds__(1024) topk_part_k(const float * x, int n, int K, int chunk, int G, int32_t * cid,
                                                      float * cv) {
     const int t = blockIdx.y, g = blockIdx.x;
@@ -1121,6 +1122,8 @@ __global__ void __launch_bounds__(1024) topk_part_k(const float * x, int n, int 
     }
     topk_select(x + (int64_t) t * n + c0, len, K, oid, ov, nullptr, c0);
 }
+}  // namespace cutlass_opt
+using cutlass_opt::topk_part_k;
 __global__ void __launch_bounds__(1024) topk_merge_k(const int32_t * cid, const float * cv, int GK, int K, int32_t * ids,
                                                       float * vals) {
     const int t = blockIdx.x;
@@ -1165,6 +1168,7 @@ void topk_rows(const float * x, int T, int n, int K, int32_t * ids, float * vals
 
 // z[t] = sum of exp((x - max) / temp) over row t's values within 30 nats of its max, as the host sampler sums them:
 // the division rounded as on the host, exp and the sum in double (fast-math's expf would differ)
+namespace cutlass_opt {
 __global__ void row_expsum_k(const float * x, int n, float temp, double * z) {
     __shared__ float bm[32];
     __shared__ double bs[32];
@@ -1190,6 +1194,8 @@ __global__ void row_expsum_k(const float * x, int n, float temp, double * z) {
         z[blockIdx.x] = sum;
     }
 }
+}  // namespace cutlass_opt
+using cutlass_opt::row_expsum_k;
 
 void row_expsum(const float * x, int T, int n, float temp, double * z, cudaStream_t s) {
     if (T <= 0) return;

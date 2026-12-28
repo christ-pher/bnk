@@ -10,6 +10,7 @@
 #include "dense/dense_dflash_ops.h"
 #include "dense/dense_ops.h"
 #include "kernels/actq.cuh"
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/gemm.h"
 #include "kernels/kvq.cuh"
 #include "kernels/mma.cuh"
@@ -311,7 +312,7 @@ struct Pos0 {
 // Block: 8 query rows x G warps (one query head per warp) of one KV head (or H_SPLIT sub-groups of a KV head).
 // Supports SWA sliding window + ring indexing AND full linear causal attention, FP16 or Q8 KV, fused sigmoid(gate),
 // optional direct FP16 output (out16 != nullptr when nsplit == 1).
-template <int G, bool Q8, int H_SPLIT = 1>
+template <int G, bool Q8, int H_SPLIT = 1, typename CutlassTag = cutlass_tag>
 __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
     const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
     const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16, float * __restrict__ part_o,
@@ -542,7 +543,7 @@ __global__ void __launch_bounds__(32 * G) muse_attn_tc_k(
 //   - SHARE_KP=true aliases ps (8 KiB) onto the K buffer (8 KiB) once QK^T finishes reading K:
 //     total SMEM = 32 KiB (qs) + 8 KiB (K/ps) + 8 KiB (V) = 48.0 KiB -> 2 CTAs/SM (96 KiB carveout, 16 warps/SM),
 //     zero vreg spill registers, and only 3 barriers/tile (down from 4)!
-template <int W, bool Q8, int H_SPLIT, bool SHARE_KP>
+template <int W, bool Q8, int H_SPLIT, bool SHARE_KP, typename CutlassTag = cutlass_tag>
 __global__ void __launch_bounds__(32 * W, 2) muse_attn_pf_h2_k(
     const float * __restrict__ q, const half * __restrict__ kc, const half * __restrict__ vc,
     const float * __restrict__ gate, float * __restrict__ out, half * __restrict__ out16, float * __restrict__ part_o,
@@ -1196,7 +1197,7 @@ __global__ void muse_quantize_f16_act_k(const half * __restrict__ x16, int cols,
 constexpr int kDFlashSplits = 4;
 
 // Non-causal sliding-window attention (|q - k| < win, power-of-2 ring, FP16 KV, D=128, G=H/HKV warps/CTA).
-template <int G>
+template <int G, typename CutlassTag = cutlass_tag>
 __global__ void __launch_bounds__(32 * G) muse_dflash_attn_tc_k(
     const float * __restrict__ q, const half * __restrict__ kr, const half * __restrict__ vr,
     float * __restrict__ part_o, float * __restrict__ part_ml, const DFlashParams * __restrict__ par,

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/gemv.h"
 #include "kernels/mma.cuh"
 #include "kernels/quant.cuh"
@@ -148,7 +149,8 @@ bool quantize_gated_norm_silu(const float * o, const float * z, const float * w,
 }
 
 // ------------------------------------------------------------------------------ dp4a GEMV
-template <int FMT, int NT>
+template <int FMT, int NT,
+          typename CutlassTag = cutlass_tag_t<(FMT == QT_Q8_0 && (NT == 2 || NT == 4)) || (FMT == QT_Q6_K && NT == 2)>>
 __global__ void __launch_bounds__(256) gemv_dp4a_k(const uint8_t * __restrict__ W, size_t row_bytes, int rows,
                                                    int nsb, const int8_t * __restrict__ aq,
                                                    const float * __restrict__ ad, int64_t cols_pad, int T,

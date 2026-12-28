@@ -12,6 +12,7 @@
 #include "core/util.h"
 #include "kernels/actq.cuh"
 #include "kernels/bnkv.cuh"
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/mma.cuh"
 
 namespace bnk {
@@ -2026,7 +2027,7 @@ bnkv_sparse_collect_misses_k(BnkvScratch sc, const int32_t * __restrict__ sel, c
 }
 
 // Scalar sparse Pass 1 fallback (D=128 or G not in {8, 16})
-template <int E, int G_BLK, int H_SPLIT, int FMT>
+template <int E, int G_BLK, int H_SPLIT, int FMT, typename CutlassTag = cutlass_tag_t<E == 8>>
 __global__ void __launch_bounds__(32 * G_BLK)
 bnkv_sparse_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc,
                            const int32_t * __restrict__ sel, const int32_t * __restrict__ n_sel, int T, int H,
@@ -2674,7 +2675,7 @@ bnkv_pass1_tc128_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc
     }
 }
 
-template <int E, int G_BLK, int H_SPLIT, int FMT>
+template <int E, int G_BLK, int H_SPLIT, int FMT, typename CutlassTag = cutlass_tag_t<E == 8>>
 __global__ void __launch_bounds__(32 * G_BLK)
 bnkv_pass1_scalar_k(const float * __restrict__ q, BnkvLayerBuf lb, BnkvScratch sc, int T, int H, int Hkv,
                     const int * __restrict__ pos0_dev, int pos0_val, float scale, int nsplit, BnkvBias bias) {

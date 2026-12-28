@@ -14,6 +14,7 @@
 #include <cfloat>
 #include <stdexcept>
 
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/gemv.h"
 #include "kernels/mma.cuh"
 #include "core/util.h"
@@ -84,7 +85,7 @@ __global__ void k_rel_table_small(const float * R, int64_t ldr, const float * si
 
 // RG row groups of 8 a block (prompt chunks: 4, so each K / V tile in shared memory serves 32 rows, not 8); a warp
 // is one (row group, query head) pair
-template <int G, int RG>
+template <int G, int RG, typename CutlassTag = cutlass_tag_t<RG == 1>>
 __global__ void __launch_bounds__(32 * G * RG) k_attn_tc(const float * __restrict__ q, const half * __restrict__ kc,
         const half * __restrict__ vc, const float * __restrict__ table, float * __restrict__ out,
         float * __restrict__ part_o, float * __restrict__ part_ml, int N, int H, int Hkv, int ring, int extent,

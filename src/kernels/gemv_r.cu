@@ -6,6 +6,7 @@
 #include <mma.h>
 
 #include "core/util.h"
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/gemv.h"
 #include "kernels/mma.cuh"
 #include "kernels/qdot.cuh"
@@ -32,7 +33,7 @@ static int sm_count2() {
 // ------------------------------------------------------------------------------ quant (R layout)
 // Block: 8 warps. Without split-K each warp owns 32/LPR rows (LPR lanes per row) and blocks stride over
 // row groups. With split-K (SK = 8) all 8 warps share the block's row group and split its sub-blocks.
-template <int FMT, int NT, int LPR, bool SPLITK, bool SMEM>
+template <int FMT, int NT, int LPR, bool SPLITK, bool SMEM, typename CutlassTag = cutlass_tag_t<NT == 2>>
 __global__ void __launch_bounds__(256, 4) gemv_r_k(const uint8_t * __restrict__ W, size_t row_bytes, ROff o, int rows,
                                                 int nsb, const int8_t * __restrict__ aq, const float * __restrict__ ad,
                                                 const int16_t * __restrict__ asum, int64_t cols_pad, int T,
@@ -224,7 +225,8 @@ static void launch_r1(const QMat & W, const ActQ8 & a, int T, float * y, int64_t
 // activation load (RG = 2: half the activation traffic, which was ~2.5x the weight bytes). KS warps split a row
 // block's K (1, 2, 4 or 8); a block holds 8 / KS row blocks of 8 * RG rows.
 // NTG token groups of 8 (2: windows of 9-16 tokens): each unpacked weight fragment feeds NTG mma calls.
-template <int FMT, bool XF, int RG, int NTG, int U = 1, bool CO = false>
+template <int FMT, bool XF, int RG, int NTG, int U = 1, bool CO = false,
+          typename CutlassTag = cutlass_tag_t<FMT == QT_F16 && !XF && NTG == 1 && U == 1 && !CO>>
 __global__ void __launch_bounds__(256) gemv_mma_k(const uint8_t * __restrict__ W, size_t row_bytes, ROff o, int rows,
                                                   int nsb, const void * __restrict__ xv_, int64_t ldx, int T,
                                                   float * __restrict__ y, int64_t ldy, int accumulate, int ks,

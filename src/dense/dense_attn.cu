@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/kvq.cuh"
 #include "kernels/mma.cuh"
 #include "kernels/ops.h"
@@ -41,7 +42,7 @@ struct Pos0 {
     __device__ __forceinline__ int get() const { return dev ? *dev : value; }
 };
 
-template <int G, bool Q8, int H_SPLIT = 1>
+template <int G, bool Q8, int H_SPLIT = 1, typename CutlassTag = cutlass_tag_t<G == 8>>
 __global__ void __launch_bounds__(32 * G) attn_tc_k(const float * __restrict__ q, int64_t ldq, const half * __restrict__ kc,
                                                     const half * __restrict__ vc, const float * __restrict__ qfull,
                                                     float * __restrict__ out, half * __restrict__ out_h,

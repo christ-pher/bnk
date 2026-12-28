@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include "kernels/cutlass_opt.cuh"
 #include "kernels/moe.h"
 #include "kernels/route.cuh"
 #include "kernels/qdot.cuh"
@@ -464,7 +465,8 @@ __device__ __forceinline__ uint32_t pack_tokens(uint32_t mask, int & n) {
 }
 
 // gate and up rows of every hit expert (gu_out[ent][t][2F]); activations read through L1
-template <int FMT, int NT, int LPR>
+template <int FMT, int NT, int LPR,
+          typename CutlassTag = cutlass_tag_t<NT == 1 && (FMT == QT_Q8_0 || FMT == QT_Q4_K)>>
 __global__ void __launch_bounds__(256, 4) moe_gu_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
                                                   size_t blob, size_t up_off, size_t grow, ROff o, int F, int E,
                                                   const int8_t * __restrict__ aq, const float * __restrict__ ad,
@@ -497,7 +499,8 @@ __global__ void __launch_bounds__(256, 4) moe_gu_r_k(const HitList * __restrict_
 }
 
 // down rows of every hit expert over its tokens' activated hidden rows (part[ent][t][E])
-template <int FMT, int NT, int LPR>
+template <int FMT, int NT, int LPR,
+          typename CutlassTag = cutlass_tag_t<NT == 1 && (FMT == QT_Q8_0 || FMT == QT_Q4_K)>>
 __global__ void __launch_bounds__(256, 4) moe_down_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
                                                     size_t blob, size_t down_off, size_t drow, ROff o, int F, int E,
                                                     const int8_t * __restrict__ hq, const float * __restrict__ hd,
