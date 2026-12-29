@@ -1690,6 +1690,13 @@ void Engine::commit_here(int cnt) {
     }
     if (cur_->pending_T == 0) throw std::runtime_error("commit: no verify window pending");
     if (cnt < 1 || cnt > cur_->pending_T) throw std::runtime_error("commit: count out of range");
+    // The rejected tail rows stay in the KV cells/tags/stamps until positions after the
+    // commit are re-stored, and that is safe: decode never addresses beyond the committed
+    // end (sel blocks < pos0/ratio, the tail ends at pos0+1, cache hits require tag==pos),
+    // so no cache invalidation is called here (tests/test_qwen4_kv rewind/truncate arms).
+    // Accepted wart: the abandoned rows' pos%64 local-ring stores evict the exact FP16 ring
+    // entries of the committed rows 64 earlier - a 6.6e-5..1.64e-3 accuracy dent in ultra/E8
+    // only, measured gate-passing (truncate-<mode> arms).
     cur_->history.resize(cur_->history.size() - (cur_->pending_T - cnt));
     cur_->pending_T = 0;
     static const bool same_stream = getenv("BNK_COMMIT_SAME_STREAM") != nullptr;
@@ -2133,10 +2140,25 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
         if (!q->used) { q->used = true; reset_here(); }
         if (pos() + b.T > opt_.max_ctx) { use(keep); throw std::runtime_error("context full"); }
         ensure_ctx_here(pos() + b.T + kMaxWindow);
-        if (kv_bnkv() && pos() >= kBnkvMeanWarmup) {
+        // Freeze the running mean mu only once the COMMITTED position crosses the warmup:
+        // pos() = history.size() also counts the rows of an uncommitted verify window
+        // (pending_T) or an in-flight speculative lookahead (spec_T). A rejected draft row
+        // inside [kBnkvSinks, kBnkvMeanWarmup) must never enter mu - mu cannot be refrozen
+        // (a second bnkv_freeze_mean_and_repack re-applies the DiagBW/residual packing and
+        // corrupts ultra/E8, tests/test_qwen4_kv probe 2026-12-28). After a rewind the next
+        // window re-stores the committed rows, so every stored row below the committed end
+        // is committed content; pinned by the mean-<mode>-aftercommit arms.
+        const int committed = pos() - q->pending_T - q->spec_T;
+        if (kv_bnkv() && committed >= kBnkvMeanWarmup) {
             const Config & c = model_.cfg;
             for (int s : states_) {
                 if (!c.is_attn(phys_[s]) || q->bnkv[s].mu_frozen) continue;
+                // repack_end = pos() may span past the committed end into pending/speculative
+                // rows; safe because bnkv_freeze_mean_and_repack is single-pass over cells:
+                // within this one call each row's CURRENT cell bytes get mu subtracted exactly
+                // once. It is NOT idempotent - a second freeze would re-subtract mu from rows
+                // already packed against it (measured relL2 ~0.6), which is why the latch at
+                // the bottom of this loop must never be cleared once the cells are packed.
                 bnkv_freeze_mean_and_repack(q->bnkv[s], c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pos(), st_);
                 q->bnkv[s].mu_frozen = true;
             }

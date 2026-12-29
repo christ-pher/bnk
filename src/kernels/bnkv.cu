@@ -3308,7 +3308,13 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
         }
     };
 
+    // G=12 (H=24, Hkv=2, Qwen3.8-Flash-Next): scalar pass1 with GB=6 x HS=2. GB*HS == G keeps
+    // the pass1 head map h = (hk*H_SPLIT + hsub)*G_BLK + warp bijective over all 24 heads, and
+    // the cold-miss collector bnkv_dense_collect_misses_k covers only heads [0, 2*G_BLK) per
+    // KV head (warp g plus g+G_BLK under has_h1, grid.y = Hkv with no H_SPLIT dimension), so
+    // the sparse chain's GB=4 x HS=3 would leave dense heads 8..11 without cold refinement.
     if (G == 16) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    else if (G == 12) run_g(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
     else if (G == 8) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
     else if (G == 4) run_g(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     else if (G == 3) run_g(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
@@ -3425,7 +3431,15 @@ void launch_bnkv_sparse(const float * q, const BnkvLayerBuf & lb, const float * 
             for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
         }
     };
+    // G=12 (Qwen3.8-Flash-Next: H=24, Hkv=2) has no TC256 tiler: bnkv_sparse_pass1_tc256_k
+    // hardcodes the 16-head fragment load (hg = warp & 1, qa0/qa1[16]) or the 8-head D-split
+    // (b_part = warp & 1), so 12 head rows per KV head would need a third tiler branch. The
+    // scalar pass1 head map h = (hk*H_SPLIT + hsub)*G_BLK + warp covers every head exactly
+    // once when GB*HS == G, so G=12 runs scalar with GB=4 x HS=3 (12 warps' heads over
+    // grid.y = Hkv*3 sub-blocks). The pre-2026-12-28 (GB=1,HS=1) fallback computed only head
+    // hk of the 12 groups and left the other 22 heads' partials stale (corrupt decode).
     if (G == 16) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    else if (G == 12) run_g(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
     else if (G == 8) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
     else if (G == 4) run_g(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     else if (G == 3) run_g(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
