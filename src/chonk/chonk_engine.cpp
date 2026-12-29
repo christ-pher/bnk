@@ -182,7 +182,16 @@ size_t ChonkEngine::kv_bytes_mapped() const {
 
 void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
-    kv_set_mode(opt.kv_mode_eff());
+    // Chonk's q8 cache is its own packed layout (BNK_CHONK_Q8, FP16 dense prefix), not the kvq
+    // cell format: the global kv-mode must stay 0 on the f16/q8 paths or the shared dense-attention
+    // kernels unpack kvq rows (stride D/2+D/32) from chonk rows and corrupt every dense read.
+    // fp8/nvfp4 cells have no chonk reader at all, so reject them instead of silently running f16.
+    const int kvm = opt.kv_mode_eff();
+    if (kvm == 2 || kvm == 3)
+        throw std::runtime_error("nemochonk: K/V cache is f16, q8 (--kv8), bnkv, bnkv3, bnko, bnkv6, or bnkv5 "
+                                 "(--kv-type bnkv|bnkv3|bnko|bnkv6|bnkv5): FP8 / NVFP4 cells are the main engine's");
+    if (kvm == 1 && !getenv("BNK_CHONK_Q8")) setenv("BNK_CHONK_Q8", "1", 0);
+    kv_set_mode(kvm >= 4 ? kvm : 0);
     gguf_.open(path);
     gguf_.prefetch();
     cfg_ = ChonkWeights::read_config(gguf_);
