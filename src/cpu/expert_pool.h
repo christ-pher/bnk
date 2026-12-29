@@ -30,6 +30,7 @@ public:
         const int b = index_.empty() ? e : index_[il][e];
         return b < 0 ? nullptr : base_ + layer_off_[il] + (size_t) b * blob_[il];
     }
+    int blob_index(int il, int e) const { return !base_ ? -1 : index_.empty() ? e : index_[il][e]; }
     size_t blob_bytes(int il) const { return blob_[il]; }
     size_t max_blob_bytes() const { return max_blob_; }
     size_t total_bytes() const { return total_; }
@@ -130,9 +131,9 @@ public:
     void init(const Model & m, const ExpertStore & st, int n_threads, bool pin_default = false);
     // out[t][E] = sum over tasks of w * expert(x[t]); `out` is zeroed first. x: [T][E] host. One caller at a
     // time (pipeline stages reading a prompt run on two threads).
-    void run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out);
+    void run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out, int x_fmt = 0);
     // the same over another model's experts in another store (the DSpark drafter's stages), on these threads
-    void run(const Model & m, const ExpertStore & st, int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out);
+    void run(const Model & m, const ExpertStore & st, int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out, int x_fmt = 0);
     int threads() const { return pool_ ? pool_->size() : 0; }
     // fn(part, nparts) once on every pool thread (the caller's included): host work that must not wait for a scheduler
     // slice - a thread spawned per token lands beside a spinning worker and waits for one (the Engram gather measured

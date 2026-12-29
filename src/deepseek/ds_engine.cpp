@@ -102,6 +102,9 @@ DsEngine::~DsEngine() {
         for (auto & l : q->commit_graphs) for (auto & w : l) for (auto & r : w) for (auto g : r) if (g) cudaGraphExecDestroy(g);
     }
     if (mail_) cudaFreeHost(mail_);
+    if (peer_.st) cudaStreamDestroy(peer_.st);
+    if (peer_.h_hits) cudaFreeHost(peer_.h_hits);
+    if (peer_.h_out) cudaFreeHost(peer_.h_out);
     if (st_aux_) cudaStreamDestroy(st_aux_);
     if (ev_aux0_) cudaEventDestroy(ev_aux0_);
     if (ev_aux1_) cudaEventDestroy(ev_aux1_);
@@ -115,6 +118,8 @@ DsEngine::~DsEngine() {
         if (pf_.lent_copied[i]) cudaEventDestroy(pf_.lent_copied[i]);
         if (pf_.lent_pin[i]) cudaFreeHost(pf_.lent_pin[i]);
     }
+    if (pf_.ev_ep_xg) cudaEventDestroy(pf_.ev_ep_xg);
+    if (pf_.ev_ep_done) cudaEventDestroy(pf_.ev_ep_done);
     if (!first()) for (float * b : xfer_in_) if (b) cudaFreeHost(b);
 }
 
@@ -197,38 +202,46 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
             if (*p == ',') ++p;
         }
     }
-    // Enable bidirectional P2P + register VMM peer access BEFORE load_stage() so every ElasticBuf
-    // (pf_.stage_b, ckv_buf, ikc_buf, layer_buf_) grants CU_MEM_ACCESS_FLAGS_PROT_READWRITE to peer GPUs from birth.
+    // Enable all-pairs bidirectional P2P + register VMM peer access BEFORE load_stage() so every ElasticBuf
+    // (pf_.stage_b, pf_.arena_b, ckv_buf, ikc_buf, layer_buf_) grants CU_MEM_ACCESS_FLAGS_PROT_READWRITE to all
+    // peer GPUs from birth (enables 3-GPU Expert-Parallel EP3 prefill across 0<->1, 1<->2, AND 0<->2!).
     static const bool allow_p2p = !getenv("BNK_NO_P2P") || atoi(getenv("BNK_NO_P2P")) == 0;
     std::vector<bool> p2p_link(gpus.size(), false);
-    if (allow_p2p) {
-        for (size_t k = 1; k < gpus.size(); ++k) {
-            const int a = gpus[k - 1], b = gpus[k];
-            if (a == b) continue;
-            int can_ab = 0, can_ba = 0;
-            CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ab, a, b));
-            CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ba, b, a));
-            if (can_ab && can_ba) {
+    bool all_pairs_p2p = gpus.size() >= 2;
+    if (allow_p2p && gpus.size() >= 2) {
+        for (size_t i = 0; i < gpus.size(); ++i) {
+            for (size_t j = i + 1; j < gpus.size(); ++j) {
+                const int a = gpus[i], b = gpus[j];
+                if (a == b) continue;
+                int can_ab = 0, can_ba = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ab, a, b));
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ba, b, a));
                 bool ok = false;
-                {
-                    DeviceScope da(a);
-                    cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
-                    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    else ok = true;
+                if (can_ab && can_ba) {
+                    ok = true;
+                    {
+                        DeviceScope da(a);
+                        cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
+                        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); ok = false; }
+                    }
+                    if (ok) {
+                        DeviceScope db(b);
+                        cudaError_t e = cudaDeviceEnablePeerAccess(a, 0);
+                        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); ok = false; }
+                    }
+                    if (ok) {
+                        vmem_register_peer(a, b);
+                        vmem_register_peer(b, a);
+                    }
                 }
-                if (ok) {
-                    DeviceScope db(b);
-                    cudaError_t e = cudaDeviceEnablePeerAccess(a, 0);
-                    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); ok = false; }
-                }
-                if (ok) {
-                    p2p_link[k] = true;
-                    vmem_register_peer(a, b);
-                    vmem_register_peer(b, a);
-                }
+                if (j == i + 1) p2p_link[j] = ok;
+                if (!ok) all_pairs_p2p = false;
             }
         }
+    } else {
+        all_pairs_p2p = false;
     }
+    all_p2p_ = all_pairs_p2p;
     DsEngine * s = this, * prev = nullptr;
     for (size_t k = 0; k < gpus.size(); ++k) {
         s->head_ = this;
@@ -346,6 +359,8 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
     Ranking rank = load_ranking(opt.profile, c.n_layer, c.n_expert);
     bool warm = false;
     if (rank.empty() && !opt.counts_out.empty()) rank = warm_ranking(opt.counts_out, c.n_layer, c.n_expert, &warm);
+    const std::string & cpath = !opt.profile.empty() ? opt.profile : opt.counts_out;
+    const std::vector<uint32_t> init_counts = cpath.empty() ? std::vector<uint32_t>{} : load_counts(cpath, c.n_layer, c.n_expert);
     if (opt.verbose) fprintf(stderr, "bnk: expert ranking: %s\n", rank.empty() ? "none (uniform)" : warm ? "the last run's resident set, then the counts" : "loaded");
     // Before the caches take the free VRAM: the DSpark drafter's weights and buffers (on the last stage's GPU) and the
     // exchange's settings (its staging is held back in init_cache), so the budgets account for them (a 67K-token
@@ -391,6 +406,7 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
                 th.emplace_back([&, st]() {
                     try {
                         st->init_cache(rank);
+                        if (!init_counts.empty()) st->cache_.seed_counts(init_counts);
                         DeviceScope d2(st->dev_);
                         st->cache_.release_init_stage();
                     } catch (...) {
@@ -404,6 +420,7 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
         } else {
             for (DsEngine * st : sts) {
                 st->init_cache(rank);
+                if (!init_counts.empty()) st->cache_.seed_counts(init_counts);
                 DeviceScope d2(st->dev_);
                 st->cache_.release_init_stage();
             }
@@ -677,6 +694,7 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     counts_.alloc((size_t) c.n_layer * c.n_expert);
     moes_.hits = (HitList *) hits_buf_.p;
     moes_.gu = gu_buf_; moes_.hq = hq_buf_; moes_.hd = hd_buf_; moes_.part = part_buf_; moes_.counts = counts_;
+    if (opt.gpus.size() >= 2 && env_int("BNK_DS_PEER_MISS", 0) != 0) peer_miss_init();
     mail_stride_ = MoeMsg::bytes(E);
     CUDA_CHECK(cudaHostAlloc((void **) &mail_, mail_stride_ * c.n_layer, cudaHostAllocMapped));
     memset(mail_, 0, mail_stride_ * c.n_layer);
@@ -1819,9 +1837,15 @@ void DsEngine::moe(int il, int T) {
     double t_op = 0.0;
     if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(st_)); t_op = now_ms(); }
     gemv(L.router, nullptr, xn_, E, T, rlogits_, c.n_expert, false, st_);
+    static const bool mail_q8_cfg = env_int("BNK_DS_MAIL_Q8", 1) != 0 && !getenv("BNK_DS_TRACE_DUMP");
+    const bool use_mail_q8 = mail_q8_cfg && store_->is_rlay(il) &&
+                             model_.ev.layers[il].gate_type == GGML_TYPE_MXFP4 &&
+                             model_.ev.layers[il].up_type == GGML_TYPE_MXFP4 &&
+                             model_.ev.layers[il].down_type == GGML_TYPE_MXFP4 &&
+                             (E & 63) == 0 && act_.q && act_.d && act_.s;
     if (T <= 8 && c.n_expert <= 512)
         moe_route_plan_ds(rlogits_, F(L.probs_b), c.n_expert, k, c.route_scale, c.route_norm, rids_, rw_, T, d, moes_, msg(il), xn_, E,
-                          &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_, host_share(il));
+                          &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_, host_share(il), use_mail_q8 ? &act_ : nullptr);
     else {
         ds_route(rlogits_, F(L.probs_b), T, c.n_expert, k, c.route_scale, c.route_norm, rids_, rw_, st_);
         moe_plan(rids_, rw_, T, k, d, moes_, msg(il), xn_, E, &d_par_->seq, counts_.p + (size_t) il * c.n_expert, st_);
@@ -1837,7 +1861,7 @@ void DsEngine::moe(int il, int T) {
             if (!store_->blob(il, m->miss_e[i])) throw std::runtime_error("expert without a host copy routed to the CPU");
             tasks_.push_back({m->miss_t[i], 0, m->miss_e[i], m->miss_w[i]});
         }
-        if (!tasks_.empty()) cpu_->run(il, T, m->x(), tasks_, m->out(E));
+        if (!tasks_.empty()) cpu_->run(il, T, m->x(), tasks_, m->out(E), m->x_fmt);
         if (do_prof) { op_prof_.moe_cpu += now_ms() - tc0; t_op = now_ms(); }
         // BNK_DS_TRACE_DUMP=prefix: layer 0's mailbox (the CPU's input rows and its answer) of the first forward
         static const char * td = getenv("BNK_DS_TRACE_DUMP");
@@ -1908,11 +1932,12 @@ MoeLayerDesc DsEngine::host_desc(int il) const {
     const LayerWeights & L = model_.ev.layers[il];
     const DsConfig & c = model_.ds;
     MoeLayerDesc hd;
-    hd.slot_of = cache_.desc(il).slot_of;
+    hd.slot_of = cache_.owns(il) ? cache_.desc(il).slot_of : nullptr;
     hd.base = store_->dev_base() + store_->layer_offset(il);
     hd.blob = store_->blob_bytes(il);
     hd.gate_type = L.gate_type;
     hd.down_type = L.down_type;
+    hd.scales = L.exp_scales;
     if (store_->is_rlay(il)) {
         const RLayout & gl = store_->gate_layout(il), & dl = store_->down_layout(il);
         hd.gate_bytes = store_->gate_bytes(il);
@@ -1932,6 +1957,49 @@ MoeLayerDesc DsEngine::host_desc(int il) const {
     hd.slot_lo = HostShare{}.slot0;
     hd.slot_hi = HostShare{}.slot0 + (1 << 20);
     return hd;
+}
+
+void DsEngine::peer_miss_init() {
+    const DsConfig & c = model_.ds;
+    const int W = kMaxWindow, E = c.n_embd, Fx = c.n_ff;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&peer_.st, cudaStreamNonBlocking));
+    peer_.hits.alloc(sizeof(HitList));
+    peer_.x.alloc((size_t) W * E);
+    peer_.gu.alloc((size_t) kPeerMaxExp * W * 2 * Fx);
+    peer_.hq.alloc((size_t) kPeerMaxExp * W * Fx);
+    peer_.hd.alloc((size_t) kPeerMaxExp * W * Fx / 32);
+    peer_.part.alloc((size_t) kPeerMaxExp * W * E);
+    peer_.out.alloc((size_t) W * E);
+    const int64_t cols_pad = (E + 31) & ~31;
+    peer_.actq.alloc((size_t) W * cols_pad);
+    peer_.actd.alloc((size_t) W * cols_pad / 32);
+    peer_.acts.alloc((size_t) W * cols_pad / 16);
+    peer_.acth.alloc((size_t) W * cols_pad);
+    peer_.act.q = peer_.actq; peer_.act.d = peer_.actd; peer_.act.s = peer_.acts; peer_.act.h = peer_.acth;
+    peer_.moes.hits = (HitList *) peer_.hits.p;
+    peer_.moes.gu = peer_.gu; peer_.moes.hq = peer_.hq; peer_.moes.hd = peer_.hd; peer_.moes.part = peer_.part;
+    CUDA_CHECK(cudaHostAlloc((void **) &peer_.h_hits, sizeof(HitList), cudaHostAllocPortable));
+    CUDA_CHECK(cudaHostAlloc((void **) &peer_.h_out, (size_t) W * E * sizeof(float), cudaHostAllocPortable));
+    peer_.ready = true;
+}
+
+void DsEngine::peer_miss_launch(int il, int T, const float * h_x, const HitList & hl, const MoeLayerDesc & hd) {
+    (void) il;
+    DeviceScope ds(dev_);
+    const DsConfig & c = model_.ds;
+    const int E = c.n_embd, Fx = c.n_ff, k = hl.n;
+    *peer_.h_hits = hl;
+    CUDA_CHECK(cudaMemcpyAsync(peer_.hits.p, peer_.h_hits, sizeof(HitList), cudaMemcpyHostToDevice, peer_.st));
+    CUDA_CHECK(cudaMemcpyAsync(peer_.x.p, h_x, (size_t) T * E * sizeof(float), cudaMemcpyHostToDevice, peer_.st));
+    quantize_act(peer_.x.p, E, T, E, peer_.act, peer_.st);
+    moe_hits(hd, peer_.moes, peer_.act, T, k, E, Fx, peer_.st);
+    moe_reduce(peer_.moes, nullptr, nullptr, nullptr, peer_.out.p, T, k, E, peer_.st, nullptr, false);
+    CUDA_CHECK(cudaMemcpyAsync(peer_.h_out, peer_.out.p, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, peer_.st));
+}
+
+void DsEngine::peer_miss_join() {
+    DeviceScope ds(dev_);
+    CUDA_CHECK(cudaStreamSynchronize(peer_.st));
 }
 
 void DsEngine::head(int T) {
@@ -2129,14 +2197,130 @@ void DsEngine::service_cpu(uint32_t seq, int T) {
             head_->layer_routed[il] += (int64_t) T * c.n_used;
         }
         if (n > 0) {
-            tasks_.clear();
-            for (int i = 0; i < n; ++i) {
-                if (!store_->blob(il, m->miss_e[i]))
-                    throw std::runtime_error("layer " + std::to_string(il) + ": expert " + std::to_string(m->miss_e[i]) +
-                                             " has no host copy but was not found in the cache");
-                tasks_.push_back({m->miss_t[i], 0, m->miss_e[i], m->miss_w[i]});
+            // Collect idle peer GPUs for 3-GPU Peer-Assisted Decode Miss Co-Execution on heavy miss layers.
+            static const bool peer_cfg = env_int("BNK_DS_PEER_MISS", 0) != 0;
+            static const double peer_exp_ms_cfg = env_double("BNK_DS_PEER_EXP_MS", 1.55);
+            DsEngine * peers[8];
+            int n_peers = 0;
+            if (peer_cfg && head_->peer_miss_on_ && store_->dev_base() && n >= 6) {
+                for (DsEngine * s = head_; s && n_peers < 8; s = s->next_.get())
+                    if (s != this && s->peer_.ready) peers[n_peers++] = s;
             }
-            cpu_->run(il, T, m->x(), tasks_, m->out(E));
+            bool used_peers = false;
+            if (n_peers > 0) {
+                // Group missed tasks by unique expert and run dynamic CPU-vs-PCIe cost model (<0.5 us).
+                struct Grp { int e, cnt; int idx[kMaxWindow]; };
+                Grp grps[kMaxRouted];
+                int ng = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int ex = m->miss_e[i];
+                    if (!store_->blob(il, ex))
+                        throw std::runtime_error("layer " + std::to_string(il) + ": expert " + std::to_string(ex) +
+                                                 " has no host copy but was not found in the cache");
+                    int g = -1;
+                    for (int j = 0; j < ng; ++j) if (grps[j].e == ex) { g = j; break; }
+                    if (g < 0) { g = ng++; grps[g].e = ex; grps[g].cnt = 0; }
+                    if (grps[g].cnt < kMaxWindow) grps[g].idx[grps[g].cnt++] = i;
+                }
+                // Calibrated Zen 2 MXFP4 CPU cost: 0.175 + 0.042 * tokens ms/expert (scales with blob size).
+                const double bscale = (double) store_->blob_bytes(il) / (18.8e6);
+                auto t_cpu_g = [&](int cnt) { return bscale * (0.175 + 0.042 * cnt); };
+                const double t_peer_e = bscale * peer_exp_ms_cfg;
+                double cpu_tot = 0.0;
+                for (int j = 0; j < ng; ++j) cpu_tot += t_cpu_g(grps[j].cnt);
+                if (cpu_tot > t_peer_e + 0.12) {
+                    // Sort unique experts by token count descending (highest CPU cost / O(1) PCIe cost first).
+                    int ord[kMaxRouted];
+                    for (int j = 0; j < ng; ++j) ord[j] = j;
+                    std::sort(ord, ord + ng, [&](int a, int b) { return grps[a].cnt > grps[b].cnt; });
+                    int peer_asgn[kMaxRouted];
+                    for (int j = 0; j < ng; ++j) peer_asgn[j] = -1;
+                    int p_cnt[8] = {};
+                    double rem_cpu = cpu_tot, max_p = 0.0;
+                    for (int oi = 0; oi < ng; ++oi) {
+                        const int gi = ord[oi];
+                        // Pick peer with fewest assigned experts
+                        int bp = -1;
+                        for (int p = 0; p < n_peers; ++p)
+                            if (p_cnt[p] < kPeerMaxExp && (bp < 0 || p_cnt[p] < p_cnt[bp])) bp = p;
+                        if (bp < 0) break;
+                        const double cur_t = std::max(rem_cpu, max_p);
+                        const double new_p = std::max(max_p, 0.05 + (p_cnt[bp] + 1) * t_peer_e);
+                        const double new_c = rem_cpu - t_cpu_g(grps[gi].cnt);
+                        if (std::max(new_c, new_p) + 0.05 < cur_t) {
+                            peer_asgn[gi] = bp;
+                            p_cnt[bp]++;
+                            max_p = new_p;
+                            rem_cpu = new_c;
+                        } else {
+                            break;
+                        }
+                    }
+                    int active_peers = 0;
+                    for (int p = 0; p < n_peers; ++p) if (p_cnt[p] > 0) ++active_peers;
+                    if (active_peers > 0) {
+                        used_peers = true;
+                        const MoeLayerDesc hd = host_desc(il);
+                        const int slot0 = HostShare{}.slot0;
+                        // Launch assigned peer GPUs asynchronously over their independent PCIe 3.0 x16 links!
+                        for (int p = 0; p < n_peers; ++p) {
+                            if (p_cnt[p] == 0) continue;
+                            HitList hl{};
+                            hl.n = p_cnt[p];
+                            for (int i = 0; i < T * hl.n; ++i) hl.pair_ent[i] = -1;
+                            int ent = 0;
+                            for (int j = 0; j < ng; ++j) {
+                                if (peer_asgn[j] != p) continue;
+                                const int ex = grps[j].e;
+                                const int bi = store_->blob_index(il, ex);
+                                hl.e[ent].expert = ex;
+                                hl.e[ent].slot = slot0 + bi;
+                                hl.e[ent].mask = 0;
+                                for (int t = 0; t < kMaxWindow; ++t) hl.e[ent].w[t] = 0.f;
+                                for (int q = 0; q < grps[j].cnt; ++q) {
+                                    const int ti = grps[j].idx[q];
+                                    const int tok = m->miss_t[ti];
+                                    hl.e[ent].mask |= (1u << tok);
+                                    hl.e[ent].w[tok] += m->miss_w[ti];
+                                    hl.pair_ent[tok * hl.n + ent] = ent;
+                                }
+                                ++ent;
+                            }
+                            peers[p]->peer_miss_launch(il, T, m->x(), hl, hd);
+                        }
+                        // Concurrently run remaining missed experts on the 24-core CPU pool!
+                        tasks_.clear();
+                        for (int j = 0; j < ng; ++j) {
+                            if (peer_asgn[j] >= 0) continue;
+                            for (int q = 0; q < grps[j].cnt; ++q) {
+                                const int ti = grps[j].idx[q];
+                                tasks_.push_back({m->miss_t[ti], 0, m->miss_e[ti], m->miss_w[ti]});
+                            }
+                        }
+                        float * out_m = m->out(E);
+                        if (!tasks_.empty()) cpu_->run(il, T, m->x(), tasks_, out_m);
+                        else memset(out_m, 0, (size_t) T * E * sizeof(float));
+                        // Join peer GPUs and accumulate their partial sums into m->out(E).
+                        const size_t n_el = (size_t) T * E;
+                        for (int p = 0; p < n_peers; ++p) {
+                            if (p_cnt[p] == 0) continue;
+                            peers[p]->peer_miss_join();
+                            const float * po = peers[p]->peer_.h_out;
+                            for (size_t k = 0; k < n_el; ++k) out_m[k] += po[k];
+                        }
+                    }
+                }
+            }
+            if (!used_peers) {
+                tasks_.clear();
+                for (int i = 0; i < n; ++i) {
+                    if (!store_->blob(il, m->miss_e[i]))
+                        throw std::runtime_error("layer " + std::to_string(il) + ": expert " + std::to_string(m->miss_e[i]) +
+                                                 " has no host copy but was not found in the cache");
+                    tasks_.push_back({m->miss_t[i], 0, m->miss_e[i], m->miss_w[i]});
+                }
+                cpu_->run(il, T, m->x(), tasks_, m->out(E), m->x_fmt);
+            }
             __atomic_thread_fence(__ATOMIC_RELEASE);
             m->seq_done = seq;
             std::lock_guard<std::mutex> lk(head_->stats_mu_);
@@ -2154,6 +2338,7 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
     std::sort(batch.begin(), batch.end(), [](const BatchWin & a, const BatchWin & b) { return a.slot < b.slot; });
     if (batch.empty() || batch.size() > (size_t) kMaxSlots) throw std::runtime_error("forward: bad batch");
     const double t0 = now_ms();
+    struct PeerGuard { bool & f; PeerGuard(bool & f_) : f(f_) { f = true; } ~PeerGuard() { f = false; } } peer_guard{head_->peer_miss_on_};
     for (DsEngine * s = this; s; s = s->next_.get()) s->fwd_prepare(batch, 0, false);
     // Issue MADV_WILLNEED for ALL stages' Engram layers (L1 + L14) together in one combined NVMe queue burst,
     // gather Stage 0, launch GPU 0 IMMEDIATELY, and run downstream stages' Engram gather + launch on a background
@@ -2170,6 +2355,10 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
                 cudaEvent_t after = ev0;
                 for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
                     s->run_deferred_adapt();
+                    if (s->adapt_every_ > 0) {
+                        DeviceScope dsp(s->dev_);
+                        s->cache_.advance_exchanges(s->st_, *s->store_);
+                    }
                     s->engram_gather(false, false);
                     s->fwd_launch(after);
                     after = s->ev_out_;
@@ -2194,6 +2383,11 @@ void DsEngine::forward_batch(const std::vector<BatchWin> & batch_in) {
     for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
         s->fwd_service();
         s->fwd_end();
+        // While downstream stage(s) still run, advance Stage 0's finished D2H -> H2D with 0 stall!
+        if (s == next_.get() && s->next_ && adapt_every_ > 0) {
+            DeviceScope ds0(dev_);
+            cache_.advance_exchanges(st_, *store_);
+        }
     }
     const double elapsed = now_ms() - t0;
     times.total_ms += elapsed;

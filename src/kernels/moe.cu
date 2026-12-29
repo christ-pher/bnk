@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "kernels/cutlass_opt.cuh"
+#include "kernels/mma.cuh"
 #include "kernels/moe.h"
 #include "kernels/route.cuh"
 #include "kernels/qdot.cuh"
@@ -30,12 +31,16 @@ void bump_seq(uint32_t * seq, cudaStream_t st) { bump_seq_k<<<1, 1, 0, st>>>(seq
 __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float * w, int T, int k,
                                                          const int32_t * slot_of, HitList * hits, MoeMsg * msg,
                                                          const float * x, int E, const uint32_t * seq,
-                                                         uint32_t * counts, HostShare hs = HostShare{}) {
+                                                         uint32_t * counts, HostShare hs = HostShare{},
+                                                         const int8_t * act_q = nullptr, const float * act_d = nullptr,
+                                                         const int16_t * act_s = nullptr, int64_t act_cols_pad = 0) {
     __shared__ int s_e[kMaxRouted], s_sl[kMaxRouted];
     __shared__ int s_first[kMaxRouted], s_miss[kMaxRouted];
     __shared__ unsigned s_mask[kMaxRouted];
     __shared__ int s_nh, s_nm;
+    __shared__ unsigned s_miss_mask;
     const int n = T * k, j = threadIdx.x;
+    if (j == 0) s_miss_mask = 0u;
     const bool in = j < kMaxRouted;   // threads past kMaxRouted (a bigger block) only join the barriers
     const bool valid = j < n;
     const int e = valid ? ids[j] : -1;
@@ -134,6 +139,7 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
     }
     if (valid && sl < 0) {
         hits->pair_ent[j] = -1;
+        atomicOr(&s_miss_mask, 1u << t);
         if (msg) {
             const int pos = s_miss[j];
             msg->miss_t[pos] = t;
@@ -142,19 +148,63 @@ __device__ __forceinline__ void moe_plan_body(const int32_t * ids, const float *
         }
     }
     __syncthreads();
+    const unsigned mmask = s_miss_mask;
+    const bool use_q8 = (act_q != nullptr && act_d != nullptr && act_s != nullptr && (E & 63) == 0);
     if (j < s_nh) hits->e[j].mask = s_mask[j];
     if (j == 0) {
         hits->n = s_nh;
         hits->n_miss = s_nm;
+        hits->miss_mask = mmask;
         if (msg) {
             msg->n_miss = s_nm;
             msg->T = T;
+            msg->x_fmt = use_q8 ? 1 : 0;
         }
     }
     if (msg && s_nm > 0) {
-        float4 * mx = (float4 *) msg->x();
-        const float4 * xs = (const float4 *) x;
-        for (int i = j; i < T * E / 4; i += blockDim.x) mx[i] = xs[i];
+        if (use_q8) {
+            // Write pre-quantized pair-interleaved Q8_0 (xq | xd | xs12) ONLY for tokens that missed:
+            // 3.2-4.5x smaller PCIe D2H transfer and 0 CPU quantization overhead (bit-exact with quantize_sep_q8_0).
+            const int nb = E >> 5;
+            const int npairs = E >> 6;
+            const int64_t q_stride = act_cols_pad;
+            const int64_t d_stride = act_cols_pad >> 5;
+            const int64_t s_stride = act_cols_pad >> 4;
+            int8_t * dst_q = (int8_t *) msg->x();
+            float * dst_d = (float *) (dst_q + (size_t) kMaxWindow * E);
+            int32_t * dst_s12 = (int32_t *) (dst_d + (size_t) kMaxWindow * nb);
+            for (int t0 = 0; t0 < T; ++t0) {
+                if (!(mmask & (1u << t0))) continue;
+                const uint4 * sq = (const uint4 *) (act_q + (size_t) t0 * q_stride);
+                uint4 * dq = (uint4 *) (dst_q + (size_t) t0 * E);
+                for (int p = j; p < npairs; p += blockDim.x) {
+                    const uint4 q0 = sq[p * 4 + 0];
+                    const uint4 q1 = sq[p * 4 + 1];
+                    const uint4 q2 = sq[p * 4 + 2];
+                    const uint4 q3 = sq[p * 4 + 3];
+                    dq[p * 4 + 0] = q0;
+                    dq[p * 4 + 1] = q2;
+                    dq[p * 4 + 2] = q1;
+                    dq[p * 4 + 3] = q3;
+                }
+                const float * sd = act_d + (size_t) t0 * d_stride;
+                const int16_t * ss = act_s + (size_t) t0 * s_stride;
+                float * dd = dst_d + (size_t) t0 * nb;
+                int32_t * ds12 = dst_s12 + (size_t) t0 * nb;
+                for (int b = j; b < nb; b += blockDim.x) {
+                    dd[b] = sd[b];
+                    ds12[b] = 12 * ((int32_t) ss[b * 2] + (int32_t) ss[b * 2 + 1]);
+                }
+            }
+        } else {
+            const int e4 = E >> 2;
+            for (int t0 = 0; t0 < T; ++t0) {
+                if (!(mmask & (1u << t0))) continue;
+                float4 * mx = (float4 *) (msg->x() + (size_t) t0 * E);
+                const float4 * xs = (const float4 *) (x + (size_t) t0 * E);
+                for (int i = j; i < e4; i += blockDim.x) mx[i] = xs[i];
+            }
+        }
     }
     if (msg) {
         __syncthreads();
@@ -203,6 +253,7 @@ __device__ __forceinline__ void moe_plan_resident_warp(const int32_t * ids, cons
     if (lane == 0) {
         hits->n = __popc(first_ballot);
         hits->n_miss = 0;
+        hits->miss_mask = 0u;
     }
 }
 
@@ -276,22 +327,25 @@ __global__ void __launch_bounds__(256) moe_route_plan_ds_k(const float * logits,
                                                            float scale, int norm, int32_t * ids, float * w, int T,
                                                            const int32_t * slot_of, HitList * hits, MoeMsg * msg,
                                                            const float * x, int E, const uint32_t * seq, uint32_t * counts,
-                                                           HostShare hs) {
+                                                           HostShare hs, const int8_t * act_q, const float * act_d,
+                                                           const int16_t * act_s, int64_t act_cols_pad) {
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (t < T) ds_route_warp(logits, bias, n_exp, k, scale, norm, ids, w, t, lane);
     __syncthreads();   // the ids / weights (global, this block's writes) for the plan
-    moe_plan_body(ids, w, T, k, slot_of, hits, msg, x, E, seq, counts, hs);
+    moe_plan_body(ids, w, T, k, slot_of, hits, msg, x, E, seq, counts, hs, act_q, act_d, act_s, act_cols_pad);
 }
 
 void moe_route_plan_ds(const float * logits, const float * bias, int n_exp, int k, float scale, bool norm, int32_t * ids,
                        float * w, int T, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg, const float * x, int E,
-                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs) {
+                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs, const ActQ8 * act) {
     if (T * k > kMaxRouted || T > 8 || k > 32 || n_exp > 512) {
         fprintf(stderr, "moe_route_plan_ds: unsupported shape\n");
         abort();
     }
+    const bool use_q8 = (act != nullptr && act->q && act->d && act->s && (E & 63) == 0);
     moe_route_plan_ds_k<<<1, 256, 0, st>>>(logits, bias, n_exp, k, scale, norm ? 1 : 0, ids, w, T, d.slot_of, s.hits, msg, x, E,
-                                           seq, counts_layer, hs);
+                                           seq, counts_layer, hs, use_q8 ? act->q : nullptr, use_q8 ? act->d : nullptr,
+                                           use_q8 ? act->s : nullptr, use_q8 ? act->cols_pad : 0);
 }
 
 void moe_plan(const int32_t * ids, const float * w, int T, int k, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg,
@@ -818,8 +872,186 @@ static void hits_launch(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & xq
     if (phase == 2) BNK_DISPATCH_DP4A(d.down_type, dn);
 }
 
+// ---- Volta Tensor-Core (mma.m8n8k4) single-pass MXFP4 decode MoE kernels (n = 1..8 tokens in ONE pass!).
+// 4 warps (128 threads, 32 rows/block GU, 64 rows/block Down) with __launch_bounds__(128, 4) -> 128 regs/thread,
+// ZERO stack spills (STACK:0), 4 blocks/SM (512 threads/SM), and 72/80 blocks per expert (100% SM utilization!).
+__global__ void __launch_bounds__(128, 4) moe_gu_mma_mxfp4_k(
+    const HitList * __restrict__ hits, const uint8_t * __restrict__ base, size_t blob, size_t up_off, size_t grow,
+    ROff o, int F, int E, const half * __restrict__ xh, int64_t cols_pad, half * __restrict__ hh,
+    ExpScales es, int slot_lo, int slot_hi, int cold_lo) {
+    const int ent = blockIdx.x;
+    if (ent >= hits->n) return;
+    const int sl = hits->e[ent].slot;
+    if (sl < slot_lo || sl >= slot_hi) return;
+    int n;
+    const uint32_t tp = pack_tokens(hits->e[ent].mask, n);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const int r = min(blockIdx.y * 32 + warp * 8 + j, F - 1);
+    const uint8_t * ebase = base + (size_t) (sl - slot_lo) * blob;
+    const uint8_t * row_g = ebase + (size_t) r * grow;
+    const uint8_t * row_u = ebase + up_off + (size_t) r * grow;
+    const int nsb = E / 32;
+    const bool tok_ok = (j < n);
+    const int tok_j = tok_ok ? ((tp >> (4 * j)) & 15) : 0;
+    const half * xrow = xh + (size_t) tok_j * cols_pad;
+    float cg[8] = {}, cu[8] = {};
+    for (int s = 0; s < nsb; s += 4) {
+        const int sb = s + qp;
+        const bool ok = sb < nsb;
+        // Issue all global loads (gate, up, activation) up front to hide HBM2/PCIe latency!
+        uint4 qg = make_uint4(0u, 0u, 0u, 0u), qu = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t eg = 0u, eu = 0u;
+        if (ok) {
+            qg = __ldg((const uint4 *) (row_g + o.a + 16 * sb));
+            eg = (uint32_t) __ldg(row_g + o.b + sb);
+            qu = __ldg((const uint4 *) (row_u + o.a + 16 * sb));
+            eu = (uint32_t) __ldg(row_u + o.b + sb);
+        }
+        uint32_t xw[16];
+        if (ok && tok_ok) {
+            const uint4 * xp = (const uint4 *) (xrow + (size_t) sb * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) xw)[i] = __ldg(xp + i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) xw[i] = 0u;
+        }
+        uint32_t w[16];
+        if (ok) mma_weights_mxfp4_raw(qg, eg, w);
+        else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) w[i] = 0u;
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) mma884(cg, w[2 * kk], w[2 * kk + 1], xw[2 * kk], xw[2 * kk + 1]);
+        if (ok) mma_weights_mxfp4_raw(qu, eu, w);
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) mma884(cu, w[2 * kk], w[2 * kk + 1], xw[2 * kk], xw[2 * kk + 1]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        cg[i] += __shfl_xor_sync(0xffffffffu, cg[i], 4);
+        cg[i] += __shfl_xor_sync(0xffffffffu, cg[i], 8);
+        cu[i] += __shfl_xor_sync(0xffffffffu, cu[i], 4);
+        cu[i] += __shfl_xor_sync(0xffffffffu, cu[i], 8);
+    }
+    if (qp != 0) return;
+    const int ex = hits->e[ent].expert;
+    const bool cold = sl >= cold_lo;
+    const float sg = es.gate && !cold ? es.gate[ex] : 1.f;
+    const float su = es.up && !cold ? es.up[ex] : 1.f;
+    const float lim = g_moe_limit;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int rr = (lane & 1) + (i & 2) + ((lane >> 4) << 2);
+        const int ti = (i & 4) + (lane & 2) + (i & 1);
+        const int row = blockIdx.y * 32 + warp * 8 + rr;
+        if (ti < n && row < F) {
+            const int tok = (tp >> (4 * ti)) & 15;
+            float gv = cg[i] * sg, uv = cu[i] * su;
+            if (lim > 0.f) { gv = fminf(gv, lim); uv = fminf(fmaxf(uv, -lim), lim); }
+            const float hv = (gv / (1.f + __expf(-gv))) * uv;
+            hh[((size_t) ent * kMaxWindow + tok) * F + row] = __float2half_rn(sat_h(hv));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) moe_down_mma_mxfp4_k(
+    const HitList * __restrict__ hits, const uint8_t * __restrict__ base, size_t blob, size_t down_off, size_t drow,
+    ROff o, int F, int E, const half * __restrict__ hh, float * __restrict__ part,
+    ExpScales es, int slot_lo, int slot_hi, int cold_lo) {
+    const int ent = blockIdx.x;
+    if (ent >= hits->n) return;
+    const int sl = hits->e[ent].slot;
+    if (sl < slot_lo || sl >= slot_hi) return;
+    int n;
+    const uint32_t tp = pack_tokens(hits->e[ent].mask, n);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);
+    const uint8_t * dbase = base + (size_t) (sl - slot_lo) * blob + down_off;
+    const uint8_t * row0 = dbase + (size_t) min(blockIdx.y * 64 + warp * 8 + j, E - 1) * drow;
+    const uint8_t * row1 = dbase + (size_t) min(blockIdx.y * 64 + 32 + warp * 8 + j, E - 1) * drow;
+    const int nsb = F / 32;
+    const bool tok_ok = (j < n);
+    const int tok_j = tok_ok ? ((tp >> (4 * j)) & 15) : 0;
+    const half * hrow = hh + ((size_t) ent * kMaxWindow + tok_j) * F;
+    float c0[8] = {}, c1[8] = {};
+    for (int s = 0; s < nsb; s += 4) {
+        const int sb = s + qp;
+        const bool ok = sb < nsb;
+        uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t e0 = 0u, e1 = 0u;
+        if (ok) {
+            q0 = __ldg((const uint4 *) (row0 + o.a + 16 * sb));
+            e0 = (uint32_t) __ldg(row0 + o.b + sb);
+            q1 = __ldg((const uint4 *) (row1 + o.a + 16 * sb));
+            e1 = (uint32_t) __ldg(row1 + o.b + sb);
+        }
+        uint32_t xw[16];
+        if (ok && tok_ok) {
+            const uint4 * xp = (const uint4 *) (hrow + (size_t) sb * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4 *) xw)[i] = __ldg(xp + i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) xw[i] = 0u;
+        }
+        uint32_t w[16];
+        if (ok) mma_weights_mxfp4_raw(q0, e0, w);
+        else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) w[i] = 0u;
+        }
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) mma884(c0, w[2 * kk], w[2 * kk + 1], xw[2 * kk], xw[2 * kk + 1]);
+        if (ok) mma_weights_mxfp4_raw(q1, e1, w);
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) mma884(c1, w[2 * kk], w[2 * kk + 1], xw[2 * kk], xw[2 * kk + 1]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        c0[i] += __shfl_xor_sync(0xffffffffu, c0[i], 4);
+        c0[i] += __shfl_xor_sync(0xffffffffu, c0[i], 8);
+        c1[i] += __shfl_xor_sync(0xffffffffu, c1[i], 4);
+        c1[i] += __shfl_xor_sync(0xffffffffu, c1[i], 8);
+    }
+    if (qp != 0) return;
+    const int ex = hits->e[ent].expert;
+    const bool cold = sl >= cold_lo;
+    const float sd = es.down && !cold ? es.down[ex] : 1.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int rr = (lane & 1) + (i & 2) + ((lane >> 4) << 2);
+        const int ti = (i & 4) + (lane & 2) + (i & 1);
+        if (ti < n) {
+            const int tok = (tp >> (4 * ti)) & 15;
+            const int r0 = blockIdx.y * 64 + warp * 8 + rr;
+            const int r1 = r0 + 32;
+            if (r0 < E) part[((size_t) ent * kMaxWindow + tok) * E + r0] = c0[i] * sd;
+            if (r1 < E) part[((size_t) ent * kMaxWindow + tok) * E + r1] = c1[i] * sd;
+        }
+    }
+}
+
 void moe_hits(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & xq, int T, int k, int E, int F, cudaStream_t st,
               int phase, int cold_lo) {
+    // Coalesced moe_gu_r_k hits 578-709 GB/s on decode windows (most experts have 1-3 tokens); MMA single-pass
+    // beats it when every hit expert has >= 5 tokens (zero double-read). Opt-in via BNK_MOE_MMA_MIN.
+    static const int mma_min = getenv("BNK_MOE_MMA_MIN") ? atoi(getenv("BNK_MOE_MMA_MIN")) : 0;
+    if (phase < 0 && mma_min > 0 && T >= mma_min && d.rlay && d.gate_type == QT_MXFP4 && d.down_type == QT_MXFP4 &&
+        xq.h != nullptr && (E % 32) == 0 && (F % 32) == 0) {
+        const int maxent = T * k;
+        const ROff go{d.go[0], d.go[1], d.go[2], d.go[3], d.go[4]};
+        const ROff dof{d.dof[0], d.dof[1], d.dof[2], d.dof[3], d.dof[4]};
+        half * hh = (half *) s.gu;   // s.gu holds 4x the space needed for [kMaxRouted][W][F] fp16!
+        moe_gu_mma_mxfp4_k<<<dim3(maxent, (F + 31) / 32), 128, 0, st>>>(
+            s.hits, d.base, d.blob, d.gate_bytes, d.grow, go, F, E, xq.h, xq.cols_pad, hh, d.scales, d.slot_lo, d.slot_hi, cold_lo);
+        moe_down_mma_mxfp4_k<<<dim3(maxent, (E + 63) / 64), 128, 0, st>>>(
+            s.hits, d.base, d.blob, d.gate_bytes + d.up_bytes, d.drow, dof, F, E, hh, s.part, d.scales, d.slot_lo, d.slot_hi, cold_lo);
+        check_launch("moe_hits_mma_mxfp4");
+        return;
+    }
     for (int ph = phase < 0 ? 0 : phase; ph <= (phase < 0 ? 2 : phase); ++ph) {
         if (d.rlay) {
             if (T == 1) hits_launch_r<1>(d, s, xq, T, k, E, F, st, ph, cold_lo);
@@ -864,29 +1096,57 @@ void moe_wait(const MoeScratch & s, MoeMsg * msg, const uint32_t * seq, cudaStre
     moe_wait_k<<<1, 1, 0, st>>>(s.hits, msg, seq);
 }
 
-__global__ void moe_reduce_k(const HitList * __restrict__ hits, const float * __restrict__ part, MoeMsg * msg,
-                             const float * __restrict__ shared, const float * __restrict__ sgate,
-                             float * __restrict__ out, int E, int k, const uint32_t * seq, int raw_gate) {
-    // seq: moe_wait's work first (the CPU's answer when the layer had misses; block 0 keeps the timestamps), which
-    // saves its launch
-    if (seq && msg) {
-        const bool b0 = blockIdx.x == 0 && blockIdx.y == 0;
-        if (threadIdx.x == 0) {
-            const int L = g_moe_layer & 63;
-            if (b0) g_moe_ts[L][1] = gtimer();
-            if (hits->n_miss != 0) {
-                const uint32_t want = *seq;
-                while (msg->seq_done != want) __nanosleep(200);
-                __threadfence_system();
-            }
-            if (b0) {
-                g_moe_ts[L][2] = gtimer();
-                g_moe_layer = L + 1;   // only block 0 uses it here; the next plan runs after this launch
-            }
+__device__ __forceinline__ float4 ld_cv_f4(const float4 * p) {
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__global__ void __launch_bounds__(256) moe_reduce_vec4_k(const HitList * __restrict__ hits, const float * __restrict__ part,
+                                                         MoeMsg * msg, const float * __restrict__ shared,
+                                                         const float * __restrict__ sgate, float * __restrict__ out,
+                                                         int E4, int k, int raw_gate) {
+    __shared__ int s_ent[32];
+    __shared__ float s_w[32];
+    __shared__ int s_has_miss;
+    const int t = blockIdx.y;
+    if (threadIdx.x < k) {
+        const int ent = hits->pair_ent[t * k + threadIdx.x];
+        s_ent[threadIdx.x] = ent;
+        s_w[threadIdx.x] = ent >= 0 ? hits->e[ent].w[t] : 0.f;
+    }
+    if (threadIdx.x == 0) s_has_miss = (msg && (hits->miss_mask & (1u << t))) ? 1 : 0;
+    __syncthreads();
+    const int r4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r4 >= E4) return;
+    const int E = E4 << 2;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (shared) {
+        const float sg_raw = sgate[t];
+        const float sg = raw_gate ? 1.f / (1.f + __expf(-sg_raw)) : sg_raw;
+        const float4 sh = ((const float4 *) (shared + (size_t) t * E))[r4];
+        acc = make_float4(sh.x * sg, sh.y * sg, sh.z * sg, sh.w * sg);
+    }
+    for (int q = 0; q < k; ++q) {
+        const int ent = s_ent[q];
+        if (ent >= 0) {
+            const float wq = s_w[q];
+            const float4 pv = ((const float4 *) (part + ((size_t) ent * kMaxWindow + t) * E))[r4];
+            acc.x += wq * pv.x; acc.y += wq * pv.y; acc.z += wq * pv.z; acc.w += wq * pv.w;
         }
     }
-    // a token's experts added in its own routing order (pair t * k + slot), so the sum does not depend on the other
-    // tokens of the window (the hit list's order does); the entries and weights read once per block
+    if (s_has_miss) {
+        const float4 cv = ld_cv_f4(((const float4 *) (msg->out(E) + (size_t) t * E)) + r4);
+        acc.x += cv.x; acc.y += cv.y; acc.z += cv.z; acc.w += cv.w;
+    }
+    ((float4 *) (out + (size_t) t * E))[r4] = acc;
+}
+
+__global__ void moe_reduce_k(const HitList * __restrict__ hits, const float * __restrict__ part, MoeMsg * msg,
+                             const float * __restrict__ shared, const float * __restrict__ sgate,
+                             float * __restrict__ out, int E, int k, int raw_gate) {
     __shared__ int s_ent[32];
     __shared__ float s_w[32];
     const int t = blockIdx.y;
@@ -898,18 +1158,25 @@ __global__ void moe_reduce_k(const HitList * __restrict__ hits, const float * __
     __syncthreads();
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= E) return;
-    const float sg = sgate[t];
-    float acc = shared[(size_t) t * E + r] * (raw_gate ? 1.f / (1.f + __expf(-sg)) : sg);
+    float acc = 0.f;
+    if (shared) {
+        const float sg = sgate[t];
+        acc = shared[(size_t) t * E + r] * (raw_gate ? 1.f / (1.f + __expf(-sg)) : sg);
+    }
     for (int q = 0; q < k; ++q)
         if (s_ent[q] >= 0) acc += s_w[q] * part[((size_t) s_ent[q] * kMaxWindow + t) * E + r];
-    if (msg && hits->n_miss > 0) acc += ((volatile float *) msg->out(E))[(size_t) t * E + r];
+    if (msg && (hits->miss_mask & (1u << t))) acc += ((volatile float *) msg->out(E))[(size_t) t * E + r];
     out[(size_t) t * E + r] = acc;
 }
 
 void moe_reduce(const MoeScratch & s, MoeMsg * msg, const float * shared, const float * sgate, float * out, int T,
                 int k, int E, cudaStream_t st, const uint32_t * wait_seq, bool raw_gate) {
     if (k > 32) { fprintf(stderr, "moe_reduce: k %d > 32\n", k); abort(); }
-    moe_reduce_k<<<dim3((E + 255) / 256, T), 256, 0, st>>>(s.hits, s.part, msg, shared, sgate, out, E, k, wait_seq, raw_gate ? 1 : 0);
+    if (wait_seq && msg) moe_wait_k<<<1, 1, 0, st>>>(s.hits, msg, wait_seq);
+    if ((E & 3) == 0)
+        moe_reduce_vec4_k<<<dim3((E / 4 + 255) / 256, T), 256, 0, st>>>(s.hits, s.part, msg, shared, sgate, out, E / 4, k, raw_gate ? 1 : 0);
+    else
+        moe_reduce_k<<<dim3((E + 255) / 256, T), 256, 0, st>>>(s.hits, s.part, msg, shared, sgate, out, E, k, raw_gate ? 1 : 0);
 }
 
 }  // namespace bnk

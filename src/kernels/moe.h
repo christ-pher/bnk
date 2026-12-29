@@ -22,6 +22,8 @@ struct alignas(64) MoeMsg {
     uint32_t pad1[15];
     int32_t n_miss;
     int32_t T;
+    int32_t x_fmt;   // 0 = fp32 [kMaxWindow][E], 1 = pair-interleaved sep Q8_0 (xq | xd | xs12)
+    int32_t pad2;
     int32_t miss_t[kMaxRouted];
     int32_t miss_e[kMaxRouted];
     float miss_w[kMaxRouted];
@@ -39,7 +41,8 @@ struct HitEntry {
 struct HitList {
     int32_t n;
     int32_t n_miss;           // copy of the mailbox's, so device kernels need not read host memory
-    int32_t pad[2];
+    uint32_t miss_mask;       // bit t set iff token t has >= 1 missed expert
+    int32_t pad;
     HitEntry e[kMaxRouted];
     int32_t pair_ent[kMaxRouted];   // routed pair (t * k + slot) -> its hit entry, -1 for a miss (moe_reduce adds a
                                     // token's experts in its own routing order, whatever else the window holds)
@@ -101,9 +104,12 @@ void moe_route_plan(const float * logits, int n_exp, float w_scale, int32_t * id
                     const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg, const float * x, int E, const uint32_t * seq,
                     uint32_t * counts_layer, cudaStream_t st);
 // DeepSeek-V4's routing (ds_route) and moe_plan in one launch (T <= 8, n_exp <= 512)
+// When `act` is non-null (and E % 64 == 0), writes pre-quantized pair-interleaved Q8_0 (xq | xd | xs12) ONLY for
+// missed tokens into `msg->x()` (3.2-4.5x less PCIe D2H traffic and 0 CPU quantization overhead).
 void moe_route_plan_ds(const float * logits, const float * bias, int n_exp, int k, float scale, bool norm, int32_t * ids,
                        float * w, int T, const MoeLayerDesc & d, MoeScratch & s, MoeMsg * msg, const float * x, int E,
-                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs = HostShare{});
+                       const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st, HostShare hs = HostShare{},
+                       const ActQ8 * act = nullptr);
 // Builds the hit list and the CPU request (mailbox `msg`, host-mapped), then signals seq.
 void moe_plan(const int32_t * ids, const float * w, int T, int k, const MoeLayerDesc & d, MoeScratch & s,
               MoeMsg * msg, const float * x, int E, const uint32_t * seq, uint32_t * counts_layer, cudaStream_t st);
@@ -168,12 +174,17 @@ struct TcBlock {
     int32_t item, t0;
 };
 constexpr int kTcNarrowTile = 16;
+constexpr int kTcMidTile = 32;
 constexpr int kTcTile = 64;   // tokens per block
-// Narrow mode is valid only when every listed item fits in 16 tokens and has one block at offset zero.
+// tile_mode: 0 = 64-tok wide (or narrow=true -> 16-tok), 1 = 16-tok narrow (2 blk/SM), 2 = 32-tok mid (2 blk/SM).
 void moe_tc_gu(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * x,
                int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st, bool narrow = false);
 void moe_tc_down(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * h,
                  half * D, int E, int F, cudaStream_t st, bool narrow = false);
+void moe_tc_gu_tile(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * x,
+                    int64_t ldx, const int32_t * perm, half * h, int E, int F, cudaStream_t st, int tile);
+void moe_tc_down_tile(const TcItem * items, const TcBlock * blocks, int nblocks, const MoeLayerDesc & d, const half * h,
+                      half * D, int E, int F, cudaStream_t st, int tile);
 // Device-side TC planner for 100%-resident layers (n_exp <= 512): builds perm, inv, items, and blocks (with
 // TcBlock{-1, 0} sentinels past the used count) on the GPU with zero host sync.
 void moe_tc_plan(const int32_t * ids, int P, int k, int n_exp, const MoeLayerDesc & d, int32_t * perm, int32_t * inv,

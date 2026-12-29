@@ -20,6 +20,7 @@
 #include "cpu/kernels.h"
 #include "cpu/mdot.h"
 #include "ggml-cpu.h"
+#include "kernels/gemv.h"
 #include "kernels/rfmt_impl.h"
 
 namespace bnk {
@@ -559,12 +560,12 @@ struct RangeClaim {
     }
 };
 
-void CpuExpertPool::run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out) {
-    run(*m_, *st_, il, T, x, tasks, out);
+void CpuExpertPool::run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out, int x_fmt) {
+    run(*m_, *st_, il, T, x, tasks, out, x_fmt);
 }
 
 void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, const float * x, const std::vector<ExpertTask> & tasks,
-                        float * out) {
+                        float * out, int x_fmt) {
     std::lock_guard<std::mutex> lk(mu_);
     const double t0 = now_ms();
     const Config & c = m.cfg;
@@ -667,10 +668,22 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
             xq_.resize(xrow * nu);
         }
     }
-    // For small decode/verify windows (nu <= 8, T <= 8), quantize inline on thread 0 and zero `out` per output-row
-    // slice inside Phase 2 -> eliminates a full 24-core SpinPool barrier per layer (40 fewer barriers/round!).
+    const bool prequant = (x_fmt == 1 && sep_mx && (E & 63) == 0);
+    const int8_t * pq_in = prequant ? (const int8_t *) x : nullptr;
+    const float * pd_in = prequant ? (const float *) (pq_in + (size_t) kMaxWindow * E) : nullptr;
+    const int32_t * ps12_in = prequant ? (const int32_t *) (pd_in + (size_t) kMaxWindow * nsb_E) : nullptr;
+    // For small decode/verify windows (nu <= 8, T <= 8), quantize inline on thread 0 (or skip completely when
+    // prequantized on GPU!) and zero `out` per output-row slice inside Phase 2 -> eliminates a full 24-core barrier.
     const bool inline_p0 = (nu <= 8 && T <= 8);
-    if (inline_p0) {
+    if (prequant) {
+        if (!inline_p0) {
+            pool_->run([&](int part, int nparts) {
+                int b, e;
+                split(T, part, nparts, b, e);
+                if (e > b) memset(out + (size_t) b * E, 0, sizeof(float) * (size_t) (e - b) * E);
+            });
+        }
+    } else if (inline_p0) {
         if (sep_any) {
             for (int u = 0; u < nu; ++u)
                 quantize_sep_q8_0(x + (size_t) tok_used[u] * E, E, xq_sep_.data() + (size_t) u * E,
@@ -698,8 +711,10 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
 
     const double tq = now_ms();
     // phase 1: fused 64-row (gate + up + AVX2 SwiGLU + pair-interleaved Q8_0 quantize in L1!) across all 24 cores
-    // when sep_mx has >= 3 expert groups (zero gu_ writeback, zero single-threaded SwiGLU tail!).
-    const bool fused_p1 = sep_mx && (F % 64) == 0 && ng >= 3 && nt <= 16;
+    // whenever sep_mx has >= 2 expert groups and each group has <= 16 tokens (zero gu_ writeback, zero SwiGLU tail!).
+    int max_n = 0;
+    for (int gi = 0; gi < ng; ++gi) max_n = std::max(max_n, (int) groups_[gi].size());
+    const bool fused_p1 = sep_mx && (F % 64) == 0 && ng >= 2 && max_n <= 16;
     if (fused_p1) {
         const int nb64 = F / 64;
         const int total_blks = ng * nb64;
@@ -724,26 +739,42 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                     const float sg = L.exp_sgate.empty() ? 1.f : L.exp_sgate[ex0];
                     const float su = L.exp_sup.empty() ? 1.f : L.exp_sup[ex0];
                     for (int k = 0; k < n; ++k) {
-                        const int slot = tok_slot_[tasks[grp[k]].t];
-                        aqp[k] = xq_sep_.data() + (size_t) slot * E;
-                        adp[k] = xd_sep_.data() + (size_t) slot * nsb_E;
-                        asp[k] = xs12_sep_.data() + (size_t) slot * nsb_E;
+                        if (prequant) {
+                            const int tok = tasks[grp[k]].t;
+                            aqp[k] = pq_in + (size_t) tok * E;
+                            adp[k] = pd_in + (size_t) tok * nsb_E;
+                            asp[k] = ps12_in + (size_t) tok * nsb_E;
+                        } else {
+                            const int slot = tok_slot_[tasks[grp[k]].t];
+                            aqp[k] = xq_sep_.data() + (size_t) slot * E;
+                            adp[k] = xd_sep_.data() + (size_t) slot * nsb_E;
+                            asp[k] = xs12_sep_.data() + (size_t) slot * nsb_E;
+                        }
                     }
                     const uint8_t * wg = blob + (size_t) r0 * grow;
                     const uint8_t * wu = blob + gbytes + (size_t) r0 * urow;
-                    if (n <= 4) {
+                    if (n == 1) {
                         for (int j = 0; j < 64; j += 4) {
-                            mdot_sep_mxfp4_4rows(E, wg + (size_t) j * grow, grow, gl.off_b, aqp, adp, asp, n, vals, vals2, vals3, vals4);
-                            for (int k = 0; k < n; ++k) { g64[k][j] = vals[k]; g64[k][j + 1] = vals2[k]; g64[k][j + 2] = vals3[k]; g64[k][j + 3] = vals4[k]; }
-                            mdot_sep_mxfp4_4rows(E, wu + (size_t) j * urow, urow, gl.off_b, aqp, adp, asp, n, vals, vals2, vals3, vals4);
-                            for (int k = 0; k < n; ++k) { u64[k][j] = vals[k]; u64[k][j + 1] = vals2[k]; u64[k][j + 2] = vals3[k]; u64[k][j + 3] = vals4[k]; }
+                            mdot_sep_mxfp4_4rows(E, wg + (size_t) j * grow, grow, gl.off_b, aqp, adp, asp, 1, vals, vals2, vals3, vals4);
+                            g64[0][j] = vals[0]; g64[0][j + 1] = vals2[0]; g64[0][j + 2] = vals3[0]; g64[0][j + 3] = vals4[0];
+                            mdot_sep_mxfp4_4rows(E, wu + (size_t) j * urow, urow, gl.off_b, aqp, adp, asp, 1, vals, vals2, vals3, vals4);
+                            u64[0][j] = vals[0]; u64[0][j + 1] = vals2[0]; u64[0][j + 2] = vals3[0]; u64[0][j + 3] = vals4[0];
+                        }
+                    } else if (n == 2) {
+                        for (int j = 0; j < 64; j += 2) {
+                            mdot_sep_mxfp4_2rows(E, wg + (size_t) j * grow, wg + (size_t) (j + 1) * grow, gl.off_b, aqp, adp, 2, vals, vals2, asp);
+                            g64[0][j] = vals[0]; g64[0][j + 1] = vals2[0];
+                            g64[1][j] = vals[1]; g64[1][j + 1] = vals2[1];
+                            mdot_sep_mxfp4_2rows(E, wu + (size_t) j * urow, wu + (size_t) (j + 1) * urow, gl.off_b, aqp, adp, 2, vals, vals2, asp);
+                            u64[0][j] = vals[0]; u64[0][j + 1] = vals2[0];
+                            u64[1][j] = vals[1]; u64[1][j + 1] = vals2[1];
                         }
                     } else {
-                        for (int j = 0; j < 64; j += 2) {
-                            mdot_sep_mxfp4_2rows(E, wg + (size_t) j * grow, wg + (size_t) (j + 1) * grow, gl.off_b, aqp, adp, n, vals, vals2, asp);
-                            for (int k = 0; k < n; ++k) { g64[k][j] = vals[k]; g64[k][j + 1] = vals2[k]; }
-                            mdot_sep_mxfp4_2rows(E, wu + (size_t) j * urow, wu + (size_t) (j + 1) * urow, gl.off_b, aqp, adp, n, vals, vals2, asp);
-                            for (int k = 0; k < n; ++k) { u64[k][j] = vals[k]; u64[k][j + 1] = vals2[k]; }
+                        for (int j = 0; j < 64; ++j) {
+                            mdot_sep_mxfp4(E, wg + (size_t) j * grow, gl.off_b, aqp, adp, n, vals, asp);
+                            for (int k = 0; k < n; ++k) g64[k][j] = vals[k];
+                            mdot_sep_mxfp4(E, wu + (size_t) j * urow, gl.off_b, aqp, adp, n, vals, asp);
+                            for (int k = 0; k < n; ++k) u64[k][j] = vals[k];
                         }
                     }
                     for (int k = 0; k < n; ++k) {
@@ -789,10 +820,17 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
             const uint8_t * blob = st.blob(il, tasks[grp[0]].expert);
             if (sep_any) {
                 for (int k = 0; k < n; ++k) {
-                    const int slot = tok_slot_[tasks[grp[k]].t];
-                    aqp[k] = xq_sep_.data() + (size_t) slot * E;
-                    adp[k] = xd_sep_.data() + (size_t) slot * nsb_E;
-                    if (sep_mx) asp[k] = xs12_sep_.data() + (size_t) slot * nsb_E;
+                    if (prequant) {
+                        const int tok = tasks[grp[k]].t;
+                        aqp[k] = pq_in + (size_t) tok * E;
+                        adp[k] = pd_in + (size_t) tok * nsb_E;
+                        asp[k] = ps12_in + (size_t) tok * nsb_E;
+                    } else {
+                        const int slot = tok_slot_[tasks[grp[k]].t];
+                        aqp[k] = xq_sep_.data() + (size_t) slot * E;
+                        adp[k] = xd_sep_.data() + (size_t) slot * nsb_E;
+                        if (sep_mx) asp[k] = xs12_sep_.data() + (size_t) slot * nsb_E;
+                    }
                 }
                 thread_local std::vector<float> vals2v, vals3v, vals4v;
                 if (sep_mx && (int) vals2v.size() < n) { vals2v.resize(n); vals3v.resize(n); vals4v.resize(n); }
@@ -876,7 +914,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
       int b, e;
       for (bool first = true; claim2.next(part, nparts, first, b, e); first = false) {
         if (inline_p0) {
-            for (int t = 0; t < T; ++t) memset(out + (size_t) t * E + b, 0, sizeof(float) * (size_t) (e - b));
+            for (int t = 0; t < T; ++t)
+                if (!prequant || tok_slot_[t] >= 0) memset(out + (size_t) t * E + b, 0, sizeof(float) * (size_t) (e - b));
         }
         thread_local std::vector<const void *> hsv;
         thread_local std::vector<const int8_t *> hqv;

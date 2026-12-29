@@ -302,7 +302,8 @@ void ds_hc_pre_norm_q(const float * res, const float * pre, const float * w, flo
 }
 
 template <int HC>
-__global__ void hc_post_k(const float * x, float * res, const float * post, const float * comb, int E) {
+__global__ void hc_post_k(const float * __restrict__ x, float * __restrict__ res, const float * __restrict__ post,
+                          const float * __restrict__ comb, int E) {
     const int t = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= E) return;
     float old[HC];
@@ -317,9 +318,31 @@ __global__ void hc_post_k(const float * x, float * res, const float * post, cons
         res[((int64_t) t * HC + k) * E + e] = v;
     }
 }
+template <int HC>
+__global__ void hc_post_vec4_k(const float * __restrict__ x, float * __restrict__ res, const float * __restrict__ post,
+                               const float * __restrict__ comb, int E4) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= E4) return;
+    float4 old[HC];
+#pragma unroll
+    for (int j = 0; j < HC; ++j) old[j] = ((const float4 *) (res + ((int64_t) t * HC + j) * (E4 * 4)))[i];
+    const float4 xv = ((const float4 *) (x + (int64_t) t * (E4 * 4)))[i];
+#pragma unroll
+    for (int k = 0; k < HC; ++k) {
+        const float pk = post[t * HC + k];
+        float4 v = make_float4(pk * xv.x, pk * xv.y, pk * xv.z, pk * xv.w);
+#pragma unroll
+        for (int j = 0; j < HC; ++j) {
+            const float cjk = comb[(t * HC + j) * HC + k];
+            v.x += cjk * old[j].x; v.y += cjk * old[j].y; v.z += cjk * old[j].z; v.w += cjk * old[j].w;
+        }
+        ((float4 *) (res + ((int64_t) t * HC + k) * (E4 * 4)))[i] = v;
+    }
+}
 void ds_hc_post(const float * x, float * res, const float * post, const float * comb, int T, int hc, int E, cudaStream_t s) {
     if (hc != 4) throw std::runtime_error("ds_hc_post: hc must be 4");
-    hc_post_k<4><<<dim3((E + 255) / 256, T), 256, 0, s>>>(x, res, post, comb, E);
+    if ((E & 3) == 0) hc_post_vec4_k<4><<<dim3((E / 4 + 255) / 256, T), 256, 0, s>>>(x, res, post, comb, E / 4);
+    else hc_post_k<4><<<dim3((E + 255) / 256, T), 256, 0, s>>>(x, res, post, comb, E);
 }
 
 __global__ void onehot_k(float * pre, int hc) { pre[blockIdx.x * hc + threadIdx.x] = threadIdx.x == 0 ? 1.f : 0.f; }
@@ -4487,19 +4510,35 @@ __global__ void spark_markov_argmax_p1_k(const float * __restrict__ logits, cons
     float best_v = -1e38f;
     int32_t best_i = 0;
     const int v4 = V & ~3;
-    for (int i = (blockIdx.x * T + tid) * 4; i < v4; i += stride * 4) {
-        const float4 lg = *(const float4 *) (logits + i);
-        const float4 bi = *(const float4 *) (bias + i);
-        const float s0 = lg.x + bi.x, s1 = lg.y + bi.y, s2 = lg.z + bi.z, s3 = lg.w + bi.w;
-        if (s0 > best_v) { best_v = s0; best_i = i; }
-        if (s1 > best_v) { best_v = s1; best_i = i + 1; }
-        if (s2 > best_v) { best_v = s2; best_i = i + 2; }
-        if (s3 > best_v) { best_v = s3; best_i = i + 3; }
-    }
-    if (blockIdx.x == 0) {
-        for (int i = v4 + tid; i < V; i += T) {
-            const float s = logits[i] + bias[i];
-            if (s > best_v) { best_v = s; best_i = i; }
+    if (bias) {
+        for (int i = (blockIdx.x * T + tid) * 4; i < v4; i += stride * 4) {
+            const float4 lg = *(const float4 *) (logits + i);
+            const float4 bi = *(const float4 *) (bias + i);
+            const float s0 = lg.x + bi.x, s1 = lg.y + bi.y, s2 = lg.z + bi.z, s3 = lg.w + bi.w;
+            if (s0 > best_v) { best_v = s0; best_i = i; }
+            if (s1 > best_v) { best_v = s1; best_i = i + 1; }
+            if (s2 > best_v) { best_v = s2; best_i = i + 2; }
+            if (s3 > best_v) { best_v = s3; best_i = i + 3; }
+        }
+        if (blockIdx.x == 0) {
+            for (int i = v4 + tid; i < V; i += T) {
+                const float s = logits[i] + bias[i];
+                if (s > best_v) { best_v = s; best_i = i; }
+            }
+        }
+    } else {
+        for (int i = (blockIdx.x * T + tid) * 4; i < v4; i += stride * 4) {
+            const float4 lg = *(const float4 *) (logits + i);
+            if (lg.x > best_v) { best_v = lg.x; best_i = i; }
+            if (lg.y > best_v) { best_v = lg.y; best_i = i + 1; }
+            if (lg.z > best_v) { best_v = lg.z; best_i = i + 2; }
+            if (lg.w > best_v) { best_v = lg.w; best_i = i + 3; }
+        }
+        if (blockIdx.x == 0) {
+            for (int i = v4 + tid; i < V; i += T) {
+                const float s = logits[i];
+                if (s > best_v) { best_v = s; best_i = i; }
+            }
         }
     }
 #pragma unroll
@@ -4559,6 +4598,66 @@ void ds_spark_markov_argmax(const float * logits, const float * bias, int V, int
     constexpr int kBlocks = 80;
     spark_markov_argmax_p1_k<<<kBlocks, 256, 0, s>>>(logits, bias, V, part_val, part_idx);
     spark_markov_argmax_p2_k<<<1, 128, 0, s>>>(part_val, part_idx, kBlocks, out_tok, next_id);
+}
+
+// Single-block exact double-precision top-K softmax + draw for CUDA-graphed stochastic DSpark Markov chain.
+__global__ void spark_markov_sample_k(const int32_t * __restrict__ ids, const float * __restrict__ vals, int K,
+                                      const float * __restrict__ inv_temp_p, const float * __restrict__ u_p,
+                                      int32_t * __restrict__ out_tok, int32_t * __restrict__ next_id,
+                                      float * __restrict__ out_probs) {
+    __shared__ float s_val[64];
+    __shared__ double s_exp[64];
+    const int tid = threadIdx.x;
+    if (tid < K) s_val[tid] = vals[tid];
+    __syncthreads();
+    if (tid == 0) {
+        float top = s_val[0];
+        for (int j = 1; j < K; ++j) if (s_val[j] > top) top = s_val[j];
+        const double inv = (double) (*inv_temp_p);
+        double z = 0.0;
+        for (int j = 0; j < K; ++j) {
+            const double e = exp(((double) s_val[j] - (double) top) * inv);
+            s_exp[j] = e;
+            z += e;
+        }
+        const double inv_z = 1.0 / z;
+        for (int j = 0; j < K; ++j) out_probs[j] = (float) (s_exp[j] * inv_z);
+        const double thresh = (double) (*u_p) * z;
+        double acc = 0.0;
+        int pick = K - 1;
+        for (int j = 0; j < K; ++j) {
+            acc += s_exp[j];
+            if (acc >= thresh) { pick = j; break; }
+        }
+        const int32_t tok = ids[pick];
+        if (out_tok) *out_tok = tok;
+        if (next_id) *next_id = tok;
+    }
+}
+
+void ds_spark_markov_sample(const int32_t * ids, const float * vals, int K, const float * inv_temp, const float * u,
+                            int32_t * out_tok, int32_t * next_id, float * out_probs, cudaStream_t s) {
+    spark_markov_sample_k<<<1, 64, 0, s>>>(ids, vals, K, inv_temp, u, out_tok, next_id, out_probs);
+}
+
+__global__ void spark_gather_ring_k(const float * __restrict__ ring, const int32_t * __restrict__ pos0_p, int nslots,
+                                    int64_t cols, float * __restrict__ out) {
+    const int i = blockIdx.y;
+    const int slot = (*pos0_p + i) % nslots;
+    const float * src = ring + (int64_t) slot * cols;
+    float * dst = out + (int64_t) i * cols;
+    const int64_t c4 = cols >> 2;
+    const float4 * s4 = (const float4 *) src;
+    float4 * d4 = (float4 *) dst;
+    for (int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; j < c4; j += (int64_t) gridDim.x * blockDim.x)
+        d4[j] = s4[j];
+}
+
+void ds_spark_gather_ring(const float * ring, const int32_t * pos0, int nslots, int m, int64_t cols, float * out,
+                          cudaStream_t s) {
+    if (m <= 0) return;
+    const int bx = (int) std::min<int64_t>((cols / 4 + 255) / 256, 256);
+    spark_gather_ring_k<<<dim3(bx, m), 256, 0, s>>>(ring, pos0, nslots, cols, out);
 }
 
 __global__ void spark_conf_k(const float * __restrict__ mixed_row, const float * __restrict__ w1_row,

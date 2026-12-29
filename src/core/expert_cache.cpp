@@ -2,6 +2,7 @@
 #include "core/gguf_model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,9 +57,10 @@ bool save_resident(const std::string & path, const Ranking & r, int n_layer, int
 
 Ranking warm_ranking(const std::string & counts_path, int n_layer, int n_expert, bool * warm) {
     if (warm) *warm = false;
-    Ranking counts = load_ranking(counts_path, n_layer, n_expert);
-    static const bool on = !getenv("BNK_WARM_START") || atoi(getenv("BNK_WARM_START")) != 0;
-    if (!on || counts_path.empty()) return counts;
+    const std::vector<uint32_t> cvec = counts_path.empty() ? std::vector<uint32_t>{} : load_counts(counts_path, n_layer, n_expert);
+    Ranking counts = cvec.empty() ? Ranking{} : ranking_from_counts(cvec, n_layer, n_expert);
+    static const int warm_mode = getenv("BNK_WARM_START") ? atoi(getenv("BNK_WARM_START")) : 1;
+    if (warm_mode == 0 || counts_path.empty()) return counts;
     Ranking r = load_resident(resident_path(counts_path), n_layer, n_expert);
     if (r.empty()) return counts;
     if (warm) *warm = true;
@@ -306,10 +308,77 @@ size_t ExpertCache::bytes() const {
     return b + cold_bytes_;
 }
 
+static constexpr float kCacheNFast = 450.f;     // ~75 tokens x 6 experts: fast local working set
+static constexpr float kCacheNSlow = 16000.f;   // ~2700 tokens x 6 experts: long-term global frequency
+static constexpr float kCacheWFast = 0.65f;     // responsive local-shift weight while keeping long-term memory
+
 float ExpertCache::value(int il, int e) const {
     const size_t i = (size_t) il * n_expert_ + e;
     const float r = rank_value_.empty() ? 0.f : rank_value_[i];
-    return score_.empty() ? r : score_[i] + 1e-3f * r;  // routing frequency, the initial ranking breaking ties
+    if (score_.empty()) return r;
+    if (dual_scores_ && !slow_score_.empty())
+        return (slow_score_[i] / kCacheNSlow) + kCacheWFast * (score_[i] / kCacheNFast) + 1e-6f * r;
+    return score_[i] + 1e-3f * r;  // legacy routing frequency, the initial ranking breaking ties
+}
+
+void ExpertCache::seed_counts(const std::vector<uint32_t> & counts) {
+    dual_scores_ = env_int("BNK_CACHE_DUAL", 0) != 0;
+    if (!dual_scores_ || counts.size() < (size_t) n_layer_ * n_expert_) return;
+    const size_t NN = (size_t) n_layer_ * n_expert_;
+    score_.assign(NN, 0.f);
+    slow_score_.assign(NN, 0.f);
+    // Respect the loaded warm resident set: anchor resident experts to at least the layer's average resident prior
+    // so historical BNKC counts never trigger churn against a live BNKR working set, while still providing relative
+    // ordering among cold/resident experts.
+    const float res_floor = kCacheNSlow / (float) std::max(1, n_expert_);
+    for (int il = 0; il < n_layer_; ++il) {
+        const uint32_t * lc = counts.data() + (size_t) il * n_expert_;
+        double tot = 0.0;
+        for (int e = 0; e < n_expert_; ++e) tot += (double) lc[e];
+        const double inv = tot > 0.0 ? (1.0 / tot) : 0.0;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) il * n_expert_ + e;
+            const float seeded = (float) ((double) lc[e] * inv * kCacheNSlow);
+            const bool is_res = !slot_of_host_.empty() && slot_of_host_[i] >= 0;
+            slow_score_[i] = is_res ? std::max(seeded, res_floor) : std::min(seeded, res_floor * 0.75f);
+            score_[i] = 0.f;
+        }
+    }
+}
+
+void ExpertCache::ingest_prompt_counts(const std::vector<uint32_t> & counts) {
+    if (counts.size() < (size_t) n_layer_ * n_expert_) return;
+    const size_t NN = (size_t) n_layer_ * n_expert_;
+    if (score_.size() != NN) score_.assign(NN, 0.f);
+    if (dual_scores_ && slow_score_.size() != NN) slow_score_.assign(NN, 0.f);
+    for (int il = l0_; il < l1_; ++il) {
+        const uint32_t * lc = counts.data() + (size_t) il * n_expert_;
+        uint64_t R = 0;
+        for (int e = 0; e < n_expert_; ++e) R += lc[e];
+        if (R == 0) continue;
+        if (dual_scores_) {
+            // Feed prompt counts into the fast window (capped to 1.5*kCacheNFast) and gently into slow_score_
+            // (capped to 1500 routings) so prompt-hot experts promote quickly without overwriting the long-term set.
+            const float R_fast = std::min((float) R, 1.5f * kCacheNFast);
+            const float fast_scale = R_fast / (float) R;
+            const float df = expf(-R_fast / kCacheNFast);
+            const float R_slow = std::min((float) R, 1500.f);
+            const float slow_scale = R_slow / (float) R;
+            const float ds = expf(-R_slow / kCacheNSlow);
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + e;
+                const float d = (float) lc[e];
+                score_[i] = score_[i] * df + d * fast_scale;
+                slow_score_[i] = slow_score_[i] * ds + d * slow_scale;
+            }
+        } else {
+            const float scale = std::min(1.f, 200.f / (float) R);
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + e;
+                score_[i] = score_[i] * 0.5f + (float) lc[e] * scale;
+            }
+        }
+    }
 }
 
 // Maps the experts whose swap copies finished (with `wait`, waits for every in-flight copy first).
@@ -352,39 +421,67 @@ void ExpertCache::adapt_init(int max_swaps) {
     }
     for (int i = swap_n_ - 1; i >= 0; --i) stage_free_.push_back(i);
     last_counts_.assign(NN, 0);
-    score_.assign(NN, 0.f);
+    dual_scores_ = env_int("BNK_CACHE_DUAL", 0) != 0;
+    if (score_.size() != NN) score_.assign(NN, 0.f);
+    if (dual_scores_ && slow_score_.size() != NN) {
+        slow_score_.assign(NN, 0.f);
+        // If no BNKC counts were seeded, give a mild tie-break prior from rank_value_
+        if (!rank_value_.empty())
+            for (size_t i = 0; i < NN; ++i) slow_score_[i] = rank_value_[i] * 12.f;
+    }
     busy_.assign(NN, 0);
 }
 
-// decayed routing frequency: what the cache follows
+// Dual-timescale routing-normalized EMA: invariant to verify window size T and immune to 2-hit cold thrashing.
 void ExpertCache::update_scores(const uint32_t * counts_dev, cudaStream_t s) {
     const size_t NN = (size_t) n_layer_ * n_expert_;
     CUDA_CHECK(cudaMemcpyAsync(counts_host_, counts_dev, NN * 4, cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
-    for (size_t i = 0; i < NN; ++i) {
-        const uint32_t v = counts_host_[i];
-        const uint32_t d = v - last_counts_[i];
-        score_[i] = score_[i] * 0.97f + (float) d;
-        last_counts_[i] = v;
+    if (!dual_scores_) {
+        for (size_t i = 0; i < NN; ++i) {
+            const uint32_t v = counts_host_[i];
+            const uint32_t d = v - last_counts_[i];
+            score_[i] = score_[i] * 0.97f + (float) d;
+            last_counts_[i] = v;
+        }
+        return;
+    }
+    for (int il = l0_; il < l1_; ++il) {
+        const size_t base = (size_t) il * n_expert_;
+        uint64_t R = 0;
+        for (int e = 0; e < n_expert_; ++e) R += (uint32_t) (counts_host_[base + e] - last_counts_[base + e]);
+        if (R == 0) continue;
+        const float df = expf(-(float) R / kCacheNFast);
+        const float ds = expf(-(float) R / kCacheNSlow);
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = base + e;
+            const uint32_t v = counts_host_[i];
+            const uint32_t d = v - last_counts_[i];
+            score_[i] = score_[i] * df + (float) d;
+            slow_score_[i] = slow_score_[i] * ds + (float) d;
+            last_counts_[i] = v;
+        }
     }
 }
 
 // per layer: the hottest non-resident expert vs the coldest resident one (an empty slot first), best gains first
 std::vector<ExpertCache::Cand> ExpertCache::plan_swaps() const {
     std::vector<Cand> cands;
-    for (int il = 0; il < n_layer_; ++il) {
+    for (int il = l0_; il < l1_; ++il) {
         if (slot_expert_[il].empty()) continue;
-        const float * sc = score_.data() + (size_t) il * n_expert_;
         int best = -1, worst_slot = -1;
-        float worst_v = 0.f;
-        for (int e = 0; e < n_expert_; ++e)
-            if (slot_of_host_[(size_t) il * n_expert_ + e] < 0 && !busy_[(size_t) il * n_expert_ + e] &&
-                (best < 0 || sc[e] > sc[best]))
-                best = e;
+        float best_v = -1.f, worst_v = 0.f;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) il * n_expert_ + e;
+            if (slot_of_host_[idx] < 0 && !busy_[idx]) {
+                const float v = dual_scores_ ? value(il, e) : score_[idx];
+                if (best < 0 || v > best_v) { best = e; best_v = v; }
+            }
+        }
         for (int sl = 0; sl < (int) slot_expert_[il].size(); ++sl) {
             const int e = slot_expert_[il][sl];
             if (e >= 0 && busy_[(size_t) il * n_expert_ + e]) continue;
-            const float v = e < 0 ? -1.f : sc[e];
+            const float v = e < 0 ? -1.f : (dual_scores_ ? value(il, e) : score_[(size_t) il * n_expert_ + e]);
             if (worst_slot < 0 || v < worst_v) {
                 worst_slot = sl;
                 worst_v = v;
@@ -392,8 +489,19 @@ std::vector<ExpertCache::Cand> ExpertCache::plan_swaps() const {
         }
         if (best < 0 || worst_slot < 0) continue;
         const bool empty = slot_expert_[il][worst_slot] < 0;
-        const float gain = sc[best] - (empty ? 0.f : worst_v);
-        if (gain > 1.5f || (empty && sc[best] > 0.f)) cands.push_back({gain + (empty ? 1e6f : 0.f), il, worst_slot, best});
+        if (dual_scores_) {
+            const size_t bi = (size_t) il * n_expert_ + best;
+            if (empty) {
+                if (best_v > 0.f) cands.push_back({best_v + 1e6f, il, worst_slot, best});
+                continue;
+            }
+            // Admission hysteresis: block 1-hit noise (< 2.0) while adapting rapidly on genuine topic shifts.
+            if (score_[bi] >= 2.0f && best_v > worst_v * 1.12f + 0.0002f)
+                cands.push_back({best_v - worst_v, il, worst_slot, best});
+        } else {
+            const float gain = best_v - (empty ? 0.f : worst_v);
+            if (gain > 1.5f || (empty && best_v > 0.f)) cands.push_back({gain + (empty ? 1e6f : 0.f), il, worst_slot, best});
+        }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.gain > b.gain; });
     return cands;
@@ -491,12 +599,9 @@ void ExpertCache::copier_main() {
     }
 }
 
-int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int max_swaps, ExpertStore & store) {
-    if (lent_depth_ > 0) throw std::runtime_error("expert cache: adapt_exchange called while cache pages are lent");
-    adapt_init(max_swaps);
-    xstore_ = &store;
-    if (!copier_.joinable()) copier_ = std::thread([this] { copier_main(); });
-    // 1. exchanges whose GPU copy finished: the incoming expert is mapped, its host blob goes back to the store
+void ExpertCache::advance_exchanges(cudaStream_t s, ExpertStore & store) {
+    if (lent_depth_ > 0 || xs_.empty()) return;
+    // 1. exchanges whose GPU copy finished: map incoming expert and release its host blob
     for (size_t i = 0; i < xs_.size();) {
         Exchange & x = *xs_[i];
         if (!x.gpu_started || cudaEventQuery(x.done) != cudaSuccess) { ++i; continue; }
@@ -513,7 +618,7 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         xs_.pop_back();
         ++swaps_done;
     }
-    // 2. exchanges whose leaving expert has its host copy: unmap it, start the incoming expert's copy into the slot
+    // 2. exchanges whose leaving expert finished D2H: unmap it and start H2D copy into the slot
     for (auto & xp : xs_) {
         Exchange & x = *xp;
         if (x.gpu_started || stage_free_.empty()) continue;
@@ -525,7 +630,7 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         }
         if (!x.host_done.load(std::memory_order_acquire)) continue;
         if (x.out >= 0) {
-            store.assign(x.il, x.out, x.blob);   // from here the CPU pool can serve it
+            store.assign(x.il, x.out, x.blob);
             int32_t minus1 = -1;
             CUDA_CHECK(cudaMemcpyAsync(slot_of_dev_ + (size_t) x.il * n_expert_ + x.out, &minus1, 4, cudaMemcpyHostToDevice, s));
             slot_of_host_[(size_t) x.il * n_expert_ + x.out] = -1;
@@ -541,7 +646,6 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         if (!src) throw std::runtime_error("expert cache: the incoming expert has no host copy");
         uint8_t * dst = layer_base_[x.il] + (size_t) x.slot * sb_[x.il];
         if (store.is_rlay(x.il)) {
-            // Single full-speed H2D DMA on copy_ (no chunk-yield kernel bubbles: wait_exchanges guards overlap).
             CUDA_CHECK(cudaMemcpyAsync(dst, src, sb_[x.il], cudaMemcpyHostToDevice, copy_));
         } else {
             const Config & cf = m_->cfg;
@@ -561,6 +665,14 @@ int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int
         if (!xchg_done_) CUDA_CHECK(cudaEventCreateWithFlags(&xchg_done_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventRecord(xchg_done_, copy_));
     }
+}
+
+int ExpertCache::adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int max_swaps, ExpertStore & store) {
+    if (lent_depth_ > 0) throw std::runtime_error("expert cache: adapt_exchange called while cache pages are lent");
+    adapt_init(max_swaps);
+    xstore_ = &store;
+    if (!copier_.joinable()) copier_ = std::thread([this] { copier_main(); });
+    advance_exchanges(s, store);
     // 3. new exchanges from the routing counts, each with a spare host blob for its leaving expert
     update_scores(counts_dev, s);
     if (max_swaps <= 0) return 0;
@@ -1341,8 +1453,16 @@ int ExpertCache::warmup_from_counts(const std::vector<uint32_t> & counts, int ma
             slot_expert_[sp.il][sp.slot] = sp.in;
             slot_of_host_[(size_t) sp.il * n_expert_ + sp.in] = sp.slot;
             if (!score_.empty()) {
-                score_[(size_t) sp.il * n_expert_ + sp.in] = std::max(score_[(size_t) sp.il * n_expert_ + sp.in], 8.f);
-                score_[(size_t) sp.il * n_expert_ + sp.out] = 0.f;
+                if (dual_scores_ && !slow_score_.empty()) {
+                    const float res_floor = kCacheNSlow / (float) std::max(1, n_expert_);
+                    slow_score_[(size_t) sp.il * n_expert_ + sp.in] =
+                        std::max(slow_score_[(size_t) sp.il * n_expert_ + sp.in], res_floor);
+                    slow_score_[(size_t) sp.il * n_expert_ + sp.out] *= 0.5f;
+                    score_[(size_t) sp.il * n_expert_ + sp.out] = 0.f;
+                } else {
+                    score_[(size_t) sp.il * n_expert_ + sp.in] = std::max(score_[(size_t) sp.il * n_expert_ + sp.in], 8.f);
+                    score_[(size_t) sp.il * n_expert_ + sp.out] = 0.f;
+                }
             }
             ++swaps_done;
             ++total_swaps;

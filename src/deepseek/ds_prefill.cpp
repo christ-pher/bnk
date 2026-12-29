@@ -185,9 +185,23 @@ void DsEngine::pf_acquire(int G_use, size_t stage_override, int N_use) {
     // row count N_use instead of full pf_max_=2048 so GPU 2 needs ~0.2 GiB and lends 0 bytes from its expert cache!
     const int carve_N = (G_use == 1 && N_use > 0 && N_use < pf_max_) ? std::max(64, (N_use + 63) / 64 * 64) : pf_max_;
     const size_t arena_need = vmem_round(pf_carve(carve_N, G_use, nullptr));
-    const size_t stage_need = stage_override > 0 ? std::min(pf_stage_target_, vmem_round(stage_override)) : pf_stage_target_;
-    const size_t total_need = arena_need + 2 * stage_need + (64ull << 20);
+    size_t stage_need = stage_override > 0 ? std::min(pf_stage_target_, vmem_round(stage_override)) : pf_stage_target_;
+    const bool compact_fast = (G_use == 1 && carve_N <= 1024);
+    const size_t slack = compact_fast ? (32ull << 20) : (64ull << 20);
     budget_.sync();
+    // Zero-Lend Compact Fast Path: for short single-chunk prompts (e.g. 512-token follow-up turns), scale the
+    // double-buffered staging down to fit inside free VRAM (>= 64 MiB/buf = 3 MXFP4 experts/wave) so we lend
+    // 0 bytes from the expert cache and eliminate ~150 ms of lend + restore overhead completely!
+    if (compact_fast) {
+        const size_t min_stage = std::min(stage_need, vmem_round(64ull << 20));
+        if (budget_.free() < arena_need + 2 * stage_need + slack &&
+            budget_.free() >= arena_need + 2 * min_stage + slack) {
+            const size_t g = vmem_granularity();
+            const size_t avail_each = (budget_.free() - arena_need - slack) / 2;
+            stage_need = std::max(min_stage, (avail_each / g) * g);
+        }
+    }
+    const size_t total_need = arena_need + 2 * stage_need + slack;
     budget_.begin_pool();
     struct PoolDrain { VramBudget & b; ~PoolDrain() { b.drain_pool(); } } pool_guard{budget_};
     if (budget_.free() < total_need) {
@@ -308,6 +322,8 @@ void DsEngine::prefill_alloc(int N, int G) {
         CUDA_CHECK(cudaEventCreateWithFlags(&p.used[i], cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventCreateWithFlags(&p.xready, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_ep_xg, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_ep_done, cudaEventDisableTiming));
     for (int i = 0; i < kPfWaves; ++i) {
         CUDA_CHECK(cudaEventCreate(&p.wt0[i]));
         CUDA_CHECK(cudaEventCreate(&p.wt1[i]));
@@ -632,21 +648,22 @@ void DsEngine::pf_update_costs() {
 // layer before (the copy engine would otherwise idle through the attention phase). The order is the next layer's
 // routing guessed from this layer's FFN input (its router applied one layer early: what the tokens would pick there,
 // most-used first; nearly all of it is right for a long chunk), or the ranking for a group's first layer.
-void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
+void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf, bool ep_peer) {
+    DeviceScope dsc(dev_);
     auto & p = pf_;
     p.pre_layer = -1;
     p.pre_list.clear();
     p.pre_bufs.clear();
     p.pre_pos.clear();
-    if (!pf_owns(il) || r.empty() || nbuf <= 0) return;
+    if ((!ep_peer && !pf_owns(il)) || r.empty() || nbuf <= 0) return;
     const size_t blob = store_->blob_bytes(il);
     const size_t cap = blob ? p.stage_bytes / blob : 0;
     if (!cap) return;
-    const bool borrowed = is_pf_only(il);
+    const bool borrowed = !ep_peer && is_pf_only(il);
     DsEngine * owner_st = borrowed ? owner_of(il) : nullptr;
-    const MoeLayerDesc d_own = owns(il) ? cache_.desc(il) : MoeLayerDesc{};
+    const MoeLayerDesc d_own = (!ep_peer && owns(il)) ? cache_.desc(il) : MoeLayerDesc{};
     const MoeLayerDesc dpeer = (borrowed && owner_st) ? owner_st->cache_.desc(il) : MoeLayerDesc{};
-    const bool rlay_match = store_->is_rlay(il) && (borrowed ? (dpeer.blob == blob) : (d_own.blob == blob));
+    const bool rlay_match = !ep_peer && store_->is_rlay(il) && (borrowed ? (dpeer.blob == blob) : (d_own.blob == blob));
     static const bool peer_pre = env_int("BNK_DS_PF_PEER_PREFETCH", 1) != 0;
     // Prefetch host store blobs, local lent R-layout blobs, and (on helper stages) owner-resident peer experts
     // directly during attention so helper GPUs don't stall waiting for 2-3 peer waves after routing!
@@ -655,10 +672,10 @@ void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
     srcs.reserve(std::min(r.size(), (size_t) nbuf * cap));
     for (int e : r) {
         if (srcs.size() >= (size_t) nbuf * cap) break;
-        if (owns(il) && cache_.is_resident_now(il, e)) continue;
+        if (!ep_peer && owns(il) && cache_.is_resident_now(il, e)) continue;
         if (const uint8_t * hb = store_->blob(il, e)) {
             srcs.push_back({e, hb, -1});
-        } else if (owns(il) && rlay_match && cache_.lent_blob_pinned(il, e)) {
+        } else if (!ep_peer && owns(il) && rlay_match && cache_.lent_blob_pinned(il, e)) {
             srcs.push_back({e, cache_.lent_blob(il, e), -1});
         } else if (borrowed && peer_pre && rlay_match && owner_st) {
             if (owner_st->cache_.is_resident_now(il, e)) {
@@ -711,6 +728,188 @@ void DsEngine::pf_prefetch(int il, const std::vector<int> & r, int nbuf) {
     const cudaError_t e = cudaGetLastError();
     throw std::runtime_error("prefill: router GEMM failed at layer " + std::to_string(il) + ", " + std::to_string(N) + " rows: cuBLAS " +
                              cublasGetStatusString(st) + ", CUDA " + cudaGetErrorString(e));
+}
+
+// 3-GPU Expert-Parallel (EP3) peer execution for one layer's routed experts: pulls FP16 inputs + FP32 routing
+// weights from the layer owner over P2P, streams this peer's share of non-resident experts over its own independent
+// PCIe 3.0 x16 link into its double-buffered staging, runs exact Tensor Core MoE, and writes its exact FP32 partial
+// sum into p.moe for the owner to reduce.
+void DsEngine::pf_ep_peer_run(int il, int N, int k, int P, const MoeLayerDesc & ds, const int32_t * h_ids,
+                              const std::vector<int> & cnt, const std::vector<char> & pre_me,
+                              const std::vector<int> & my_nr, const half * owner_xg, const float * owner_w,
+                              int owner_dev, cudaEvent_t ev_xg) {
+    DeviceScope dsc(dev_);
+    const DsConfig & c = model_.ds;
+    const int E = c.n_embd, Fx = c.n_ff, NE = c.n_expert;
+    auto & p = pf_;
+    const size_t blob = store_->blob_bytes(il);
+    const size_t cap = blob ? p.stage_bytes / blob : 0;
+
+    // 1. Identify which experts belong to this peer (prefetched + assigned PCIe waves) and pack their offsets [0, P_local)
+    std::vector<char> mine(NE, 0);
+    for (int e = 0; e < NE; ++e) if (pre_me[e] && cnt[e]) mine[e] = 1;
+    for (int e : my_nr) if (cnt[e]) mine[e] = 1;
+
+    std::vector<int> off_me(NE + 1, 0);
+    for (int e = 0; e < NE; ++e) off_me[e + 1] = off_me[e] + (mine[e] ? cnt[e] : 0);
+    const int P_local = off_me[NE];
+    if (P_local == 0) {
+        // Still record ev_ep_done if called unexpectedly, though caller skips inactive peers
+        CUDA_CHECK(cudaEventRecord(p.ev_ep_done, st_));
+        return;
+    }
+
+    // Build peer-local perm [0..P_local) and inv [0..P) (pairs for other GPUs / CPU map to zero row P_local)
+    std::vector<int> fill(off_me.begin(), off_me.end() - 1);
+    for (int i = 0; i < P; ++i) {
+        const int e = h_ids[i];
+        if (mine[e]) {
+            const int at = fill[e]++;
+            p.h_perm[at] = i / k;
+            p.h_inv[i] = at;
+        } else {
+            p.h_inv[i] = P_local;
+        }
+    }
+
+    // Stage indices for prefetched + wave experts
+    std::fill(p.stage_idx.begin(), p.stage_idx.end(), -1);
+    if (p.pre_layer == il) {
+        for (size_t i = 0; i < p.pre_list.size(); ++i) {
+            const int e = p.pre_list[i];
+            if (pre_me[e]) {
+                p.stage_idx[e] = p.pre_pos[i];
+                p.stage_buf[e] = p.pre_bufs[i];
+            }
+        }
+    }
+    std::vector<std::pair<size_t, size_t>> waves;
+    std::vector<int> wave_buf;
+    for (size_t i = 0; i < my_nr.size();) {
+        waves.push_back({i, std::min(my_nr.size(), i + cap)});
+        i = waves.back().second;
+        wave_buf.push_back(p.toggle);
+        p.toggle ^= 1;
+        for (size_t j = waves.back().first; j < waves.back().second; ++j) {
+            p.stage_idx[my_nr[j]] = (int) (j - waves.back().first);
+            p.stage_buf[my_nr[j]] = (char) wave_buf.back();
+        }
+    }
+
+    // 2. Pull FP16 inputs + FP32 routing weights from owner over P2P (waits for owner's f32_to_f16)
+    CUDA_CHECK(cudaStreamWaitEvent(st_, ev_xg, 0));
+    CUDA_CHECK(cudaMemcpyPeerAsync(p.xg.p, dev_, owner_xg, owner_dev, (size_t) N * E * sizeof(half), st_));
+    CUDA_CHECK(cudaMemcpyPeerAsync(p.w.p, dev_, owner_w, owner_dev, (size_t) P * sizeof(float), st_));
+    ds_copy_from_host(p.d_h_perm, p.perm.p, ((size_t) P_local * 4 + 15) / 16 * 16, st_);
+    ds_copy_from_host(p.d_h_inv, p.inv.p, ((size_t) P * 4 + 15) / 16 * 16, st_);
+    ds_zero_half(p.dd.p + (size_t) P_local * E, (size_t) E, st_);
+
+    // 3. Build TcItems and mixed 64 / 32 / 16 TcBlocks
+    TcItem * h_it = (TcItem *) p.h_items;
+    TcBlock * h_bl = (TcBlock *) (h_it + NE);
+    int n_it = 0, n_bl = 0;
+    const bool has_narrow = (ds.gate_type == GGML_TYPE_IQ2_XXS || ds.gate_type == GGML_TYPE_IQ2_XS ||
+                             ds.gate_type == GGML_TYPE_IQ2_S || ds.gate_type == GGML_TYPE_MXFP4) &&
+                            (ds.down_type == GGML_TYPE_IQ2_XXS || ds.down_type == GGML_TYPE_IQ2_XS ||
+                             ds.down_type == GGML_TYPE_IQ2_S || ds.down_type == GGML_TYPE_MXFP4) &&
+                            (!getenv("BNK_DS_TC_NARROW") || atoi(getenv("BNK_DS_TC_NARROW")) != 0);
+    const bool has_mid = (ds.gate_type == GGML_TYPE_MXFP4 && ds.down_type == GGML_TYPE_MXFP4) &&
+                         (!getenv("BNK_DS_TC_MID") || atoi(getenv("BNK_DS_TC_MID")) != 0);
+    struct Set { int bl64_0, nbl64; int bl32_0, nbl32; int bl16_0, nbl16; int buf; };
+    std::vector<Set> sets;
+    std::vector<TcBlock> b64, b32, b16;
+    auto add_set = [&](auto && take, int buf) {
+        b64.clear(); b32.clear(); b16.clear();
+        for (int e = 0; e < NE; ++e) {
+            if (!mine[e] || !take(e)) continue;
+            const uint8_t * src = p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * blob;
+            const int it = n_it++;
+            h_it[it] = TcItem{src, off_me[e], cnt[e], e};
+            if (has_narrow && cnt[e] <= kTcNarrowTile) {
+                b16.push_back(TcBlock{it, 0});
+            } else if (has_mid && cnt[e] <= kTcMidTile) {
+                b32.push_back(TcBlock{it, 0});
+            } else {
+                for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) b64.push_back(TcBlock{it, t0});
+            }
+            g_prof.staged++;
+        }
+        Set s{n_bl, (int) b64.size(), 0, 0, 0, 0, buf};
+        for (const auto & bk : b64) h_bl[n_bl++] = bk;
+        s.bl32_0 = n_bl; s.nbl32 = (int) b32.size();
+        for (const auto & bk : b32) h_bl[n_bl++] = bk;
+        s.bl16_0 = n_bl; s.nbl16 = (int) b16.size();
+        for (const auto & bk : b16) h_bl[n_bl++] = bk;
+        sets.push_back(s);
+    };
+    if (p.pre_layer == il && !p.pre_bufs.empty()) {
+        for (int b : {p.pre_bufs.front(), (char) (p.pre_bufs.front() ^ 1)})
+            if (std::find(p.pre_bufs.begin(), p.pre_bufs.end(), (char) b) != p.pre_bufs.end())
+                add_set([&](int e) { return pre_me[e] && p.stage_buf[e] == (char) b; }, b);
+    }
+    for (size_t w = 0; w < waves.size(); ++w) {
+        std::vector<char> in(NE, 0);
+        for (size_t j = waves[w].first; j < waves[w].second; ++j) in[my_nr[j]] = 1;
+        add_set([&](int e) { return in[e] != 0; }, wave_buf[w]);
+    }
+    if (n_bl > p.max_blocks) throw std::runtime_error("prefill ep peer: too many expert blocks");
+    const size_t copy_items_b = ((size_t) NE * sizeof(TcItem) + (size_t) n_bl * sizeof(TcBlock) + 15) / 16 * 16;
+    ds_copy_from_host(p.d_h_items, p.items.p, copy_items_b, st_);
+    const TcItem * d_it = (const TcItem *) p.items.p;
+    const TcBlock * d_bl = (const TcBlock *) (d_it + NE);
+    auto run_set = [&](const Set & s) {
+        if (s.nbl64) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl64_0, s.nbl64, ds, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl64_0, s.nbl64, ds, p.hh, p.dd, E, Fx, st_, kTcTile);
+        }
+        if (s.nbl32) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl32_0, s.nbl32, ds, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcMidTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl32_0, s.nbl32, ds, p.hh, p.dd, E, Fx, st_, kTcMidTile);
+        }
+        if (s.nbl16) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl16_0, s.nbl16, ds, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcNarrowTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl16_0, s.nbl16, ds, p.hh, p.dd, E, Fx, st_, kTcNarrowTile);
+        }
+    };
+
+    // 4. Execute prefetched waves
+    const size_t n_fixed = sets.size() - waves.size();
+    for (size_t si = 0; si < n_fixed; ++si) {
+        const Set & s = sets[si];
+        if (!s.nbl64 && !s.nbl32 && !s.nbl16) continue;
+        CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[s.buf], 0));
+        run_set(s);
+        CUDA_CHECK(cudaEventRecord(p.used[s.buf], st_));
+    }
+
+    // 5. Execute PCIe waves over this peer's independent PCIe 3.0 x16 link
+    const double t_pcie_me = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;
+    for (size_t w = 0; w < waves.size(); ++w) {
+        const int b = wave_buf[w];
+        CUDA_CHECK(cudaStreamWaitEvent(p.copy, p.used[b], 0));
+        if (p.n_timed < kPfWaves) CUDA_CHECK(cudaEventRecord(p.wt0[p.n_timed], p.copy));
+        for (size_t j = waves[w].first; j < waves[w].second; ++j) {
+            const int e = my_nr[j];
+            CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + (size_t) p.stage_idx[e] * blob, store_->blob(il, e),
+                                       blob, cudaMemcpyHostToDevice, p.copy));
+        }
+        if (p.n_timed < kPfWaves) {
+            CUDA_CHECK(cudaEventRecord(p.wt1[p.n_timed], p.copy));
+            p.timed_mb += (waves[w].second - waves[w].first) * blob / 1048576.0;
+            ++p.n_timed;
+        }
+        g_prof.copy_mb += (waves[w].second - waves[w].first) * blob / 1048576.0;
+        p.link_free = std::max(now_ms(), p.link_free) + (waves[w].second - waves[w].first) * t_pcie_me;
+        CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
+        const Set & s = sets[n_fixed + w];
+        CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[b], 0));
+        run_set(s);
+        CUDA_CHECK(cudaEventRecord(p.used[b], st_));
+    }
+
+    // 6. Gather this peer's exact FP32 partial sum into p.moe and signal the owner
+    moe_gather_sum(p.dd, p.inv, p.w, N, k, E, nullptr, nullptr, nullptr, p.moe, st_);
+    CUDA_CHECK(cudaEventRecord(p.ev_ep_done, st_));
 }
 
 void DsEngine::pf_moe(int il, int N, int row0) {
@@ -779,10 +978,435 @@ void DsEngine::pf_moe(int il, int N, int row0) {
             for (int e = 0; e < NE; ++e) dst_c[e] += (uint32_t) cnt[e];
         }
     }
-    // where each used non-resident expert runs: the prefetched wave (free), PCIe waves (most-used first, while that
-    // beats the CPU), or the CPU
     const size_t blob = store_->blob_bytes(il);
     const size_t cap = blob ? p.stage_bytes / blob : 0;
+    const bool borrowed = is_pf_only(il);
+    const bool ep_on = head_->pf_ep_active_ && !borrowed && head_->stages() >= 2;
+    const MoeLayerDesc d = cache_.desc(il);
+    MoeLayerDesc ds = d;
+    if (!store_->is_rlay(il)) {
+        const LayerWeights & Lw = model_.ev.layers[il];
+        ds.rlay = 0;
+        ds.blob = blob;
+        ds.gate_bytes = Lw.gate_bytes;
+        ds.up_bytes = Lw.up_bytes;
+        ds.grow = ggml_row_size((ggml_type) Lw.gate_type, E);
+        ds.drow = ggml_row_size((ggml_type) Lw.down_type, Fx);
+        ds.gate_type = Lw.gate_type;
+        ds.down_type = Lw.down_type;
+    } else {
+        const LayerWeights & Lw = model_.ev.layers[il];
+        const RLayout & gl = store_->gate_layout(il), & dl = store_->down_layout(il);
+        ds.rlay = 1;
+        ds.blob = blob;
+        ds.gate_bytes = store_->gate_bytes(il);
+        ds.up_bytes = store_->up_bytes(il);
+        ds.grow = gl.row_bytes;
+        ds.drow = dl.row_bytes;
+        ds.gate_type = Lw.gate_type;
+        ds.down_type = Lw.down_type;
+        const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e}, d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
+        for (int i = 0; i < 5; ++i) { ds.go[i] = g5[i]; ds.dof[i] = d5[i]; }
+    }
+
+    // ---------------------------------------------------------------- EP3 multi-GPU + CPU co-execution path
+    if (ep_on) {
+        std::vector<DsEngine *> gpus;
+        gpus.push_back(this);
+        for (DsEngine * s = head_; s; s = s->next_.get())
+            if (s != this) gpus.push_back(s);
+        const int S = (int) gpus.size();
+        for (int g = 1; g < S; ++g) {
+            DeviceScope dsp(gpus[g]->dev_);
+            gpus[g]->pf_update_costs();
+        }
+        // Track which GPU (0..S-1) or CPU (-1) owns each used non-resident expert
+        std::vector<int8_t> exp_gpu(NE, -2);   // -2: unused/resident, -1: CPU, 0..S-1: GPU g
+        std::vector<std::vector<char>> pre_g(S, std::vector<char>(NE, 0));
+        std::vector<int> pre_used_g(S, 0);
+        std::fill(p.stage_idx.begin(), p.stage_idx.end(), -1);
+        for (int g = 0; g < S; ++g) {
+            auto & pg = gpus[g]->pf_;
+            if (pg.pre_layer == il) {
+                for (size_t i = 0; i < pg.pre_list.size(); ++i) {
+                    const int e = pg.pre_list[i];
+                    if (cache_.is_resident_now(il, e) || exp_gpu[e] >= 0) continue;
+                    pre_g[g][e] = 1;
+                    if (g == 0) {
+                        p.stage_idx[e] = pg.pre_pos[i];
+                        p.stage_buf[e] = pg.pre_bufs[i];
+                    }
+                    if (cnt[e]) {
+                        exp_gpu[e] = (int8_t) g;
+                        pre_used_g[g]++;
+                        if (g_pf_prof) g_prof.prefetch_used_mb += blob / 1048576.0;
+                    }
+                }
+            }
+        }
+        // Forced experts on owner (temporarily lent tail VRAM slots) always run on owner GPU 0
+        auto forced = [&](int e) { return cache_.lent_blob(il, e) != nullptr; };
+        std::vector<int> nr_forced, nr_free;
+        for (int e = 0; e < NE; ++e) {
+            if (!cnt[e] || cache_.is_resident_now(il, e) || exp_gpu[e] >= 0) continue;
+            if (forced(e)) nr_forced.push_back(e);
+            else nr_free.push_back(e);
+        }
+        std::sort(nr_forced.begin(), nr_forced.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+        std::sort(nr_free.begin(), nr_free.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+        const size_t n_forced = nr_forced.size();
+        const size_t cap_forced = d.blob ? p.stage_bytes / d.blob : 0;
+        if (n_forced && !cap_forced) throw std::runtime_error("prefill ep: no staging room for lent experts");
+        const size_t forced_waves = cap_forced ? (n_forced + cap_forced - 1) / cap_forced : 0;
+        if (forced_waves >= (size_t) kPfWaves - 1) throw std::runtime_error("prefill ep: too many lent waves");
+
+        double cpu_scale;
+        {
+            std::lock_guard<std::mutex> lk(head_->stats_mu_);
+            cpu_scale = head_->pf_cpu_scale_;
+        }
+        static const double cpu_us = env_double("BNK_CPU_US_PER_EXPERT_TOKEN", opt_.cpu_us_per_expert_token);
+        const double t_tok = cpu_scale * cpu_us * blob / 2.2e6 / 1000.0;   // single active stage -> contention = 1.0
+        auto t_cpu = [&](int e) { return t_tok * (cnt[e] + 1); };
+        double cpu_total = 0;
+        for (int e : nr_free) cpu_total += t_cpu(e);
+
+        static const bool balance = env_int("BNK_DS_PF_BALANCE", 1) != 0;
+        std::vector<double> t_pcie_g(S), link_t(S);
+        std::vector<size_t> cap_g(S), max_nr_g(S);
+        std::vector<bool> peer_act(S, false);
+        // P2P activation (FP16 xg) + partial sum (FP32 moe) transfer overhead per activated peer GPU
+        const double p2p_mb = (double) N * E * 6.0 / 1e6;
+        for (int g = 0; g < S; ++g) {
+            t_pcie_g[g] = gpus[g]->pf_pcie_us_mb_ * blob / 1e6 / 1000.0;
+            cap_g[g] = blob ? gpus[g]->pf_.stage_bytes / blob : 0;
+            const size_t w_avail = (g == 0) ? (size_t) (kPfWaves - 1 - forced_waves) : (size_t) (kPfWaves - 1);
+            max_nr_g[g] = cap_g[g] * w_avail;
+            link_t[g] = balance ? std::max(0.0, gpus[g]->pf_.link_free - tp) : 0.0;
+            if (g == 0) {
+                link_t[0] += n_forced * t_pcie_g[0];
+                peer_act[0] = true;
+            } else if (pre_used_g[g] > 0) {
+                peer_act[g] = true;
+                link_t[g] += p2p_mb * gpus[g]->pf_pcie_us_mb_ / 1000.0;
+            }
+        }
+        std::vector<std::vector<int>> my_nr(S);
+        my_nr[0] = nr_forced;
+        for (int e : nr_forced) exp_gpu[e] = 0;
+
+        // Balanced greedy makespan partition across all S PCIe 3.0 x16 links + CPU
+        for (size_t idx = 0; idx < nr_free.size(); ++idx) {
+            const int e = nr_free[idx];
+            double cur_gpu_max = 0.0;
+            for (int g = 0; g < S; ++g) if (peer_act[g]) cur_gpu_max = std::max(cur_gpu_max, link_t[g]);
+            const double cur_ms = std::max(cur_gpu_max, cpu_total);
+            int best_g = -1;
+            double best_new_t = 1e30;
+            for (int g = 0; g < S; ++g) {
+                const size_t used_free = (g == 0) ? (my_nr[0].size() - n_forced) : my_nr[g].size();
+                if (used_free >= max_nr_g[g]) continue;
+                const double extra_p2p = (g > 0 && !peer_act[g]) ? (p2p_mb * gpus[g]->pf_pcie_us_mb_ / 1000.0) : 0.0;
+                const double cand_t = link_t[g] + extra_p2p + t_pcie_g[g];
+                if (cand_t < best_new_t) { best_new_t = cand_t; best_g = g; }
+            }
+            if (best_g < 0) break;
+            const double cpu_after = cpu_total - t_cpu(e);
+            const double new_ms = std::max({cur_gpu_max, best_new_t, cpu_after});
+            if (new_ms >= cur_ms) break;
+            peer_act[best_g] = true;
+            link_t[best_g] = best_new_t;
+            cpu_total = cpu_after;
+            my_nr[best_g].push_back(e);
+            exp_gpu[e] = (int8_t) best_g;
+        }
+        for (int e : nr_free) if (exp_gpu[e] < 0) exp_gpu[e] = -1;   // CPU
+
+        // Convert FP32 xn -> FP16 xg on owner and signal peers so they can pull xg while owner runs resident VRAM experts!
+        f32_to_f16(xn, p.xg, (int64_t) N * E, st_);
+        bool any_peer = false;
+        for (int g = 1; g < S; ++g) if (peer_act[g]) any_peer = true;
+        if (any_peer) CUDA_CHECK(cudaEventRecord(p.ev_ep_xg, st_));
+
+        // Launch active peers asynchronously (each uses its own CUDA device, stream, and PCIe 3.0 x16 link)
+        for (int g = 1; g < S; ++g) {
+            if (!peer_act[g]) continue;
+            gpus[g]->pf_ep_peer_run(il, N, k, P, ds, p.h_ids, cnt, pre_g[g], my_nr[g], p.xg.p, p.w.p, dev_, p.ev_ep_xg);
+        }
+
+        // Owner's waves (forced lent blobs first, then owner's free experts)
+        std::vector<std::pair<size_t, size_t>> waves;
+        std::vector<int> wave_buf;
+        for (size_t i = 0; i < my_nr[0].size();) {
+            const size_t wcap = i < n_forced ? cap_forced : cap_g[0];
+            const size_t wend = i < n_forced ? n_forced : my_nr[0].size();
+            waves.push_back({i, std::min(wend, i + wcap)});
+            i = waves.back().second;
+            wave_buf.push_back(p.toggle);
+            p.toggle ^= 1;
+            for (size_t j = waves.back().first; j < waves.back().second; ++j) {
+                p.stage_idx[my_nr[0][j]] = (int) (j - waves.back().first);
+                p.stage_buf[my_nr[0][j]] = (char) wave_buf.back();
+            }
+        }
+
+        // Owner's permutation (resident + owner-staged) and CPU tasks
+        std::vector<int> fill(off.begin(), off.end() - 1);
+        std::vector<ExpertTask> cpu_tasks;
+        for (int i = 0; i < P; ++i) {
+            const int e = p.h_ids[i];
+            const int at = fill[e]++;
+            p.h_perm[at] = i / k;
+            const bool owner_runs = cache_.is_resident_now(il, e) || exp_gpu[e] == 0;
+            p.h_inv[i] = owner_runs ? at : P;   // CPU and peer pairs read the zero row on owner
+            if (exp_gpu[e] == -1) cpu_tasks.push_back({i / k, i % k, e, 0.f});
+        }
+        ds_copy_from_host(p.d_h_perm, p.perm.p, ((size_t) P * 4 + 15) / 16 * 16, st_);
+        ds_copy_from_host(p.d_h_inv, p.inv.p, ((size_t) P * 4 + 15) / 16 * 16, st_);
+        ds_zero_half(p.dd.p + (size_t) P * E, (size_t) E, st_);
+
+        int M = 0;
+        bool compact = false;
+        if (!cpu_tasks.empty()) {
+            for (int t = 0; t < N; ++t) p.h_cpu_map[t] = -1;
+            for (const auto & t : cpu_tasks)
+                if (p.h_cpu_map[t.t] < 0) { p.h_cpu_map[t.t] = M; p.h_cpu_tok[M++] = t.t; }
+            compact = M <= p.xc_rows;
+            if (compact) {
+                ds_rows_gather(xn, p.d_h_cpu_tok, p.xc.p, M, E, st_);
+                CUDA_CHECK(cudaMemcpyAsync(p.h_x, p.xc.p, (size_t) M * E * 4, cudaMemcpyDeviceToHost, st_));
+            } else {
+                for (int t = 0; t < N; ++t) p.h_cpu_map[t] = p.h_cpu_map[t] >= 0 ? t : -1;
+                CUDA_CHECK(cudaMemcpyAsync(p.h_x, xn, (size_t) N * E * 4, cudaMemcpyDeviceToHost, st_));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(p.h_w, p.w.p, (size_t) P * 4, cudaMemcpyDeviceToHost, st_));
+            CUDA_CHECK(cudaEventRecord(p.xready, st_));
+        }
+
+        TcItem * h_it = (TcItem *) p.h_items;
+        TcBlock * h_bl = (TcBlock *) (h_it + NE);
+        int n_it = 0, n_bl = 0;
+        const bool has_narrow = (ds.gate_type == GGML_TYPE_IQ2_XXS || ds.gate_type == GGML_TYPE_IQ2_XS ||
+                                 ds.gate_type == GGML_TYPE_IQ2_S || ds.gate_type == GGML_TYPE_MXFP4) &&
+                                (ds.down_type == GGML_TYPE_IQ2_XXS || ds.down_type == GGML_TYPE_IQ2_XS ||
+                                 ds.down_type == GGML_TYPE_IQ2_S || ds.down_type == GGML_TYPE_MXFP4) &&
+                                (!getenv("BNK_DS_TC_NARROW") || atoi(getenv("BNK_DS_TC_NARROW")) != 0);
+        const bool has_mid = (ds.gate_type == GGML_TYPE_MXFP4 && ds.down_type == GGML_TYPE_MXFP4) &&
+                             (!getenv("BNK_DS_TC_MID") || atoi(getenv("BNK_DS_TC_MID")) != 0);
+        struct Set { int bl64_0, nbl64; int bl32_0, nbl32; int bl16_0, nbl16; int buf; };
+        std::vector<Set> sets;
+        std::vector<TcBlock> b64, b32, b16;
+        auto add_set = [&](auto && take, int buf) {
+            b64.clear(); b32.clear(); b16.clear();
+            for (int e = 0; e < NE; ++e) {
+                if (!cnt[e] || !take(e)) continue;
+                const bool res_now = cache_.is_resident_now(il, e);
+                const int sl = res_now ? cache_.slot_of(il, e) : -1;
+                const size_t stride = (!pre_g[0][e] && forced(e)) ? d.blob : blob;
+                const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
+                const int it = n_it++;
+                h_it[it] = TcItem{src, off[e], cnt[e], e};
+                for (int t0 = 0; t0 < cnt[e];) {
+                    const int rem = cnt[e] - t0;
+                    if (has_narrow && rem <= kTcNarrowTile) {
+                        b16.push_back(TcBlock{it, t0});
+                        t0 += rem;
+                    } else if (has_mid && rem <= kTcMidTile) {
+                        b32.push_back(TcBlock{it, t0});
+                        t0 += rem;
+                    } else {
+                        b64.push_back(TcBlock{it, t0});
+                        t0 += kTcTile;
+                    }
+                }
+                if (res_now) g_prof.resident++; else g_prof.staged++;
+            }
+            Set s{n_bl, (int) b64.size(), 0, 0, 0, 0, buf};
+            for (const auto & bk : b64) h_bl[n_bl++] = bk;
+            s.bl32_0 = n_bl; s.nbl32 = (int) b32.size();
+            for (const auto & bk : b32) h_bl[n_bl++] = bk;
+            s.bl16_0 = n_bl; s.nbl16 = (int) b16.size();
+            for (const auto & bk : b16) h_bl[n_bl++] = bk;
+            sets.push_back(s);
+        };
+        add_set([&](int e) { return cache_.is_resident_now(il, e); }, -1);
+        if (p.pre_layer == il && !p.pre_bufs.empty())
+            for (int b : {p.pre_bufs.front(), (char) (p.pre_bufs.front() ^ 1)})
+                if (std::find(p.pre_bufs.begin(), p.pre_bufs.end(), (char) b) != p.pre_bufs.end())
+                    add_set([&](int e) { return pre_g[0][e] && exp_gpu[e] == 0 && p.stage_buf[e] == (char) b; }, b);
+        for (size_t w = 0; w < waves.size(); ++w) {
+            std::vector<char> in(NE, 0);
+            for (size_t j = waves[w].first; j < waves[w].second; ++j) in[my_nr[0][j]] = 1;
+            add_set([&](int e) { return in[e] != 0; }, wave_buf[w]);
+        }
+        if (n_bl > p.max_blocks) throw std::runtime_error("prefill ep: too many expert blocks");
+        const size_t copy_items_b = ((size_t) NE * sizeof(TcItem) + (size_t) n_bl * sizeof(TcBlock) + 15) / 16 * 16;
+        ds_copy_from_host(p.d_h_items, p.items.p, copy_items_b, st_);
+        const TcItem * d_it = (const TcItem *) p.items.p;
+        const TcBlock * d_bl = (const TcBlock *) (d_it + NE);
+        auto run_set = [&](const Set & s, const MoeLayerDesc & desc) {
+            if (s.nbl64) {
+                moe_tc_gu_tile(d_it, d_bl + s.bl64_0, s.nbl64, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcTile);
+                moe_tc_down_tile(d_it, d_bl + s.bl64_0, s.nbl64, desc, p.hh, p.dd, E, Fx, st_, kTcTile);
+            }
+            if (s.nbl32) {
+                moe_tc_gu_tile(d_it, d_bl + s.bl32_0, s.nbl32, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcMidTile);
+                moe_tc_down_tile(d_it, d_bl + s.bl32_0, s.nbl32, desc, p.hh, p.dd, E, Fx, st_, kTcMidTile);
+            }
+            if (s.nbl16) {
+                moe_tc_gu_tile(d_it, d_bl + s.bl16_0, s.nbl16, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcNarrowTile);
+                moe_tc_down_tile(d_it, d_bl + s.bl16_0, s.nbl16, desc, p.hh, p.dd, E, Fx, st_, kTcNarrowTile);
+            }
+        };
+
+        const size_t n_fixed = sets.size() - waves.size();
+        for (size_t si = 0; si < n_fixed; ++si) {
+            const Set & s = sets[si];
+            if (!s.nbl64 && !s.nbl32 && !s.nbl16) continue;
+            if (s.buf >= 0) CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[s.buf], 0));
+            run_set(s, s.buf < 0 ? d : ds);
+            if (s.buf >= 0) CUDA_CHECK(cudaEventRecord(p.used[s.buf], st_));
+        }
+        for (size_t w = 0; w < waves.size(); ++w) {
+            const int b = wave_buf[w];
+            const bool pw = waves[w].first < n_forced;
+            CUDA_CHECK(cudaStreamWaitEvent(p.copy, p.used[b], 0));
+            if (p.n_timed < kPfWaves && !pw) CUDA_CHECK(cudaEventRecord(p.wt0[p.n_timed], p.copy));
+            bool wave_needs_bounce = false;
+            if (pw) {
+                for (size_t j = waves[w].first; j < waves[w].second; ++j) {
+                    const int e = my_nr[0][j];
+                    if (cache_.lent_blob(il, e) != nullptr && !cache_.lent_blob_pinned(il, e)) {
+                        wave_needs_bounce = true;
+                        break;
+                    }
+                }
+            }
+            if (wave_needs_bounce) {
+                if (p.lent_pin_cap < p.stage_bytes) {
+                    for (int i = 0; i < 2; ++i) {
+                        if (p.lent_pin[i]) { cudaFreeHost(p.lent_pin[i]); p.lent_pin[i] = nullptr; }
+                        CUDA_CHECK(cudaHostAlloc((void **) &p.lent_pin[i], p.stage_bytes, cudaHostAllocPortable));
+                        if (!p.lent_copied[i]) CUDA_CHECK(cudaEventCreateWithFlags(&p.lent_copied[i], cudaEventDisableTiming));
+                        p.lent_pin_busy[i] = false;
+                    }
+                    p.lent_pin_cap = p.stage_bytes;
+                }
+                if (p.lent_pin_busy[b]) CUDA_CHECK(cudaEventSynchronize(p.lent_copied[b]));
+            }
+            for (size_t j = waves[w].first; j < waves[w].second; ++j) {
+                const int e = my_nr[0][j];
+                if (pw) {
+                    const size_t soff = (size_t) p.stage_idx[e] * d.blob;
+                    uint8_t * dst = p.stage[b] + soff;
+                    const uint8_t * lb = cache_.lent_blob(il, e);
+                    if (!lb) throw std::runtime_error("prefill ep: missing lent expert blob");
+                    if (cache_.lent_blob_pinned(il, e)) {
+                        CUDA_CHECK(cudaMemcpyAsync(dst, lb, d.blob, cudaMemcpyHostToDevice, p.copy));
+                    } else {
+                        uint8_t * pin_src = p.lent_pin[b] + soff;
+                        memcpy(pin_src, lb, d.blob);
+                        CUDA_CHECK(cudaMemcpyAsync(dst, pin_src, d.blob, cudaMemcpyHostToDevice, p.copy));
+                    }
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(p.stage[b] + (size_t) p.stage_idx[e] * blob, store_->blob(il, e),
+                                               blob, cudaMemcpyHostToDevice, p.copy));
+                }
+            }
+            if (wave_needs_bounce) {
+                CUDA_CHECK(cudaEventRecord(p.lent_copied[b], p.copy));
+                p.lent_pin_busy[b] = true;
+            }
+            if (p.n_timed < kPfWaves && !pw) {
+                CUDA_CHECK(cudaEventRecord(p.wt1[p.n_timed], p.copy));
+                p.timed_mb += (waves[w].second - waves[w].first) * blob / 1048576.0;
+                ++p.n_timed;
+            }
+            const size_t sb_w = pw ? d.blob : blob;
+            g_prof.copy_mb += (waves[w].second - waves[w].first) * sb_w / 1048576.0;
+            if (!pw) p.link_free = std::max(now_ms(), p.link_free) + (waves[w].second - waves[w].first) * t_pcie_g[0];
+            CUDA_CHECK(cudaEventRecord(p.copied[b], p.copy));
+            const Set & s = sets[n_fixed + w];
+            CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[b], 0));
+            run_set(s, pw ? d : ds);
+            CUDA_CHECK(cudaEventRecord(p.used[b], st_));
+        }
+
+        // Prepare il + 1 triple-prefetch lists: launch PEER prefetches immediately (peers use their own PCIe links,
+        // overlapping with CPU + owner waves!), and defer OWNER's prefetch until after O's P2P reduce so O's P2P
+        // copy never stalls behind 512 MiB of il+1 prefetch in Volta's Copy Engine FIFO!
+        std::vector<int> owner_pre_order;
+        if (guess) {
+            std::vector<int> cnt2(NE, 0);
+            for (int i = 0; i < P; ++i) cnt2[p.h_ids2[i]]++;
+            static const bool guess_all = env_int("BNK_DS_PF_GUESS_ALL", 0) != 0;
+            const int min_cnt = guess_all ? 1 : std::max(1, (int) std::ceil(t_pcie_g[0] / std::max(1e-9, t_tok)) - 1);
+            std::vector<int> order;
+            for (int e = 0; e < NE; ++e)
+                if (cnt2[e] >= min_cnt && !cache_.is_resident_now(il + 1, e)) order.push_back(e);
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return cnt2[a] > cnt2[b]; });
+            std::vector<std::vector<int>> order_g(S);
+            size_t rr = 0;
+            for (int e : order) {
+                if (store_->blob(il + 1, e)) order_g[(rr++) % S].push_back(e);
+                else order_g[0].push_back(e);
+            }
+            owner_pre_order = std::move(order_g[0]);
+            for (int g = 1; g < S; ++g) gpus[g]->pf_prefetch(il + 1, order_g[g], guess_bufs, true);
+        } else {
+            for (int g = 1; g < S; ++g) gpus[g]->pf_prefetch(il + 1, {}, 0, true);
+        }
+
+        g_prof.enqueue += now_ms() - tp;
+        g_prof.gpu_pairs += P - (int64_t) cpu_tasks.size();
+        g_prof.cpu_pairs += (int64_t) cpu_tasks.size();
+
+        // CPU part while all S GPUs run Tensor Cores + triple-PCIe streaming in parallel
+        const float * extra = nullptr;
+        if (!cpu_tasks.empty()) {
+            CUDA_CHECK(cudaEventSynchronize(p.xready));
+            for (auto & t : cpu_tasks) t.w = p.h_w[t.t * k + t.slot];
+            for (const auto & t : cpu_tasks)
+                if (!store_->blob(il, t.expert)) throw std::runtime_error("prefill ep: expert without host copy sent to CPU");
+            const double tc = now_ms();
+            if (compact) {
+                std::vector<ExpertTask> ct = cpu_tasks;
+                for (auto & t : ct) t.t = p.h_cpu_map[t.t];
+                cpu_->run(il, M, p.h_x, ct, p.h_cpu);
+            } else {
+                cpu_->run(il, N, p.h_x, cpu_tasks, p.h_cpu);
+            }
+            const double ms = now_ms() - tc;
+            p.cpu_meas_ms = ms;
+            p.cpu_pred_ms = cpu_total;
+            g_prof.cpu += ms;
+            {
+                std::lock_guard<std::mutex> lk(head_->stats_mu_);
+                head_->times.cpu_experts_ms += ms;
+                head_->times.misses += (int64_t) cpu_tasks.size();
+                head_->layer_misses[il] += (int64_t) cpu_tasks.size();
+            }
+            ds_rows_from_host(p.d_h_cpu, p.d_h_cpu_map, p.cpu.p, N, E, st_);
+            extra = p.cpu.p;
+        }
+        // Gather owner GPU + shared + CPU -> p.moe
+        moe_gather_sum(p.dd, p.inv, p.w, N, k, E, p.shared.p + (size_t) row0 * E, nullptr, extra, p.moe, st_);
+        // Reduce exact FP32 partial sums from active peer GPUs over P2P (p.cpu is dead after moe_gather_sum!).
+        for (int g = 1; g < S; ++g) {
+            if (!peer_act[g]) continue;
+            CUDA_CHECK(cudaStreamWaitEvent(st_, gpus[g]->pf_.ev_ep_done, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(p.cpu.p, dev_, gpus[g]->pf_.moe.p, gpus[g]->dev_,
+                                           (size_t) N * E * sizeof(float), st_));
+            ds_add(p.moe, p.cpu, p.moe, (size_t) N * E, st_);
+        }
+        // Enqueue owner's il+1 prefetch now that P2P reduce is ahead in O's Copy Engine queue!
+        if (guess) pf_prefetch(il + 1, owner_pre_order, guess_bufs, false);
+        else pf_prefetch(il + 1, {}, 0, false);
+        return;
+    }
+
+    // where each used non-resident expert runs: the prefetched wave (free), PCIe waves (most-used first, while that
+    // beats the CPU), or the CPU
     std::vector<char> on_cpu(NE, 0), pre(NE, 0);
     std::fill(p.stage_idx.begin(), p.stage_idx.end(), -1);
     if (p.pre_layer == il)
@@ -801,7 +1425,6 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     //    from owner's pinned lent_blob via H2D if the owner temporarily lent that tail slot!)
     //  - on an owned layer: experts whose tail VRAM slot is currently lent to pinned RAM (cache_.lent_blob())
     // All forced experts are R-layout (d_forced), streamed first and never routed to CPU.
-    const bool borrowed = is_pf_only(il);
     DsEngine * owner_st = borrowed ? owner_of(il) : nullptr;
     auto forced = [&](int e) {
         return borrowed ? !store_->blob(il, e) : (cache_.lent_blob(il, e) != nullptr);
@@ -809,7 +1432,6 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     std::sort(nr.begin(), nr.end(), [&](int a, int b) { return forced(a) != forced(b) ? forced(a) : cnt[a] > cnt[b]; });
     size_t n_forced = 0;
     while (n_forced < nr.size() && forced(nr[n_forced])) ++n_forced;
-    const MoeLayerDesc d = cache_.desc(il);
     const MoeLayerDesc dpeer = (borrowed && owner_st) ? owner_st->cache_.desc(il) : MoeLayerDesc{};
     const MoeLayerDesc & d_forced = borrowed ? dpeer : d;
     const size_t cap_forced = d_forced.blob ? p.stage_bytes / d_forced.blob : 0;
@@ -825,7 +1447,7 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     // starve the CPU (3.0x) nor saturate the shared CPU lock (1.7x -> 16.6s CPU stall on 16K); 1 + 0.65*(N-1)
     // puts 3 GPUs at 2.30x right where CPU & PCIe finish together. Override with BNK_DS_PF_CPU_MULT.
     const int act_s = std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
-    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (1.0 + 0.65 * (act_s - 1));
+    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (double) act_s;
     const double t_pcie = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;              // ms per expert over PCIe
     const double t_tok = contention * cpu_scale * cpu_us * blob / 2.2e6 / 1000.0; // ms per (expert, token) on the CPU (the
                                                                               // constant was measured on 2.2 MB experts)
@@ -895,31 +1517,6 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     }
     // the GPU items: resident experts (R-layout cache slots) first, then the prefetched wave, then each PCIe wave;
     // the blocks of each set contiguous
-    MoeLayerDesc ds = d;
-    if (!store_->is_rlay(il)) {
-        const LayerWeights & Lw = model_.ev.layers[il];
-        ds.rlay = 0;
-        ds.blob = blob;
-        ds.gate_bytes = Lw.gate_bytes;
-        ds.up_bytes = Lw.up_bytes;
-        ds.grow = ggml_row_size((ggml_type) Lw.gate_type, E);
-        ds.drow = ggml_row_size((ggml_type) Lw.down_type, Fx);
-        ds.gate_type = Lw.gate_type;   // (a prompt-only layer's own descriptor holds no types: this cache has no slots there)
-        ds.down_type = Lw.down_type;
-    } else {
-        const LayerWeights & Lw = model_.ev.layers[il];
-        const RLayout & gl = store_->gate_layout(il), & dl = store_->down_layout(il);
-        ds.rlay = 1;
-        ds.blob = blob;
-        ds.gate_bytes = store_->gate_bytes(il);
-        ds.up_bytes = store_->up_bytes(il);
-        ds.grow = gl.row_bytes;
-        ds.drow = dl.row_bytes;
-        ds.gate_type = Lw.gate_type;
-        ds.down_type = Lw.down_type;
-        const uint32_t g5[5] = {gl.off_a, gl.off_b, gl.off_c, gl.off_d, gl.off_e}, d5[5] = {dl.off_a, dl.off_b, dl.off_c, dl.off_d, dl.off_e};
-        for (int i = 0; i < 5; ++i) { ds.go[i] = g5[i]; ds.dof[i] = d5[i]; }
-    }
     TcItem * h_it = (TcItem *) p.h_items;
     TcBlock * h_bl = (TcBlock *) (h_it + NE);
     int n_it = 0, n_bl = 0;
@@ -928,38 +1525,37 @@ void DsEngine::pf_moe(int il, int N, int row0) {
                             (ds.down_type == GGML_TYPE_IQ2_XXS || ds.down_type == GGML_TYPE_IQ2_XS ||
                              ds.down_type == GGML_TYPE_IQ2_S || ds.down_type == GGML_TYPE_MXFP4) &&
                             (!getenv("BNK_DS_TC_NARROW") || atoi(getenv("BNK_DS_TC_NARROW")) != 0);
-    // Split each set into wide (> kTcNarrowTile, 64-tok tile) and narrow (<= kTcNarrowTile, 16-tok tile, 2 blocks/SM)
-    struct Set { int bl0, nbl; int nbl0, nnbl; int buf; };
+    const bool has_mid = (ds.gate_type == GGML_TYPE_MXFP4 && ds.down_type == GGML_TYPE_MXFP4) &&
+                         (!getenv("BNK_DS_TC_MID") || atoi(getenv("BNK_DS_TC_MID")) != 0);
+    // Split every expert's tokens into exact mixed 64 / 32 (2 blk/SM) / 16 (2 blk/SM) tiles to eliminate tail padding!
+    struct Set { int bl64_0, nbl64; int bl32_0, nbl32; int bl16_0, nbl16; int buf; };
     std::vector<Set> sets;
+    std::vector<TcBlock> b64, b32, b16;
     auto add_set = [&](auto && take, int buf) {
-        Set s{n_bl, 0, 0, 0, buf};
+        b64.clear(); b32.clear(); b16.clear();
         for (int e = 0; e < NE; ++e) {
-            if (!cnt[e] || on_cpu[e] || !take(e) || (has_narrow && cnt[e] <= kTcNarrowTile)) continue;
+            if (!cnt[e] || on_cpu[e] || !take(e)) continue;
             const bool res_now = cache_.is_resident_now(il, e);
             const int sl = res_now ? cache_.slot_of(il, e) : -1;
             const size_t stride = (!pre[e] && forced(e)) ? d_forced.blob : blob;
             const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
-            h_it[n_it] = TcItem{src, off[e], cnt[e], e};
-            for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) h_bl[n_bl++] = TcBlock{n_it, t0};
-            ++n_it;
+            const int it = n_it++;
+            h_it[it] = TcItem{src, off[e], cnt[e], e};
+            if (has_narrow && cnt[e] <= kTcNarrowTile) {
+                b16.push_back(TcBlock{it, 0});
+            } else if (has_mid && cnt[e] <= kTcMidTile) {
+                b32.push_back(TcBlock{it, 0});
+            } else {
+                for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) b64.push_back(TcBlock{it, t0});
+            }
             if (res_now) g_prof.resident++; else g_prof.staged++;
         }
-        s.nbl = n_bl - s.bl0;
-        s.nbl0 = n_bl;
-        if (has_narrow) {
-            for (int e = 0; e < NE; ++e) {
-                if (!cnt[e] || on_cpu[e] || !take(e) || cnt[e] > kTcNarrowTile) continue;
-                const bool res_now = cache_.is_resident_now(il, e);
-                const int sl = res_now ? cache_.slot_of(il, e) : -1;
-                const size_t stride = (!pre[e] && forced(e)) ? d_forced.blob : blob;
-                const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
-                h_it[n_it] = TcItem{src, off[e], cnt[e], e};
-                h_bl[n_bl++] = TcBlock{n_it, 0};
-                ++n_it;
-                if (res_now) g_prof.resident++; else g_prof.staged++;
-            }
-        }
-        s.nnbl = n_bl - s.nbl0;
+        Set s{n_bl, (int) b64.size(), 0, 0, 0, 0, buf};
+        for (const auto & bk : b64) h_bl[n_bl++] = bk;
+        s.bl32_0 = n_bl; s.nbl32 = (int) b32.size();
+        for (const auto & bk : b32) h_bl[n_bl++] = bk;
+        s.bl16_0 = n_bl; s.nbl16 = (int) b16.size();
+        for (const auto & bk : b16) h_bl[n_bl++] = bk;
         sets.push_back(s);
     };
     add_set([&](int e) { return cache_.is_resident_now(il, e); }, -1);
@@ -977,20 +1573,24 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     const TcItem * d_it = (const TcItem *) p.items.p;
     const TcBlock * d_bl = (const TcBlock *) (d_it + NE);
     auto run_set = [&](const Set & s, const MoeLayerDesc & desc) {
-        if (s.nbl) {
-            moe_tc_gu(d_it, d_bl + s.bl0, s.nbl, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, false);
-            moe_tc_down(d_it, d_bl + s.bl0, s.nbl, desc, p.hh, p.dd, E, Fx, st_, false);
+        if (s.nbl64) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl64_0, s.nbl64, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl64_0, s.nbl64, desc, p.hh, p.dd, E, Fx, st_, kTcTile);
         }
-        if (s.nnbl) {
-            moe_tc_gu(d_it, d_bl + s.nbl0, s.nnbl, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, true);
-            moe_tc_down(d_it, d_bl + s.nbl0, s.nnbl, desc, p.hh, p.dd, E, Fx, st_, true);
+        if (s.nbl32) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl32_0, s.nbl32, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcMidTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl32_0, s.nbl32, desc, p.hh, p.dd, E, Fx, st_, kTcMidTile);
+        }
+        if (s.nbl16) {
+            moe_tc_gu_tile(d_it, d_bl + s.bl16_0, s.nbl16, desc, p.xg, E, p.perm, p.hh, E, Fx, st_, kTcNarrowTile);
+            moe_tc_down_tile(d_it, d_bl + s.bl16_0, s.nbl16, desc, p.hh, p.dd, E, Fx, st_, kTcNarrowTile);
         }
     };
     // resident experts: no wait; the prefetched wave: its copies are in flight since the layer before
     const size_t n_fixed = sets.size() - waves.size();
     for (size_t si = 0; si < n_fixed; ++si) {
         const Set & s = sets[si];
-        if (!s.nbl && !s.nnbl) continue;
+        if (!s.nbl64 && !s.nbl32 && !s.nbl16) continue;
         if (s.buf >= 0) CUDA_CHECK(cudaStreamWaitEvent(st_, p.copied[s.buf], 0));
         run_set(s, s.buf < 0 ? d : ds);
         if (s.buf >= 0) CUDA_CHECK(cudaEventRecord(p.used[s.buf], st_));
@@ -1404,7 +2004,26 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     static const int rank_bufs = std::max(0, std::min(2, env_int("BNK_DS_PF_PREFETCH", 1)));
     static const int rank_min = env_int("BNK_DS_PF_RANK_MIN", 1024);
     p.pre_layer = -1;
-    if (!pf_rank_.empty() && N >= rank_min && lstart != yl) pf_prefetch(lstart, pf_rank_[lstart], rank_bufs);
+    if (head_->pf_ep_active_) {
+        std::vector<DsEngine *> gpus;
+        gpus.push_back(this);
+        for (DsEngine * s = head_; s; s = s->next_.get())
+            if (s != this) gpus.push_back(s);
+        for (DsEngine * g : gpus) g->pf_.pre_layer = -1;
+        if (!pf_rank_.empty() && N >= rank_min && lstart != yl) {
+            std::vector<std::vector<int>> rank_g(gpus.size());
+            size_t rr = 0;
+            for (int e : pf_rank_[lstart]) {
+                if (cache_.is_resident_now(lstart, e)) continue;
+                if (store_->blob(lstart, e)) rank_g[(rr++) % gpus.size()].push_back(e);
+                else rank_g[0].push_back(e);
+            }
+            for (size_t g = 0; g < gpus.size(); ++g)
+                gpus[g]->pf_prefetch(lstart, rank_g[g], rank_bufs, g > 0);
+        }
+    } else if (!pf_rank_.empty() && N >= rank_min && lstart != yl) {
+        pf_prefetch(lstart, pf_rank_[lstart], rank_bufs);
+    }
     for (int il = lstart; il < lend; ++il) {
         const DsLayer & L = model_.layers[il];
         if (il == yl) {   // the skipped rows' compressed KV and index keys; the window rings of the layers from here
@@ -1585,13 +2204,6 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         // Ensure every stage's elastic KV buffers cover the entire prompt up front so concurrent peer-mirroring
         // across pipelined stages never races with map_ctx.
         ensure_ctx(pos() + (int) n + kMaxWindow);
-        // several stages: each non-head stage runs its own worker so all N PCIe links stream experts concurrently
-        static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
-        const bool pipeline = next_ && pipe;
-        if (pipeline) {
-            for (DsEngine * s = next_.get(); s; s = s->next_.get())
-                if (!s->pf_worker_) s->pf_worker_ = std::make_unique<Worker>();
-        }
         // a long prompt's skip: the rows before its last skip_keep() go through the layers before the skip layer only
         // (their own groups: the cut is a group boundary), BNK_DS_SKIP_MIN (2,048) of them at least: the cut costs
         // stage 0 a group boundary (each streamed expert read once more), so 1,428 skipped rows of a 4K prompt lost 5%
@@ -1603,21 +2215,41 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             if (is_image_id(tokens[k - 1])) img_end = k;
         const size_t keep = (size_t) skip_keep();
         const size_t cut = keep > 0 && n >= keep + (size_t) skip_min ? n - keep : 0;
+        // Hybrid EP3 / Pipeline selection:
+        // - For 1-2 groups (cut <= 2 * pf_group_, i.e. 512..16K), EP3 collaborates on EVERY layer across all S
+        //   independent PCIe 3.0 x16 links + CPU, eliminating 40-67% pipeline bubbles and 611 ms helper borrow/restore.
+        // - For 3+ full groups (32K+), 3-stage pipeline+helper overlaps attention+Engram+dense+MoE across all 3 GPUs
+        //   simultaneously with zero activation P2P traffic.
+        // BNK_DS_PF_EP=1 forces EP3 for all sizes; BNK_DS_PF_EP=0 disables EP3.
+        static const int ep_env = env_int("BNK_DS_PF_EP", -1);
+        const bool ep_ok = (stages() >= 2) && all_p2p_;
+        const bool use_ep = ep_ok && (ep_env > 0 || (ep_env < 0 && cut <= (size_t) 2 * (size_t) pf_group_));
+        // several stages: each non-head stage runs its own worker so all N PCIe links stream experts concurrently
+        static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
+        const bool pipeline = !use_ep && next_ && pipe;
+        if (pipeline) {
+            for (DsEngine * s = next_.get(); s; s = s->next_.get())
+                if (!s->pf_worker_) s->pf_worker_ = std::make_unique<Worker>();
+        }
         static const bool cone = env_int("BNK_DS_PF_LAYER_CONE", 0) != 0;
         // Shrink only a single, full exact-retention tail. Earlier groups still build every shared latent.
         const bool use_cone = cone && cut && env_int("BNK_DS_SKIP_KEEP", -1) == 0 && keep <= (size_t) pf_group_;
         const DsConfig & dc = model_.ds;
+        // Full-duplex prompt-seeded direct-DMA warmup: 3 swaps/layer (~70 ms) for n >= 2048, 2 swaps/layer (~45 ms)
+        // for 512..2047 so follow-up turns keep both fast TTFT and hot decode expert residency!
         static const int warmup_swaps = env_int("BNK_DS_WARMUP_SWAPS", 3);
-        const bool do_warmup = warmup_swaps > 0 && adapt_every_ > 0 && n >= 512;
-        if (do_warmup) pf_prompt_counts_.assign((size_t) dc.n_layer * dc.n_expert, 0u);
+        const int eff_warmup = (n >= 2048) ? warmup_swaps : (n >= 512 ? std::min(2, warmup_swaps) : 0);
+        const bool collect_counts = adapt_every_ > 0 && eff_warmup > 0;
+        if (collect_counts) pf_prompt_counts_.assign((size_t) dc.n_layer * dc.n_expert, 0u);
         else pf_prompt_counts_.clear();
         // groups of even size: on 3-stage pipelines with len >= 12K, split into at least 3 groups so all 3 GPUs stay
-        // filled (e.g. 16K runs 3 x 5440 instead of 2 x 8128 where GPU 2 sat idle waiting for 2 full groups!).
+        // filled; in EP3 mode all 3 GPUs already collaborate on every group, so use the minimum number of full-size
+        // groups (e.g. 16K runs 2 x 8128 instead of 3 x 5440 -> 33% less PCIe traffic!).
         auto group_of = [&](size_t len, bool is_3gpu) {
             size_t group = pf_group_;
-            if (pipeline && len > (size_t) pf_group_) {
+            if ((pipeline || use_ep) && len > (size_t) pf_group_) {
                 size_t parts = (len + pf_group_ - 1) / pf_group_;
-                if (is_3gpu && parts < 3 && len >= 12288) parts = 3;
+                if (!use_ep && is_3gpu && parts < 3 && len >= 12288) parts = 3;
                 group = (len + parts - 1) / parts;
                 group = std::min<size_t>(pf_group_, (group + 63) / 64 * 64);
             }
@@ -1642,7 +2274,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         // (using opt_.prefill_min) so layers 20..39 also collect routing counts for prompt-seeded cache warmup!
         const size_t pf_min_eff = will_use_pf ? (size_t) std::max(1, opt_.prefill_min) : pf_min_entry;
         static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
-        bool help = cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
+        bool help = !use_ep && cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
         const int yl_skip = cut ? skip_layer() : -1;
         size_t max_skip_N = 0, max_tail_N = 0;
         if (will_use_pf) {
@@ -1651,12 +2283,12 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                 max_tail_N = std::min(n - cut, group_of(n - cut, false));
         }
         auto stage_g_use = [&](const DsEngine * s) -> std::tuple<int, size_t, int> {
-            // Stages past skip_layer() that are not helping never run the large skipped groups (e.g. GPU 2 on 4K):
-            // size them strictly to the tail so they lend 0 bytes from their expert cache!
-            const bool runs_skip = cut > 0 && (s->l0_ <= yl_skip || (help && s->pl0_ >= 0 && s->pl0_ <= yl_skip));
+            // Stages past skip_layer() that are not helping never run the large skipped groups (e.g. GPU 2 on 4K)
+            // unless EP3 is active (where every GPU participates as a peer on every layer!).
+            const bool runs_skip = cut > 0 && (use_ep || s->l0_ <= yl_skip || (help && s->pl0_ >= 0 && s->pl0_ <= yl_skip));
             const size_t my_N = runs_skip ? std::max(max_skip_N, max_tail_N) : max_tail_N;
             const int g = std::max(1, std::min(s->pf_.n_chunks_max, (int) ((my_N + pf_max_ - 1) / pf_max_)));
-            const size_t stg = (g == 1 && my_N <= 512) ? (128ull << 20)
+            const size_t stg = (g == 1 && my_N <= 512) ? (64ull << 20)
                              : (g <= 2)                ? (256ull << 20)
                                                        : 0;
             return {g, stg, (int) my_N};
@@ -1826,6 +2458,11 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                         posted = true;
                         buf ^= 1;
                     } else {
+                        struct EpGuard {
+                            bool & flag;
+                            EpGuard(bool & f, bool on) : flag(f) { flag = on; }
+                            ~EpGuard() { flag = false; }
+                        } ep_guard(pf_ep_active_, use_ep);
                         prefill_group(tk, N, skip, use_helper, layer_cone);
                     }
                     i += N;
@@ -1872,22 +2509,24 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         }
         release();
         pf_release_all();
-        if (do_warmup && !pf_prompt_counts_.empty()) {
-            const double tw0 = now_ms();
-            std::atomic<int> total_sw{0};
-            std::vector<std::thread> th;
-            for (DsEngine * st = this; st; st = st->next_.get()) {
-                th.emplace_back([this, st, &total_sw]() {
-                    DeviceScope ds(st->dev_);
-                    total_sw.fetch_add(st->cache_.warmup_from_counts(pf_prompt_counts_, warmup_swaps, st->st_, *store_, &stats_mu_),
-                                       std::memory_order_relaxed);
-                });
+        if (collect_counts && !pf_prompt_counts_.empty()) {
+            if (eff_warmup > 0) {
+                const double tw0 = now_ms();
+                std::atomic<int> total_sw{0};
+                std::vector<std::thread> th;
+                for (DsEngine * st = this; st; st = st->next_.get()) {
+                    th.emplace_back([this, st, &total_sw, eff_warmup]() {
+                        DeviceScope ds(st->dev_);
+                        total_sw.fetch_add(st->cache_.warmup_from_counts(pf_prompt_counts_, eff_warmup, st->st_, *store_, &stats_mu_),
+                                           std::memory_order_relaxed);
+                    });
+                }
+                for (auto & t : th) t.join();
+                if (total_sw.load() > 0 && opt_.verbose)
+                    fprintf(stderr, "bnk: prompt-seeded expert cache warmup: %d direct-DMA swaps across %d GPUs in %.0f ms\n",
+                            total_sw.load(), stages(), now_ms() - tw0);
             }
-            for (auto & t : th) t.join();
             pf_prompt_counts_.clear();
-            if (total_sw.load() > 0 && opt_.verbose)
-                fprintf(stderr, "bnk: prompt-seeded expert cache warmup: %d direct-DMA swaps across %d GPUs in %.0f ms\n",
-                        total_sw.load(), stages(), now_ms() - tw0);
         }
         last_T = 1;
     }

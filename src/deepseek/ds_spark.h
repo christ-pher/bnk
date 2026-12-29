@@ -43,11 +43,13 @@ public:
     size_t vram_bytes() const { return vram_bytes_; }
     size_t host_bytes() const { return store_.total_bytes(); }
     void clear_graphs() {
-        if (graphs_.empty()) return;
+        if (graphs_.empty() && feed_graphs_.empty()) return;
         DeviceScope ds(dev_);
         CUDA_CHECK(cudaStreamSynchronize(st_));
         for (auto & kv : graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
         graphs_.clear();
+        for (auto & kv : feed_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
+        feed_graphs_.clear();
     }
 
     // the target's rows: `targets` [kMaxWindow][n_targets * E] on this device (the engine's capture of the window's
@@ -163,13 +165,15 @@ private:
     int32_t * h_feed_pos_ = nullptr;   // 128-entry pinned ring for feed() so draft_block() never races on h_pos_
     int feed_pos_idx_ = 0;
     DevBuf<int32_t> d_fed_lo_;
-    DevBuf<float> mk_part_val_, d_mk_confs_;
-    DevBuf<int32_t> mk_part_idx_, d_mk_toks_;
-    int32_t * h_mk_toks_p_ = nullptr, * h_mk_ids_p_ = nullptr;
-    float * h_mk_confs_p_ = nullptr, * h_mk_vals_p_ = nullptr;
-    std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs_;   // (slot, T, greedy_markov)
+    DevBuf<float> mk_part_val_, d_mk_confs_, d_mk_all_vals_, d_mk_all_probs_, d_mk_u_, d_mk_inv_temp_, feed_in_;
+    DevBuf<int32_t> mk_part_idx_, d_mk_toks_, d_mk_all_ids_;
+    int32_t * h_mk_toks_p_ = nullptr, * h_mk_ids_p_ = nullptr, * h_mk_all_ids_p_ = nullptr;
+    float * h_mk_confs_p_ = nullptr, * h_mk_vals_p_ = nullptr, * h_mk_all_probs_p_ = nullptr;
+    float * h_mk_u_p_ = nullptr, * h_mk_inv_temp_p_ = nullptr;
+    std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs_;   // (slot, T, markov_mode: 1=greedy, 2=stochastic)
+    std::map<std::pair<int, int>, cudaGraphExec_t> feed_graphs_;    // (slot, n)
     void stage_forward_graphed(int il, int T);
-    void enqueue_graph_block(int T, bool greedy_markov);
+    void enqueue_graph_block(int T, int markov_mode);
     void service_mailboxes(uint32_t seq, int T);
     void sync_vcounts();
     // BNK_DS_SPARK_DUMP=prefix: the first dumps_left_ draft calls' inputs and intermediates to prefix.N.* (the NumPy
@@ -223,7 +227,7 @@ private:
     bool la_chain_ = true;
 
     QMat upload(const std::string & name, bool required = true);
-    void feed(int pos0, int n);   // the capture ring's rows at positions pos0..pos0+n-1 into the stages' rings
+    void feed(int pos0, int n, bool graphed = false);   // the capture ring's rows at positions pos0..pos0+n-1 into the stages' rings
     void draft_block(int32_t anchor, int pos, Block * out_blk = nullptr);  // the block after the anchor at position pos
 };
 

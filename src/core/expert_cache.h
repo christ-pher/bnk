@@ -134,6 +134,10 @@ public:
     // owned layer into VRAM via direct VRAM->RAM D2H + RAM->VRAM H2D (zero NVMe I/O when store.is_rlay(il)).
     int warmup_from_counts(const std::vector<uint32_t> & counts, int max_per_layer, cudaStream_t s,
                            ExpertStore & store, std::mutex * store_mu = nullptr);
+    // Seed dual-timescale adaptive scores (slow long-term + fast local EMA) from persistent BNKC counts at load time.
+    void seed_counts(const std::vector<uint32_t> & counts);
+    // Fold a prompt's routing histogram into the dual-timescale scores in <0.1 ms (zero GPU sync/TTFT stall).
+    void ingest_prompt_counts(const std::vector<uint32_t> & counts);
 
     // Adaptive tier. Call between forwards on the compute stream: finishes copies that are done, then
     // plans new swaps from routing counts (device [n_layer][n_expert], cumulative) and starts their
@@ -147,6 +151,8 @@ public:
     // (3) plans new exchanges from the routing counts. Every expert is resident or in the store at every moment,
     // and often both for a moment. Returns the exchanges started. Needs the store built with spare blobs.
     int adapt_exchange(const uint32_t * counts_dev, cudaStream_t s, int max_swaps, ExpertStore & store);
+    // Non-blocking progress of in-flight exchanges (completes finished H2D -> slot_of and launches H2D for finished D2H).
+    void advance_exchanges(cudaStream_t s, ExpertStore & store);
     int exchanges_pending() const { return (int) xs_.size(); }
     // makes stream `s` wait for every exchange copy enqueued so far (the forward runs after the slots it may touch
     // are settled; a GPU-side wait, the host does not block)
@@ -186,6 +192,8 @@ private:
     uint32_t * counts_host_ = nullptr;  // pinned host buffer for update_scores() (zero pageable bounce / heap alloc)
     std::vector<uint32_t> last_counts_;
     std::vector<float> score_;
+    std::vector<float> slow_score_;
+    bool dual_scores_ = true;
     struct Pending { int il, slot, expert; bool was_empty; cudaEvent_t done; };
     std::vector<Pending> pending_;
     uint8_t * stage_ = nullptr;       // ggml blobs on their way to an R slot

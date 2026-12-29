@@ -208,7 +208,8 @@ private:
     // or direct device P2P receive buffers (xfer_dev_in_) when peer access is available
     float * xfer_in_[kLanes] = {}, * xfer_out_[kLanes] = {};
     DevBuf<float> xfer_dev_in_[kLanes];
-    bool p2p_prev_ = false, p2p_next_ = false;
+    bool p2p_prev_ = false, p2p_next_ = false, all_p2p_ = false;
+    bool pf_ep_active_ = false;   // head_-only: true while EP3 3-GPU expert-parallel prefill is active
     // multi-stage remote KV & candidate-mask mirroring: when a stage boundary falls inside a KV source's consumer
     // span (e.g. 3-GPU 14/14/12 split where stage 2 owns layers 28-39 whose kv_src=20 and cand_src=20 live on stage 1),
     // the consumer stage keeps a local mirror of ckc/ikc (and BNKV buffers) for each ks in remote_kv_srcs_ and
@@ -528,6 +529,28 @@ private:
     DevBuf<uint8_t> hits_buf_;
     DevBuf<float> gu_buf_, hd_buf_, part_buf_;
     DevBuf<int8_t> hq_buf_;
+    // 3-GPU Peer-Assisted Decode Miss Co-Execution (~2.2 MiB VRAM/GPU): when this stage is idle during another
+    // stage's single-lane forward, it can absorb 1-2 heavy multi-token missed experts directly over its own PCIe
+    // 3.0 x16 link via zero-copy store_->dev_base() in parallel with the CPU expert pool!
+    static constexpr int kPeerMaxExp = 2;
+    struct PeerMiss {
+        cudaStream_t st = nullptr;
+        DevBuf<uint8_t> hits;
+        DevBuf<float> x, gu, hd, part, out;
+        DevBuf<int8_t> hq, actq;
+        DevBuf<float> actd;
+        DevBuf<int16_t> acts;
+        DevBuf<half> acth;
+        ActQ8 act;
+        MoeScratch moes;
+        HitList * h_hits = nullptr;
+        float * h_out = nullptr;
+        bool ready = false;
+    } peer_;
+    bool peer_miss_on_ = false;   // head_-only: true during single-lane forward_batch, false in forward_pipe
+    void peer_miss_init();
+    void peer_miss_launch(int il, int T, const float * h_x, const HitList & hl, const MoeLayerDesc & hd);
+    void peer_miss_join();
     DevBuf<uint32_t> counts_;
     std::vector<uint32_t> saved_counts_;
     // the adaptive exchange (ExpertCache::adapt_exchange): every adapt_every_ decode window rows, up to adapt_swaps_
@@ -565,7 +588,11 @@ private:
     void pf_attn(int il, int c, int N, int pos0, int chunk_trim);
     void pf_shared(int il, int row0, int N);
     void pf_moe(int il, int N, int row0);
-    void pf_prefetch(int il, const std::vector<int> & order, int nbuf);
+    void pf_prefetch(int il, const std::vector<int> & order, int nbuf, bool ep_peer = false);
+    void pf_ep_peer_run(int il, int N, int k, int P, const MoeLayerDesc & ds, const int32_t * h_ids,
+                        const std::vector<int> & cnt, const std::vector<char> & pre_me,
+                        const std::vector<int> & my_nr, const half * owner_xg, const float * owner_w,
+                        int owner_dev, cudaEvent_t ev_xg);
     void pf_head(int N);
     void pf_engram_gather(int N, int e, int t0, int t1);
     double pf_eg_ms_ = 0;   // (under head_->stats_mu_)
@@ -661,6 +688,7 @@ private:
         std::vector<char> pre_bufs;              // ... and the buffer
         cudaStream_t copy = nullptr;
         cudaEvent_t copied[2] = {nullptr, nullptr}, used[2] = {nullptr, nullptr}, xready = nullptr;
+        cudaEvent_t ev_ep_xg = nullptr, ev_ep_done = nullptr;
         cudaEvent_t wt0[kPfWaves] = {}, wt1[kPfWaves] = {};   // timing of each wave's copies
         int n_timed = 0;
         double timed_mb = 0;

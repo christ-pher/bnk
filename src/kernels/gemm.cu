@@ -89,8 +89,9 @@ void swiglu_f16(const half * gu, half * h, int P, int F, cudaStream_t s) {
     swiglu_f16_k<<<dim3((F + 255) / 256, P), 256, 0, s>>>(gu, h, F);
 }
 
-__global__ void moe_gather_sum_k(const half * D, const int32_t * inv, const float * w, int k, int E, const float * base,
-                                 const float * scale, const float * extra, float * out) {
+__global__ void moe_gather_sum_k(const half * __restrict__ D, const int32_t * __restrict__ inv, const float * __restrict__ w,
+                                 int k, int E, const float * __restrict__ base, const float * __restrict__ scale,
+                                 const float * __restrict__ extra, float * __restrict__ out) {
     const int t = blockIdx.y;
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < E; e += gridDim.x * blockDim.x) {
         float acc = base ? base[(int64_t) t * E + e] * (scale ? scale[t] : 1.f) : 0.f;
@@ -99,9 +100,47 @@ __global__ void moe_gather_sum_k(const half * D, const int32_t * inv, const floa
         out[(int64_t) t * E + e] = acc;
     }
 }
+__global__ void moe_gather_sum_vec4_k(const half * __restrict__ D, const int32_t * __restrict__ inv, const float * __restrict__ w,
+                                      int k, int E4, const float * __restrict__ base, const float * __restrict__ scale,
+                                      const float * __restrict__ extra, float * __restrict__ out) {
+    __shared__ int32_t s_inv[32];
+    __shared__ float s_w[32];
+    const int t = blockIdx.y;
+    if (threadIdx.x < k) {
+        s_inv[threadIdx.x] = inv[t * k + threadIdx.x];
+        s_w[threadIdx.x] = w[t * k + threadIdx.x];
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= E4) return;
+    const int64_t E = (int64_t) E4 * 4;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (base) {
+        const float sc = scale ? scale[t] : 1.f;
+        const float4 b = ((const float4 *) (base + (int64_t) t * E))[i];
+        acc = make_float4(b.x * sc, b.y * sc, b.z * sc, b.w * sc);
+    }
+    if (extra) {
+        const float4 ex = ((const float4 *) (extra + (int64_t) t * E))[i];
+        acc.x += ex.x; acc.y += ex.y; acc.z += ex.z; acc.w += ex.w;
+    }
+    for (int j = 0; j < k; ++j) {
+        const float wj = s_w[j];
+        const uint2 d4 = ((const uint2 *) (D + (int64_t) s_inv[j] * E))[i];
+        const half2 h0 = *(const half2 *) &d4.x;
+        const half2 h1 = *(const half2 *) &d4.y;
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        acc.x += wj * f0.x; acc.y += wj * f0.y; acc.z += wj * f1.x; acc.w += wj * f1.y;
+    }
+    ((float4 *) (out + (int64_t) t * E))[i] = acc;
+}
 void moe_gather_sum(const half * D, const int32_t * inv, const float * w, int N, int k, int E, const float * base,
                     const float * scale, const float * extra, float * out, cudaStream_t s) {
-    moe_gather_sum_k<<<dim3((E + 255) / 256, N), 256, 0, s>>>(D, inv, w, k, E, base, scale, extra, out);
+    if ((E & 3) == 0 && k <= 32)
+        moe_gather_sum_vec4_k<<<dim3((E / 4 + 255) / 256, N), 256, 0, s>>>(D, inv, w, k, E / 4, base, scale, extra, out);
+    else
+        moe_gather_sum_k<<<dim3((E + 255) / 256, N), 256, 0, s>>>(D, inv, w, k, E, base, scale, extra, out);
 }
 
 Gemm::~Gemm() {
