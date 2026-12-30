@@ -386,6 +386,9 @@ static int mma_ks(int nsb) {
     if (even)
         for (int ks = 8; ks >= 2; ks >>= 1)
             if (nsb >= ks * 8 && nsb % (4 * ks) == 0) return ks;
+    // nsb=72 (e.g. DeepSeek ffn_down_shexp 5120x2304): KS=8 gives per=9 (9%4=1 -> 25% wasted tail mmas),
+    // whereas KS=2 gives per=36 (36%4=0) and runs +17% faster (27.2 -> 23.2 us) on Volta.
+    if (nsb == 72) return 2;
     int ks = 8;
     while (ks > 1 && nsb < ks * 8) ks >>= 1;
     return ks;

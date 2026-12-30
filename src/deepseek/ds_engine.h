@@ -595,6 +595,9 @@ private:
                         int owner_dev, cudaEvent_t ev_xg);
     void pf_head(int N);
     void pf_engram_gather(int N, int e, int t0, int t1);
+    void pf_engram_gather_into(const std::vector<int32_t> & hist, int pos0, int e, int t0, int t1, uint8_t * dst_base,
+                               int max_th_cap = 0);
+    void pf_engram_pregather_start(int pos0, int N, int buf);
     double pf_eg_ms_ = 0;   // (under head_->stats_mu_)
     void pf_update_costs();
     struct Worker {
@@ -659,8 +662,14 @@ private:
         WinParams * h_par = nullptr;             // pinned, per chunk
         WinParams * d_par = nullptr;
         int n_chunks_max = 0;
-        uint8_t * eg_rows = nullptr;             // pinned host, per Engram layer in sequence
+        uint8_t * eg_rows = nullptr;             // pinned host, per Engram layer in sequence (slot 0)
+        uint8_t * eg_rows_slot[2] = {nullptr, nullptr};
+        int eg_active_buf = 0;
         size_t eg_rows_per_layer = 0;
+        std::unique_ptr<Worker> eg_pre_worker[2];
+        int eg_pre_pos0[2] = {-1, -1};
+        int eg_pre_N[2] = {0, 0};
+        const std::vector<int32_t> * eg_hist_ref = nullptr;   // immutable prompt history on head_ during prefill()
         int32_t * h_ids = nullptr, * h_ids2 = nullptr, * h_perm = nullptr, * h_inv = nullptr, * h_cpu_map = nullptr;
         int32_t * h_cpu_tok = nullptr;           // the tokens with CPU tasks, compact (their rows go out in that order)
         int xc_rows = 0;                         // rows the compact copy holds (more: every row goes out, as before)

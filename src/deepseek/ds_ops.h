@@ -127,7 +127,7 @@ void ds_compress_commit(const float * kv, const float * score, float * st_kv, fl
 void ds_index_scores(const float * iq, const half * ikc, const float * iw, float * scores, int T, int IH, int ID,
                      int ratio, int n_max, int64_t lds, const int * pos0, cudaStream_t s, const uint32_t * cand = nullptr, int bs = 0);
 class Gemm;
-inline constexpr int kDsIndexTcKeyTile = 2048;
+inline constexpr int kDsIndexTcKeyTile = 4096;
 // Dense eager prefill. Store only causal scores, with bounded scratch for one key tile.
 void ds_index_scores_tc(Gemm & gemm, const float * iq, const half * ikc, const float * iw, float * scores,
                         int T, int IH, int ID, int ratio, int pos0, int n_max, int64_t lds, int tile,

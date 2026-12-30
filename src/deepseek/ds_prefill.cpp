@@ -283,6 +283,14 @@ void DsEngine::prefill_alloc(int N, int G) {
     if (n_eg) {
         p.eg_rows_per_layer = (size_t) NG * c.eg_cols() * model_.engram_tab[0]->row_bytes();
         CUDA_CHECK(cudaHostAlloc((void **) &p.eg_rows, p.eg_rows_per_layer * c.engram_layers.size(), cudaHostAllocMapped));
+        p.eg_rows_slot[0] = p.eg_rows;
+        bool has_downstream_eg = false;
+        for (int il : c.engram_layers) if (pf_owns(il) && il > 4) has_downstream_eg = true;
+        if (has_downstream_eg && !first()) {
+            CUDA_CHECK(cudaHostAlloc((void **) &p.eg_rows_slot[1], p.eg_rows_per_layer * c.engram_layers.size(), cudaHostAllocMapped));
+            p.eg_pre_worker[0] = std::make_unique<Worker>();
+            p.eg_pre_worker[1] = std::make_unique<Worker>();
+        }
     }
     // Reserve the entire group-sized + Phase A/B scratch arena as ONE elastic 16 MiB bulk VMM slab.
     // When pf_elastic_ is enabled, 0 bytes stay mapped during decode -> +2.1-3.0 GiB/GPU for ExpertCache!
@@ -349,15 +357,16 @@ void DsEngine::prefill_alloc(int N, int G) {
 // the group's Engram table rows of one Engram layer for tokens [t0, t1) of the group:
 // Deduplicates repeated n-gram rows (~48% duplicates on real code/text!) and sorts unique rows in file-offset order
 // before issuing parallel MADV_WILLNEED + copies, then scatters duplicate slots in RAM — halving NVMe IOPS & syscalls!
-void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
+void DsEngine::pf_engram_gather_into(const std::vector<int32_t> & hist, int pos0, int e, int t0, int t1,
+                                     uint8_t * dst_base, int max_th_cap) {
     const DsConfig & c = model_.ds;
     auto & p = pf_;
-    if (!p.eg_rows) return;
+    if (!dst_base) return;
     const double tg = now_ms();
-    const int cols = c.eg_cols(), pos0 = pos() - N;
+    const int cols = c.eg_cols();
     const TensorRef & tab = *model_.engram_tab[e];
     const size_t rb = tab.row_bytes();
-    uint8_t * dst = p.eg_rows + e * p.eg_rows_per_layer;
+    uint8_t * dst = dst_base + e * p.eg_rows_per_layer;
     static const bool willneed = env_int("BNK_DS_EG_WILLNEED", 1) != 0;
     const long page = sysconf(_SC_PAGESIZE);
     const int n = t1 - t0;
@@ -371,7 +380,7 @@ void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
         uint64_t rows[64];
         size_t idx = 0;
         for (int t = t0; t < t1; ++t) {
-            engram_hash(e, cur_->history, pos0 + t, rows);
+            engram_hash(e, hist, pos0 + t, rows);
             const uint32_t base_slot = (uint32_t) t * (uint32_t) cols;
             for (int col = 0; col < cols; ++col)
                 items[idx++] = Item{rows[col], base_slot + (uint32_t) col};
@@ -414,7 +423,8 @@ void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
         }
     };
     static const int max_th = env_int("BNK_DS_EG_THREADS", 32);
-    const int nth = std::max(1, std::min<int>(max_th, (int) (n_uniq / 128)));
+    const int eff_max = max_th_cap > 0 ? std::min(max_th, max_th_cap) : max_th;
+    const int nth = std::max(1, std::min<int>(eff_max, (int) (n_uniq / 128)));
     if (nth == 1) part(0, n_uniq);
     else {
         std::vector<std::thread> th;
@@ -426,6 +436,33 @@ void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
     pf_eg_ms_ += now_ms() - tg;   // (overlapped with the GPU work of the layers before)
 }
 
+void DsEngine::pf_engram_gather(int N, int e, int t0, int t1) {
+    pf_engram_gather_into(cur_->history, pos() - N, e, t0, t1, pf_.eg_rows_slot[0]);
+}
+
+void DsEngine::pf_engram_pregather_start(int pos0, int N, int buf) {
+    auto & p = pf_;
+    static const bool pre_on = env_int("BNK_DS_EG_PREGATHER", 1) != 0;
+    if (!pre_on || !p.eg_pre_worker[buf] || !p.eg_rows_slot[buf] || !head_->pf_.eg_hist_ref) return;
+    const DsConfig & c = model_.ds;
+    const std::vector<int32_t> * hist = head_->pf_.eg_hist_ref;
+    if (pos0 < 0 || (size_t) (pos0 + N) > hist->size()) return;
+    std::vector<int> egs;
+    for (size_t e = 0; e < c.engram_layers.size(); ++e)
+        if (pf_owns(c.engram_layers[e]) && c.engram_layers[e] > 4) egs.push_back((int) e);
+    if (egs.empty()) return;
+    p.eg_pre_pos0[buf] = -1;
+    p.eg_pre_N[buf] = 0;
+    // Cap background pre-gather to 4 threads so it finishes in ~250 ms (inside Stage 1's ~3300 ms window)
+    // without competing against the 24-core CPU MoE pool!
+    static const int pre_th = std::max(1, env_int("BNK_DS_EG_PRE_THREADS", 4));
+    p.eg_pre_worker[buf]->post([this, hist, pos0, N, buf, egs = std::move(egs)]() {
+        for (int e : egs) pf_engram_gather_into(*hist, pos0, e, 0, N, pf_.eg_rows_slot[buf], pre_th);
+        pf_.eg_pre_pos0[buf] = pos0;
+        pf_.eg_pre_N[buf] = N;
+    });
+}
+
 // ------------------------------------------------------------------------------------------------ a chunk's layer
 void DsEngine::pf_engram(int il, int c_, int N) {
     const DsConfig & c = model_.ds;
@@ -435,7 +472,8 @@ void DsEngine::pf_engram(int il, int c_, int N) {
     const TensorRef & tab = *model_.engram_tab[e];
     const size_t o = (size_t) c_ * pf_max_;
     const int64_t rows = (int64_t) N * c.eg_cols(), D = (int64_t) c.eg_cols() * c.eg_dim;
-    QMat rm{p.eg_rows + e * p.eg_rows_per_layer + o * c.eg_cols() * tab.row_bytes(), (int) tab.type, rows, tab.ne[0], tab.row_bytes()};
+    uint8_t * eg_base = p.eg_rows_slot[p.eg_active_buf] ? p.eg_rows_slot[p.eg_active_buf] : p.eg_rows;
+    QMat rm{eg_base + e * p.eg_rows_per_layer + o * c.eg_cols() * tab.row_bytes(), (int) tab.type, rows, tab.ne[0], tab.row_bytes()};
     dequant_rows(rm, 0, rows, p.eg_emb, st_);
     gemm_.run(L.eg_wkv, p.eg_emb, D, N, p.eg_kv, (int64_t) (c.hc + 1) * E);
     ds_engram_gate(p.res.p + o * c.hc_dim(), p.eg_kv, (int64_t) (c.hc + 1) * E, p.eg_kv.p + (size_t) c.hc * E, (int64_t) (c.hc + 1) * E,
@@ -496,11 +534,24 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
                 const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
                 static const bool tc_scores = env_int("BNK_DS_INDEX_TC", 0) != 0;
-                // The output projection has not started, so its buffer can hold head dots.
-                // The preceding projections have also finished using the GEMM input scratch.
-                const bool tc_shape = tc_scores && !cand && n >= 16 && n_max >= 2048 && (int64_t) IH * ID <= E;
+                static const bool tc_cand = env_int("BNK_DS_INDEX_TC_CAND", 1) != 0;
+                static const int tc_cand_max = env_int("BNK_DS_INDEX_TC_CAND_MAX", 160000);
+                // The output projection has not started, so its buffer can hold head dots or compact block lists.
+                // - Unmasked (Layer 2) or cand with n_max <= 160K: TC dense (3.1 ms at 64K vs 9.9 ms masked).
+                // - cand with n_max > 160K (second half of 256K): compact8 (8.8 ms vs 13.2 ms TC vs 15.3 ms masked).
+                const int cap_c8 = std::min(c.cand_blocks, (n_max + 7) / 8);
+                const bool use_compact8 = sparse_scores && cand && can_prune && c.cand_bs == 8 &&
+                                          (!tc_scores || !tc_cand || n_max > tc_cand_max) &&
+                                          cap_c8 > 0 && p.out.n >= (size_t) n * (cap_c8 + 1);
+                const bool tc_shape = !use_compact8 && tc_scores && (!cand || tc_cand) && n >= 16 && n_max >= 2048 &&
+                                      (int64_t) IH * ID <= E;
                 const int tc_tile = tc_shape ? (int) std::min<size_t>(kDsIndexTcKeyTile, p.out.n / ((size_t) n * IH)) / 128 * 128 : 0;
-                if (tc_tile)
+                if (use_compact8) {
+                    int * c_blocks = (int *) p.out.p;
+                    int * c_counts = c_blocks + (size_t) n * cap_c8;
+                    ds_index_scores_compact8(p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH,
+                                             p.scores, n, IH, ratio, n_max, lds_, pj, cand, cap_c8, c_blocks, c_counts, st_);
+                } else if (tc_tile)
                     ds_index_scores_tc(gemm_, p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH,
                                        p.scores, n, IH, ID, ratio, pos0 + r0, n_max, lds_, tc_tile, gemm_.xbuf(), p.out, st_);
                 else
@@ -1453,7 +1504,18 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     // starve the CPU (3.0x) nor saturate the shared CPU lock; with the zero-spill AVX2 MXFP4 kernel, 1 + 0.50*(N-1)
     // (2.0x for 3 stages, 1.5x for 2 stages) keeps CPU & PCIe finishing together. Override with BNK_DS_PF_CPU_MULT.
     const int act_s = std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
-    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (1.0 + 0.50 * (act_s - 1));
+    // Stage-aware CPU contention priority on 3-GPU pipelines: Stage 0 (layers 0-7) has 8 layers and 0 P2P peer
+    // transfers so it is the critical path, while Stage 2 (layers 14-20) has 11.5 GiB of free P2P peer transfers.
+    // On large groups (N > 14336, i.e. 128K-256K at G=10) Stages 1-2 have 20-40 s of slack so a stronger bias
+    // balances all 3 GPUs; on medium groups (32K-52K at G=6-7) use a gentler bias so Stages 1-2 never become slower.
+    double stage_bias = 1.0;
+    if (cpu_mult_env <= 0.0 && head_->stages() >= 3 && act_s >= 2 && N > 14336) {
+        static const double b0 = env_double("BNK_DS_PF_CPU_BIAS0", 0.55);
+        static const double b1 = env_double("BNK_DS_PF_CPU_BIAS1", 1.25);
+        static const double b2 = env_double("BNK_DS_PF_CPU_BIAS2", 1.90);
+        stage_bias = first() ? b0 : (next_ ? b1 : b2);
+    }
+    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : ((1.0 + 0.50 * (act_s - 1)) * stage_bias);
     const double t_pcie = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;              // ms per expert over PCIe
     const double t_tok = contention * cpu_scale * cpu_us * blob / 2.2e6 / 1000.0; // ms per (expert, token) on the CPU (the
                                                                               // constant was measured on 2.2 MB experts)
@@ -1827,6 +1889,9 @@ void DsEngine::pf_push_kv(int pos0, int N, int lend) {
 
 void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone,
                              bool release_after) {
+    // Pre-gather downstream stage's Layer 14 Engram rows into its ping-pong slot[buf] while THIS stage runs its
+    // 3+ seconds of layers (the previous group on buf already completed on next_ before this stage's prior post!).
+    if (next_ && next_->pf_.eg_pre_worker[buf]) next_->pf_engram_pregather_start(pos(), N, buf);
     prefill_group_here(tokens, N, buf, skip, use_helper, layer_cone);
     if (next_) {
         next_->pf_worker_->wait();
@@ -1842,8 +1907,11 @@ void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, 
 }
 
 void DsEngine::pf_wait_all() {
-    for (DsEngine * s = next_.get(); s; s = s->next_.get())
+    for (DsEngine * s = next_.get(); s; s = s->next_.get()) {
         if (s->pf_worker_) s->pf_worker_->wait();
+        for (int i = 0; i < 2; ++i)
+            if (s->pf_.eg_pre_worker[i]) s->pf_.eg_pre_worker[i]->wait();
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ a group
@@ -1929,13 +1997,26 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         CUDA_CHECK(cudaStreamSynchronize(st_));   // (pageable source)
     }
     // the Engram rows of this stage's Engram layers, gathered on a thread while the earlier layers run: the earliest
-    // layer first, a chunk at a time (each chunk of a layer waits only for its own rows)
+    // layer first, a chunk at a time (each chunk of a layer waits only for its own rows).
+    // If downstream pre-gather already filled eg_rows_slot[buf] while the previous stage ran (~3 s ahead), wait for
+    // it (~0 ms) and skip redundant on-demand gathering completely!
     const int n_eg = (int) c.engram_layers.size();
     std::vector<int> eg_ready((size_t) n_eg * nc, 0);
     std::mutex eg_mu;
     std::condition_variable eg_cv;
     std::thread eg_th;
-    if (p.eg_rows) {
+    p.eg_active_buf = 0;
+    bool eg_pre_hit = false;
+    if (p.eg_pre_worker[buf]) {
+        const double tj = now_ms();
+        p.eg_pre_worker[buf]->wait();
+        if (p.eg_pre_pos0[buf] == pos0 && p.eg_pre_N[buf] == N) {
+            eg_pre_hit = true;
+            p.eg_active_buf = buf;
+            if (g_pf_prof) g_prof.eg_wait += now_ms() - tj;
+        }
+    }
+    if (p.eg_rows && !eg_pre_hit) {
         std::vector<int> order;
         for (int e = 0; e < n_eg; ++e) if (c.engram_layers[e] >= lstart && c.engram_layers[e] < lend) order.push_back(e);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return c.engram_layers[a] < c.engram_layers[b]; });
@@ -2234,8 +2315,9 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         //   simultaneously with zero activation P2P traffic.
         // BNK_DS_PF_EP=1 forces EP3 for all sizes; BNK_DS_PF_EP=0 disables EP3.
         static const int ep_env = env_int("BNK_DS_PF_EP", -1);
+        static const size_t ep_max_cut = (size_t) env_int("BNK_DS_PF_EP_MAX", 24576);
         const bool ep_ok = (stages() >= 2) && all_p2p_;
-        const bool use_ep = ep_ok && (ep_env > 0 || (ep_env < 0 && cut <= (size_t) 2 * (size_t) pf_group_));
+        const bool use_ep = ep_ok && (ep_env > 0 || (ep_env < 0 && cut <= std::min(ep_max_cut, (size_t) 2 * (size_t) pf_group_)));
         // several stages: each non-head stage runs its own worker so all N PCIe links stream experts concurrently
         static const bool pipe = !getenv("BNK_PIPE_PROMPT") || atoi(getenv("BNK_PIPE_PROMPT")) != 0;
         const bool pipeline = !use_ep && next_ && pipe;
@@ -2254,16 +2336,24 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         const bool collect_counts = adapt_every_ > 0 && eff_warmup > 0;
         if (collect_counts) pf_prompt_counts_.assign((size_t) dc.n_layer * dc.n_expert, 0u);
         else pf_prompt_counts_.clear();
-        // groups of even size: on 3-stage pipelines with len >= 12K, split into at least 3 groups so all 3 GPUs stay
-        // filled; in EP3 mode all 3 GPUs already collaborate on every group, so use the minimum number of full-size
-        // groups (e.g. 16K runs 2 x 8128 instead of 3 x 5440 -> 33% less PCIe traffic!).
+        // groups of even size: on 3-stage pipelines, dynamically cap group size by prompt length so 32K stays at
+        // 3 groups (G=6, 10.9K/group), 52K runs 4 groups (G=7, 13K/group), and 96K-256K expands to full G=10
+        // (20.5K/group) to cut PCIe expert streaming by ~38% without increasing 32K pipeline fill/drain bubbles.
         auto group_of = [&](size_t len, bool is_3gpu) {
-            size_t group = pf_group_;
-            if ((pipeline || use_ep) && len > (size_t) pf_group_) {
-                size_t parts = (len + pf_group_ - 1) / pf_group_;
+            size_t eff_max = (size_t) pf_group_;
+            if (!getenv("BNK_DS_PF_CHUNKS")) {
+                if (use_ep) eff_max = std::min(eff_max, (size_t) pf_max_ * 4);
+                else if (is_3gpu) {
+                    if (len <= 40960) eff_max = std::min(eff_max, (size_t) pf_max_ * 6);
+                    else if (len <= 73728) eff_max = std::min(eff_max, (size_t) pf_max_ * 7);
+                }
+            }
+            size_t group = eff_max;
+            if ((pipeline || use_ep) && len > eff_max) {
+                size_t parts = (len + eff_max - 1) / eff_max;
                 if (!use_ep && is_3gpu && parts < 3 && len >= 12288) parts = 3;
                 group = (len + parts - 1) / parts;
-                group = std::min<size_t>(pf_group_, (group + 63) / 64 * 64);
+                group = std::min<size_t>(eff_max, (group + 63) / 64 * 64);
             }
             return group;
         };
@@ -2427,16 +2517,27 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         for (size_t e = 0; e < dc.engram_layers.size(); ++e)
             if (dc.engram_layers[e] > 4 && e < model_.engram_tab.size() && model_.engram_tab[e] && model_.engram_tab[e]->data)
                 eg_downstream.push_back(e);
+        std::vector<int32_t> eg_hist_storage;
+        if (will_use_pf && !eg_downstream.empty() && n >= 2048) {
+            eg_hist_storage.reserve(cur_->history.size() + n);
+            eg_hist_storage.insert(eg_hist_storage.end(), cur_->history.begin(), cur_->history.end());
+            eg_hist_storage.insert(eg_hist_storage.end(), tokens.begin(), tokens.end());
+            pf_.eg_hist_ref = &eg_hist_storage;
+        }
+        struct EgHistRefGuard {
+            DsEngine * head;
+            ~EgHistRefGuard() {
+                head->pf_wait_all();
+                head->pf_.eg_hist_ref = nullptr;
+            }
+        } eg_hist_ref_guard{this};
         if (will_use_pf && eg_willneed && eg_lookahead && !eg_downstream.empty() && n >= 2048) {
             const int base_pos = (int) cur_->history.size();
-            std::vector<int32_t> eg_hist;
-            eg_hist.reserve(cur_->history.size() + n);
-            eg_hist.insert(eg_hist.end(), cur_->history.begin(), cur_->history.end());
-            eg_hist.insert(eg_hist.end(), tokens.begin(), tokens.end());
+            const std::vector<int32_t> & eg_hist = eg_hist_storage;
             const int cols = dc.eg_cols();
             const long page = sysconf(_SC_PAGESIZE);
             eg_target.store(std::min<size_t>(n, (size_t) pf_group_), std::memory_order_relaxed);
-            eg_ahead_th = std::thread([this, eg_hist = std::move(eg_hist), eg_downstream = std::move(eg_downstream),
+            eg_ahead_th = std::thread([this, &eg_hist, eg_downstream = std::move(eg_downstream),
                                        base_pos, n, cols, page, &eg_target, &eg_stop, &eg_ahead_mu, &eg_ahead_cv]() {
                 constexpr size_t kSlice = 1024;
                 size_t advised_tok = 0;

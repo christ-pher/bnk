@@ -85,6 +85,8 @@ size_t DsEngine::kv_bytes_mapped() const {
 
 DsEngine::~DsEngine() {
     pf_worker_.reset();
+    for (int i = 0; i < 2; ++i) pf_.eg_pre_worker[i].reset();
+    if (pf_.eg_rows_slot[1]) cudaFreeHost(pf_.eg_rows_slot[1]);
     if (!first()) {
         for (float * b : pf_xfer_in_) if (b) cudaFreeHost(b);
         for (uint32_t * b : pf_cand_in_) if (b) cudaFreeHost(b);
@@ -728,9 +730,9 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     budget_.set_reserve(reserve);
     budget_.reclaim = [this](size_t need) { return reclaim_vram_here(need); };
     if (pf_max_ > 0) {   // BNK_DS_PF_CHUNKS chunks run layer-major as one group (its MoE buffers grow with it)
-        // With elastic prefill buffers (0 GiB during decode!), G=6 (12,288 tok/group) cuts 32K PCIe traffic further
-        // at zero decode VRAM cost; non-elastic keeps G=4 (8,192 tok/group). Override with BNK_DS_PF_CHUNKS.
-        const int def_chunks = pf_elastic_ && multi3 ? 6 : 4;
+        // With elastic prefill buffers (0 GiB during decode!), reserve up to G=10 (20,480 tok/group) so 128K-256K
+        // prompts cut PCIe expert streaming by ~38% while shorter prompts (<= 52K) dynamically acquire only G=1..7.
+        const int def_chunks = pf_elastic_ && multi3 ? 10 : 4;
         const int G = std::max(1, std::min(64, env_int("BNK_DS_PF_CHUNKS", def_chunks)));
         pf_group_ = pf_max_ * G;
         prefill_alloc(pf_max_, G);

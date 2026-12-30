@@ -21,6 +21,8 @@ DsSpark::~DsSpark() {
     if (vcp_ev_) cudaEventDestroy(vcp_ev_);
     if (vdone_ev_) cudaEventDestroy(vdone_ev_);
     if (vcp_st_) cudaStreamDestroy(vcp_st_);
+    if (feed_ev_) cudaEventDestroy(feed_ev_);
+    if (st_ && st_ != engine_st_) cudaStreamDestroy(st_);
     if (h_xp_) cudaFreeHost(h_xp_);
     if (h_outp_) cudaFreeHost(h_outp_);
     if (h_rwp_) cudaFreeHost(h_rwp_);
@@ -60,8 +62,12 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
                    bool verbose) {
     main_ = &m;
     pool_ = &pool;
-    st_ = st;
+    engine_st_ = st;
     CUDA_CHECK(cudaGetDevice(&dev_));
+    // Own non-blocking stream so speculative chain_step() on la_worker_ never races on the engine's stage stream;
+    // feed() syncs against engine_st_ via feed_ev_ before reading targets_dev_.
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&feed_ev_, cudaEventDisableTiming));
     gguf_.open(path);
     gguf_.prefetch({"_exps"});
     if (gguf_.get_str("general.architecture") != "dflash" || !gguf_.has_key("dflash.hyper_connection.single_pass"))
@@ -294,6 +300,10 @@ void DsSpark::feed(int pos0, int n, bool graphed) {
     const int E = c_.n_embd, D = c_.head_dim, R = c_.n_rot;
     const int64_t NT = (int64_t) targets_.size() * E;
     if (n <= 0) return;
+    if (engine_st_ && st_ != engine_st_) {
+        CUDA_CHECK(cudaEventRecord(feed_ev_, engine_st_));
+        CUDA_CHECK(cudaStreamWaitEvent(st_, feed_ev_, 0));
+    }
     Slot & sl = slots_[cur_];
     if (pos0 > sl.fed_hi || pos0 < sl.fed_lo) sl.fed_lo = pos0;   // a gap or a rewind: the span restarts here
     if (graphed && use_graph_ && dumps_left_ <= 0 && n <= kMaxWindow) {
@@ -694,9 +704,10 @@ void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
         // avoids cross-request stale per-T bucket subtraction (cold short vs warm 32K) that can trap
         // drafting at 1 token/round. Extra tokens share DDR4/HBM expert reads so marginal cost drops with i.
         static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+        static const float marg_scale = (float) env_double("BNK_DS_SPARK_MARG_SCALE", 1.0);
         static constexpr float kMarg[6] = {0.22f, 0.17f, 0.14f, 0.12f, 0.11f, 0.10f};
         auto row_cost = [&](int idx) -> float {
-            return pin_row ? row_ms_ : (kMarg[std::min(idx, 5)] * round_ms_);
+            return pin_row ? row_ms_ : (kMarg[std::min(idx, 5)] * marg_scale * round_ms_);
         };
         float survival = 1.f, expected = 1.f, cum_row = 0.f;
         for (int i = 0; i < T; ++i) {

@@ -4058,14 +4058,55 @@ void ds_index_scores_i8(const float * iq, const int8_t * keys, const float * sca
             pos0, nullptr, 0, 0, nullptr, nullptr, 0, keys, scales);
 }
 
-__global__ void index_reduce_tile_k(const float * dots, const float * weights, float * scores,
-                                    int first, int keys, int64_t stride, int heads, int ratio, int pos0) {
-    const int key = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+__global__ void index_reduce_tile_k(const float * __restrict__ dots, const float * __restrict__ weights,
+                                    float * __restrict__ scores, int first, int keys, int64_t stride,
+                                    int heads, int ratio, int pos0) {
+    __shared__ float s_w[64];
+    const int row = blockIdx.y;
+    for (int h = threadIdx.x; h < heads; h += blockDim.x) s_w[h] = weights[(int64_t) row * heads + h];
+    __syncthreads();
+    const int key = blockIdx.x * blockDim.x + threadIdx.x;
     if (key >= keys || first + key >= (pos0 + row + 1) / ratio) return;
-    float sum = 0;
+    float sum = 0.f;
+    const float * dp = dots + (int64_t) row * heads * keys + key;
     for (int h = 0; h < heads; ++h)
-        sum += fmaxf(dots[((int64_t) row * heads + h) * keys + key], 0.f) * weights[row * heads + h];
+        sum += fmaxf(dp[(int64_t) h * keys], 0.f) * s_w[h];
     scores[(int64_t) row * stride + first + key] = sum;
+}
+
+// Vectorized float4 reduction: 4 consecutive keys per thread -> 128-bit coalesced HBM2 loads/stores and
+// weights cached once in shared memory (cuts index_reduce_tile_k HBM2 instruction overhead by 4x).
+__global__ void index_reduce_tile_vec4_k(const float * __restrict__ dots, const float * __restrict__ weights,
+                                         float * __restrict__ scores, int first, int keys, int64_t stride,
+                                         int heads, int ratio, int pos0) {
+    __shared__ float s_w[64];
+    const int row = blockIdx.y;
+    for (int h = threadIdx.x; h < heads; h += blockDim.x) s_w[h] = weights[(int64_t) row * heads + h];
+    __syncthreads();
+    const int k4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int key = k4 << 2;
+    if (key >= keys) return;
+    const int vis = (pos0 + row + 1) / ratio;
+    if (first + key >= vis) return;
+    const int keys4 = keys >> 2;
+    const float4 * dp = (const float4 *) (dots + (int64_t) row * heads * keys) + k4;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (int h = 0; h < heads; ++h) {
+        const float w = s_w[h];
+        const float4 v = __ldg(dp + (int64_t) h * keys4);
+        s0 += fmaxf(v.x, 0.f) * w;
+        s1 += fmaxf(v.y, 0.f) * w;
+        s2 += fmaxf(v.z, 0.f) * w;
+        s3 += fmaxf(v.w, 0.f) * w;
+    }
+    float * sp = scores + (int64_t) row * stride + first + key;
+    if (first + key + 3 < vis) {
+        *(float4 *) sp = make_float4(s0, s1, s2, s3);
+    } else {
+        sp[0] = s0;
+        if (first + key + 1 < vis) sp[1] = s1;
+        if (first + key + 2 < vis) sp[2] = s2;
+    }
 }
 
 void ds_index_scores_tc(Gemm & gemm, const float * iq, const half * ikc, const float * iw, float * scores,
@@ -4076,7 +4117,10 @@ void ds_index_scores_tc(Gemm & gemm, const float * iq, const half * ikc, const f
     for (int first = 0; first < n_max; first += tile) {
         const int count = std::min(tile, n_max - first);
         gemm.raw(ikc + (int64_t) first * ID, count, ID, query_half, ID, T * IH, dots, count, 0.f);
-        index_reduce_tile_k<<<dim3((count + 127) / 128, T), 128, 0, s>>>(dots, iw, scores, first, count, lds, IH, ratio, pos0);
+        if (IH <= 64 && (count & 3) == 0 && (first & 3) == 0 && (lds & 3) == 0)
+            index_reduce_tile_vec4_k<<<dim3(((count >> 2) + 127) / 128, T), 128, 0, s>>>(dots, iw, scores, first, count, lds, IH, ratio, pos0);
+        else
+            index_reduce_tile_k<<<dim3((count + 127) / 128, T), 128, 0, s>>>(dots, iw, scores, first, count, lds, IH, ratio, pos0);
     }
 }
 
@@ -4121,14 +4165,177 @@ __device__ __forceinline__ uint32_t f2key(float f) {
 }
 template <int MODE, typename Val, typename Ok>
 __device__ void radix_select(int n, int k, Val val, Ok ok, int32_t * idx, uint32_t * mask, bool stable) {
-    __shared__ int hist[256];
+    constexpr int kBins = 2048;
+    constexpr int kCandCap = 2048;
+    __shared__ int hist[kBins];
+    __shared__ uint32_t s_ckey[kCandCap];
+    __shared__ int32_t s_cidx[kCandCap];
     __shared__ uint32_t s_prefix;
-    __shared__ int s_krem, s_cnt_gt, s_cnt_eq, s_count;
+    __shared__ int s_krem, s_cnt_gt, s_cnt_eq, s_count, s_b0, s_b0_cnt, s_fast, s_ccnt;
     if (k <= 0 || n == 0) {
         if (MODE == 0) for (int i = threadIdx.x; i < k; i += blockDim.x) idx[i] = -1;
         return;
     }
     const int kk = min(k, n);
+    if (!stable) {
+        // Fast 2-pass 11-bit radix select:
+        // Pass 0 builds a 2048-bin histogram on the top 11 bits (key >> 21), reducing shared-memory atomic contention
+        // and narrowing the cutoff bin to <= 2048 candidates in the common case. Pass 1 immediately emits all
+        // guaranteed top-k elements (bin > b0) while compacting cutoff-bin elements into shared memory, finishing the
+        // remaining 21 bits entirely in shared memory with ZERO extra HBM2 reads (2 passes total instead of 5!).
+        for (int i = threadIdx.x; i < kBins; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            if (!ok(i)) continue;
+            atomicAdd(&hist[f2key(val(i)) >> 21], 1);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int cum = 0, b = kBins - 1;
+            for (; b >= 0; --b) {
+                cum += hist[b];
+                if (cum >= kk) break;
+            }
+            if (b < 0) {
+                s_count = cum;
+                s_b0 = -1;
+                s_b0_cnt = 0;
+                s_krem = 0;
+                s_fast = 1;
+            } else {
+                s_count = kk;
+                s_b0 = b;
+                s_b0_cnt = hist[b];
+                s_krem = kk - (cum - hist[b]);
+                s_fast = (hist[b] == s_krem || hist[b] <= kCandCap) ? 1 : 0;
+                s_prefix = (uint32_t) b << 21;
+            }
+            s_cnt_gt = 0;
+            s_cnt_eq = 0;
+            s_ccnt = 0;
+        }
+        __syncthreads();
+        if (s_fast) {
+            const int b0 = s_b0;
+            const bool take_all_b0 = (b0 < 0) || (s_b0_cnt == s_krem);
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                if (!ok(i)) continue;
+                const uint32_t key = f2key(val(i));
+                const int bin = (int) (key >> 21);
+                if (b0 < 0 || bin > b0 || (take_all_b0 && bin == b0)) {
+                    if constexpr (MODE == 0) idx[atomicAdd(&s_cnt_gt, 1)] = i;
+                    else atomicOr(mask + (i >> 5), 1u << (i & 31));
+                } else if (bin == b0) {
+                    const int slot = atomicAdd(&s_ccnt, 1);
+                    s_ckey[slot] = key;
+                    s_cidx[slot] = i;
+                }
+            }
+            __syncthreads();
+            if (!take_all_b0) {
+                const int nc = s_ccnt;
+                // Sub-pass A (bits 20..10, 2048 bins) entirely in shared memory
+                for (int i = threadIdx.x; i < kBins; i += blockDim.x) hist[i] = 0;
+                __syncthreads();
+                for (int c = threadIdx.x; c < nc; c += blockDim.x) atomicAdd(&hist[(s_ckey[c] >> 10) & 2047u], 1);
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    int cum = 0, krem = s_krem, b = kBins - 1;
+                    for (; b >= 0; --b) {
+                        cum += hist[b];
+                        if (cum >= krem) break;
+                    }
+                    s_krem = krem - (cum - hist[b]);
+                    s_prefix = ((uint32_t) b0 << 21) | ((uint32_t) b << 10);
+                }
+                __syncthreads();
+                // Sub-pass B (bits 9..0, 1024 bins) entirely in shared memory
+                const uint32_t p1 = s_prefix;
+                for (int i = threadIdx.x; i < 1024; i += blockDim.x) hist[i] = 0;
+                __syncthreads();
+                for (int c = threadIdx.x; c < nc; c += blockDim.x) {
+                    const uint32_t key = s_ckey[c];
+                    if ((key & 0xfffffc00u) == p1) atomicAdd(&hist[key & 1023u], 1);
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    int cum = 0, krem = s_krem, b = 1023;
+                    for (; b >= 0; --b) {
+                        cum += hist[b];
+                        if (cum >= krem) break;
+                    }
+                    s_krem = krem - (cum - hist[b]);
+                    s_prefix = p1 | (uint32_t) b;
+                }
+                __syncthreads();
+                const uint32_t thr = s_prefix;
+                const int krem2 = s_krem, n_gt_final = s_count - krem2;
+                for (int c = threadIdx.x; c < nc; c += blockDim.x) {
+                    const uint32_t key = s_ckey[c];
+                    const int i = s_cidx[c];
+                    if (key > thr) {
+                        if constexpr (MODE == 0) idx[atomicAdd(&s_cnt_gt, 1)] = i;
+                        else atomicOr(mask + (i >> 5), 1u << (i & 31));
+                    } else if (key == thr) {
+                        const int p = atomicAdd(&s_cnt_eq, 1);
+                        if (p < krem2) {
+                            if constexpr (MODE == 0) idx[n_gt_final + p] = i;
+                            else atomicOr(mask + (i >> 5), 1u << (i & 31));
+                        }
+                    }
+                }
+            }
+            if constexpr (MODE == 0) {
+                __syncthreads();
+                for (int i = s_count + threadIdx.x; i < k; i += blockDim.x) idx[i] = -1;
+            }
+            return;
+        }
+        // Fallback when cutoff bin has > 2048 elements (e.g. heavy ties): finish remaining 21 bits in 2 passes
+        for (int pass = 0; pass < 2; ++pass) {
+            const int nbins = pass == 0 ? 2048 : 1024;
+            const int shift = pass == 0 ? 10 : 0;
+            const uint32_t pmask = pass == 0 ? 0xffe00000u : 0xfffffc00u;
+            const uint32_t bmask = (uint32_t) (nbins - 1);
+            for (int i = threadIdx.x; i < nbins; i += blockDim.x) hist[i] = 0;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                if (!ok(i)) continue;
+                const uint32_t key = f2key(val(i));
+                if ((key & pmask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int cum = 0, krem = s_krem, b = nbins - 1;
+                for (; b >= 0; --b) {
+                    cum += hist[b];
+                    if (cum >= krem) break;
+                }
+                s_krem = krem - (cum - hist[b]);
+                s_prefix = prefix | ((uint32_t) b << shift);
+            }
+            __syncthreads();
+        }
+        const uint32_t thr = s_prefix;
+        const int krem = s_krem, n_gt = s_count - krem;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            if (!ok(i)) continue;
+            const uint32_t key = f2key(val(i));
+            if (key > thr) {
+                const int p = atomicAdd(&s_cnt_gt, 1);
+                if constexpr (MODE == 0) idx[p] = i; else atomicOr(mask + (i >> 5), 1u << (i & 31));
+            } else if (key == thr) {
+                const int p = atomicAdd(&s_cnt_eq, 1);
+                if (p < krem) {
+                    if constexpr (MODE == 0) idx[n_gt + p] = i; else atomicOr(mask + (i >> 5), 1u << (i & 31));
+                }
+            }
+        }
+        if constexpr (MODE == 0)
+            for (int i = s_count + threadIdx.x; i < k; i += blockDim.x) idx[i] = -1;
+        return;
+    }
     if (threadIdx.x == 0) { s_prefix = 0; s_krem = kk; s_count = kk; }
     __syncthreads();
     for (int pass = 0; pass < 4; ++pass) {
@@ -4162,42 +4369,22 @@ __device__ void radix_select(int n, int k, Val val, Ok ok, int32_t * idx, uint32
         if (s_count < kk) break;
     }
     const uint32_t thr = s_prefix;
-    const int krem = s_krem, n_gt = s_count - krem;
+    const int krem = s_krem;
     // Diagnostic mode. Use key order for both the emitted list and the cutoff ties,
     // so inter-warp scheduling cannot change the downstream reduction.
-    if (stable) {
-        if (threadIdx.x == 0) {
-            int out = 0, ties = 0;
-            for (int i = 0; i < n; ++i) {
-                if (!ok(i)) continue;
-                const uint32_t key = f2key(val(i));
-                if (s_count < kk || key > thr || (key == thr && ties++ < krem)) {
-                    if constexpr (MODE == 0) idx[out++] = i;
-                    else mask[i / 32] |= 1u << (i % 32);
-                }
-            }
-            if constexpr (MODE == 0)
-                for (; out < k; ++out) idx[out] = -1;
-        }
-        return;
-    }
-    if (threadIdx.x == 0) { s_cnt_gt = 0; s_cnt_eq = 0; }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (!ok(i)) continue;
-        const uint32_t key = f2key(val(i));
-        if (s_count < kk || key > thr) {
-            const int p = atomicAdd(&s_cnt_gt, 1);
-            if (MODE == 0) idx[p] = i; else atomicOr(mask + i / 32, 1u << (i % 32));
-        } else if (key == thr) {
-            const int p = atomicAdd(&s_cnt_eq, 1);
-            if (p < krem) {
-                if (MODE == 0) idx[n_gt + p] = i; else atomicOr(mask + i / 32, 1u << (i % 32));
+    if (threadIdx.x == 0) {
+        int out = 0, ties = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!ok(i)) continue;
+            const uint32_t key = f2key(val(i));
+            if (s_count < kk || key > thr || (key == thr && ties++ < krem)) {
+                if constexpr (MODE == 0) idx[out++] = i;
+                else mask[i / 32] |= 1u << (i % 32);
             }
         }
+        if constexpr (MODE == 0)
+            for (; out < k; ++out) idx[out] = -1;
     }
-    if (MODE == 0)
-        for (int i = s_count + threadIdx.x; i < k; i += blockDim.x) idx[i] = -1;
 }
 
 template <int CandidateBlock>

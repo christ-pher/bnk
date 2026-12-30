@@ -481,7 +481,7 @@ __device__ __forceinline__ void row_dots(const uint8_t * row, const ROff & o, in
         for (int i = 0; i < N; ++i) {
             const int t = (tp >> (4 * i)) & 15;
             const int4 * ap = (const int4 *) (aq + t * sq + sb * 32);
-            acc[i] += qdot_sub<FMT, RT<FMT>::HAS_MIN>(u, ap[0], ap[1], ad[t * sd + sb]);
+            acc[i] += qdot_sub<FMT, RT<FMT>::HAS_MIN>(u, __ldg(ap), __ldg(ap + 1), __ldg(ad + t * sd + sb));
         }
     }
 #pragma unroll
@@ -518,14 +518,15 @@ __device__ __forceinline__ uint32_t pack_tokens(uint32_t mask, int & n) {
     return tp;
 }
 
-// gate and up rows of every hit expert (gu_out[ent][t][2F]); activations read through L1
+// gate and up rows of every hit expert (gu_out[ent][t][2F]); activations read through L1.
+// Grid is (row_blocks, maxent) so all SMs sweep one expert's blob + activations contiguously (minimal TLB/L2 thrash).
 template <int FMT, int NT, int LPR,
           typename CutlassTag = cutlass_tag_t<NT == 1 && (FMT == QT_Q8_0 || FMT == QT_Q4_K)>>
 __global__ void __launch_bounds__(256, 4) moe_gu_r_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
                                                   size_t blob, size_t up_off, size_t grow, ROff o, int F, int E,
                                                   const int8_t * __restrict__ aq, const float * __restrict__ ad,
                                                   int64_t cols_pad, float * __restrict__ gu_out, int slot_lo, int slot_hi) {
-    const int ent = blockIdx.x;
+    const int ent = blockIdx.y;
     if (ent >= hits->n) return;
     if (hits->e[ent].slot < slot_lo || hits->e[ent].slot >= slot_hi) return;   // another region's expert
     int n;
@@ -535,7 +536,7 @@ __global__ void __launch_bounds__(256, 4) moe_gu_r_k(const HitList * __restrict_
     constexpr int RPW = 32 / LPR;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int sub = lane % LPR;
-    const int r0 = blockIdx.y * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, 2 * F - 1);   // all lanes shuffle
+    const int r0 = blockIdx.x * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, 2 * F - 1);   // all lanes shuffle
     const uint8_t * row = base + (size_t) (hits->e[ent].slot - slot_lo) * blob +
                           (r < F ? (size_t) r * grow : up_off + (size_t) (r - F) * grow);
     // up to 4 tokens per pass (an expert with 5-8 tokens of a window, rare, reads its rows twice): the 8-token path
@@ -559,7 +560,7 @@ __global__ void __launch_bounds__(256, 4) moe_down_r_k(const HitList * __restric
                                                     size_t blob, size_t down_off, size_t drow, ROff o, int F, int E,
                                                     const int8_t * __restrict__ hq, const float * __restrict__ hd,
                                                     float * __restrict__ part, int slot_lo, int slot_hi) {
-    const int ent = blockIdx.x;
+    const int ent = blockIdx.y;
     if (ent >= hits->n) return;
     int n;
     const uint32_t tp = pack_tokens(hits->e[ent].mask, n);
@@ -569,7 +570,7 @@ __global__ void __launch_bounds__(256, 4) moe_down_r_k(const HitList * __restric
     constexpr int RPW = 32 / LPR;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int sub = lane % LPR;
-    const int r0 = blockIdx.y * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, E - 1);
+    const int r0 = blockIdx.x * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, E - 1);
     if (hits->e[ent].slot < slot_lo || hits->e[ent].slot >= slot_hi) return;
     const uint8_t * row = base + (size_t) (hits->e[ent].slot - slot_lo) * blob + down_off + (size_t) r * drow;
     const size_t b0 = (size_t) ent * kMaxWindow;
@@ -765,7 +766,7 @@ static void hits_launch_r(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & 
     auto gu = [&]<int FMT>() {
         auto L = [&]<int LPR>() {
             constexpr int rows = 8 * (32 / LPR);
-            moe_gu_r_k<FMT, NT, LPR><<<dim3(maxent, (2 * F + rows - 1) / rows), 256, 0, st>>>(
+            moe_gu_r_k<FMT, NT, LPR><<<dim3((2 * F + rows - 1) / rows, maxent), 256, 0, st>>>(
                 s.hits, d.base, d.blob, d.gate_bytes, d.grow, go, F, E, xq.q, xq.d, xq.cols_pad, s.gu, d.slot_lo, d.slot_hi);
         };
         // several tokens: 8 lanes per row (more rows in flight per warp; bench_moe, 5 tokens: 187 -> 179 us on an
@@ -788,7 +789,7 @@ static void hits_launch_r(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & 
     auto dn = [&]<int FMT>() {
         auto L = [&]<int LPR>() {
             constexpr int rows = 8 * (32 / LPR);
-            moe_down_r_k<FMT, NT, LPR><<<dim3(maxent, (E + rows - 1) / rows), 256, 0, st>>>(
+            moe_down_r_k<FMT, NT, LPR><<<dim3((E + rows - 1) / rows, maxent), 256, 0, st>>>(
                 s.hits, d.base, d.blob, d.gate_bytes + d.up_bytes, d.drow, dof, F, E, s.hq, s.hd, s.part, d.slot_lo, d.slot_hi);
         };
         static const int dlpr_env = getenv("BNK_MOE_DLPR") ? atoi(getenv("BNK_MOE_DLPR")) : 0;   // experiments

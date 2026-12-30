@@ -118,6 +118,8 @@ private:
     const float * rope_ = nullptr;
     QMat tok_embd_;
     cudaStream_t st_ = nullptr;
+    cudaStream_t engine_st_ = nullptr;
+    cudaEvent_t feed_ev_ = nullptr;
     int dev_ = 0;                 // the GPU holding the drafter (the stage with the head)
     std::vector<float> conf_w_;   // the confidence projection on the host [E + rank]
 

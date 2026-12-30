@@ -276,8 +276,8 @@ template <> struct RT<QT_Q2_0> {
 template <> struct RT<QT_MXFP4> {
     static constexpr bool HAS_MIN = false;
     __device__ static void unpack(const uint8_t * row, const ROff & o, int sb, Unpacked & u) {
-        const uint4 q = *(const uint4 *) (row + o.a + 16 * sb);
-        u.d0 = u.d1 = e8m0h(row[o.b + sb]);
+        const uint4 q = __ldg((const uint4 *) (row + o.a + 16 * sb));
+        u.d0 = u.d1 = e8m0h(__ldg(row + o.b + sb));
         u.m0 = u.m1 = 0.f;
         const uint32_t x[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
