@@ -120,7 +120,9 @@ void chonk_dsa_select_tc(Gemm & gemm, const float * q, const float * w, float ws
 size_t chonk_sparse_attn_scratch_floats(int T, int H, int nsplit);
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
                        int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
-                       int64_t ldq = 0, ActQ8 * aq = nullptr, half * out_h = nullptr);
+                       int64_t ldq = 0, ActQ8 * aq = nullptr, half * out_h = nullptr, bool q8_rows = false);
+// q8_rows: K/V rows use the packed layout (direct cache reads, the BNK_CHONK_Q8 env); false for exact FP16
+// buffers (staged bnkv prefill tiles), whatever the env says.
 // VRAM-staged exact FP16 sparse prefill reading pinned host_k/host_v (or pure-VRAM WHT-6/6 dequant when zh_lb is set).
 struct BnkvLayerBuf;
 constexpr int kChonkBnkvStageToks = 32768;

@@ -696,7 +696,7 @@ void ChonkMtp::enqueue(int n, bool draft, bool from_R, bool stoch, bool dsa_acti
         chonk_dsa_select(iq_, iw_, wscale, ikc, 1, IH, ID, 0, c.idx_topk, iscore_, max_ctx_,
                          isel_, icnt_, st_, pos_dev_.p + 1, max_ctx_, dsa_topk_scratch_.p);
         chonk_sparse_attn(q_, kc, vc, isel_, icnt_, c.idx_topk, 1, c.n_head, D, scale, nullptr,
-                          sp_scratch_, 64, st_, QD, &act_);
+                          sp_scratch_, 64, st_, QD, &act_, nullptr, chonk_q8());
         ao_quantized = true;
     } else {
         const bool ok = attention_decode_tc(q_, kc, vc, nullptr, ao_, 1, c.n_head, 1, D, pos_dev_.p + 1, scale,

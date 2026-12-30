@@ -183,7 +183,16 @@ size_t ChonkEngine::kv_bytes_mapped() const {
 
 void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
-    kv_set_mode(opt.kv_mode_eff());
+    // Chonk's q8 cache is its own packed layout (BNK_CHONK_Q8, FP16 dense prefix), not the kvq
+    // cell format: the global kv-mode must stay 0 on the f16/q8 paths or the shared dense-attention
+    // kernels unpack kvq rows (stride D/2+D/32) from chonk rows and corrupt every dense read.
+    // fp8/nvfp4 cells have no chonk reader at all, so reject them instead of silently running f16.
+    const int kvm = opt.kv_mode_eff();
+    if (kvm == 2 || kvm == 3)
+        throw std::runtime_error("nemochonk: K/V cache is f16, q8 (--kv8), bnkv, bnkv3, bnko, bnkv6, or bnkv5 "
+                                 "(--kv-type bnkv|bnkv3|bnko|bnkv6|bnkv5): FP8 / NVFP4 cells are the main engine's");
+    if (kvm == 1 && !getenv("BNK_CHONK_Q8")) setenv("BNK_CHONK_Q8", "1", 0);
+    kv_set_mode(kvm >= 4 ? kvm : 0);
     gguf_.open(path);
     gguf_.prefetch();
     cfg_ = ChonkWeights::read_config(gguf_);
@@ -1952,7 +1961,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                     if (fp16_only) { s.act.T = T; s.act.cols = s.act.cols_pad = QD; s.act.h = s.acth.p; }
                     chonk_sparse_attn(s.q, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
                                       s.sp_scratch, sp_n, st, QD, fp16_only ? nullptr : &s.act,
-                                      fp16_only ? s.acth.p : nullptr);
+                                      fp16_only ? s.acth.p : nullptr, chonk_q8());
                     ao_quantized = true;
                 }
             } else {
@@ -1970,7 +1979,7 @@ void ChonkEngine::block(Stage & s, SlotState & sl, int bi, int T, int pos0, int 
                                              c.n_head, D, scale, nullptr, st, W_all, s.gemm.xbuf(), &sl.bnkv[lb]);
                 } else {
                     chonk_sparse_attn(s.proj, kc, vc, s.isel, s.icnt, K, T, c.n_head, D, scale, nullptr,
-                                      s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf());
+                                      s.sp_scratch, 1, st, W_all, nullptr, s.gemm.xbuf(), chonk_q8());
                 }
             }
         } else {
@@ -2302,7 +2311,7 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
                 } else {
                     const int sp_n = w.T == 1 ? 64 : (w.T <= 4 ? 32 : kDsaSplits);
                     chonk_sparse_attn(s.q.p + (size_t) w.r0 * QD, kc, vc, s.isel, s.icnt, c.idx_topk, w.T, c.n_head, D,
-                                      scale, s.ao.p + (size_t) w.r0 * QD, s.sp_scratch, sp_n, st, QD, nullptr);
+                                      scale, s.ao.p + (size_t) w.r0 * QD, s.sp_scratch, sp_n, st, QD, nullptr, nullptr, chonk_q8());
                 }
             } else {
                 if (use_bnkv) {

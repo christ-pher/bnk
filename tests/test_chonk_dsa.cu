@@ -172,7 +172,7 @@ int main() {
     cudaMemcpy(daq, aq.data(), aq.size() * 4, cudaMemcpyHostToDevice);
     const float scale = 1.f / 16.f;
     for (int ns : {1, 16}) {
-        chonk_sparse_attn(daq, dk, dv, didx, dcnt, K, T, AH, AD, scale, dout, dscr, ns, 0);
+        chonk_sparse_attn(daq, dk, dv, didx, dcnt, K, T, AH, AD, scale, dout, dscr, ns, 0, 0, nullptr, nullptr, q8);
         std::vector<float> out(aq.size());
         cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
         double num = 0, den = 0;
