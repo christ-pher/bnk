@@ -1676,7 +1676,7 @@ __global__ void __launch_bounds__(256, 2) k_sparse_attn_tc_staged(const float * 
 
 void chonk_sparse_attn(const float * q, const half * K, const half * V, const int32_t * idx, const int * cnt, int Ksel,
                        int T, int H, int D, float scale, float * out, float * scratch, int nsplit, cudaStream_t s,
-                       int64_t ldq, ActQ8 * aq, half * out_h) {
+                       int64_t ldq, ActQ8 * aq, half * out_h, bool q8_rows) {
     if (T <= 0) return;
     if (D != kD || H > 16) throw std::runtime_error("chonk_sparse_attn: head dim 256, at most 16 heads");
     if (ldq <= 0) ldq = (int64_t) H * D;
@@ -1689,9 +1689,9 @@ void chonk_sparse_attn(const float * q, const half * K, const half * V, const in
             cudaFuncSetAttribute(k_sparse_attn_tc, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             carved[dev] = true;
         }
-        k_sparse_attn_tc<<<dim3(T, nsplit), 256, 0, s>>>(chonk_q8(), q, ldq, K, V, idx, cnt, Ksel, scale, out, out_h, scratch, nsplit);
+        k_sparse_attn_tc<<<dim3(T, nsplit), 256, 0, s>>>(q8_rows, q, ldq, K, V, idx, cnt, Ksel, scale, out, out_h, scratch, nsplit);
     } else {
-        k_sparse_attn_generic<<<dim3(T, nsplit), 32 * H, 0, s>>>(chonk_q8(), q, ldq, K, V, idx, cnt, Ksel, H, scale, out, scratch, nsplit);
+        k_sparse_attn_generic<<<dim3(T, nsplit), 32 * H, 0, s>>>(q8_rows, q, ldq, K, V, idx, cnt, Ksel, H, scale, out, scratch, nsplit);
     }
     if (nsplit > 1) {
         ActQ8 qout{};
@@ -1710,7 +1710,7 @@ void chonk_sparse_attn_staged(const float * q, const half * host_k, const half *
     const bool use_zh = zh_lb && zh_lb->needs_dequant_prefill();
     if (D != kD || H != 16) {
         if (use_zh) throw std::runtime_error("chonk_sparse_attn_staged: zero-host requires D=256, H=16");
-        chonk_sparse_attn(q, host_k, host_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
+        chonk_sparse_attn(q, host_k, host_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h, false);
         return;
     }
     if (ldq <= 0) ldq = (int64_t) H * D;
@@ -1722,7 +1722,7 @@ void chonk_sparse_attn_staged(const float * q, const half * host_k, const half *
             CUDA_CHECK(cudaMemcpyAsync(stage_k, host_k, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
             CUDA_CHECK(cudaMemcpyAsync(stage_v, host_v, (size_t) n_tot * row_bytes, cudaMemcpyHostToDevice, s));
         }
-        chonk_sparse_attn(q, stage_k, stage_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h);
+        chonk_sparse_attn(q, stage_k, stage_v, idx, cnt, Ksel, T, H, D, scale, out, acc_part, 1, s, ldq, nullptr, out_h, false);
         return;
     }
     static bool carved_s[8] = {};

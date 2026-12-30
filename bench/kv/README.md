@@ -62,3 +62,37 @@ the model. fp16 against itself: KL 0 (the runs repeat exactly). Decode forward 1
 Two 903,650-token needle prompts at once (vault code at depth 0.5): both FOUND, reads 296-303 s each (~3,000 tok/s
 at that depth), peak 30,356 / 31,216 MiB of 32,768 (the fp16 384Kx2 full pool: ~29.9 / 31.3 GB). 1.81M tokens of
 context in VRAM, 2.3x today's 786K.
+
+## bnk-bench (perf tool)
+
+`bnk-bench` measures the per-mode performance matrix in one program run.
+
+How it works:
+- The model loads once.
+- Per mode, only the per-conversation KV state rebuilds
+  (`Engine::switch_kv_mode_realloc`). The weights stay resident.
+- The tool then times a long prefill and a greedy decode at that depth.
+  Production MTP settings apply unless `--draft 0` and no `--mtp` are passed.
+
+It reports:
+- KiB/token from the engine cell formula (the same number as the load banner,
+  indexer included)
+- GiB at context, per slot and for all slots
+- Measured VRAM after load
+- Prefill tok/s and decode tok/s
+- MTP acceptance where drafting runs
+
+Use:
+
+```
+bnk-bench --model M.gguf --tokens-file bench/kv/battery/prefill64k.ids
+          [--kv-types f16,f16r,q8,fp8,nvfp4,bnkv,bnkv3,bnko,bnkv6,bnkv5]
+          [--prefill 65536] [--decode 4096] [--out FILE] [normal engine flags...]
+```
+
+Scope:
+- The KV-mode switch works only with the qwen4exp engine. Other engines
+  refuse to run it.
+- Results for 2026-12-29: `perf-2026-12-29.md` (Flash-Next, and the
+  NemoChonk section inside it measured with `bnk run` in the same protocol
+  shape).

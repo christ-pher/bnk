@@ -20,6 +20,43 @@ maps 70 + 70 + 34 MiB, or 1566 MiB per slot including MTP (2880 MiB in FP16).
 These figures exclude recurrent state and scratch buffers. Run `build/test_chonk_dsa` with and without
 the flag to check the indexer and both single- and multi-split sparse attention.
 
+### KV cache types
+
+The standard `--kv-type` options apply to nemochonk: `f16`, `q8`, `bnkv`, `bnkv3`, `bnko`, `bnkv6`, and
+`bnkv5`. The nemochonk engine handles each type in its own way. For `q8`, the options `--kv-type q8`,
+`--kv8`, and `BNK_CHONK_Q8=1` all select the packed cache described above. The first 2048 rows stay in
+FP16, and the indexer keys and the MTP cache use the same packed layout. The engine rejects `fp8` and
+`nvfp4` at load. Those cell formats have no reader in the nemochonk kernels. The bnkv modes use the
+bnkv store and decode paths in the nemochonk engine.
+
+The table gives the VRAM use in the main model, for one slot. The size per token counts all 8 attention
+layers, with the K cache, the V cache, and the indexer cache. The size at 262144 tokens is the size per
+token times 262144. The prefill column gives the speed for one 65536-token prompt. All modes stay within
+5% of the f16 speed. The decode column gives the speed for 4095 greedy tokens at 65536 tokens of depth.
+The test uses no MTP and no lookup drafts. Each token takes one decode step. The q8 decode speed equals
+the f16 speed. The bnkv decode speeds are 6% to 12% below the f16 speed. The KL columns give the mean KL
+divergence from f16 at 8192 and at 32768 tokens of depth, measured on 2047 scored tokens. Same-top1 stays
+between 97% and 99% for all modes at both depths.
+
+| Mode | VRAM (B/token) | VRAM (GiB) @262144 | Prefill (tok/s) | Decode (tok/s) | KL @8k | KL @32k |
+|---|---|---|---|---|---|---|
+| f16 | 10240 | 2.50 | 4991 | 102 | reference | reference |
+| q8 | 5440\* | 1.33 | 4992 | 102 | 0.00099 | 0.00125 |
+| bnkv6 | 5280† | 1.29 | 4958 | 95 | 0.00167 | 0.00158 |
+| bnkv5 | 4896† | 1.20 | 4942 | 95 | 0.00162 | 0.00213 |
+| bnkv | 4128† | 1.01 | 4898 | 89 | 0.00093 | 0.00112 |
+| bnkv3 | 3872† | 0.95 | 4884 | 89 | 0.00103 | 0.00132 |
+| bnko | 4128† | 1.01 | 4771 | 95 | 0.00067 | 0.00093 |
+
+\* The first 2048 q8 rows stay in FP16. Later rows use this size. † The indexer cache is in FP16 in the
+bnkv modes. Set `BNK_CHONK_Q8=1` with a bnkv mode to pack the indexer keys too. The VRAM then drops to
+4320 B/token (1.05 GiB) for bnkv6, 3936 (0.96) for bnkv5, and 3168/2912 (0.77/0.71 GiB) for bnkv/bnko
+and bnkv3. The sizes exclude the MTP cache, the fixed bnkv refined-cache buffers, and 2 MiB mapping
+granularity. Bnkv, bnkv3, and bnko also keep a host-RAM archive. That archive is not in the VRAM numbers.
+
+The q8 cache matches f16 exactly below 2048 tokens. At larger depths, bnko and bnkv have the
+smallest KL values. Bnkv6 and bnkv5 have a KL value close to q8. They also use less VRAM than q8.
+
 ## Hybrid VRAM/RAM MXFP4 expert offloading (e.g. dual 16 GiB V100s)
 
 When all routed MXFP4 experts fit in VRAM (such as two 32 GiB V100s), the engine stays on its untouched

@@ -339,7 +339,12 @@ void Engine::restore(size_t i) {
                 parked_.size());
 }
 
-// finish false: starts the host-to-device copies; true: waits for them and makes the entry the live state
+// finish false: starts the host-to-device copies; true: waits for them and makes the entry the live state.
+// Two-phase contract: the finish=false pass must NOT consume the parked entry - moving p.history, swapping
+// the ckpts into cur_->ckpts and drop_parked(i) below belong to the finish=true pass ONLY. Each stage runs
+// false then true for the same id; if the first pass consumed the entry, the finish=true pass fails the
+// search at the top ("restore: a pipeline stage lost the parked conversation") and the resume dies. So the
+// !finish block must end in `return;` (test_qwen4_kv has zero park coverage - this comment is the guard).
 void Engine::restore_copy(uint64_t id, bool finish) {
     DeviceScope ds(dev_);
     size_t i = parked_.size();
@@ -359,6 +364,15 @@ void Engine::restore_copy(uint64_t id, bool finish) {
             off += f * 4;
         });
         if (kv_bnkv()) {
+            // Park serializes the mu VALUES (each_state includes bnkv_mu_k/bnkv_mu_v, park.cpp:78-79)
+            // but not the mu_frozen latch, so rebuild it here. p.history is the COMMITTED history
+            // (every park path joins the commit window first), which is exactly the quantity the
+            // fwd_prepare freeze gate tests (committed = pos() - pending_T - spec_T >=
+            // kBnkvMeanWarmup, engine.cpp:2153), and pending_T/spec_T of a parked conversation do
+            // not survive the park. So committed >= warmup <=> the single freeze already fired
+            // before the park, and the restored mu matches the restored repacked cells; below it,
+            // restoring false re-arms the one freeze normally. The bug form was deriving the latch
+            // from a LONGER parent (fork below), which latched off a freeze that never ran.
             const bool frz = n >= kBnkvMeanWarmup;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
@@ -588,7 +602,16 @@ void Engine::fork_copy_parked(uint64_t id, int pos, bool finish) {
             so += f;
         });
         if (kv_bnkv()) {
-            const bool frz = n >= kBnkvMeanWarmup;
+            // The checkpoint at `pos` carries the mu VALUES as they were at that position
+            // (each_state includes bnkv_mu_k/bnkv_mu_v), so the latch must describe THAT state:
+            // the freeze fires only at a committed position >= kBnkvMeanWarmup (engine.cpp
+            // gate, pos() - pending_T - spec_T), so a snapshot at pos < kBnkvMeanWarmup predates
+            // it and the restored mu is still the reset zero. Using the parent's full length n
+            // here marked such a fork frozen with an unfrozen mu - the single freeze could then
+            // never fire for the fork, permanently skipping the mean-centred packing (mu == 0).
+            // Deriving from pos is the committed-position rule: pos >= warmup means the snapshot
+            // was taken after the freeze, so the restored mu matches the restored repacked cells.
+            const bool frz = pos >= kBnkvMeanWarmup;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
                 bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
@@ -625,10 +648,16 @@ void Engine::fork_copy_slot(int src, int pos, bool finish) {
             so += f;
         });
         if (kv_bnkv()) {
+            // Same rule as fork_copy_parked: the state blob is the snapshot at `pos` (it carries
+            // the mu values), while q.bnkv[il].mu_frozen is the SOURCE sequence's latch at its
+            // full length - true even when pos < kBnkvMeanWarmup, where that snapshot's mu was
+            // never computed. Take the latch from the snapshot's position instead; the engine's
+            // committed-position gate then fires the one freeze for the fork.
+            const bool frz = pos >= kBnkvMeanWarmup;
             for (int il = 0; il < (int) cur_->bnkv.size(); ++il) {
                 if (!cur_->bnkv[il].k_q4) continue;
                 bnkv_cache_reset(cur_->bnkv[il], model_.cfg.n_head_kv, st_);
-                cur_->bnkv[il].mu_frozen = q.bnkv[il].mu_frozen;
+                cur_->bnkv[il].mu_frozen = frz;
             }
         }
         return;

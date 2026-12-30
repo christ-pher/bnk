@@ -121,6 +121,7 @@ class Engine : public EngineApi {
 public:
     ~Engine();
     void load(const std::string & path, const EngineOptions & opt);
+    void switch_kv_mode_realloc(int mode);   // bench support: rebuild per-conversation KV state for a new kv-type, weights stay resident (all stages)
     void reset();
     // the pipeline: stages (GPUs), each one's device and layers
     int stages() const { return next_ ? 1 + next_->stages() : 1; }
