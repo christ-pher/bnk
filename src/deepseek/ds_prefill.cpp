@@ -825,12 +825,18 @@ void DsEngine::pf_ep_peer_run(int il, int N, int k, int P, const MoeLayerDesc & 
             const uint8_t * src = p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * blob;
             const int it = n_it++;
             h_it[it] = TcItem{src, off_me[e], cnt[e], e};
-            if (has_narrow && cnt[e] <= kTcNarrowTile) {
-                b16.push_back(TcBlock{it, 0});
-            } else if (has_mid && cnt[e] <= kTcMidTile) {
-                b32.push_back(TcBlock{it, 0});
-            } else {
-                for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) b64.push_back(TcBlock{it, t0});
+            for (int t0 = 0; t0 < cnt[e];) {
+                const int rem = cnt[e] - t0;
+                if (has_narrow && rem <= kTcNarrowTile) {
+                    b16.push_back(TcBlock{it, t0});
+                    t0 += rem;
+                } else if (has_mid && rem <= kTcMidTile) {
+                    b32.push_back(TcBlock{it, t0});
+                    t0 += rem;
+                } else {
+                    b64.push_back(TcBlock{it, t0});
+                    t0 += kTcTile;
+                }
             }
             g_prof.staged++;
         }
@@ -1444,10 +1450,10 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     static const double cpu_us = env_double("BNK_CPU_US_PER_EXPERT_TOKEN", opt_.cpu_us_per_expert_token);
     static const double cpu_mult_env = env_double("BNK_DS_PF_CPU_MULT", 0.0);
     // When multiple stages pipeline concurrently, balance CPU vs PCIe across N active stages so 3 GPUs neither
-    // starve the CPU (3.0x) nor saturate the shared CPU lock (1.7x -> 16.6s CPU stall on 16K); 1 + 0.65*(N-1)
-    // puts 3 GPUs at 2.30x right where CPU & PCIe finish together. Override with BNK_DS_PF_CPU_MULT.
+    // starve the CPU (3.0x) nor saturate the shared CPU lock; with the zero-spill AVX2 MXFP4 kernel, 1 + 0.50*(N-1)
+    // (2.0x for 3 stages, 1.5x for 2 stages) keeps CPU & PCIe finishing together. Override with BNK_DS_PF_CPU_MULT.
     const int act_s = std::max(1, head_->pf_active_stages_.load(std::memory_order_relaxed));
-    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (double) act_s;
+    const double contention = cpu_mult_env > 0.0 ? cpu_mult_env : (1.0 + 0.50 * (act_s - 1));
     const double t_pcie = pf_pcie_us_mb_ * blob / 1e6 / 1000.0;              // ms per expert over PCIe
     const double t_tok = contention * cpu_scale * cpu_us * blob / 2.2e6 / 1000.0; // ms per (expert, token) on the CPU (the
                                                                               // constant was measured on 2.2 MB experts)
@@ -1541,12 +1547,18 @@ void DsEngine::pf_moe(int il, int N, int row0) {
             const uint8_t * src = res_now ? d.base + (size_t) sl * d.blob : p.stage[(int) p.stage_buf[e]] + (size_t) p.stage_idx[e] * stride;
             const int it = n_it++;
             h_it[it] = TcItem{src, off[e], cnt[e], e};
-            if (has_narrow && cnt[e] <= kTcNarrowTile) {
-                b16.push_back(TcBlock{it, 0});
-            } else if (has_mid && cnt[e] <= kTcMidTile) {
-                b32.push_back(TcBlock{it, 0});
-            } else {
-                for (int t0 = 0; t0 < cnt[e]; t0 += kTcTile) b64.push_back(TcBlock{it, t0});
+            for (int t0 = 0; t0 < cnt[e];) {
+                const int rem = cnt[e] - t0;
+                if (has_narrow && rem <= kTcNarrowTile) {
+                    b16.push_back(TcBlock{it, t0});
+                    t0 += rem;
+                } else if (has_mid && rem <= kTcMidTile) {
+                    b32.push_back(TcBlock{it, t0});
+                    t0 += rem;
+                } else {
+                    b64.push_back(TcBlock{it, t0});
+                    t0 += kTcTile;
+                }
             }
             if (res_now) g_prof.resident++; else g_prof.staged++;
         }
@@ -2399,6 +2411,86 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             helped = true;
             return true;
         };
+        // Gentle background Engram NVMe lookahead (MADV_WILLNEED) for downstream Engram layers (e.g. Layer 14 on GPU 2):
+        // Layer 1 on GPU 0 is already hidden by Layer 0, whereas Layer 14 is GPU 2's VERY FIRST layer (no prior layer
+        // to hide NVMe reads -> 532-2500 ms/group cold stall!). Advising ONLY downstream Engram layers (l > 4) for the
+        // group GPU 0 just started (which GPU 2 won't reach for ~6-7 s) in paced 1024-token slices eliminates cold
+        // Layer 14 NVMe stalls with zero mmap_lock / page-reclaim spikes!
+        std::atomic<size_t> eg_target{0};
+        std::atomic<bool> eg_stop{false};
+        std::mutex eg_ahead_mu;
+        std::condition_variable eg_ahead_cv;
+        std::thread eg_ahead_th;
+        static const bool eg_willneed = env_int("BNK_DS_EG_WILLNEED", 1) != 0;
+        static const bool eg_lookahead = env_int("BNK_DS_EG_LOOKAHEAD", 1) != 0;
+        std::vector<size_t> eg_downstream;
+        for (size_t e = 0; e < dc.engram_layers.size(); ++e)
+            if (dc.engram_layers[e] > 4 && e < model_.engram_tab.size() && model_.engram_tab[e] && model_.engram_tab[e]->data)
+                eg_downstream.push_back(e);
+        if (will_use_pf && eg_willneed && eg_lookahead && !eg_downstream.empty() && n >= 2048) {
+            const int base_pos = (int) cur_->history.size();
+            std::vector<int32_t> eg_hist;
+            eg_hist.reserve(cur_->history.size() + n);
+            eg_hist.insert(eg_hist.end(), cur_->history.begin(), cur_->history.end());
+            eg_hist.insert(eg_hist.end(), tokens.begin(), tokens.end());
+            const int cols = dc.eg_cols();
+            const long page = sysconf(_SC_PAGESIZE);
+            eg_target.store(std::min<size_t>(n, (size_t) pf_group_), std::memory_order_relaxed);
+            eg_ahead_th = std::thread([this, eg_hist = std::move(eg_hist), eg_downstream = std::move(eg_downstream),
+                                       base_pos, n, cols, page, &eg_target, &eg_stop, &eg_ahead_mu, &eg_ahead_cv]() {
+                constexpr size_t kSlice = 1024;
+                size_t advised_tok = 0;
+                std::vector<uint64_t> row_ids;
+                while (advised_tok < n && !eg_stop.load(std::memory_order_relaxed)) {
+                    const size_t tgt = eg_target.load(std::memory_order_relaxed);
+                    if (advised_tok >= tgt) {
+                        std::unique_lock<std::mutex> lk(eg_ahead_mu);
+                        eg_ahead_cv.wait(lk, [&]() {
+                            return eg_stop.load(std::memory_order_relaxed) ||
+                                   advised_tok < eg_target.load(std::memory_order_relaxed);
+                        });
+                        continue;
+                    }
+                    const size_t s0 = advised_tok;
+                    const size_t s1 = std::min(tgt, s0 + kSlice);
+                    for (size_t e : eg_downstream) {
+                        if (eg_stop.load(std::memory_order_relaxed)) break;
+                        const TensorRef & tab = *model_.engram_tab[e];
+                        const size_t rb = tab.row_bytes();
+                        row_ids.clear();
+                        row_ids.reserve((s1 - s0) * (size_t) cols);
+                        uint64_t rows[64];
+                        for (size_t t = s0; t < s1; ++t) {
+                            engram_hash((int) e, eg_hist, base_pos + (int) t, rows);
+                            for (int c = 0; c < cols; ++c) row_ids.push_back(rows[c]);
+                        }
+                        std::sort(row_ids.begin(), row_ids.end());
+                        row_ids.erase(std::unique(row_ids.begin(), row_ids.end()), row_ids.end());
+                        for (uint64_t r : row_ids) {
+                            const uintptr_t addr = (uintptr_t) (tab.data + r * rb), a0 = addr & ~(uintptr_t) (page - 1);
+                            madvise((void *) a0, (size_t) (addr - a0) + rb, MADV_WILLNEED);
+                        }
+                    }
+                    advised_tok = s1;
+                    if (advised_tok < tgt && !eg_stop.load(std::memory_order_relaxed))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                }
+            });
+        }
+        struct EgAheadGuard {
+            std::atomic<bool> & stop;
+            std::mutex & mu;
+            std::condition_variable & cv;
+            std::thread & th;
+            ~EgAheadGuard() {
+                if (th.joinable()) {
+                    { std::lock_guard<std::mutex> lk(mu); stop.store(true, std::memory_order_relaxed); }
+                    cv.notify_all();
+                    th.join();
+                }
+            }
+        } eg_ahead_guard{eg_stop, eg_ahead_mu, eg_ahead_cv, eg_ahead_th};
+
         // Acquire elastic prefill workspaces BEFORE helpers so nested LentSets release in strict LIFO order!
         pf_acquire_all();
         try {
@@ -2433,6 +2525,13 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                 int burst_cnt = 0;
                 while (end - i >= min_left || (!skip && i < img_end)) {
                     const int N = (int) std::min(group, end - i);
+                    {
+                        std::lock_guard<std::mutex> lk(eg_ahead_mu);
+                        const size_t want = std::min<size_t>(n, i + (size_t) N);
+                        if (want > eg_target.load(std::memory_order_relaxed))
+                            eg_target.store(want, std::memory_order_relaxed);
+                    }
+                    eg_ahead_cv.notify_one();
                     const int32_t * tk = tokens.data() + i;
                     const bool busy_interleave = (use_helper || pf_acquired) && on_prefill_progress && other_busy();
                     const bool is_final_pf_group = !skip && (end - (i + (size_t) N) < min_left) && (i + (size_t) N >= img_end);
