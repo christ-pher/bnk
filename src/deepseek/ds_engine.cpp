@@ -1483,7 +1483,7 @@ int DsEngine::rollback(int max_pos) {
     // checkpoint, keep the already-computed compressed KV/index rows up to even_pos and rebuild the 128-token
     // sliding-window rings via bounded-SWA replay instead of throwing away tens of thousands of tokens.
     static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
-    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 1024);
     if (enc_replay && pf_max_ > 0 && skip_layer() > 0 && max_pos >= model_.ds.window) {
         const int cur_p = pos();
         const int lim = std::min(max_pos, cur_p);

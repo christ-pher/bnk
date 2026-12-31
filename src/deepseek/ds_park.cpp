@@ -481,7 +481,7 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
 
 int DsEngine::reusable(const std::vector<int32_t> & prompt) const {
     static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
-    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 1024);
     const int rw = (enc_replay && pf_max_ > 0 && skip_layer() > 0) ? model_.ds.window : 0;
     return reuse_of(cur_->history, cur_->ckpts, prompt, rw, replay_min);
 }
@@ -511,7 +511,7 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt, float al
         return;
     }
     static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
-    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 1024);
     const int rw = (enc_replay && pf_max_ > 0 && skip_layer() > 0) ? model_.ds.window : 0;
     const int live = same_tag ? reuse_of(cur_->history, cur_->ckpts, prompt, rw, replay_min) : 0;
     int bestp = -1, bestp_r = live;
