@@ -143,6 +143,7 @@ int main(int argc, char ** argv) {
     snprintf(buf, sizeof buf, "T=1, %d experts, cold (decode)", per_call); bench(buf, 1, true, 1);
     snprintf(buf, sizeof buf, "T=1, %d experts, warm (same experts)", per_call); bench(buf, 1, false, 1);
     snprintf(buf, sizeof buf, "T=4, %d experts x 4 tokens, cold (verify)", per_call); bench(buf, 4, true, 4);
+    snprintf(buf, sizeof buf, "T=6, %d experts x 6 tokens, cold (dspark)", per_call); bench(buf, 6, true, 6);
     snprintf(buf, sizeof buf, "T=8, %d experts x 8 tokens, cold", per_call); bench(buf, 8, true, 8);
     snprintf(buf, sizeof buf, "T=8, %d experts x 2 tokens, cold", per_call); bench(buf, 8, true, 2);
     return 0;

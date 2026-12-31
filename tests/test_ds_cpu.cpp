@@ -133,6 +133,22 @@ int main(int argc, char ** argv) {
     pool.run(il, 2, x.data(), {ExpertTask{0, 0, ex[0], 1.f}, ExpertTask{1, 0, ex[1], 1.f}}, out.data());
     fails += report("T=2, token 0 expert A", out.data(), ref0, 1.f);
     fails += report("T=2, token 1 expert B", out.data() + E, ref1, 1.f);
+    // T = 5 & T = 6: verify single-pass NT=5,6 separated MXFP4 kernels match T=1 bit-exact
+    for (int Tk : {5, 6}) {
+        std::vector<ExpertTask> tasks;
+        for (int t = 0; t < Tk; ++t) {
+            tasks.push_back(ExpertTask{t, 0, ex[0], 1.f});
+            tasks.push_back(ExpertTask{t, 1, ex[1], 0.5f});
+        }
+        pool.run(il, Tk, x.data(), tasks, out.data());
+        std::vector<double> r0b;
+        expert_ref(ex[1], x.data(), r0b);
+        std::vector<double> sum0(E);
+        for (int i = 0; i < E; ++i) sum0[i] = ref0[i] + 0.5 * r0b[i];
+        char label[64];
+        snprintf(label, sizeof label, "T=%d, token 0 expert A + 0.5*B (NT=%d)", Tk, Tk);
+        fails += report(label, out.data(), sum0, 1.f);
+    }
     // T = 8: tokens 0..7 all through expert A (the multi-token kernels), token 1 through B as well
     {
         std::vector<ExpertTask> tasks;

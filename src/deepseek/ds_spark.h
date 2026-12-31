@@ -103,6 +103,7 @@ public:
     void reset_temp_scales() override {
         if (cur_ >= 0 && cur_ < (int) slots_.size()) slots_[cur_].temp_scales = temp_scales_;
     }
+    void set_max_drafts(int m) override { max_draft_ = std::max(0, m); }
     const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override;
     const std::vector<std::pair<int32_t, float>> * last_dist(int slot) const override;
     // Feed actual target verify timings (T rows, wall ms) so DSpark adapts round_ms_ / row_ms_ dynamically to
@@ -127,6 +128,7 @@ private:
     void * main_kv_all_alloc_ = nullptr;
     std::vector<int> targets_;
     int block_ = 0;
+    int max_draft_ = 0;
     int32_t noise_id_ = 0;
     // Per-position draft temperature scaling (BNK_DS_SPARK_TEMP_SCALE, comma-separated, 0 = greedy point-mass).
     // 100% lossless: the verifier receives the exact scaled proposal distribution q and runs rejection sampling.
@@ -273,7 +275,7 @@ private:
 
     QMat upload(const std::string & name, bool required = true);
     void feed(int pos0, int n, bool graphed = false);   // the capture ring's rows at positions pos0..pos0+n-1 into the stages' rings
-    void draft_block(int32_t anchor, int pos, Block * out_blk = nullptr);  // the block after the anchor at position pos
+    void draft_block(int32_t anchor, int pos, Block * out_blk = nullptr, int force_T = 0);  // the block after the anchor at position pos
 };
 
 }  // namespace bnk

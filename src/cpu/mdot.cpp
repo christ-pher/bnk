@@ -1308,9 +1308,9 @@ static inline void pair_reduce2_store(__m256i p01, int32_t & out0, int32_t & out
     out1 = _mm_cvtsi128_si32(hi);
 }
 
-// Zero-spill 1-row x NT (1..4) two-pass pair-interleaved bias-12 separated MXFP4 kernel.
-// Pass 1 sweeps wq strictly forward (12 live YMMs at NT=4 -> 0 spills) storing 4-block int32 sums in L1-hot bsum;
-// Pass 2 sweeps contiguous E8M0 scales we[0..nb) with 8-wide SIMD FMA (9 live YMMs -> 0 spills, bit-exact 0.00e+00).
+// Zero-spill 1-row x NT (1..6) two-pass pair-interleaved bias-12 separated MXFP4 kernel.
+// Pass 1 sweeps wq strictly forward (<=14 live YMMs at NT<=6 -> 0 spills) storing 4-block int32 sums in L1-hot bsum;
+// Pass 2 sweeps contiguous E8M0 scales we[0..nb) with 8-wide SIMD FMA (<=10 live YMMs -> 0 spills, bit-exact 0.00e+00).
 template <int NT>
 void sep_mxfp4_rows_pair_b12(const uint8_t * __restrict wq, const uint8_t * __restrict we, int nb,
                              const int8_t * const * __restrict aq, const float * const * __restrict ad,
@@ -1342,7 +1342,7 @@ void sep_mxfp4_rows_pair_b12(const uint8_t * __restrict wq, const uint8_t * __re
                 const __m256i q = _mm256_loadu_si256((const __m256i *) (wq + b * 16));
                 const __m256i wlo = _mm256_shuffle_epi8(lut256, _mm256_and_si256(q, m4b256));
                 const __m256i whi = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b256));
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                 for (int t = 0; t < NT; ++t) {
                     const int8_t * ap = aqt[t] + b * 32;
                     p01[t] = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(wlo, _mm256_loadu_si256((const __m256i *) ap)),
@@ -1353,7 +1353,7 @@ void sep_mxfp4_rows_pair_b12(const uint8_t * __restrict wq, const uint8_t * __re
                 const __m256i q = _mm256_loadu_si256((const __m256i *) (wq + (b + 2) * 16));
                 const __m256i wlo = _mm256_shuffle_epi8(lut256, _mm256_and_si256(q, m4b256));
                 const __m256i whi = _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b256));
-#pragma GCC unroll 4
+#pragma GCC unroll 6
                 for (int t = 0; t < NT; ++t) {
                     const int8_t * ap = aqt[t] + (b + 2) * 32;
                     const __m256i p23 = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(wlo, _mm256_loadu_si256((const __m256i *) ap)),
@@ -1377,7 +1377,7 @@ void sep_mxfp4_rows_pair_b12(const uint8_t * __restrict wq, const uint8_t * __re
         int k = 0;
         for (; k + 7 < cn; k += 8) {
             const __m256 dw8 = e8m0_half_8(we + c0 + k);
-#pragma GCC unroll 4
+#pragma GCC unroll 6
             for (int t = 0; t < NT; ++t) {
                 const __m256i s8 = _mm256_sub_epi32(_mm256_load_si256((const __m256i *) (bsum[t] + k)),
                                                     _mm256_loadu_si256((const __m256i *) (ast[t] + c0 + k)));
@@ -1833,6 +1833,14 @@ void mdot_sep_mxfp4(int n, const uint8_t * row, size_t off_e, const int8_t * con
     const uint8_t * we = row + off_e;
     if (as12) {
         if ((nb & 1) == 0) {
+            if (T == 5) {
+                sep_mxfp4_rows_pair_b12<5>(wq, we, nb, aq, ad, as12, s);
+                return;
+            }
+            if (T == 6) {
+                sep_mxfp4_rows_pair_b12<6>(wq, we, nb, aq, ad, as12, s);
+                return;
+            }
             for (int t0 = 0; t0 < T; t0 += 4) {
                 const int nt = T - t0 < 4 ? T - t0 : 4;
                 switch (nt) {

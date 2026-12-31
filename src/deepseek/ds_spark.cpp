@@ -851,11 +851,13 @@ void DsSpark::sync_vcounts() {
 
 // the block after `anchor` at position `pos`: embed anchor + noise, the stages, the head, the Markov chain and the
 // confidence head on the host
-void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
+void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk, int force_T) {
     // BNK_DS_SPARK_ROWS=n: draft blocks of n rows instead of the model's block size (the schedule keeps ~2.5 drafts a
     // round, and each row costs its routed experts on the CPU; drafts need not be exact, only their distribution known)
     static const int rows_env = env_int("BNK_DS_SPARK_ROWS", 0);
-    const int T = rows_env >= 2 && rows_env < block_ ? rows_env : block_, E = c_.n_embd, V = c_.n_vocab, RK = (int) markov_w1_.cols;
+    const int base_T = rows_env >= 2 && rows_env < block_ ? rows_env : block_;
+    const int T = (force_T >= 2 && force_T <= block_) ? force_T : base_T;
+    const int E = c_.n_embd, V = c_.n_vocab, RK = (int) markov_w1_.cols;
     const double t_draft0 = now_ms();
     Block & b = out_blk ? *out_blk : blocks_[cur_];
     b = Block{};
@@ -939,7 +941,7 @@ void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
             }
         }
         const double done = now_ms();
-        draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (done - t_draft0);
+        if (!out_blk) draft_ms_ = 0.9f * draft_ms_ + 0.1f * (float) (done - t_draft0);
         if (profile > 0) {
             static thread_local int blocks = 0;
             if (++blocks % profile == 0)
@@ -1379,6 +1381,58 @@ int DsSpark::run(const float * R_rows, const int32_t * next_tokens, int n, int c
     draft_block(next_tokens[n - 1], cell0 + n);
     Block & b = blocks_[cur_];
     if (b.toks.empty()) return -1;
+    // Adaptive 2-block DSpark extension (BNK_DS_SPARK_EXTEND=1): when --draft > block_ (up to kMaxWindow - 1 = 7)
+    // and Block 1 kept all block_ tokens with high cumulative survival (>= BNK_DS_SPARK_EXTEND_SURV, default 0.45),
+    // chain a compact second DSpark forward of T2 = max(2, max_ext) rows (~2.5 ms; block_ + T2 <= kDsRing - window = 8,
+    // zero ring wraparound!) using Block 1's ring latents and append drafts that clear the global throughput rule.
+    static const bool ext_on = env_int("BNK_DS_SPARK_EXTEND", 1) != 0;
+    static const float ext_surv_min = (float) env_double("BNK_DS_SPARK_EXTEND_SURV", 0.55);
+    static const float ext_decay = (float) env_double("BNK_DS_SPARK_EXTEND_DECAY", 0.90);
+    static const bool ext_log = env_int("BNK_DS_SPARK_EXTEND_LOG", 0) != 0;
+    const int max_ext = std::min(kMaxWindow - 1, max_draft_) - block_;
+    const int ext_T = std::min(block_, std::max(2, max_ext));
+    if (ext_on && max_ext > 0 && block_ + ext_T <= kDsRing - c_.window &&
+        (int) b.toks.size() == block_ && (int) b.conf.size() == block_) {
+        static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+        static const float marg_scale = (float) env_double("BNK_DS_SPARK_MARG_SCALE", 1.0);
+        static constexpr float kMarg[8] = {0.22f, 0.17f, 0.14f, 0.12f, 0.11f, 0.10f, 0.09f, 0.09f};
+        auto row_cost = [&](int idx) -> float {
+            return pin_row ? row_ms_ : (kMarg[std::min(idx, 7)] * marg_scale * round_ms_);
+        };
+        float surv = 1.f, expected = 1.f, cum_row = 0.f;
+        for (int i = 0; i < block_; ++i) {
+            surv *= b.conf[i];
+            expected += surv;
+            cum_row += row_cost(i);
+        }
+        if (surv >= ext_surv_min) {
+            Block b2;
+            const float ext_draft_ms = draft_ms_ * ((float) ext_T / (float) block_);
+            draft_block(b.toks.back(), cell0 + n + block_, &b2, ext_T);
+            int added = 0;
+            const int avail = std::min<int>(max_ext, (int) b2.toks.size());
+            for (int j = 0; j < avail; ++j) {
+                const float c2 = (j < (int) b2.conf.size() ? b2.conf[j] : 1.f) * ext_decay;
+                const float rc = row_cost(block_ + j);
+                surv *= c2;
+                const float avg = expected / (round_ms_ + draft_ms_ + ext_draft_ms + cum_row);
+                if (surv < p_min_ || surv < rc * avg) break;
+                expected += surv;
+                cum_row += rc;
+                b.toks.push_back(b2.toks[j]);
+                b.conf.push_back(c2);
+                b.dist.push_back(j < (int) b2.dist.size() ? std::move(b2.dist[j]) : std::vector<std::pair<int32_t, float>>{});
+                ++added;
+            }
+            if (ext_log) {
+                static int ext_calls = 0, ext_toks = 0;
+                ++ext_calls; ext_toks += added;
+                if (ext_calls <= 5 || ext_calls % 10 == 0)
+                    fprintf(stderr, "dspark extend: %d fires, %d extra drafts (avg %.2f, T2=%d)\n",
+                            ext_calls, ext_toks, (double) ext_toks / ext_calls, ext_T);
+            }
+        }
+    }
     b.next = 1;
     if (prob) *prob = b.conf.empty() ? 1.f : b.conf[0];
     return b.toks[0];

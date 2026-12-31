@@ -428,6 +428,7 @@ static std::vector<int> cpu_order() {
 SpinPool::SpinPool(int n_workers, int first_cpu) {
     done_.reset(new Flag[n_workers + 1]);
     const std::vector<int> order = first_cpu >= 0 ? cpu_order() : std::vector<int>{};
+    if (first_cpu > 0 && !order.empty()) caller_cpu_ = order[0];
     for (int i = 0; i < n_workers; ++i) {
         workers_.emplace_back([this, i]() { loop(i + 1); });
         if (first_cpu >= 0 && (size_t) (first_cpu + i) < order.size()) {   // (the caller's thread takes order[0..first_cpu))
@@ -560,6 +561,37 @@ struct RangeClaim {
     }
 };
 
+namespace {
+
+// Temporarily pin the calling thread (part 0) onto the reserved physical core order[0] for the duration of
+// a pool call, restoring its original affinity on exit so child threads never inherit a single-core mask.
+// Eliminates the 1.25-1.5x SMT collision when Linux schedules part 0 onto one of the 23 pinned worker cores.
+struct CallerPinGuard {
+    cpu_set_t saved;
+    bool active = false;
+    explicit CallerPinGuard(int cpu) {
+        static const bool on = env_int("BNK_CPU_PIN_CALLER", 1) != 0;
+        if (!on || cpu < 0) return;
+        const pthread_t self = pthread_self();
+        if (pthread_getaffinity_np(self, sizeof saved, &saved) != 0) return;
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(cpu, &cs);
+        if (pthread_setaffinity_np(self, sizeof cs, &cs) == 0) active = true;
+    }
+    ~CallerPinGuard() {
+        if (active) pthread_setaffinity_np(pthread_self(), sizeof saved, &saved);
+    }
+};
+
+}  // namespace
+
+void CpuExpertPool::parallel(const std::function<void(int, int)> & fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    CallerPinGuard pin_guard(pool_ ? pool_->caller_cpu() : -1);
+    if (pool_) pool_->run(fn); else fn(0, 1);
+}
+
 void CpuExpertPool::run(int il, int T, const float * x, const std::vector<ExpertTask> & tasks, float * out, int x_fmt) {
     run(*m_, *st_, il, T, x, tasks, out, x_fmt);
 }
@@ -567,6 +599,7 @@ void CpuExpertPool::run(int il, int T, const float * x, const std::vector<Expert
 void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, const float * x, const std::vector<ExpertTask> & tasks,
                         float * out, int x_fmt) {
     std::lock_guard<std::mutex> lk(mu_);
+    CallerPinGuard pin_guard(pool_ ? pool_->caller_cpu() : -1);
     const double t0 = now_ms();
     const Config & c = m.cfg;
     const LayerWeights & L = m.layers[il];
@@ -753,10 +786,14 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                     }
                     const uint8_t * wg = blob + (size_t) r0 * grow;
                     const uint8_t * wu = blob + gbytes + (size_t) r0 * urow;
+                    // Stream all 64 contiguous gate rows sequentially (~174 KB) before switching to the 64 contiguous
+                    // up rows (~6.4 MiB away), keeping Zen 2's hardware L2 prefetcher & DRAM row buffers locked.
                     if (n == 1) {
                         for (int j = 0; j < 64; j += 4) {
                             mdot_sep_mxfp4_4rows(E, wg + (size_t) j * grow, grow, gl.off_b, aqp, adp, asp, 1, vals, vals2, vals3, vals4);
                             g64[0][j] = vals[0]; g64[0][j + 1] = vals2[0]; g64[0][j + 2] = vals3[0]; g64[0][j + 3] = vals4[0];
+                        }
+                        for (int j = 0; j < 64; j += 4) {
                             mdot_sep_mxfp4_4rows(E, wu + (size_t) j * urow, urow, gl.off_b, aqp, adp, asp, 1, vals, vals2, vals3, vals4);
                             u64[0][j] = vals[0]; u64[0][j + 1] = vals2[0]; u64[0][j + 2] = vals3[0]; u64[0][j + 3] = vals4[0];
                         }
@@ -765,6 +802,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                             mdot_sep_mxfp4_2rows(E, wg + (size_t) j * grow, wg + (size_t) (j + 1) * grow, gl.off_b, aqp, adp, 2, vals, vals2, asp);
                             g64[0][j] = vals[0]; g64[0][j + 1] = vals2[0];
                             g64[1][j] = vals[1]; g64[1][j + 1] = vals2[1];
+                        }
+                        for (int j = 0; j < 64; j += 2) {
                             mdot_sep_mxfp4_2rows(E, wu + (size_t) j * urow, wu + (size_t) (j + 1) * urow, gl.off_b, aqp, adp, 2, vals, vals2, asp);
                             u64[0][j] = vals[0]; u64[0][j + 1] = vals2[0];
                             u64[1][j] = vals[1]; u64[1][j + 1] = vals2[1];
@@ -773,6 +812,8 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
                         for (int j = 0; j < 64; ++j) {
                             mdot_sep_mxfp4(E, wg + (size_t) j * grow, gl.off_b, aqp, adp, n, vals, asp);
                             for (int k = 0; k < n; ++k) g64[k][j] = vals[k];
+                        }
+                        for (int j = 0; j < 64; ++j) {
                             mdot_sep_mxfp4(E, wu + (size_t) j * urow, gl.off_b, aqp, adp, n, vals, asp);
                             for (int k = 0; k < n; ++k) u64[k][j] = vals[k];
                         }
