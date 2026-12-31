@@ -332,8 +332,121 @@ def now() -> int:
     return int(time.time())
 
 
+def reasoning_capabilities() -> dict:
+    """Reasoning / thinking levels natively supported by the loaded model's chat template, plus the active default.
+    Advertised on GET /v1/models and GET /api/stats so clients and UIs can render the model's real levels & labels."""
+    tmpl = getattr(S, "template", None)
+    tmpl_src = getattr(getattr(S, "tok", None), "chat_template", None) or ""
+    defaults = (getattr(S, "config", None) or {}).get("chat_template_kwargs") or {}
+
+    is_inkling = bool(getattr(tmpl, "inkling", False))
+    is_mistral = bool(getattr(tmpl, "mistral", False))
+    is_muse = bool(getattr(tmpl, "muse", False))
+    is_deepseek = ("DSML" in tmpl_src) or bool(getattr(tmpl, "native_system", False))
+    is_qwen4 = bool(getattr(tmpl, "qwen4", False))
+
+    rng = None
+    off_id = "none"
+    if is_inkling:
+        can_disable = True
+        levels = [
+            {"id": "none", "label": "None"},
+            {"id": "minimal", "label": "Minimal"},
+            {"id": "low", "label": "Low"},
+            {"id": "medium", "label": "Medium"},
+            {"id": "high", "label": "High"},
+            {"id": "xhigh", "label": "XHigh"},
+            {"id": "max", "label": "Max"},
+        ]
+        rng = {"min": 0, "max": 99}
+        tpl_default = "high"
+    elif is_mistral:
+        can_disable = False
+        levels = [
+            {"id": "low", "label": "Low"},
+            {"id": "high", "label": "High"},
+            {"id": "max", "label": "Max"},
+        ]
+        tpl_default = "high"
+    elif is_muse:
+        can_disable = False
+        levels = [
+            {"id": "low", "label": "Low"},
+            {"id": "medium", "label": "Medium"},
+            {"id": "high", "label": "High"},
+            {"id": "xhigh", "label": "XHigh"},
+        ]
+        tpl_default = "xhigh"
+    elif is_deepseek:
+        can_disable = True
+        levels = [
+            {"id": "none", "label": "Off"},
+            {"id": "low", "label": "Low", "budget": 50},
+            {"id": "high", "label": "High", "budget": 75},
+            {"id": "max", "label": "Max", "budget": 100},
+        ]
+        rng = {"min": 1, "max": 100}
+        tpl_default = "high"
+    elif is_qwen4:
+        can_disable = True
+        off_id = "off"
+        levels = [
+            {"id": "off", "label": "Off"},
+            {"id": "low", "label": "Low"},
+            {"id": "high", "label": "High"},
+            {"id": "xhigh", "label": "XHigh"},
+        ]
+        tpl_default = "high"
+    elif "reasoning_effort" in tmpl_src:
+        can_disable = True
+        levels = [
+            {"id": "none", "label": "Off"},
+            {"id": "low", "label": "Low"},
+            {"id": "medium", "label": "Medium"},
+            {"id": "xhigh", "label": "XHigh"},
+        ]
+        tpl_default = "xhigh"
+    elif "enable_thinking" in tmpl_src or "<think>" in tmpl_src:
+        can_disable = True
+        levels = [
+            {"id": "none", "label": "Off"},
+            {"id": "on", "label": "On"},
+        ]
+        tpl_default = "on"
+    else:
+        return {"supported": False, "can_disable": False, "default": None, "levels": []}
+
+    eff = defaults.get("reasoning_effort")
+    en = defaults.get("enable_thinking")
+    if en is False and can_disable:
+        active = off_id
+    elif eff not in (None, ""):
+        norm = eff.strip().lower() if isinstance(eff, str) else eff
+        if norm in ("none", "off"):
+            active = off_id if can_disable else levels[0]["id"]
+        elif norm == "on":
+            active = tpl_default
+        else:
+            num = (norm if isinstance(norm, int) and not isinstance(norm, bool)
+                   else (int(norm) if isinstance(norm, str) and norm.isdigit() else None))
+            if rng is not None and num is not None:
+                active = str(min(max(num, rng["min"]), rng["max"]))
+            elif any(l["id"] == "on" for l in levels):
+                active = "on"
+            else:
+                mapped = template_effort(norm)
+                active = str(mapped) if mapped not in (None, "") else tpl_default
+    else:
+        active = tpl_default
+
+    out = {"supported": True, "can_disable": can_disable, "default": active, "levels": levels}
+    if rng is not None:
+        out["range"] = rng
+    return out
+
+
 def model_info(mid: str | None = None) -> dict:
-    """One entry of GET /v1/models, advertising the active per-conversation context window."""
+    """One entry of GET /v1/models, advertising the active per-conversation context window and reasoning levels."""
     item = {"id": mid or S.model_id, "object": "model", "created": now(), "owned_by": "bnk"}
     ctx = S.engine.info.get("n_ctx")
     if not ctx and getattr(S, "args", None) is not None:
@@ -344,6 +457,7 @@ def model_info(mid: str | None = None) -> dict:
         item["max_model_len"] = ctx
         item["context_length"] = ctx
         item["context_window"] = ctx
+    item["reasoning"] = reasoning_capabilities()
     return item
 
 
@@ -801,28 +915,30 @@ def template_effort(eff):
     """A thinking level (OpenAI's minimal / low / medium / high / xhigh, max, or a number 1-100) in the model
     template's own terms, so a config or request can use any of them on any model."""
     num = eff if isinstance(eff, int) and not isinstance(eff, bool) else (int(eff) if isinstance(eff, str) and eff.isdigit() else None)
-    if S.template.inkling:
+    tmpl = getattr(S, "template", None)
+    tmpl_src = getattr(getattr(S, "tok", None), "chat_template", None) or ""
+    if getattr(tmpl, "inkling", False):
         # Inkling 2: a number in [0, 0.99] or none / minimal / low / medium / high / xhigh / max
         if num is not None:
             return min(max(num, 0), 99) / 100
         return eff if eff in ("none", "minimal", "low", "medium", "high", "xhigh", "max") else "high"
-    if S.template.mistral:
+    if getattr(tmpl, "mistral", False):
         # Mistral 5: low / high / max (default high); no level turns thinking off
         if num is not None:
             return "low" if num <= 50 else "high" if num < 90 else "max"
         return {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}.get(eff, eff if eff in ("low", "high", "max") else "high")
-    if getattr(S.template, "muse", False):
+    if getattr(tmpl, "muse", False):
         # Muse-Glimmer 1.5: low / medium / high / xhigh (default xhigh)
         if num is not None:
             return "low" if num <= 25 else "medium" if num <= 55 else "high" if num < 85 else "xhigh"
         return {"none": "low", "minimal": "low", "max": "xhigh"}.get(
             eff, eff if eff in ("low", "medium", "high", "xhigh") else "xhigh")
-    if "DSML" in S.tok.chat_template:
+    if "DSML" in tmpl_src or getattr(tmpl, "native_system", False):
         # DeepSeek-V4.1: an integer budget 1-100 or low / high / max (50 / 75 / 100)
         if num is not None:
             return str(min(max(num, 1), 100))
         return {"minimal": "25", "medium": "62", "xhigh": "max"}.get(eff, eff)
-    if S.template.qwen4:
+    if getattr(tmpl, "qwen4", False):
         # Qwen4: low / high / xhigh (off is enable_thinking false); anything else is an error in its template
         if num is not None:
             return "low" if num <= 50 else "high" if num < 90 else "xhigh"
@@ -853,23 +969,23 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
     eff = eff.strip().lower() if isinstance(eff, str) else eff
     if from_request:
         # a level asks for thinking over a config default of off, unless the request says enable_thinking itself;
-        # "none" turns it off
-        if eff == "none":
+        # "none" / "off" turns it off
+        if eff in ("none", "off"):
             thinking = False
         elif not asked:
             thinking = True
-    elif eff == "none" and not asked:   # a config default of "none": off, as enable_thinking false
+    elif eff in ("none", "off") and not asked:   # a config default of "none"/"off": off, as enable_thinking false
         thinking = False
-    if eff not in (None, "", "none"):
+    if eff not in (None, "", "none", "off", "on"):
         kwargs["reasoning_effort"] = template_effort(eff)
     title = title_request(body)
     if title:
         thinking = False
-    if S.template.qwen4 and not thinking:
+    if getattr(S.template, "qwen4", False) and not thinking:
         kwargs.pop("reasoning_effort", None)   # Qwen4's template refuses a level with enable_thinking false
-    if S.template.inkling and not thinking:
+    if getattr(S.template, "inkling", False) and not thinking:
         kwargs["reasoning_effort"] = "none"   # Inkling's effort 0 (its card: the minimum still reasons a little)
-    if S.template.mistral and not thinking:
+    if getattr(S.template, "mistral", False) and not thinking:
         kwargs["reasoning_effort"] = "low"    # Mistral 5 always reasons; low is the least
     if getattr(S.template, "muse", False):
         if not thinking:
@@ -883,19 +999,19 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
             kwargs.setdefault("bos_token", "<|begin_of_text|>")
     kwargs["enable_thinking"] = bool(thinking)
     messages = body.get("messages", [])
-    if S.template.native_system:   # DeepSeek's order of parallel tool results (and of the images in them)
+    if getattr(S.template, "native_system", False):   # DeepSeek's order of parallel tool results (and of the images in them)
         messages = call_order(messages)
     text = S.template.render(messages, tools=body.get("tools"), add_generation_prompt=True, **kwargs)
     # the rendered prompt decides, not the request: some templates (CYBER-FROST's) always open a think block
     tail = text[max(text.rfind("<|im_start|>assistant"), text.rfind("<｜Assistant｜>")):]
     thinking = "<think>" in tail and "</think>" not in tail
-    if S.template.inkling:   # the model opens its own thinking block; at effort 0 it seldom does
+    if getattr(S.template, "inkling", False):   # the model opens its own thinking block; at effort 0 it seldom does
         thinking = kwargs.get("reasoning_effort") not in ("none", 0, 0.0)
-    if S.template.mistral:   # the model opens its own [THINK] at every level
+    if getattr(S.template, "mistral", False):   # the model opens its own [THINK] at every level
         thinking = True
     if getattr(S.template, "muse", False):   # Muse-Glimmer opens its own to=self<|message|> reasoning channel
         thinking = True
-    if title and thinking and not S.template.inkling and not S.template.mistral and not getattr(S.template, "muse", False):   # such a template's title request: an empty think block, as Qwen's own no-think renders
+    if title and thinking and not getattr(S.template, "inkling", False) and not getattr(S.template, "mistral", False) and not getattr(S.template, "muse", False):   # such a template's title request: an empty think block, as Qwen's own no-think renders
         text, thinking = text + "\n</think>\n\n", False
     t0 = time.perf_counter()
     ids = S.tok.encode_chat(text)
@@ -1332,7 +1448,8 @@ class Handler(BaseHTTPRequestHandler):
                 "engine": {"n_ctx": info.get("n_ctx"), "n_vocab": info.get("n_vocab"), "mtp": info.get("mtp"),
                            "name": info.get("model"), "args": S.engine.args, "config": S.config_name,
                            "env": S.engine_env,
-                           "effort": (S.config.get("chat_template_kwargs") or {}).get("reasoning_effort")},
+                           "effort": (S.config.get("chat_template_kwargs") or {}).get("reasoning_effort"),
+                           "reasoning": reasoning_capabilities()},
                 "gpu": S.telemetry.gpu.static, "live": S.telemetry.live(),
                 "history": list(S.telemetry.history), "recent": list(S.recent),
                 "conversations": S.convs.snapshot(),

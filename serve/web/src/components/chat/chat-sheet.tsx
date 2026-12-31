@@ -14,6 +14,7 @@ import { Slider } from "@/components/ui/slider"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { fmt } from "@/lib/format"
 import { useTelemetry } from "@/lib/telemetry"
 
@@ -32,6 +33,7 @@ export interface ChatSettings {
   top_p: number
   max_tokens: number
   thinking: boolean
+  effort?: string
 }
 
 export function ChatSheet({
@@ -50,11 +52,21 @@ export function ChatSheet({
   setSettings: React.Dispatch<React.SetStateAction<ChatSettings>>
 }) {
   const model = useTelemetry((s) => s.overview?.model)
+  const reasoning = useTelemetry((s) => s.overview?.engine?.reasoning)
   const [input, setInput] = useState("")
   const [showSettings, setShowSettings] = useState(false)
   const abort = useRef<AbortController | null>(null)
   const end = useRef<HTMLDivElement>(null)
   const busy = messages.some((m) => m.pending)
+  const activeEffort = settings.effort ?? reasoning?.default ?? undefined
+  const activeLevel = reasoning?.levels.find((l) => l.id === activeEffort)
+  const isToggleOnly =
+    reasoning?.levels.length === 2 && reasoning.levels[0].id === "none" && reasoning.levels[1].id === "on"
+  const isDisabledEffort = activeEffort === "none" || activeEffort === "off"
+  const numericBudget =
+    activeEffort && /^\d+$/.test(activeEffort)
+      ? Number(activeEffort)
+      : activeLevel?.budget ?? (reasoning?.range ? Math.round((reasoning.range.min + reasoning.range.max) / 2) : undefined)
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" })
@@ -75,18 +87,23 @@ export function ChatSheet({
         return c
       })
     try {
+      const reqBody: Record<string, unknown> = {
+        messages: history.map(({ role, content }) => ({ role, content })),
+        stream: true,
+        stream_options: { include_usage: true },
+        temperature: settings.temperature,
+        top_p: settings.top_p,
+        max_tokens: settings.max_tokens,
+      }
+      if (reasoning?.supported) {
+        if (activeEffort) reqBody.reasoning_effort = activeEffort
+      } else if (!reasoning) {
+        reqBody.chat_template_kwargs = { enable_thinking: settings.thinking }
+      }
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Bnk-Client": "dashboard" },
-        body: JSON.stringify({
-          messages: history.map(({ role, content }) => ({ role, content })),
-          stream: true,
-          stream_options: { include_usage: true },
-          temperature: settings.temperature,
-          top_p: settings.top_p,
-          max_tokens: settings.max_tokens,
-          chat_template_kwargs: { enable_thinking: settings.thinking },
-        }),
+        body: JSON.stringify(reqBody),
         signal: ctl.signal,
       })
       if (!res.ok || !res.body) throw new Error((await res.text()) || `HTTP ${res.status}`)
@@ -163,11 +180,65 @@ export function ChatSheet({
                 <Input id="max-tokens" type="number" min={1} value={settings.max_tokens}
                   onChange={(e) => setSettings((s) => ({ ...s, max_tokens: Math.max(1, Number(e.target.value) || 1) }))} />
               </Field>
-              <div className="flex items-center gap-2 pb-2">
-                <Switch id="thinking" checked={settings.thinking} onCheckedChange={(v) => setSettings((s) => ({ ...s, thinking: v }))} />
-                <Label htmlFor="thinking">Thinking</Label>
-              </div>
+              {(!reasoning || (reasoning.supported && isToggleOnly)) && (
+                <div className="flex items-center gap-2 pb-2">
+                  <Switch
+                    id="thinking"
+                    checked={reasoning ? !isDisabledEffort : settings.thinking}
+                    onCheckedChange={(v) =>
+                      setSettings((s) => (reasoning ? { ...s, effort: v ? "on" : "none", thinking: v } : { ...s, thinking: v }))
+                    }
+                  />
+                  <Label htmlFor="thinking">Thinking</Label>
+                </div>
+              )}
             </div>
+            {reasoning?.supported && !isToggleOnly && reasoning.levels.length > 0 && (
+              <Field>
+                <div className="flex items-center justify-between">
+                  <FieldLabel>Reasoning</FieldLabel>
+                  <span className="text-sm tabular text-muted-foreground">
+                    {activeLevel
+                      ? activeLevel.budget != null
+                        ? `${activeLevel.label} (${activeLevel.budget})`
+                        : activeLevel.label
+                      : activeEffort ?? ""}
+                  </span>
+                </div>
+                <ToggleGroup
+                  type="single"
+                  variant="outline"
+                  size="sm"
+                  value={activeLevel ? activeLevel.id : ""}
+                  onValueChange={(v) => v && setSettings((s) => ({ ...s, effort: v, thinking: v !== "none" && v !== "off" }))}
+                  className="flex flex-wrap justify-start"
+                >
+                  {reasoning.levels.map((l) => (
+                    <ToggleGroupItem key={l.id} value={l.id} className="px-2.5">
+                      {l.label}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+                {reasoning.range && !isDisabledEffort && numericBudget !== undefined && (
+                  <div className="pt-2">
+                    <div className="mb-1 flex justify-between text-xs text-muted-foreground">
+                      <span>Budget</span>
+                      <span className="tabular">{numericBudget} / {reasoning.range.max}</span>
+                    </div>
+                    <Slider
+                      min={reasoning.range.min}
+                      max={reasoning.range.max}
+                      step={1}
+                      value={[numericBudget]}
+                      onValueChange={([v]) => {
+                        const preset = reasoning.levels.find((l) => l.budget === v)
+                        setSettings((s) => ({ ...s, effort: preset ? preset.id : String(v), thinking: true }))
+                      }}
+                    />
+                  </div>
+                )}
+              </Field>
+            )}
           </FieldGroup>
         )}
 

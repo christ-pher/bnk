@@ -85,6 +85,8 @@ function Dashboard() {
   const [chatOpen, setChatOpen] = useState(false)
   const [messages, setMessages] = useState<Msg[]>([])
   const defaults = useTelemetry((s) => s.overview?.defaults)
+  const model = useTelemetry((s) => s.overview?.model)
+  const reasoningDefault = useTelemetry((s) => s.overview?.engine?.reasoning?.default)
   const [settings, setSettings] = useState<ChatSettings>({ temperature: 0.7, top_p: 0.95, max_tokens: 2048, thinking: true })
 
   useEffect(() => {
@@ -100,6 +102,9 @@ function Dashboard() {
   useEffect(() => {
     if (defaults) setSettings((s) => ({ ...s, top_p: defaults.top_p }))
   }, [defaults])
+  useEffect(() => {
+    if (reasoningDefault !== undefined) setSettings((s) => ({ ...s, effort: reasoningDefault ?? undefined }))
+  }, [model, reasoningDefault])
 
   const current = PAGES.find((p) => p.id === page)!
   return (

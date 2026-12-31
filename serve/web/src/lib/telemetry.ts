@@ -206,6 +206,20 @@ export interface Conversation {
   last_active: number
 }
 
+export interface ReasoningLevel {
+  id: string
+  label: string
+  budget?: number
+}
+
+export interface ReasoningCapabilities {
+  supported: boolean
+  can_disable: boolean
+  default: string | null
+  levels: ReasoningLevel[]
+  range?: { min: number; max: number }
+}
+
 export interface Overview {
   model: string
   uptime: number
@@ -213,7 +227,7 @@ export interface Overview {
   alive: boolean
   waiting: number
   defaults: { temperature: number; top_k: number; top_p: number }
-  engine: { n_ctx: number; n_vocab: number; mtp: boolean; name: string; args: string[] }
+  engine: { n_ctx: number; n_vocab: number; mtp: boolean; name: string; args: string[]; effort?: string | null; reasoning?: ReasoningCapabilities }
   gpu: {
     name?: string
     power_limit_w?: number

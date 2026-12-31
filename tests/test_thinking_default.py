@@ -62,6 +62,9 @@ EFFORT = [
     ("DSML", {"reasoning_effort": 90}, {}, True, "90"),
     ("DSML", {"reasoning_effort": "high"}, {}, True, "high"),
     ("DSML", {}, {"reasoning_effort": "minimal"}, True, "25"),
+    ("DSML", {}, {"reasoning_effort": "off"}, False, None),
+    ("qwen", {"enable_thinking": False}, {"reasoning_effort": "on"}, True, None),
+    ("qwen", {"reasoning_effort": "low"}, {"reasoning_effort": "off"}, False, None),
 ]
 fails = 0
 for tmpl, cfg, extra, want, want_eff in EFFORT:
