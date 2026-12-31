@@ -1,10 +1,13 @@
 {
-  "notes": "Three-V100 (96 GB VRAM) non-bnkv preset for native full-precision MXFP4 DeepSeek-V4.1-Flash-1214 using standard lossless FP16 compressed MLA KV cache: 14/14/12 split across GPUs 0,1,2, separated MXFP4 R-layout host store + AVX2 kernels, zero-repack DMA, 3-GPU balanced elastic prefill helper (8/6/6+L20), overlapped DSpark-1214, and direct P2P decode. Switch freely with ds-mxfp4-3gpu (bnkv6).",
+  "notes": "Three-V100 (96 GB VRAM) preset for native full-precision MXFP4 DeepSeek-V4.1-Flash-1214 using lossless FP16 compressed MLA KV cache: 14/14/12 split across GPUs 0,1,2, separated MXFP4 R-layout host store + zero-spill AVX2 kernels with core-0 caller pinning, zero-repack DMA, 3-GPU balanced elastic prefill helper (8/6/6+L20), compact-candidate TC indexing, encoder SWA bounded replay, adaptive 2-block DSpark-1214 (--draft 7), and direct P2P decode.",
   "aliases": [
+    "ds-mxfp4-3gpu",
+    "deepseek-mxfp4",
+    "ds-1214-3gpu",
     "ds-mxfp4-3gpu-fp16",
     "ds-1214-3gpu-fp16"
   ],
-  "variant": "3xV100 (96 GB): native MXFP4, 14/14/12 split, FP16 KV, DSpark-1214",
+  "variant": "3xV100 (96 GB): native MXFP4, 14/14/12 split, FP16 KV, 2-block DSpark-1214",
   "engine_env": {
     "BNK_DS_INDEX_TC": "1",
     "BNK_DS_INDEX_MASK_SCORES": "1",
@@ -43,7 +46,7 @@
     "--ctx",
     "262144",
     "--draft",
-    "5"
+    "7"
   ],
   "engine_args": [
     "--gpus",

@@ -15,8 +15,7 @@ for one card. They ship with bnk and follow its updates like the defaults, and r
 | `nano-bnkv` | Mistral-5-Nano-MXFP4-Q8_0-BNKV-512Kx2 | bnkv KV, 2 slots x 512K (2x FP16) |
 | `qwen4-bnkv-768k` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-768Kx2 | bnkv KV, 2 slots x 768K (2x FP16) |
 | `qwen4-bnkv` | Qwen4-35B-A3B-UD-Q8_K_XL-BNKV-1M | bnkv KV, 1 slot x 1M (native max) |
-| `ds-mxfp4-3gpu` | DeepSeek-V4.1-Flash-1214-MXFP4-3xV100 | 3xV100: native MXFP4, 14/14/12 split, bnkv6, DSpark |
-| `ds-mxfp4-3gpu-fp16` | DeepSeek-V4.1-Flash-1214-MXFP4-3xV100-FP16 | 3xV100: native MXFP4, 14/14/12 split, FP16 KV (non-bnkv), DSpark |
+| `ds-mxfp4-3gpu` | DeepSeek-V4.1-Flash-1214-MXFP4-3xV100-FP16 | 3xV100: native MXFP4, 14/14/12 split, FP16 KV, 2-block DSpark (`--draft 7`) |
 | `nano-3gpu` | Mistral-5-Nano-MXFP4-Q8_0-3xV100 | 3xV100: 4 slots x 512K (bnkv), full chunk=2048, MTP |
 | `nano-3gpu-fp16` | Mistral-5-Nano-MXFP4-Q8_0-3xV100-FP16 | 3xV100: 4 slots x 256K (FP16 KV, non-bnkv), full chunk=2048, MTP |
 | `flash-q8-3gpu` | Qwen3.8-Flash-Next-Q8_0-3xV100 | 3xV100: ~75% Q8_0 resident, 3-PCIe prefill, bnkv6 |
