@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 
-# bnk: a V100 (sm_70) + host-RAM MoE inference engine for qwen4exp models, and a VRAM-only engine for the dense
-# qwen35 family (src/dense).
+# bnk: V100 (sm_70) multi-GPU (1-3x V100) + host-RAM inference engine covering six architectures:
+# qwen4exp (src/engine), qwen35 dense (src/dense), deepseek41 (src/deepseek), inkling2_loop (src/inkling),
+# nemochonk (src/chonk), and muse-glimmer (src/muse).
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
   set(CMAKE_CUDA_COMPILER /usr/local/cuda-12.8/bin/nvcc)
 endif()

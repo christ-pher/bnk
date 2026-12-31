@@ -1,6 +1,9 @@
 # Third V100 for DeepSeek V4.1 Flash
 
-2026-12-14 · plan, nothing built yet
+2026-12-14 · original planning note (**implemented 2026-12-25 – 2026-12-31**: the 3×V100 96 GB / 256 GB RAM upgrade,
+3-GPU pipelines across DeepSeek, Qwen4, Mistral 5 Nano, and Flash-Next Q8, native MXFP4 `DeepSeek-V4.1-Flash-1214`
+via `tools/convert_deepseek41.py`, triple-PCIe hybrid EP3 / 3-stage elastic prefill, and 2-block DSpark are now
+shipped; see `README.md`, `docs/DEEPSEEK.md`, and `configs/examples/README.md`).
 
 ## Summary
 

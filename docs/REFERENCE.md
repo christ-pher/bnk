@@ -16,13 +16,13 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 | `--max-tokens N` | `8192` | Default completion token budget per request |
 | `--slice SEC` | `10` (`BNK_SLICE_S`) | Time slice before yielding a slot to waiting requests (`0` = never yield) |
 | `--park-gib G` | `24` (`BNK_PARK_GIB`) | Host RAM budget for parked conversations (`0` = off) |
-| `--gpus SPEC` | `all` (`BNK_GPUS`) | CUDA devices to use, e.g. `0` or `0,1` (`all` = every GPU) |
-| `--split SPEC` | auto (`BNK_SPLIT_LAYERS`) | Pipeline split layer(s) for multi-GPU runs, e.g. `19` or `20` |
+| `--gpus SPEC` | `all` (`BNK_GPUS`) | CUDA devices to use, e.g. `0`, `0,1`, or `0,1,2` (`all` = every GPU) |
+| `--split SPEC` | auto (`BNK_SPLIT_LAYERS`) | Pipeline split layer(s) for multi-GPU runs, e.g. `19` (2 GPUs) or `15,28` (3 GPUs) |
 | `--cache-gib SPEC` | auto (`BNK_CACHE_GIB`) | Per-GPU VRAM expert cache budget in GiB for tiered MoE engines (e.g. `8`, `7.5,10.5`, or `0` for 100% RAM/CPU offload; overrides auto-sizing) |
 | `--threads N` | auto / `24` (`BNK_CPU_THREADS`) | CPU worker threads for offloaded/missed experts |
 | `--offload` | auto (`BNK_CHONK_OFFLOAD=1`) | Force hybrid VRAM/RAM expert offloading (NemoChonk auto-enables offload whenever routed experts don't fit in VRAM) |
-| `--kv8` | off (`BNK_KV8=1` / `BNK_CHONK_Q8=1`) | Enable 8-bit Q8 K/V attention cache instead of FP16 (works across Qwen, dense, and NemoChonk) |
-| `--kv-type TYPE` | `f16` (`BNK_KV_TYPE`) | K/V cache cell format: `f16`, `q8`, `fp8`, `nvfp4` (NemoChonk supports `f16` and `q8`) |
+| `--kv8` | off (`BNK_KV8=1` / `BNK_CHONK_Q8=1`) | Enable 8-bit Q8 K/V attention cache instead of FP16 (works across Qwen, dense, Muse, and NemoChonk) |
+| `--kv-type TYPE` | `f16` (`BNK_KV_TYPE`) | K/V cache cell format: `f16`, `q8`, `fp8`, `nvfp4`, `bnkv`, `bnkv3`, `bnko`, `bnkv6`, `bnkv5` (`docs/BNKV.md`; NemoChonk supports `f16`, `q8`, and `bnkv*`) |
 | `--vram-reserve-gib G` | `0.75` | Physical VRAM to leave free per GPU beyond the expert cache |
 | `--adapt-every N` | `4` | Decode forwards between adaptive expert cache updates (`0` = static cache) |
 | `--adapt-swaps N` | `16` | Maximum expert swaps started per adaptive cache update |
@@ -34,7 +34,7 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 | `--ple-gguf PATH` | config | External PLE / Engram n-gram table GGUF |
 | `--loop N`, `--loop-layers A-B` | off (`run.sh`) | Layer looping for the main engine (`docs/LOOP.md`) |
 | `--ink-split-gpu`, `--split-ctx N` | off, `131072` | Inkling: run one independent engine per GPU instead of tensor parallel |
-| `--effort LEVEL` | config (`BNK_EFFORT`) | Default thinking effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `--effort LEVEL` | config (`BNK_EFFORT`) | Default thinking effort (`none`/`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `on`, or `1–100`) |
 | `--no-think-guard`, `--no-content-guard` | off | Disable thinking-loop / verbatim answer-loop guards |
 | `--ablit-vec PATH`, `--ablit-alpha F`, `--ablit-preload`, `--ablit-model-id ID` | config | Hot-loadable rank-1 abliteration vector options (`docs/ABLIT-HOTLOAD.md`) |
 | `--model-id ID`, `--config FILE`, `--cache-dir DIR`, `--api-key KEY` | auto | Served model ID, explicit config JSON, cache directory, and admin API key |
@@ -44,7 +44,7 @@ Moved from the README (2026-12-01). The README's "Using it" has the everyday opt
 | Environment | |
 |---|---|
 | `BNK_SLOTS=3`, `BNK_GPUS=all`, `BNK_SPLIT_LAYERS=` | Default slots, CUDA devices, and pipeline split layers |
-| `BNK_KV8=1`, `BNK_KV_TYPE=f16\|q8\|fp8\|nvfp4` | K/V cache cell format (FP16 default; `q8` saves ~40–46% K/V VRAM) |
+| `BNK_KV8=1`, `BNK_KV_TYPE=f16\|q8\|fp8\|nvfp4\|bnkv\|bnkv3\|bnko\|bnkv6\|bnkv5` | K/V cache cell format (FP16 default; `q8` saves ~40–46% K/V VRAM; `bnkv*` saves 2.5–4.5×, `docs/BNKV.md`) |
 | `BNK_CACHE_GIB=`, `BNK_CPU_THREADS=24` | Per-GPU VRAM expert cache budget (`8` or `7.5,10.5`) and CPU worker thread count |
 | `BNK_CHONK_Q8=1`, `BNK_CHONK_CHUNK=1024` | NemoChonk: Q8 K/V/IK attention cache (dense `<2048` prefix stays FP16) and prefill chunk size |
 | `BNK_CHONK_OFFLOAD=1`, `BNK_CHONK_PF_STAGE=16`, `BNK_CHONK_KV_RESERVE_MIB=1536`, `BNK_CHONK_PIN_HOST=1` | NemoChonk hybrid MXFP4 offload: force offload, prefill PCIe staging wave size (experts/buffer), KV headroom reserved when auto-sizing expert cache, page-locked host arena (`0` = unpinned) |
@@ -103,15 +103,18 @@ the Q8_0 one in UD-Q8_K_XL: 38 GiB of locked RAM instead of 20; the full `bnk_sc
 
 **APIs** - OpenAI `POST /v1/chat/completions` and `/v1/completions` (streaming, tools, `reasoning_content`),
 OpenAI Responses `POST /v1/responses` with `GET` / `DELETE /v1/responses/{id}` (`docs/RESPONSES-API.md`),
-Anthropic `POST /v1/messages`, `GET /v1/models`. Thinking is on by default; turn it off per request with
-`"chat_template_kwargs": {"enable_thinking": false}`, or set a level with `reasoning_effort` (`none`, `minimal`, `low`,
-`medium`, `high`, `xhigh`, `max`, or a number 1-100), translated to the model's own levels (Qwen3.8 and its
-post-trains: low / medium / xhigh; Qwen4: low / high / xhigh, high when none is given; DeepSeek-V4.1: low / high /
-max or a budget 1-100). A config sets the defaults the same way, e.g. `"chat_template_kwargs": {"reasoning_effort":
-"low"}` or `{"enable_thinking": false}`, and `--effort LEVEL` (or `BNK_EFFORT`) at start sets the level over the
-config's (`./run.sh qwen4-384k --effort xhigh`: for clients that send none, like pi with `"reasoning": false`); a
-request's own level or `enable_thinking` beats them (`tests/test_thinking_default.py`). Requests may also set `draft` and
-`draft_min_p`.
+Anthropic `POST /v1/messages`, `GET /v1/models`. Thinking is on by default. `GET /v1/models` and `GET /api/stats`
+dynamically advertise a `reasoning` object (`supported`, `can_disable`, `default`, `levels`, and optional numeric
+`range`) matching the loaded model's chat template (Inkling 2: `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`
+or `0–99`; Mistral 5: `low`/`high`/`max`; Muse-Glimmer 1.5: `low`/`medium`/`high`/`xhigh`; DeepSeek-V4.1:
+`none`/`low` (`50`)/`high` (`75`)/`max` (`100`) or `1–100`; Qwen4: `off`/`low`/`high`/`xhigh`; Qwen3.8:
+`none`/`low`/`medium`/`xhigh`). Turn thinking off per request with `"chat_template_kwargs": {"enable_thinking": false}`,
+or set a level with `reasoning_effort` (`none`/`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `on`, or a
+number `1–100`), translated to the model's own levels. A config sets the defaults the same way, e.g.
+`"chat_template_kwargs": {"reasoning_effort": "low"}` or `{"enable_thinking": false}`, and `--effort LEVEL` (or
+`BNK_EFFORT`) at start sets the level over the config's (`./run.sh qwen4-384k --effort xhigh`: for clients that send
+none, like pi with `"reasoning": false`); a request's own level or `enable_thinking` beats them
+(`tests/test_thinking_default.py`, `tests/test_models_endpoint.py`). Requests may also set `draft` and `draft_min_p`.
 
 ```bash
 curl localhost:8080/v1/chat/completions -H 'content-type: application/json' \
@@ -142,9 +145,9 @@ build/bnk pdump --model M --tokens-file ids.csv --ref out.bin                 # 
 build/bnk score --model M --tokens-file items.txt --ref out                   # teacher-forced scoring, many items
 ```
 
-Key `build/bnk` flags (all also usable via `./run.sh` directly or after `--`): `--model`, `--gpus 0,1|all`,
+Key `build/bnk` flags (all also usable via `./run.sh` directly or after `--`): `--model`, `--gpus 0,1,2|all`,
 `--split L[,L...]`, `--tp 0|1`, `--ctx N`, `--slots N`, `--threads N`, `--cache-gib G[,G...]`, `--offload`,
-`--vram-reserve-gib G`, `--kv8 0|1`, `--kv-type f16|q8|fp8|nvfp4`, `--mtp PATH|builtin`, `--draft N`,
+`--vram-reserve-gib G`, `--kv8 0|1`, `--kv-type f16|q8|fp8|nvfp4|bnkv|bnkv3|bnko|bnkv6|bnkv5`, `--mtp PATH|builtin`, `--draft N`,
 `--min-p F`, `--draft-vocab FILE`, `--counts FILE`, `--profile FILE`, `--adapt-every N`, `--adapt-swaps N`,
 `--park-gib G`, `--park-min N`, `--park-dir DIR`, `--park-disk-gib G`, `--mmproj PATH`, `--ple-gguf PATH`,
 `--cold-experts FILE`, `--lora PATH`, `--lora-scale F`, `--ablit PATH`, `--ablit-alpha F`, `--no-graphs`,

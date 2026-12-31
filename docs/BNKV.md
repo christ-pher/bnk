@@ -16,11 +16,11 @@
 
 ```bash
 # Works across ALL bnk engines (Muse-Glimmer, Inkling-2, Qwen4/3.8 MoE & Dense, NemoChonk/Mistral-5, DeepSeek-V4.1)
-./build/bnk run --model <model.gguf> --kv-type bnkv --ctx 524288 --gpus 0,1
+./build/bnk run --model <model.gguf> --kv-type bnkv --ctx 524288 --gpus all
 
-# Compact PR-DREA K4/V3 or pure-VRAM zero-host modes:
-./build/bnk run --model <model.gguf> --kv-type bnkv3 --ctx 1048576 --gpus 0,1
-./build/bnk run --model <model.gguf> --kv-type bnkv6 --ctx 524288 --gpus 0,1
+# Compact PR-DREA K4/V3 or pure-VRAM zero-host modes (e.g. on 2 or 3 V100s):
+./build/bnk run --model <model.gguf> --kv-type bnkv3 --ctx 1048576 --gpus 0,1,2
+./build/bnk run --model <model.gguf> --kv-type bnkv6 --ctx 524288 --gpus 0,1,2
 
 # Or via environment variable:
 BNK_KV_TYPE=bnkv ./build/bnk serve --model <model.gguf> --gpus all

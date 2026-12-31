@@ -1,9 +1,13 @@
-# Two GPUs (a pipeline over several V100s)
+# Multi-GPU pipelines (2–3 V100s)
 
-bnk runs on several GPUs as a **pipeline**: the model's 48 layers are split into contiguous ranges, one per GPU.
+bnk runs pipelined engines (`qwen4exp`, `deepseek41`, `nemochonk`) on **2 or 3 GPUs** as an N-stage **pipeline**:
+the model's layers are split into contiguous ranges, one per GPU.
 Each GPU holds its layers' dense weights, their routed experts (as many as fit), their KV cache and recurrent
-state; the first GPU also embeds the tokens, the last one holds the output head and the MTP drafter. A forward
-runs the first GPU's layers, hands the residual rows to the next GPU, and so on.
+state; the first GPU also embeds the tokens, the last one holds the output head and the drafter (or GPU 0 for
+NemoChonk's built-in MTP when `BNK_CHONK_MTP_GPU0=1`). A forward
+runs the first GPU's layers, hands the residual rows to the next GPU via direct P2P / VMM peer copies, and so on.
+*(Dense/looped TP engines—Inkling, Muse-Glimmer, Qwen3.8-27B—run tensor parallel across 2 GPUs; see `docs/DENSE.md`,
+`docs/INKLING-PLAN.md`, `docs/MUSE.md`.)*
 
 Why a layer split: the model does not fit one V100. IQ3_S is 3.9 GiB of dense weights, 46.8 GiB of experts and a
 1 GiB drafter; one 32 GB card keeps ~43% of the experts and the CPU computes the rest (decode is bound by those
@@ -14,13 +18,17 @@ exchanges per layer, ~100 per forward, each a PCIe round trip.
 
 ## Running it
 
-Nothing to configure: the server uses every GPU it can see (`--gpus all`, sm_70 or newer). With two V100s:
+Nothing to configure: the server uses every GPU it can see (`--gpus all`, sm_70 or newer). With two or three V100s:
 
 ```bash
-./run.sh                      # both GPUs
-BNK_GPUS=0 ./run.sh           # GPU 0 only, as before
-BNK_GPUS=0,1 BNK_SPLIT_LAYERS=25 ./run.sh   # explicit GPUs and split (layers 0-24 on GPU 0)
+./run.sh                                          # all visible GPUs
+BNK_GPUS=0 ./run.sh                               # GPU 0 only
+BNK_GPUS=0,1 BNK_SPLIT_LAYERS=25 ./run.sh         # explicit 2-GPU split (layers 0-24 on GPU 0)
+BNK_GPUS=0,1,2 BNK_SPLIT_LAYERS=15,28 ./run.sh    # explicit 3-GPU split (e.g. Qwen4 15/13/12)
 ```
+
+Shipped **3×V100 (96 GB)** presets in `configs/examples/`: `ds-mxfp4-3gpu`, `qwen4-fp16-4x384k`, `qwen4-3gpu-fp16`,
+`qwen4-3gpu-q8kv`, `qwen4-3gpu`, `nano-3gpu-fp16`, `nano-3gpu`, `flash-q8-3gpu` (`configs/examples/README.md`).
 
 The engine prints the plan when it starts:
 
@@ -40,10 +48,10 @@ Options (`bnk serve` / `bnk run`, or `run.sh` / the server, which pass them on):
 
 | Option | Server / env | What |
 |---|---|---|
-| `--gpus 0,1` | `--gpus`, `BNK_GPUS` | CUDA devices, one pipeline stage each, in layer order. `all` (default): every sm_70+ GPU |
-| `--split 25` | `--split`, `BNK_SPLIT_LAYERS` | the first layer of each GPU after the first (default: balanced by memory) |
-| `--cache-gib 20,24` | config `engine_args` | expert cache size per GPU (one value: the same cap on each) |
-| `--vram-reserve-gib 1.5` | config `engine_args` | VRAM each GPU keeps free beyond the engine's budget (default 0.75) |
+| `--gpus 0,1,2` | `--gpus`, `BNK_GPUS` | CUDA devices, one pipeline stage each, in layer order. `all` (default): every sm_70+ GPU |
+| `--split 15,28` | `--split`, `BNK_SPLIT_LAYERS` | the first layer of each GPU after the first (comma-separated for 3+ GPUs; default: balanced by memory) |
+| `--cache-gib 20,24,24` | `--cache-gib`, `BNK_CACHE_GIB` | expert cache size per GPU (one value: the same cap on each) |
+| `--vram-reserve-gib 1.5` | `--vram-reserve-gib` | VRAM each GPU keeps free beyond the engine's budget (default 0.75) |
 
 GPU numbers follow `nvidia-smi` (the engine sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`).
 

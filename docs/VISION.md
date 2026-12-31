@@ -1,8 +1,9 @@
 # Vision: images in chat requests
 
-The Qwen3.8 models (Flash-Next and the 27B) and DeepSeek-V4.1-Flash were trained with a vision encoder; their GGUF
-repos ship it as a separate `mmproj` file (projectors `qwen3vl_merger` and `deepseek41v`; Mistral 5 Nano's `nemochonk`
-is written by `tools/convert_nemochonk.py`, see `docs/NEMOCHONK.md`). With it loaded, the server takes images in OpenAI
+All six model families in bnk—Qwen3.8 (Flash-Next and 27B), Qwen4-35B-A3B, Inkling 2 Mini, Mistral 5 Nano,
+Muse-Glimmer-1.5-30B, and DeepSeek-V4.1-Flash—support vision encoders shipped as separate `mmproj` GGUF files
+(projectors `qwen3vl_merger`, `inkling2v`, `nemochonk`, `muse-glimmer-1.5`, and `deepseek41v`; Mistral 5 Nano's
+`nemochonk` is written by `tools/convert_nemochonk.py`, see `docs/NEMOCHONK.md`). With it loaded, the server takes images in OpenAI
 `image_url` parts and Anthropic `image` blocks, also inside `tool_result`s (a screenshot tool), and the model
 reads them: screenshots, mockups, diagrams, photos, documents.
 
@@ -17,7 +18,10 @@ downloaded (`./models.sh download iq3_s` fetches it with the model). `BNK_VISION
 | Qwen3.8-Flash-Next-UD-IQ3_XXS | `mmproj-BF16.gguf` (unsloth repo) |
 | Qwen3.8-Flash-Next-FP4-Local | the same file (`"mmproj_from"`: the IQ3_S config) |
 | Qwen3.8-27B-Q4, -Q8_0, -NVFP4 | `mmproj-BF16.gguf` (unsloth repo; NVFP4 through `"mmproj_from"`) |
-| DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS (ds-xs) | `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `exp_probs_b_vl.f32` (ISTA-DASLab repo at `a419d74c`: `"mmproj_revision"`, `"mmproj_extra"`) |
+| Qwen4-35B-A3B (`qwen4*`) | `mmproj-BF16.gguf` (unsloth repo) |
+| Inkling-2-Mini (`inkling*`) | `mmproj-F16.gguf` (unsloth repo, projector `inkling2v`) |
+| Mistral-5-Nano (`nano*`) | `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (via `tools/convert_nemochonk.py`, Pixtral projector `nemochonk`) |
+| DeepSeek-V4.1-Flash-1214 (`ds-mxfp4-3gpu`) | `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` and `exp_probs_b_vl.f32` (`tools/convert_deepseek41.py`; 1017 used `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf`) |
 | Muse-Glimmer-1.5-30B (`muse`, `muse-1m`, `muse-512k`, `muse-1m4`) | `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`unsloth/Muse-Glimmer-1.5-30B-GGUF`, projector `muse-glimmer-1.5`: 50-layer ViT-G/14, `D=96` FlashAttention, sparse `32×32` + global layers, `2×2` channel-outer pixel shuffle, `<|image_start|>`/`<|image_end|>`; `509 ms` at `896×896`, `1.33 s` at `1792×1008`, `2.92 s` at `1792×1792`) |
 
 ```json

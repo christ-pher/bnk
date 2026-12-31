@@ -1,12 +1,12 @@
 # How the Flash-Next engine works
 
-The design of bnk's first engine (`src/engine`, Qwen3.8-Flash-Next: `qwen4exp`), moved from the README unchanged
-(2026-12-01). The other engines: `docs/DENSE.md` (Qwen3.8-27B), `docs/DEEPSEEK.md` (DeepSeek-V4.1-Flash),
-`docs/INKLING-PLAN.md` (Inkling 2 Mini), `docs/NEMOCHONK.md` (Mistral 5 Nano), `docs/DUAL-GPU.md` (several GPUs),
-`docs/VISION.md` (images).
+The design of bnk's first engine (`src/engine`, Qwen3.8-Flash-Next & Qwen4-35B-A3B: `qwen4exp`), moved from the
+README (2026-12-01). The other engines: `docs/DENSE.md` (Qwen3.8-27B), `docs/DEEPSEEK.md` (DeepSeek-V4.1-Flash),
+`docs/INKLING-PLAN.md` (Inkling 2 Mini), `docs/NEMOCHONK.md` (Mistral 5 Nano), `docs/MUSE.md` (Muse-Glimmer-1.5-30B),
+`docs/DUAL-GPU.md` (multi-GPU 2–3 V100 pipelines), `docs/VISION.md` (images).
 
 ```
-                 ┌────────────────────── V100 32 GB ───────────────────────┐
+                 ┌──────────────────── 1–3 × V100 32 GB ───────────────────┐
   tokens ──────► │ dense weights (attention, DeltaNet, hyper-connections)  │
                  │ VRAM expert cache: hottest experts, adaptive  ◄─┐ elastic budget
                  │ KV + indexer keys per conversation slot        ◄┤ (CUDA VMM)
@@ -14,7 +14,7 @@ The design of bnk's first engine (`src/engine`, Qwen3.8-Flash-Next: `qwen4exp`),
                  └──────┬───────────────────────────────▲──────────────────┘
                misses   │ mapped-memory mailbox          │ PCIe streaming (prompts)
                         ▼                                │
-                 ┌─────────── host: 192 GB RAM, 24 threads ───────────────┐
+                 ┌───────── host: 192–256 GB RAM, 24 threads ─────────────┐
                  │ every expert, page-locked · AVX2 expert kernels         │
                  │ parked conversations (pinned)                           │
                  └─────────────────────────────────────────────────────────┘

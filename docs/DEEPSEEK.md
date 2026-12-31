@@ -1,8 +1,19 @@
-# DeepSeek-V4.1-Flash-1017 in bnk (branch `deepseek`, 2026-10-23)
+# DeepSeek-V4.1-Flash in bnk
 
-Goal: run `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF` (GGUF architecture `deepseek41`) on the two V100s
-and 192 GB of RAM: a 763B-parameter model whose weights do not fit in memory at any useful quantization unless
-the two 98 GB Engram tables stay on disk and the routed experts are split between VRAM and host RAM without a copy.
+**Current 3×V100 production setup (2026-12):** `DeepSeek-V4.1-Flash-1214` native **MXFP4** (`./run.sh ds-mxfp4-3gpu`,
+converted directly from `deepseek-ai/DeepSeek-V4.1-Flash-1214` via `tools/convert_deepseek41.py`) on **three 32 GB
+V100s (96 GB VRAM)** and **256 GB RAM**, with Engram tables streamed from NVMe. Runs as a 3-stage `14/14/12`
+pipeline across GPUs `0,1,2` with direct P2P / VMM peer registration, lossless FP16 compressed MLA KV (`2 × 256K`),
+separated MXFP4 R-layout host store + zero-spill AVX2 kernels (core-0 caller pinning, pre-quantized Q8 mailbox),
+hybrid EP3 triple-PCIe prefill (≤16K) + 3-stage elastic prefill helper (`BNK_DS_PF_HELP=8,14`, 32K–256K) with
+double-buffered Layer 14 Engram pre-gather, hybrid TC + compact8 indexing, and CUDA-graphed adaptive 2-block
+DSpark-1214 (`--draft 7`). Verified on 3×V100: **46.5–48.7 tok/s** greedy decode, **1,010 tok/s** (8K),
+**1,616 tok/s** (32K), **2,472 tok/s** (128K), and **2,507 tok/s** (256K) prefill.
+
+Original bring-up goal (branch `deepseek`, 2026-10-23): run `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`
+(GGUF architecture `deepseek41`) on two V100s and 192 GB of RAM: a 763B-parameter model whose weights do not fit in
+memory at any useful quantization unless the two 98 GB Engram tables stay on disk and the routed experts are split
+between VRAM and host RAM without a copy.
 
 ## The model
 
@@ -29,8 +40,8 @@ architecture `deepseek41-engram`, `blk.{1,14}.engram_embd.weight` IQ4_NL [256 x 
 
 * **Engram tables** (110.6 GB): memory-mapped from the NVMe, read 48 rows (144 bytes each) per token on the host,
   dequantized on the GPU. Never resident.
-* **Dense weights** (~6 GB, Q5_K / Q8_0 / F16 / F32): VRAM, split over the two GPUs as a layer pipeline
-  (default split after layer 19: the compressed-KV source layer 20 and its consumers stay on one card).
+* **Dense weights** (~6 GB, Q5_K / Q8_0 / F16 / F32): VRAM, split over the 2 or 3 GPUs as a layer pipeline
+  (default 2-GPU split after layer 19; 3-GPU split `14/14/12` across GPUs `0,1,2`).
 * **Routed experts** (the model file less ~6 GB): *disjoint placement*. The ranking (routing counts from earlier
   runs, else uniform) and each GPU's free VRAM decide which experts are resident in the VRAM cache; only the
   others are copied into the pinned host arena (`ExpertStore::build` with a skip list; `ExpertCache` fills
@@ -62,7 +73,7 @@ architecture `deepseek41-engram`, `blk.{1,14}.engram_embd.weight` IQ4_NL [256 x 
 `ds_ops.cu` (hyper-connection mixes + Sinkhorn, pre/post, pair RoPE with YaRN, window + compressed-KV attention
 with sinks, compressor pooling, indexer scoring / candidate blocks / top-k by radix select, Engram gate,
 sqrt-softplus routing), `ds_engine` (decode windows as CUDA graphs, slots, commit of the compressor's partial
-group, the pipeline over two GPUs, prompts through decode windows for now). Shared code changed:
+group, the 2–3 GPU pipeline, direct P2P / VMM peer exchange). Shared code changed:
 `ExpertStore`/`ExpertCache` (skip list, file fill), the MoE activation and the CPU pool (SwiGLU clamp), `bnk`
 (`general.architecture == deepseek41` picks `DsEngine`), `serve/tokenizer.py` (`joyai-llm`), `run.sh` (the
 Engram file as `--engram`).
