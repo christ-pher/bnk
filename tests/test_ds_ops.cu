@@ -41,12 +41,17 @@ template <typename T> static std::vector<T> down(const T * d, size_t n) {
 static void check(const char * what, const std::vector<float> & got, const std::vector<double> & ref, double tol) {
     double max_err = 0, max_ref = 0;
     size_t worst = 0;
+    bool has_nonfinite = false;
     for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            if (!has_nonfinite) { has_nonfinite = true; worst = i; }
+            continue;
+        }
         const double e = std::fabs(got[i] - ref[i]);
         if (e > max_err) { max_err = e; worst = i; }
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
-    const bool ok = max_err <= tol * std::max(1.0, max_ref);
+    const bool ok = !has_nonfinite && max_err <= tol * std::max(1.0, max_ref);
     printf("%-28s max err %.3e (ref max %.3e)%s", what, max_err, max_ref, ok ? "\n" : "  FAIL\n");
     if (!ok) { ++fails; printf("   at %zu: got %g ref %g\n", worst, (double) got[worst], ref[worst]); }
 }
@@ -1039,6 +1044,31 @@ int main() {
         check("hc_mixes_gemm (pre)", down(d_pre_g.p, (size_t) T_pf * hc), down(d_pre_ref.p, (size_t) T_pf * hc), 1e-4f);
         check("hc_mixes_gemm (post)", down(d_post_g.p, (size_t) T_pf * hc), down(d_post_ref.p, (size_t) T_pf * hc), 1e-4f);
         check("hc_mixes_gemm (comb)", down(d_comb_g.p, (size_t) T_pf * hc * hc), down(d_comb_ref.p, (size_t) T_pf * hc * hc), 1e-4f);
+
+        // 10c. Massive-activation BOS token at real prefill chunk size (T=2048, E=5120, |res| > 65504 FP16 max) must stay exact FP32!
+        {
+            constexpr int T_big = 2048, E_big = 5120;
+            DevBuf<float> d_rb, d_fb, d_db, d_rssb, d_pre_r, d_post_r, d_comb_r, d_pre_b, d_post_b, d_comb_b;
+            d_rb.alloc((size_t) T_big * hc * E_big);
+            d_fb.alloc((size_t) 24 * hc * E_big);
+            d_db.alloc((size_t) T_big * 24);
+            d_rssb.alloc(T_big);
+            d_pre_r.alloc((size_t) T_big * hc); d_post_r.alloc((size_t) T_big * hc); d_comb_r.alloc((size_t) T_big * hc * hc);
+            d_pre_b.alloc((size_t) T_big * hc); d_post_b.alloc((size_t) T_big * hc); d_comb_b.alloc((size_t) T_big * hc * hc);
+            CUDA_CHECK(cudaMemset(d_rb.p, 0, d_rb.n * 4));
+            std::vector<float> row0((size_t) hc * E_big, 0.25f);
+            for (int c = 0; c < 16; ++c) { row0[c * 2] = 350000.f; row0[c * 2 + 1] = -350000.f; }
+            CUDA_CHECK(cudaMemcpy(d_rb.p, row0.data(), row0.size() * 4, cudaMemcpyHostToDevice));
+            auto h_fb = rand_vec((size_t) 24 * hc * E_big, 0.05f);
+            CUDA_CHECK(cudaMemcpy(d_fb.p, h_fb.data(), h_fb.size() * 4, cudaMemcpyHostToDevice));
+            ds_hc_mixes(d_rb.p, d_fb.p, d_sc, d_base, d_pre_r.p, d_post_r.p, d_comb_r.p, T_big, hc, E_big, eps, hc_eps, iters, st);
+            ds_hc_mixes_gemm(gemm, d_rb.p, d_fb.p, d_sc, d_base, d_pre_b.p, d_post_b.p, d_comb_b.p, T_big, hc, E_big, eps, hc_eps, iters,
+                             d_db.p, nullptr, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            check("hc_mixes_gemm 2048 big pre", down(d_pre_b.p, hc), down(d_pre_r.p, hc), 1e-4f);
+            check("hc_mixes_gemm 2048 big post", down(d_post_b.p, hc), down(d_post_r.p, hc), 1e-4f);
+            check("hc_mixes_gemm 2048 big comb", down(d_comb_b.p, hc * hc), down(d_comb_r.p, hc * hc), 1e-4f);
+        }
 
         cudaFree(d_x); cudaFree(d_post); cudaFree(d_comb); cudaFree(d_npre); cudaFree(d_w);
         cudaFree(d_fn); cudaFree(d_sc); cudaFree(d_base); cudaFree(d_res_ref); cudaFree(d_res_f);

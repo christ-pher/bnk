@@ -1003,11 +1003,13 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     const float * xn = p.xn.p + (size_t) row0 * E;
     const uint8_t * vl_rows = p.vl.p + row0;
     double tp = now_ms();
-    // routing in fp32 (near ties pick the experts)
+    // routing in strict fp32 (near ties pick the experts; gemm_.handle() has CUBLAS_TENSOR_OP_MATH set)
     {
         const float one = 1.f, zero = 0.f;
-        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L.router), E, xn, E, &zero,
-                                              p.rlog, NE);
+        const cublasStatus_t st = cublasGemmEx(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E,
+                                               &one, F(L.router), CUDA_R_32F, E, xn, CUDA_R_32F, E,
+                                               &zero, p.rlog, CUDA_R_32F, NE,
+                                               CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS) router_failed(st, il, N);
     }
     ds_route(p.rlog, F(L.probs_b), N, NE, k, c.route_scale, c.route_norm, p.ids, p.w, st_, p.vl_on ? bias_vl(il) : nullptr, vl_rows);
@@ -1036,8 +1038,10 @@ void DsEngine::pf_moe(int il, int N, int row0) {
     if (guess) {   // the next layer's router on this layer's FFN input: its experts, to prefetch during its attention
         const DsLayer & L2 = model_.layers[il + 1];
         const float one = 1.f, zero = 0.f;
-        const cublasStatus_t st = cublasSgemm(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E, &one, F(L2.router), E, xn, E,
-                                              &zero, p.rlog, NE);
+        const cublasStatus_t st = cublasGemmEx(gemm_.handle(), CUBLAS_OP_T, CUBLAS_OP_N, NE, N, E,
+                                               &one, F(L2.router), CUDA_R_32F, E, xn, CUDA_R_32F, E,
+                                               &zero, p.rlog, CUDA_R_32F, NE,
+                                               CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS) router_failed(st, il + 1, N);
         ds_route(p.rlog, F(L2.probs_b), N, NE, k, c.route_scale, c.route_norm, p.ids2, p.w2, st_, p.vl_on ? bias_vl(il + 1) : nullptr,
                  vl_rows);
@@ -1050,7 +1054,15 @@ void DsEngine::pf_moe(int il, int N, int row0) {
 
     // the (token, slot) pairs grouped by expert
     std::vector<int> cnt(NE, 0), off(NE + 1, 0);
-    for (int i = 0; i < P; ++i) cnt[p.h_ids[i]]++;
+    for (int i = 0; i < P; ++i) {
+        const int e = p.h_ids[i];
+        if (e < 0 || e >= NE) {
+            fprintf(stderr, "bnk: BUG: invalid routed expert id %d at GPU %d layer %d token %d/%d (slot %d, row0 %d, pos %d, ep %d, vl %d)\n",
+                    e, dev_, il, i / k, N, i % k, row0, pos(), (int) head_->pf_ep_active_, (int) p.vl_on);
+            throw std::runtime_error("pf_moe: NaN/invalid router expert id at layer " + std::to_string(il));
+        }
+        cnt[e]++;
+    }
     for (int e = 0; e < NE; ++e) off[e + 1] = off[e] + cnt[e];
     {
         std::lock_guard<std::mutex> lk(head_->stats_mu_);

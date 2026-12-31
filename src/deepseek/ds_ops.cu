@@ -631,11 +631,16 @@ void ds_hc_mixes_gemm(Gemm & gemm, const float * res, const float * fn, const fl
     constexpr int MIX = 24;
     const int D = hc * E;
     const float alpha = 1.f, beta = 0.f;
-    // Row-major dots[T, 24] = res[T, D] @ fn[24, D]^T  <==>  Col-major dots[24, T] = fn^T * res
-    cublasStatus_t st = cublasSgemm(gemm.handle(), CUBLAS_OP_T, CUBLAS_OP_N, MIX, T, D,
-                                    &alpha, fn, D, res, D, &beta, dots_scratch, MIX);
+    // Row-major dots[T, 24] = res[T, D] @ fn[24, D]^T  <==>  Col-major dots[24, T] = fn^T * res.
+    // MUST use CUBLAS_COMPUTE_32F_PEDANTIC + CUBLAS_GEMM_DEFAULT (not cublasSgemm): gemm.handle() enables
+    // CUBLAS_TENSOR_OP_MATH for FP16 GEMMs, which causes Volta cuBLAS cublasSgemm to downcast FP32 inputs to FP16
+    // on large chunks — overflowing unnormalized BOS residual activations (|res| > 65,504) to Inf/NaN!
+    cublasStatus_t st = cublasGemmEx(gemm.handle(), CUBLAS_OP_T, CUBLAS_OP_N, MIX, T, D,
+                                     &alpha, fn, CUDA_R_32F, D, res, CUDA_R_32F, D,
+                                     &beta, dots_scratch, CUDA_R_32F, MIX,
+                                     CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
     if (st != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("ds_hc_mixes_gemm: cublasSgemm failed (" + std::to_string((int) st) + ")");
+        throw std::runtime_error("ds_hc_mixes_gemm: cublasGemmEx failed (" + std::to_string((int) st) + ")");
     if (res_ss)
         hc_mix_finish_ss_k<4><<<(T + 31) / 32, 32, 0, s>>>(dots_scratch, res_ss, scale, base, pre, post, comb, T, E, eps, hc_eps, iters);
     else
