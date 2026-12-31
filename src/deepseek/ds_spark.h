@@ -22,6 +22,7 @@
 #include "core/util.h"
 #include "cpu/expert_pool.h"
 #include "deepseek/ds_model.h"
+#include "deepseek/ds_ops.h"
 #include "engine/engine_api.h"
 #include "kernels/gemv.h"
 #include "kernels/moe.h"
@@ -83,7 +84,20 @@ public:
     bool is_block_drafter() const override { return true; }
     void run_multi(const std::vector<RunItem> & items, int32_t * tok_out, float * prob_out) override;
     void step_multi(const std::vector<StepItem> & items, int32_t * tok_out, float * prob_out) override;
-    void set_temperature(float t) override { temperature_ = t; }
+    void set_temperature(float t) override {
+        SamplingParams sp;
+        sp.temperature = t;
+        set_sampling(sp);
+    }
+    void set_sampling(const SamplingParams & sp) override {
+        if (cur_ >= 0 && cur_ < (int) slots_.size()) slots_[cur_].sp = sp;
+    }
+    void set_temp_scales(const std::vector<float> & s) override {
+        if (cur_ >= 0 && cur_ < (int) slots_.size()) slots_[cur_].temp_scales = s;
+    }
+    void reset_temp_scales() override {
+        if (cur_ >= 0 && cur_ < (int) slots_.size()) slots_[cur_].temp_scales = temp_scales_;
+    }
     const std::vector<std::pair<int32_t, float>> * draft_dist(int slot, int i) const override;
     const std::vector<std::pair<int32_t, float>> * last_dist(int slot) const override;
     // Feed actual target verify timings (T rows, wall ms) so DSpark adapts round_ms_ / row_ms_ dynamically to
@@ -103,7 +117,10 @@ private:
     std::vector<int> targets_;
     int block_ = 0;
     int32_t noise_id_ = 0;
-    float temperature_ = 0.f;
+    // Per-position draft temperature scaling (BNK_DS_SPARK_TEMP_SCALE, comma-separated, 0 = greedy point-mass).
+    // 100% lossless: the verifier receives the exact scaled proposal distribution q and runs rejection sampling.
+    std::vector<float> temp_scales_;
+    float temp_scale_for(int step_idx) const;
     // the schedule (docs/DSPARK.md): draft i is kept while its survival probability s_i (the confidences' product) adds
     // tokens per millisecond above the round's running average: s_i >= row_ms * (1 + sum s_j) / (round_ms + draft_ms +
     // row_ms * (i - 1)). round_ms / row_ms: a plain round and a verify row (BNK_DS_SPARK_ROUND_MS / _ROW_MS, defaults
@@ -168,10 +185,12 @@ private:
     int feed_pos_idx_ = 0;
     DevBuf<int32_t> d_fed_lo_;
     DevBuf<float> mk_part_val_, d_mk_confs_, d_mk_all_vals_, d_mk_all_probs_, d_mk_u_, d_mk_inv_temp_, feed_in_;
-    DevBuf<int32_t> mk_part_idx_, d_mk_toks_, d_mk_all_ids_;
-    int32_t * h_mk_toks_p_ = nullptr, * h_mk_ids_p_ = nullptr, * h_mk_all_ids_p_ = nullptr;
+    DevBuf<int32_t> mk_part_idx_, d_mk_toks_, d_mk_all_ids_, d_mk_all_cnts_;
+    DevBuf<DsSparkSampleCfg> d_mk_cfg_;
+    int32_t * h_mk_toks_p_ = nullptr, * h_mk_ids_p_ = nullptr, * h_mk_all_ids_p_ = nullptr, * h_mk_all_cnts_p_ = nullptr;
     float * h_mk_confs_p_ = nullptr, * h_mk_vals_p_ = nullptr, * h_mk_all_probs_p_ = nullptr;
     float * h_mk_u_p_ = nullptr, * h_mk_inv_temp_p_ = nullptr;
+    DsSparkSampleCfg * h_mk_cfg_p_ = nullptr;
     std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs_;   // (slot, T, markov_mode: 1=greedy, 2=stochastic)
     std::map<std::pair<int, int>, cudaGraphExec_t> feed_graphs_;    // (slot, n)
     void stage_forward_graphed(int il, int T);
@@ -186,10 +205,13 @@ private:
     void dump_host(const char * what, const void * host, size_t bytes);
     float * pre_ = nullptr, * pre_next_ = nullptr;
 
-    // per conversation slot: each stage's ring of the target positions' latents, and how far it is valid
+    // per conversation slot: each stage's ring of the target positions' latents, how far it is valid, and its sampling
     struct Slot {
         std::vector<DevBuf<half>> ring;   // [stage][kDsRing][D]
         int fed_lo = 0, fed_hi = 0;       // the ring holds positions [fed_lo, fed_hi) (contiguous; a gap restarts it)
+        SamplingParams sp;
+        std::vector<float> temp_scales;
+        Sampler draft_sampler;
     };
     std::vector<Slot> slots_;
     int cur_ = 0;

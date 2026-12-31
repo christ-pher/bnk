@@ -477,6 +477,16 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
             a->gen = std::make_unique<Generator>(eng, eng.mtp(), gopt, a->slot);
             a->gen->set_draft(req.has("draft") ? (int) req["draft"].num() : gopt.max_draft);
             a->gen->set_draft_min_p(req.has("draft_min_p") ? (float) req["draft_min_p"].num() : gopt.min_p);
+            if (eng.mtp()) {
+                eng.select(a->slot);
+                if (req.has("draft_temp_scale") && !req["draft_temp_scale"].a.empty()) {
+                    std::vector<float> ts;
+                    for (const auto & v : req["draft_temp_scale"].a) ts.push_back(std::max(0.f, (float) v.num()));
+                    eng.mtp()->set_temp_scales(ts);
+                } else {
+                    eng.mtp()->reset_temp_scales();
+                }
+            }
             a->cur.id = id;
             a->cur.phase = "prefill";
             a->cur.prompt_tokens = a->cur.prefill_total = (int64_t) a->prompt.size();

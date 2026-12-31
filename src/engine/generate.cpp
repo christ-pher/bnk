@@ -145,6 +145,8 @@ void Generator::lookup_drafts(int32_t bonus, int hist_len) {
 
 double Generator::step_accept_est(int step_idx, float pr) const {
     if (sp_.greedy()) return pr;
+    // Block drafters (DSpark) supply a learned per-position acceptance probability directly.
+    if (mtp_ && mtp_->is_block_drafter()) return pr;
     // Calibrated P(accept | step_idx, qmax) fitted to Qwen4 MTP at T=1.0:
     //   pos 0: ~0.15 + 0.80*qmax  |  pos 1: ~0.08 + 0.65*qmax  |  pos 2+: ~0.03 + 0.50*qmax
     if (step_idx == 0) return std::min(1.0, 0.15 + 0.80 * (double) pr);
@@ -509,8 +511,13 @@ int Generator::verify_window(int T, int r0, int32_t * bonus_out) {
             }
             const bool acc = sampler_.uniform() * qd < pd;
             if (static const bool mtp_diag = getenv("BNK_MTP_DIAG") != nullptr; mtp_diag && !drafts_from_lookup_) {
-                const float qmax = (q && !q->empty()) ? (*q)[0].second : 1.f;
-                const float pmax = dist_.empty() ? 0.f : dist_[0].second;
+                float qmax = 1.f;
+                if (q && !q->empty()) {
+                    qmax = 0.f;
+                    for (const auto & c : *q) qmax = std::max(qmax, c.second);
+                }
+                float pmax = 0.f;
+                for (const auto & c : dist_) pmax = std::max(pmax, c.second);
                 fprintf(stderr, "mtp-diag: pos=%d acc=%d pd=%.4f qd=%.4f qmax=%.4f pmax=%.4f qn=%zu\n",
                         i, (int) acc, pd, qd, qmax, pmax, q ? q->size() : 0);
             }

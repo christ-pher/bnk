@@ -64,6 +64,9 @@ public:
     // (a point mass: accepted with probability p).
     virtual void set_temperature(float) {}
     virtual void set_sampling(const SamplingParams & sp) { set_temperature(sp.greedy() ? 0.f : sp.temperature); }
+    // Optional per-position draft temperature scale override for the current slot (empty restores default).
+    virtual void set_temp_scales(const std::vector<float> &) {}
+    virtual void reset_temp_scales() {}
     // the most drafts a round will use (the generator's max_draft): a block drafter can stop its chain there
     virtual void set_max_drafts(int) {}
     virtual const std::vector<std::pair<int32_t, float>> * draft_dist(int /*slot*/, int /*i*/) const { return nullptr; }

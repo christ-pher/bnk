@@ -12,6 +12,7 @@
 
 #include "core/util.h"
 #include "deepseek/ds_ops.h"
+#include "engine/sampler.h"
 #include "kernels/gemm.h"
 
 using namespace bnk;
@@ -561,6 +562,164 @@ int main() {
             printf("%-28s %s\n", "stable index cutoff ties", stable_ok ? "ok" : "FAIL");
             if (!stable_ok) ++fails;
         }
+    }
+    // ---- 7. ds_spark_markov_sample: sorted top-K, top_k/top_p/min_p parity vs Sampler, greedy scale=0, and lossless MC
+    {
+        constexpr int K = 64;
+        std::vector<int32_t> h_ids(K);
+        std::vector<float> h_vals(K);
+        // Deliberately unsorted with a tie on the 2nd/3rd largest values to test exact (val, -id) ordering.
+        for (int i = 0; i < K; ++i) {
+            h_ids[i] = 1000 + ((i * 37) % K) * 3;
+            h_vals[i] = -0.15f * (float) ((i * 19 + 7) % K);
+        }
+        h_vals[17] = h_vals[5];   // tie to exercise lower-id-first tie-breaking
+
+        int32_t * d_ids = up(h_ids);
+        float * d_vals = up(h_vals);
+        float * d_inv = up(std::vector<float>{1.f});
+        float * d_u = up(std::vector<float>{0.37f});
+        DsSparkSampleCfg * d_cfg = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_cfg, sizeof(DsSparkSampleCfg)));
+        int32_t * d_tok = up(std::vector<int32_t>{-1});
+        int32_t * d_next = up(std::vector<int32_t>{-1});
+        int32_t * d_cnt = up(std::vector<int32_t>{-1});
+        float * d_probs = up(std::vector<float>(K, 0.f));
+
+        struct Case { const char * name; int top_k; float top_p; float min_p; float temp; float scale; };
+        const Case cases[] = {
+            {"dspark sample default s=1.0", 0, 1.0f, 0.0f, 1.0f, 1.0f},
+            {"dspark sample sharp s=0.65",  0, 1.0f, 0.0f, 1.0f, 0.65f},
+            {"dspark sample topk20 p95",   20, 0.95f, 0.0f, 1.0f, 0.85f},
+            {"dspark sample minp05 p90",    0, 0.90f, 0.05f, 1.0f, 0.75f},
+            {"dspark sample greedy s=0",   20, 0.95f, 0.0f, 1.0f, 0.0f},
+        };
+        Sampler cpu_ref;
+        for (const auto & tc : cases) {
+            // Re-upload unsorted ids each run because out_ids aliases d_ids in-place (matching DsSpark).
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), K * 4, cudaMemcpyHostToDevice));
+            const float inv = tc.scale > 0.f ? (1.f / (tc.temp * tc.scale)) : 0.f;
+            const DsSparkSampleCfg cfg{tc.top_k, tc.top_p, tc.min_p};
+            CUDA_CHECK(cudaMemcpy(d_inv, &inv, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_cfg, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+            ds_spark_markov_sample(d_ids, d_vals, K, d_inv, d_u, d_cfg, d_tok, d_next, d_ids, d_probs, d_cnt, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            const auto got_ids = down(d_ids, K);
+            const auto got_probs = down(d_probs, K);
+            const int32_t got_tok = down(d_tok, 1)[0];
+            const int32_t got_next = down(d_next, 1)[0];
+            const int32_t got_cnt = down(d_cnt, 1)[0];
+
+            // Build CPU reference sorted descending by (val, -id)
+            std::vector<std::pair<int32_t, float>> ord(K);
+            for (int i = 0; i < K; ++i) ord[i] = {h_ids[i], h_vals[i]};
+            std::sort(ord.begin(), ord.end(), [](const auto & a, const auto & b) {
+                return a.second > b.second || (a.second == b.second && a.first < b.first);
+            });
+            bool ok = (got_tok == got_next);
+            if (tc.scale <= 0.f) {
+                ok &= (got_cnt == 0 && got_tok == ord[0].first && got_ids[0] == ord[0].first);
+            } else {
+                const int k_use = (tc.top_k > 0 && tc.top_k < K) ? tc.top_k : K;
+                std::vector<int32_t> sids(k_use);
+                std::vector<float> svals(k_use);
+                for (int i = 0; i < k_use; ++i) { sids[i] = ord[i].first; svals[i] = ord[i].second; }
+                SamplingParams sp;
+                sp.temperature = tc.temp * tc.scale;
+                sp.top_k = tc.top_k;
+                sp.top_p = tc.top_p;
+                sp.min_p = tc.min_p;
+                std::vector<std::pair<int32_t, float>> ref;
+                cpu_ref.distribution_topk(sids.data(), svals.data(), k_use, sp, ref);
+                ok &= (got_cnt == (int32_t) ref.size());
+                double max_pe = 0.0;
+                for (int i = 0; i < got_cnt && ok; ++i) {
+                    ok &= (got_ids[i] == ref[i].first);
+                    if (i > 0) ok &= (got_probs[i - 1] >= got_probs[i] - 1e-6f);
+                    max_pe = std::max(max_pe, std::fabs((double) got_probs[i] - (double) ref[i].second));
+                }
+                ok &= max_pe < 1e-5;
+                // Check sampled token matches u = 0.37 on ref
+                double acc = 0.0;
+                int32_t ref_tok = ref.back().first;
+                for (const auto & c : ref) { acc += c.second; if (acc >= 0.37) { ref_tok = c.first; break; } }
+                ok &= (got_tok == ref_tok);
+            }
+            printf("%-28s cnt=%2d tok=%d: %s\n", tc.name, got_cnt, got_tok, ok ? "ok" : "FAIL");
+            if (!ok) ++fails;
+        }
+
+        // Lossless speculative rejection-sampling check using GPU spark_markov_sample_k proposals on a flatter drafter.
+        std::vector<float> lp(K), lq(K);
+        std::vector<int32_t> tids(K);
+        for (int i = 0; i < K; ++i) {
+            tids[i] = i;
+            lp[i] = (i == 0) ? 2.4f : (i == 1) ? 1.8f : (i < 6) ? (1.2f - 0.15f * i) : (-1.5f - 0.08f * i);
+            lq[i] = 0.65f * lp[i] + ((i % 2 == 0) ? 0.05f : -0.05f);   // flatter drafter (qmax < pmax)
+        }
+        SamplingParams sp_tgt;
+        sp_tgt.temperature = 1.0f; sp_tgt.top_k = 0; sp_tgt.top_p = 1.0f; sp_tgt.min_p = 0.0f;
+        std::vector<std::pair<int32_t, float>> pdist;
+        cpu_ref.distribution_topk(tids.data(), lp.data(), K, sp_tgt, pdist);
+        std::vector<double> pvec(K, 0.0);
+        for (const auto & c : pdist) pvec[c.first] = c.second;
+
+        CUDA_CHECK(cudaMemcpy(d_vals, lq.data(), K * 4, cudaMemcpyHostToDevice));
+        const DsSparkSampleCfg cfg_def{0, 1.0f, 0.0f};
+        CUDA_CHECK(cudaMemcpy(d_cfg, &cfg_def, sizeof(cfg_def), cudaMemcpyHostToDevice));
+        double acc_greedy = 0.0, acc_t1 = 0.0, acc_sharp = 0.0;
+        Sampler ver, dft;
+        ver.seed(123); dft.seed(456);
+        constexpr int N = 500000;
+        for (float scale : {0.0f, 0.65f, 1.0f}) {
+            CUDA_CHECK(cudaMemcpy(d_ids, tids.data(), K * 4, cudaMemcpyHostToDevice));
+            const float inv = scale > 0.f ? (1.f / scale) : 0.f;
+            CUDA_CHECK(cudaMemcpy(d_inv, &inv, 4, cudaMemcpyHostToDevice));
+            ds_spark_markov_sample(d_ids, d_vals, K, d_inv, d_u, d_cfg, d_tok, d_next, d_ids, d_probs, d_cnt, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto gids = down(d_ids, K);
+            const auto gprobs = down(d_probs, K);
+            const int32_t gcnt = down(d_cnt, 1)[0];
+            std::vector<std::pair<int32_t, float>> qdist;
+            for (int j = 0; j < gcnt; ++j) qdist.push_back({gids[j], gprobs[j]});
+            const int32_t greedy_tok = gids[0];
+            double theo_acc = qdist.empty() ? pvec[greedy_tok] : 0.0;
+            for (const auto & c : qdist) theo_acc += std::min(pvec[c.first], (double) c.second);
+            std::vector<int> hist(K, 0);
+            int acc_n = 0;
+            for (int n = 0; n < N; ++n) {
+                const int32_t d = qdist.empty() ? greedy_tok : dft.draw(qdist);
+                const float pd = (float) pvec[d];
+                float qd = 1.f;
+                if (!qdist.empty()) {
+                    qd = 0.f;
+                    for (const auto & c : qdist) if (c.first == d) { qd = c.second; break; }
+                }
+                int32_t out;
+                if (ver.uniform() * qd < pd) { out = d; ++acc_n; }
+                else out = qdist.empty() ? ver.draw(pdist, d) : ver.draw_residual(pdist, qdist);
+                hist[out]++;
+            }
+            double tv = 0.0;
+            for (int t = 0; t < K; ++t) tv += std::fabs((double) hist[t] / N - pvec[t]);
+            tv *= 0.5;
+            const double emp_acc = (double) acc_n / N;
+            const bool ok = tv < 0.005 && std::fabs(emp_acc - theo_acc) < 0.004;
+            if (scale == 0.0f) acc_greedy = emp_acc;
+            if (scale == 0.65f) acc_sharp = emp_acc;
+            if (scale == 1.0f) acc_t1 = emp_acc;
+            printf("dspark lossless s=%.2f        TV=%.4f acc=%.4f (theo=%.4f): %s\n",
+                   scale, tv, emp_acc, theo_acc, ok ? "ok" : "FAIL");
+            if (!ok) ++fails;
+        }
+        const bool adv = acc_sharp > acc_greedy + 0.05 && acc_sharp > acc_t1 + 0.02;
+        printf("%-28s sharp=%.3f > t1=%.3f & greedy=%.3f: %s\n",
+               "dspark sharpening gain", acc_sharp, acc_t1, acc_greedy, adv ? "ok" : "FAIL");
+        if (!adv) ++fails;
+
+        cudaFree(d_ids); cudaFree(d_vals); cudaFree(d_inv); cudaFree(d_u); cudaFree(d_cfg);
+        cudaFree(d_tok); cudaFree(d_next); cudaFree(d_cnt); cudaFree(d_probs);
     }
     printf(fails ? "\n%d FAILURES\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

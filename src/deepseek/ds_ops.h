@@ -197,12 +197,19 @@ void ds_rows_from_host(const float * src, const int32_t * map, float * dst, int 
 // xc[m][:] = x[tok[m]][:] for m < M (tok: host-mapped): the rows the CPU needs, compact, before their copy out
 void ds_rows_gather(const float * x, const int32_t * tok, float * xc, int M, int E, cudaStream_t s);
 // DSpark fused Markov greedy argmax (logits[v] + optional bias[v] -> out_tok & next_id in one pass),
-// fused stochastic top-K softmax sampler (exact double-precision top-K dist + draw -> out_tok & next_id on GPU),
-// ring gather for CUDA-graphed feed(), and GPU confidence head.
+// fused stochastic top-K softmax sampler (sorted top-K with optional top_k/top_p/min_p + per-step inv_temp ->
+// exact double-precision dist + draw -> out_tok & next_id on GPU), ring gather for CUDA-graphed feed(), and GPU
+// confidence head.
+struct DsSparkSampleCfg {
+    int32_t top_k = 0;      // 0 = all K candidates
+    float top_p = 1.f;      // 1.0 = no nucleus truncation
+    float min_p = 0.f;      // 0.0 = no min-p truncation
+};
 void ds_spark_markov_argmax(const float * logits, const float * bias, int V, int32_t * out_tok, int32_t * next_id,
                             float * part_val, int32_t * part_idx, cudaStream_t s);
 void ds_spark_markov_sample(const int32_t * ids, const float * vals, int K, const float * inv_temp, const float * u,
-                            int32_t * out_tok, int32_t * next_id, float * out_probs, cudaStream_t s);
+                            const DsSparkSampleCfg * cfg, int32_t * out_tok, int32_t * next_id,
+                            int32_t * out_ids, float * out_probs, int32_t * out_cnt, cudaStream_t s);
 void ds_spark_gather_ring(const float * ring, const int32_t * pos0, int nslots, int m, int64_t cols, float * out,
                           cudaStream_t s);
 void ds_spark_conf(const float * mixed_row, const float * w1_row, const float * conf_w, int E, int RK,

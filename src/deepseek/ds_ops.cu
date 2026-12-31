@@ -4787,44 +4787,104 @@ void ds_spark_markov_argmax(const float * logits, const float * bias, int V, int
     spark_markov_argmax_p2_k<<<1, 128, 0, s>>>(part_val, part_idx, kBlocks, out_tok, next_id);
 }
 
-// Single-block exact double-precision top-K softmax + draw for CUDA-graphed stochastic DSpark Markov chain.
+// Single-block exact double-precision sorted top-K softmax (with optional top_k / min_p / top_p truncation and
+// per-step inv_temp <= 0 greedy point-mass support) + draw for CUDA-graphed stochastic DSpark Markov chain.
+// out_ids may safely alias ids because all threads load into shared memory before thread 0 writes back.
 __global__ void spark_markov_sample_k(const int32_t * __restrict__ ids, const float * __restrict__ vals, int K,
                                       const float * __restrict__ inv_temp_p, const float * __restrict__ u_p,
-                                      int32_t * __restrict__ out_tok, int32_t * __restrict__ next_id,
-                                      float * __restrict__ out_probs) {
-    __shared__ float s_val[64];
+                                      const DsSparkSampleCfg * __restrict__ cfg, int32_t * __restrict__ out_tok,
+                                      int32_t * __restrict__ next_id, int32_t * __restrict__ out_ids,
+                                      float * __restrict__ out_probs, int32_t * __restrict__ out_cnt) {
+    __shared__ int32_t s_id[64], s_id_s[64];
+    __shared__ float s_val[64], s_val_s[64];
     __shared__ double s_exp[64];
     const int tid = threadIdx.x;
-    if (tid < K) s_val[tid] = vals[tid];
+    if (tid < K) {
+        s_id[tid] = ids[tid];
+        s_val[tid] = vals[tid];
+    }
+    __syncthreads();
+    // Exact parallel rank sort descending by (val, -id) so out_ids/out_probs are sorted (argmax at index 0)
+    // and match Sampler::finish tie-breaking.
+    if (tid < K) {
+        const float my_v = s_val[tid];
+        const int32_t my_id = s_id[tid];
+        int rank = 0;
+        for (int j = 0; j < K; ++j) {
+            const float vj = s_val[j];
+            const int32_t ij = s_id[j];
+            if (vj > my_v || (vj == my_v && (ij < my_id || (ij == my_id && j < tid)))) ++rank;
+        }
+        s_id_s[rank] = my_id;
+        s_val_s[rank] = my_v;
+    }
     __syncthreads();
     if (tid == 0) {
-        float top = s_val[0];
-        for (int j = 1; j < K; ++j) if (s_val[j] > top) top = s_val[j];
-        const double inv = (double) (*inv_temp_p);
+        const float inv_f = *inv_temp_p;
+        if (inv_f <= 0.f) {
+            // Greedy point-mass at this step (temp_scale == 0): out_cnt = 0 leaves verifier dist empty.
+            const int32_t tok = s_id_s[0];
+            if (out_tok) *out_tok = tok;
+            if (next_id) *next_id = tok;
+            if (out_cnt) *out_cnt = 0;
+            for (int j = 0; j < K; ++j) {
+                if (out_ids) out_ids[j] = s_id_s[j];
+                if (out_probs) out_probs[j] = 0.f;
+            }
+            return;
+        }
+        const int32_t cfg_k = cfg ? cfg->top_k : 0;
+        const float cfg_top_p = cfg ? cfg->top_p : 1.f;
+        const float cfg_min_p = cfg ? cfg->min_p : 0.f;
+        const int k_lim = (cfg_k > 0 && cfg_k < K) ? cfg_k : K;
+        const double top = (double) s_val_s[0];
+        const double inv = (double) inv_f;
         double z = 0.0;
-        for (int j = 0; j < K; ++j) {
-            const double e = exp(((double) s_val[j] - (double) top) * inv);
+        for (int j = 0; j < k_lim; ++j) {
+            const double e = exp(((double) s_val_s[j] - top) * inv);
             s_exp[j] = e;
             z += e;
         }
         const double inv_z = 1.0 / z;
-        for (int j = 0; j < K; ++j) out_probs[j] = (float) (s_exp[j] * inv_z);
-        const double thresh = (double) (*u_p) * z;
+        const double min_p_thr = (double) cfg_min_p * inv_z;
+        double cum = 0.0, kept_z = 0.0;
+        int cnt = 0;
+        for (int j = 0; j < k_lim; ++j) {
+            const double p = s_exp[j] * inv_z;
+            if (cfg_min_p > 0.f && j > 0 && p < min_p_thr) break;
+            kept_z += s_exp[j];
+            cum += p;
+            cnt = j + 1;
+            if (cfg_top_p < 1.f && cum >= (double) cfg_top_p) break;
+        }
+        if (cnt < 1) { cnt = 1; kept_z = s_exp[0]; }
+        const double inv_kept = 1.0 / kept_z;
+        for (int j = 0; j < cnt; ++j) {
+            if (out_ids) out_ids[j] = s_id_s[j];
+            if (out_probs) out_probs[j] = (float) (s_exp[j] * inv_kept);
+        }
+        for (int j = cnt; j < K; ++j) {
+            if (out_ids) out_ids[j] = 0;
+            if (out_probs) out_probs[j] = 0.f;
+        }
+        const double thresh = (double) (*u_p) * kept_z;
         double acc = 0.0;
-        int pick = K - 1;
-        for (int j = 0; j < K; ++j) {
+        int pick = cnt - 1;
+        for (int j = 0; j < cnt; ++j) {
             acc += s_exp[j];
             if (acc >= thresh) { pick = j; break; }
         }
-        const int32_t tok = ids[pick];
+        const int32_t tok = s_id_s[pick];
         if (out_tok) *out_tok = tok;
         if (next_id) *next_id = tok;
+        if (out_cnt) *out_cnt = cnt;
     }
 }
 
 void ds_spark_markov_sample(const int32_t * ids, const float * vals, int K, const float * inv_temp, const float * u,
-                            int32_t * out_tok, int32_t * next_id, float * out_probs, cudaStream_t s) {
-    spark_markov_sample_k<<<1, 64, 0, s>>>(ids, vals, K, inv_temp, u, out_tok, next_id, out_probs);
+                            const DsSparkSampleCfg * cfg, int32_t * out_tok, int32_t * next_id,
+                            int32_t * out_ids, float * out_probs, int32_t * out_cnt, cudaStream_t s) {
+    spark_markov_sample_k<<<1, 64, 0, s>>>(ids, vals, K, inv_temp, u, cfg, out_tok, next_id, out_ids, out_probs, out_cnt);
 }
 
 __global__ void spark_gather_ring_k(const float * __restrict__ ring, const int32_t * __restrict__ pos0_p, int nslots,
