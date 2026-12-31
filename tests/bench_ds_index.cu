@@ -118,16 +118,35 @@ int main(int argc, char ** argv) {
         return ms / repetitions;
     };
     const int capacity = std::min(max_blocks, blocks);
-    DevBuf<int> d_compact, d_counts;
+    const int64_t lds_c = (int64_t) max_blocks * block_size;
+    std::vector<int32_t> h_cand_ids((size_t) rows * max_blocks, 0), h_cand_cnt(rows, 0);
+    for (int row = 0; row < rows; ++row) {
+        const uint32_t * mark = mask.data() + (size_t) row * words;
+        int cnt = 0;
+        for (int b = 0; b < blocks && cnt < max_blocks; ++b)
+            if ((mark[b / 32] >> (b & 31)) & 1u) h_cand_ids[(size_t) row * max_blocks + cnt++] = b;
+        h_cand_cnt[row] = cnt;
+    }
+    DevBuf<int> d_compact, d_counts, d_cand_ids, d_cand_cnt;
+    DevBuf<float> d_scores_c;
     d_compact.alloc((size_t) rows * capacity);
     d_counts.alloc(rows);
+    d_cand_ids.alloc(h_cand_ids.size());
+    d_cand_cnt.alloc(h_cand_cnt.size());
+    d_scores_c.alloc((size_t) rows * lds_c);
+    upload(d_cand_ids, h_cand_ids);
+    upload(d_cand_cnt, h_cand_cnt);
     std::vector<int> reference(d_indices.n), observed(d_indices.n);
-    for (int mode = 0; mode < 6; ++mode) {
+    for (int mode = 0; mode < 7; ++mode) {
         if ((mode == 3 || mode == 4) && !test_i8) continue;
         if (mode == 5 && !test_tc) continue;
         CUDA_CHECK(cudaMemsetAsync(d_scores.p, 0xff, d_scores.n * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_scores_c.p, 0xff, d_scores_c.n * sizeof(float), stream));
         auto score = [&]() {
-            if (mode == 5) {
+            if (mode == 6) {
+                ds_index_scores_cand_compact(d_query.p, d_keys.p, d_weight.p, d_scores_c.p, lds_c, rows, heads, width,
+                                             1, block_size, max_blocks, d_depth.p, d_cand_ids.p, d_cand_cnt.p, stream);
+            } else if (mode == 5) {
                 ds_index_scores_tc(gemm, d_query.p, d_keys.p, d_weight.p, d_scores.p, rows, heads, width, 1,
                                    depth, n_max, n_max, key_tile, d_query_half, d_dots, stream);
             } else if (mode >= 3)
@@ -143,10 +162,15 @@ int main(int argc, char ** argv) {
         const float scoring = time(score);
         const float combined = time([&]() {
             score();
-            ds_topk_select(d_scores.p, n_max, rows, 1, topk, d_depth.p, d_mask.p, block_size, d_indices.p, stream);
+            if (mode == 6)
+                ds_topk_select_cand_compact(d_scores_c.p, lds_c, rows, 1, block_size, max_blocks, topk, d_depth.p,
+                                            d_cand_ids.p, d_cand_cnt.p, d_indices.p, stream);
+            else
+                ds_topk_select(d_scores.p, n_max, rows, 1, topk, d_depth.p, d_mask.p, block_size, d_indices.p, stream);
         });
-        constexpr const char * labels[] = {"dense", "masked", "compact", "int8 dense", "int8 masked", "tensor-core dense"};
-        std::printf("depth=%d rows=%d %s score=%.3f ms score+topk=%.3f ms\n",
+        constexpr const char * labels[] = {"dense", "masked", "compact", "int8 dense", "int8 masked",
+                                           "tensor-core dense", "compact-cand TC"};
+        std::printf("depth=%d rows=%d %-17s score=%.3f ms score+topk=%.3f ms\n",
                     depth, rows, labels[mode], scoring, combined);
         CUDA_CHECK(cudaMemcpy(observed.data(), d_indices.p, observed.size() * sizeof(int), cudaMemcpyDeviceToHost));
         for (int row = 0; row < rows; ++row)

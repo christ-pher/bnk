@@ -14,11 +14,17 @@
 #include "deepseek/ds_ops.h"
 #include "engine/sampler.h"
 #include "kernels/gemm.h"
+#include "kernels/ops.h"
 
 using namespace bnk;
 
 static std::mt19937 rng(7);
 static float rnd(float a = -1.f, float b = 1.f) { return std::uniform_real_distribution<float>(a, b)(rng); }
+static std::vector<float> rand_vec(size_t n, float scale = 1.f) {
+    std::vector<float> v(n);
+    for (float & x : v) x = rnd(-scale, scale);
+    return v;
+}
 static int fails = 0;
 
 template <typename T> static T * up(const std::vector<T> & v) {
@@ -43,6 +49,10 @@ static void check(const char * what, const std::vector<float> & got, const std::
     const bool ok = max_err <= tol * std::max(1.0, max_ref);
     printf("%-28s max err %.3e (ref max %.3e)%s", what, max_err, max_ref, ok ? "\n" : "  FAIL\n");
     if (!ok) { ++fails; printf("   at %zu: got %g ref %g\n", worst, (double) got[worst], ref[worst]); }
+}
+static void check(const char * what, const std::vector<float> & got, const std::vector<float> & ref, double tol) {
+    std::vector<double> dref(ref.begin(), ref.end());
+    check(what, got, dref, tol);
 }
 static double rms_ref(const double * x, int n, double eps) { double s = 0; for (int i = 0; i < n; ++i) s += x[i] * x[i]; return 1.0 / sqrt(s / n + eps); }
 static void rot_ref(double * v, int n_rot, int pos, const std::vector<float> & f, bool inv) {
@@ -720,6 +730,339 @@ int main() {
 
         cudaFree(d_ids); cudaFree(d_vals); cudaFree(d_inv); cudaFree(d_u); cudaFree(d_cfg);
         cudaFree(d_tok); cudaFree(d_next); cudaFree(d_cnt); cudaFree(d_probs);
+    }
+    // ---- 8. SWA p_lo window clamping (skipped-tail bounded replay: zeroed slots < p_lo must NOT dilute softmax)
+    {
+        constexpr int H = 32, D = 512, W = 128, R = 64;
+        constexpr int T_dec = 4, T_pf = 32;
+        const int pos0 = 200, p_lo = 200;   // positions < 200 are zeroed in ring; pos 200.. attend ONLY to >= 200
+        const auto inv_f = ds_rope_inv_freq(R, 1e4f, 1.f, 0, 32.f, 1.f);
+        auto h_sinks = rand_vec(H, 0.3f);
+        auto h_q = rand_vec((size_t) T_pf * H * D, 0.35f);
+        std::vector<half> h_ring((size_t) kDsRing * D, __float2half(0.f));
+        auto h_k_real = rand_vec((size_t) T_pf * D, 0.4f);
+        for (int t = 0; t < T_pf; ++t)
+            for (int d = 0; d < D; ++d)
+                h_ring[(size_t) ((pos0 + t) % kDsRing) * D + d] = __float2half(h_k_real[(size_t) t * D + d]);
+        // Linear buffer starting at origin = pos0 - 32 (so 32 leading zero rows exist before p_lo!)
+        const int origin = pos0 - 32;
+        std::vector<half> h_kwin((size_t) (32 + T_pf) * D, __float2half(0.f));
+        for (int t = 0; t < T_pf; ++t)
+            for (int d = 0; d < D; ++d)
+                h_kwin[(size_t) (32 + t) * D + d] = __float2half(h_k_real[(size_t) t * D + d]);
+
+        float * d_q = up(h_q), * d_sinks = up(h_sinks), * d_invf = up(inv_f);
+        half * d_ring = up(h_ring), * d_kwin = up(h_kwin);
+        int * d_p0 = up(std::vector<int>{pos0});
+        DevBuf<float> d_out, d_po, d_pml;
+        d_out.alloc((size_t) T_pf * H * D);
+        d_po.alloc((size_t) 10 * T_dec * H * D);
+        d_pml.alloc((size_t) 10 * T_dec * H * 2);
+        const float scale = 1.f / sqrtf((float) D);
+
+        // CPU reference for window-only attention with p_lo clamping
+        auto cpu_swa_ref = [&](int T_check) {
+            std::vector<float> ref((size_t) T_check * H * D, 0.f);
+            for (int t = 0; t < T_check; ++t) {
+                const int pos = pos0 + t;
+                const int p_first = std::max(p_lo, pos - W + 1);
+                for (int h = 0; h < H; ++h) {
+                    const float * qp = h_q.data() + ((size_t) t * H + h) * D;
+                    std::vector<double> scores;
+                    double mx = (double) h_sinks[h];
+                    for (int p = p_first; p <= pos; ++p) {
+                        double dot = 0.0;
+                        const half * kp = h_ring.data() + (size_t) (p % kDsRing) * D;
+                        for (int d = 0; d < D; ++d) dot += (double) qp[d] * (double) __half2float(kp[d]);
+                        dot *= (double) scale;
+                        scores.push_back(dot);
+                        mx = std::max(mx, dot);
+                    }
+                    double l = exp((double) h_sinks[h] - mx);
+                    std::vector<double> acc(D, 0.0);
+                    for (size_t j = 0; j < scores.size(); ++j) {
+                        const double w = exp(scores[j] - mx);
+                        l += w;
+                        const half * kp = h_ring.data() + (size_t) ((p_first + (int) j) % kDsRing) * D;
+                        for (int d = 0; d < D; ++d) acc[d] += w * (double) __half2float(kp[d]);
+                    }
+                    for (int d = 0; d < D; ++d) acc[d] /= l;
+                    const int r0 = D - R;
+                    for (int i = 0; i < R / 2; ++i) {
+                        const double th = fmod((double) pos * (double) inv_f[i], 6.283185307179586);
+                        const double sn = sin(th), cs = cos(th);
+                        const double a = acc[r0 + 2 * i], b = acc[r0 + 2 * i + 1];
+                        acc[r0 + 2 * i] = a * cs + b * sn;
+                        acc[r0 + 2 * i + 1] = -a * sn + b * cs;
+                    }
+                    for (int d = 0; d < D; ++d) ref[((size_t) t * H + h) * D + d] = (float) acc[d];
+                }
+            }
+            return ref;
+        };
+        const auto ref_dec = cpu_swa_ref(T_dec);
+        const auto ref_pf = cpu_swa_ref(T_pf);
+
+        // 8a. Decode FP16 TC split-K path with p_lo
+        ds_attention(d_q, d_ring, nullptr, nullptr, 0, d_sinks, d_out.p, T_dec, H, D, W, R, d_p0, d_invf, scale, st,
+                     -1, d_po.p, d_pml.p, nullptr, 0, p_lo);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        auto got = down(d_out.p, (size_t) T_dec * H * D);
+        check("swa p_lo (dec fp16_tc)", got, ref_dec, 3e-3f);
+
+        // 8b. Decode attention_split_k path (part_o = nullptr) with p_lo
+        ds_attention(d_q, d_ring, nullptr, nullptr, 0, d_sinks, d_out.p, T_dec, H, D, W, R, d_p0, d_invf, scale, st,
+                     -1, nullptr, nullptr, nullptr, 0, p_lo);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        got = down(d_out.p, (size_t) T_dec * H * D);
+        check("swa p_lo (dec split_k)", got, ref_dec, 2e-3f);
+
+        // 8c. Prefill TC path (T=32, origin = pos0 - 32 < p_lo)
+        ds_attention(d_q, d_kwin, nullptr, nullptr, 0, d_sinks, d_out.p, T_pf, H, D, W, R, d_p0, d_invf, scale, st,
+                     origin, nullptr, nullptr, nullptr, 0, p_lo);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        got = down(d_out.p, (size_t) T_pf * H * D);
+        check("swa p_lo (pf tc_k)", got, ref_pf, 3e-3f);
+
+        // 8d. Verify p_lo = 0 actually suffers dilution on zeroed slots (confirms test is meaningful!)
+        ds_attention(d_q, d_kwin, nullptr, nullptr, 0, d_sinks, d_out.p, T_pf, H, D, W, R, d_p0, d_invf, scale, st,
+                     origin, nullptr, nullptr, nullptr, 0, 0);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto diluted = down(d_out.p, (size_t) T_pf * H * D);
+        float max_diff = 0.f;
+        for (size_t i = 0; i < ref_pf.size(); ++i) max_diff = std::max(max_diff, std::fabs(diluted[i] - ref_pf[i]));
+        const bool dil_seen = max_diff > 0.05f;
+        printf("%-28s unclamped dilution %.3f: %s\n", "swa p_lo (control)", max_diff, dil_seen ? "ok" : "FAIL");
+        if (!dil_seen) ++fails;
+
+        cudaFree(d_q); cudaFree(d_sinks); cudaFree(d_invf); cudaFree(d_ring); cudaFree(d_kwin); cudaFree(d_p0);
+    }
+    // ---- 9. Compact candidate-block indexing (cand_blocks_compact -> index_scores_cand_compact -> topk_select_cand_compact)
+    {
+        constexpr int T = 4, IH = 32, ID = 128, ratio = 1, bs = 8, k_blocks = 2048, topk = 512;
+        const int pos0 = 18000, n_max = pos0 + T, lds = n_max;
+        const int n_blocks = (n_max + bs - 1) / bs;
+        const int64_t lds_c = (int64_t) k_blocks * bs;
+        const int64_t mask_words = ds_candidate_words(n_blocks);
+        auto h_iq = rand_vec((size_t) T * IH * ID, 0.3f);
+        auto h_iw = rand_vec((size_t) T * IH, 0.5f);
+        auto h_ik_f = rand_vec((size_t) n_max * ID, 0.3f);
+        std::vector<half> h_ik(h_ik_f.size());
+        for (size_t i = 0; i < h_ik.size(); ++i) h_ik[i] = __float2half(h_ik_f[i]);
+        // Layer 20 dense scores to drive candidate block selection
+        auto h_l20 = rand_vec((size_t) T * lds, 1.0f);
+
+        float * d_iq = up(h_iq), * d_iw = up(h_iw), * d_l20 = up(h_l20);
+        half * d_ik = up(h_ik);
+        int * d_p0 = up(std::vector<int>{pos0});
+        DevBuf<float> d_scores_ref, d_scores_c, d_scratch;
+        DevBuf<uint32_t> d_mask;
+        DevBuf<int32_t> d_cand_ids, d_cand_cnt, d_idx_ref, d_idx_c;
+        d_scores_ref.alloc((size_t) T * lds);
+        d_scores_c.alloc((size_t) T * lds_c);
+        d_scratch.alloc((size_t) T * n_blocks);
+        d_mask.alloc((size_t) T * mask_words);
+        d_cand_ids.alloc((size_t) T * k_blocks);
+        d_cand_cnt.alloc(T);
+        d_idx_ref.alloc((size_t) T * topk);
+        d_idx_c.alloc((size_t) T * topk);
+
+        // Bitmask reference path
+        ds_cand_blocks(d_l20, lds, T, ratio, bs, k_blocks, n_blocks, d_p0, d_scratch.p, d_mask.p, st);
+        ds_index_scores(d_iq, d_ik, d_iw, d_scores_ref.p, T, IH, ID, ratio, n_max, lds, d_p0, st);
+        ds_topk_select(d_scores_ref.p, lds, T, ratio, topk, d_p0, d_mask.p, bs, d_idx_ref.p, st);
+
+        // Compact candidate-block path (poison scores_c first)
+        CUDA_CHECK(cudaMemsetAsync(d_scores_c.p, 0xff, d_scores_c.n * sizeof(float), st));
+        ds_cand_blocks_compact(d_l20, lds, T, ratio, bs, k_blocks, n_blocks, d_p0, d_scratch.p, d_cand_ids.p, d_cand_cnt.p, st);
+        ds_index_scores_cand_compact(d_iq, d_ik, d_iw, d_scores_c.p, lds_c, T, IH, ID, ratio, bs, k_blocks, d_p0,
+                                     d_cand_ids.p, d_cand_cnt.p, st);
+        ds_topk_select_cand_compact(d_scores_c.p, lds_c, T, ratio, bs, k_blocks, topk, d_p0,
+                                    d_cand_ids.p, d_cand_cnt.p, d_idx_c.p, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        // 9a. Verify exact block set match between ds_cand_blocks and ds_cand_blocks_compact
+        const auto h_mask = down(d_mask.p, d_mask.n);
+        const auto h_cids = down(d_cand_ids.p, d_cand_ids.n);
+        const auto h_ccnt = down(d_cand_cnt.p, T);
+        bool blk_ok = true;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int32_t> ref_b, got_b(h_cids.begin() + (size_t) t * k_blocks,
+                                              h_cids.begin() + (size_t) t * k_blocks + h_ccnt[t]);
+            for (int b = 0; b < n_blocks; ++b)
+                if ((h_mask[(size_t) t * mask_words + b / 32] >> (b & 31)) & 1u) ref_b.push_back(b);
+            std::sort(got_b.begin(), got_b.end());
+            blk_ok &= (ref_b == got_b);
+        }
+        printf("%-28s %s\n", "cand_blocks_compact set", blk_ok ? "ok" : "FAIL");
+        if (!blk_ok) ++fails;
+
+        // 9b. Verify compact scores match dense scores on every selected block key
+        const auto sc_ref = down(d_scores_ref.p, d_scores_ref.n);
+        const auto sc_c = down(d_scores_c.p, d_scores_c.n);
+        float max_e = 0.f, max_v = 0.f;
+        for (int t = 0; t < T; ++t) {
+            const int n_vis = (pos0 + t + 1) / ratio;
+            for (int bi = 0; bi < h_ccnt[t]; ++bi) {
+                const int b = h_cids[(size_t) t * k_blocks + bi];
+                for (int o = 0; o < bs; ++o) {
+                    const int kidx = b * bs + o;
+                    if (kidx >= n_vis) continue;
+                    const float rv = sc_ref[(size_t) t * lds + kidx];
+                    const float cv = sc_c[(size_t) t * lds_c + (size_t) bi * bs + o];
+                    max_e = std::max(max_e, std::fabs(cv - rv));
+                    max_v = std::max(max_v, std::fabs(rv));
+                }
+            }
+        }
+        const bool sc_ok = max_e <= 3e-3f * std::max(1.f, max_v);
+        printf("%-28s max err %.3e / %.3e: %s\n", "index_scores_cand_compact", max_e, max_v, sc_ok ? "ok" : "FAIL");
+        if (!sc_ok) ++fails;
+
+        // 9c. Verify top-k selected key agreement
+        auto idx_ref = down(d_idx_ref.p, d_idx_ref.n);
+        auto idx_c = down(d_idx_c.p, d_idx_c.n);
+        int hits = 0, total = 0;
+        for (int t = 0; t < T; ++t) {
+            auto r0 = idx_ref.begin() + (size_t) t * topk;
+            auto c0 = idx_c.begin() + (size_t) t * topk;
+            std::sort(r0, r0 + topk);
+            std::sort(c0, c0 + topk);
+            for (int j = 0; j < topk; ++j)
+                if (r0[j] >= 0) { ++total; hits += std::binary_search(c0, c0 + topk, r0[j]); }
+        }
+        const double agree = 100.0 * hits / std::max(1, total);
+        const bool topk_ok = agree >= 99.5;
+        printf("%-28s agree %.2f%% (%d/%d): %s\n", "topk_select_cand_compact", agree, hits, total, topk_ok ? "ok" : "FAIL");
+        if (!topk_ok) ++fails;
+
+        // 9d. Short context (n_blocks < k_blocks) + ±0.0f tie stability
+        const int p_short = 25;
+        CUDA_CHECK(cudaMemcpyAsync(d_p0, &p_short, 4, cudaMemcpyHostToDevice, st));
+        ds_cand_blocks_compact(d_l20, lds, T, ratio, bs, k_blocks, (p_short + T + bs - 1) / bs, d_p0,
+                               d_scratch.p, d_cand_ids.p, d_cand_cnt.p, st);
+        ds_index_scores_cand_compact(d_iq, d_ik, d_iw, d_scores_c.p, lds_c, T, IH, ID, ratio, bs, k_blocks, d_p0,
+                                     d_cand_ids.p, d_cand_cnt.p, st);
+        ds_topk_select_cand_compact(d_scores_c.p, lds_c, T, ratio, bs, k_blocks, topk, d_p0,
+                                    d_cand_ids.p, d_cand_cnt.p, d_idx_c.p, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        auto idx_sh = down(d_idx_c.p, d_idx_c.n);
+        bool sh_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const int nv = p_short + t + 1;
+            auto c0 = idx_sh.begin() + (size_t) t * topk;
+            std::sort(c0, c0 + nv);
+            for (int j = 0; j < nv; ++j) sh_ok &= (c0[j] == j);
+            for (int j = nv; j < topk; ++j) sh_ok &= (c0[j] == -1);
+        }
+        printf("%-28s %s\n", "cand_compact short ctx", sh_ok ? "ok" : "FAIL");
+        if (!sh_ok) ++fails;
+
+        if (env_int("BNK_DS_INDEX_STABLE", 0)) {
+            std::vector<float> z_scores((size_t) T * lds, 0.f);
+            for (size_t i = 0; i < z_scores.size(); i += 2) z_scores[i] = -0.0f;
+            CUDA_CHECK(cudaMemcpyAsync(d_scores_ref.p, z_scores.data(), z_scores.size() * 4, cudaMemcpyHostToDevice, st));
+            ds_topk_select(d_scores_ref.p, lds, T, ratio, 5, d_p0, nullptr, 0, d_idx_ref.p, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const auto tied = down(d_idx_ref.p, (size_t) T * 5);
+            bool pmz_ok = true;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < 5; ++j) pmz_ok &= (tied[t * 5 + j] == j);
+            printf("%-28s %s\n", "stable +-0.0f tie order", pmz_ok ? "ok" : "FAIL");
+            if (!pmz_ok) ++fails;
+        }
+
+        cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_l20); cudaFree(d_ik); cudaFree(d_p0);
+    }
+    // ---- 10. Fused mHC decode (ds_hc_post_pre_norm_q) + prefill (ds_hc_pre_norm_f16, ds_hc_post_pre_norm_f16, ds_hc_mixes_gemm)
+    {
+        constexpr int hc = 4, E = 2560, T_dec = 5, T_pf = 64, iters = 20;
+        constexpr float eps = 1e-20f, hc_eps = 1e-6f;
+        auto h_x = rand_vec((size_t) T_pf * E, 0.5f);
+        auto h_res = rand_vec((size_t) T_pf * hc * E, 0.5f);
+        auto h_post = rand_vec((size_t) T_pf * hc, 0.5f);
+        auto h_comb = rand_vec((size_t) T_pf * hc * hc, 0.3f);
+        auto h_npre = rand_vec((size_t) T_pf * hc, 0.4f);
+        auto h_w = rand_vec(E, 0.8f);
+        auto h_fn = rand_vec((size_t) 24 * hc * E, 0.05f);
+        auto h_sc = rand_vec(3, 0.2f);
+        auto h_base = rand_vec(24, 0.2f);
+
+        float * d_x = up(h_x), * d_post = up(h_post), * d_comb = up(h_comb), * d_npre = up(h_npre), * d_w = up(h_w);
+        float * d_fn = up(h_fn), * d_sc = up(h_sc), * d_base = up(h_base);
+        float * d_res_ref = up(h_res), * d_res_f = up(h_res);
+        DevBuf<float> d_mix_ref, d_mix_f, d_xn_ref, d_xn_f, d_dots, d_rss;
+        DevBuf<float> d_pre_ref, d_post_ref, d_comb_ref, d_pre_g, d_post_g, d_comb_g;
+        DevBuf<half> d_x16_ref, d_x16_f;
+        d_mix_ref.alloc((size_t) T_pf * E); d_mix_f.alloc((size_t) T_pf * E);
+        d_xn_ref.alloc((size_t) T_pf * E); d_xn_f.alloc((size_t) T_pf * E);
+        d_x16_ref.alloc((size_t) T_pf * E); d_x16_f.alloc((size_t) T_pf * E);
+        d_dots.alloc((size_t) T_pf * 24); d_rss.alloc(T_pf);
+        d_pre_ref.alloc((size_t) T_pf * hc); d_post_ref.alloc((size_t) T_pf * hc); d_comb_ref.alloc((size_t) T_pf * hc * hc);
+        d_pre_g.alloc((size_t) T_pf * hc); d_post_g.alloc((size_t) T_pf * hc); d_comb_g.alloc((size_t) T_pf * hc * hc);
+
+        DevBuf<int8_t> q1, q2; DevBuf<float> sc1, sc2; DevBuf<int16_t> s1, s2; DevBuf<half> h1, h2;
+        q1.alloc((size_t) T_dec * E); sc1.alloc((size_t) T_dec * E / 32); s1.alloc((size_t) T_dec * E / 16); h1.alloc((size_t) T_dec * E);
+        q2.alloc((size_t) T_dec * E); sc2.alloc((size_t) T_dec * E / 32); s2.alloc((size_t) T_dec * E / 16); h2.alloc((size_t) T_dec * E);
+        ActQ8 a_ref{q1, sc1, s1, h1, E, T_dec, E}, a_f{q2, sc2, s2, h2, E, T_dec, E};
+
+        // 10a. Decode fused ds_hc_post_pre_norm_q vs unfused ds_hc_post + ds_hc_pre_norm_q
+        ds_hc_post(d_x, d_res_ref, d_post, d_comb, T_dec, hc, E, st);
+        ds_hc_pre_norm_q(d_res_ref, d_npre, d_w, d_mix_ref.p, d_xn_ref.p, T_dec, hc, E, eps, a_ref, st);
+        ds_hc_post_pre_norm_q(d_x, d_res_f, d_post, d_comb, d_npre, d_w, d_mix_f.p, d_xn_f.p, T_dec, hc, E, eps, a_f, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        check("hc_post_pre_norm_q (res)", down(d_res_f, (size_t) T_dec * hc * E), down(d_res_ref, (size_t) T_dec * hc * E), 1e-5f);
+        check("hc_post_pre_norm_q (xn)", down(d_xn_f.p, (size_t) T_dec * E), down(d_xn_ref.p, (size_t) T_dec * E), 1e-5f);
+        const auto qr = down(q1.p, (size_t) T_dec * E), qf = down(q2.p, (size_t) T_dec * E);
+        int q_diff = 0;
+        for (size_t i = 0; i < qr.size(); ++i) q_diff += std::abs((int) qr[i] - (int) qf[i]) > 1;
+        printf("%-28s q8 >1 diffs=%d: %s\n", "hc_post_pre_norm_q (q8)", q_diff, q_diff == 0 ? "ok" : "FAIL");
+        if (q_diff) ++fails;
+
+        // 10b. Prefill fused ds_hc_post_pre_norm_f16 + ds_hc_mixes_gemm vs unfused
+        CUDA_CHECK(cudaMemcpy(d_res_ref, h_res.data(), h_res.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_res_f, h_res.data(), h_res.size() * 4, cudaMemcpyHostToDevice));
+        ds_hc_post(d_x, d_res_ref, d_post, d_comb, T_pf, hc, E, st);
+        ds_hc_pre(d_res_ref, d_npre, d_mix_ref.p, T_pf, hc, E, st);
+        rmsnorm_rows(d_mix_ref.p, d_w, d_xn_ref.p, T_pf, E, E, E, eps, st);
+        f32_to_f16(d_xn_ref.p, d_x16_ref.p, (int64_t) T_pf * E, st);
+        ds_hc_mixes(d_res_ref, d_fn, d_sc, d_base, d_pre_ref.p, d_post_ref.p, d_comb_ref.p, T_pf, hc, E, eps, hc_eps, iters, st);
+
+        Gemm gemm;
+        gemm.init(st, 1, 1);
+        ds_hc_post_pre_norm_f16(d_x, d_res_f, d_post, d_comb, d_npre, d_w, d_xn_f.p, d_x16_f.p, d_rss.p, T_pf, hc, E, eps, st);
+        ds_hc_mixes_gemm(gemm, d_res_f, d_fn, d_sc, d_base, d_pre_g.p, d_post_g.p, d_comb_g.p, T_pf, hc, E, eps, hc_eps, iters,
+                         d_dots.p, d_rss.p, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        check("hc_post_pre_norm_f16 (res)", down(d_res_f, (size_t) T_pf * hc * E), down(d_res_ref, (size_t) T_pf * hc * E), 1e-5f);
+        check("hc_post_pre_norm_f16 (xn)", down(d_xn_f.p, (size_t) T_pf * E), down(d_xn_ref.p, (size_t) T_pf * E), 1e-5f);
+        check("hc_mixes_gemm (pre)", down(d_pre_g.p, (size_t) T_pf * hc), down(d_pre_ref.p, (size_t) T_pf * hc), 1e-4f);
+        check("hc_mixes_gemm (post)", down(d_post_g.p, (size_t) T_pf * hc), down(d_post_ref.p, (size_t) T_pf * hc), 1e-4f);
+        check("hc_mixes_gemm (comb)", down(d_comb_g.p, (size_t) T_pf * hc * hc), down(d_comb_ref.p, (size_t) T_pf * hc * hc), 1e-4f);
+
+        cudaFree(d_x); cudaFree(d_post); cudaFree(d_comb); cudaFree(d_npre); cudaFree(d_w);
+        cudaFree(d_fn); cudaFree(d_sc); cudaFree(d_base); cudaFree(d_res_ref); cudaFree(d_res_f);
+    }
+    // ---- 11. ds_spark_conf with temperature calibration (inv_temp)
+    {
+        constexpr int E = 2560, RK = 256;
+        auto h_m = rand_vec(E, 0.3f), h_w1 = rand_vec(RK, 0.3f), h_cw = rand_vec(E + RK, 0.15f);
+        float * d_m = up(h_m), * d_w1 = up(h_w1), * d_cw = up(h_cw);
+        DevBuf<float> d_c; d_c.alloc(1);
+        double dot = 0.0;
+        for (int i = 0; i < E; ++i) dot += (double) h_m[i] * h_cw[i];
+        for (int i = 0; i < RK; ++i) dot += (double) h_w1[i] * h_cw[E + i];
+        bool ok = true;
+        for (float inv_t : {1.0f, 0.5f, 2.0f}) {
+            ds_spark_conf(d_m, d_w1, d_cw, E, RK, d_c.p, st, inv_t);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            const float got = down(d_c.p, 1)[0];
+            const float ref = (float) (1.0 / (1.0 + exp(-dot * inv_t)));
+            ok &= std::fabs(got - ref) < 1e-5f;
+        }
+        printf("%-28s %s\n", "ds_spark_conf inv_temp", ok ? "ok" : "FAIL");
+        if (!ok) ++fails;
+        cudaFree(d_m); cudaFree(d_w1); cudaFree(d_cw);
     }
     printf(fails ? "\n%d FAILURES\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
+import os
 import re
 import uuid
 
@@ -186,19 +188,179 @@ def parse_tool_calls(text: str, tools=None):
     return content, calls
 
 
+def shield_special_tokens(messages, special_re) -> tuple[list, dict[str, str]]:
+    """Replaces any literal tokenizer special tokens appearing inside message payloads (user/tool/assistant text
+    and tool-call arguments) with deterministic content-addressed sentinels so chat-template rendering keeps
+    scaffolding special tokens intact while Tokenizer.encode_chat encodes untrusted payloads with parse_special=False.
+    Zero-copy fast path when no special token appears in any message."""
+    if special_re is None or os.environ.get("BNK_SAFE_SPECIAL_TOKENS", "1") == "0":
+        return messages, {}
+    literal_map: dict[str, str] = {}
+
+    def _sub_str(s: str) -> str:
+        if not isinstance(s, str) or not s or not special_re.search(s):
+            return s
+
+        def _repl(m):
+            tok = m.group(0)
+            key = "\ue000BNK_LIT_" + hashlib.sha1(tok.encode("utf-8")).hexdigest()[:12] + "\ue001"
+            literal_map[key] = tok
+            return key
+
+        return special_re.sub(_repl, s)
+
+    def _sub_val(v):
+        if isinstance(v, str):
+            return _sub_str(v)
+        if isinstance(v, list):
+            changed = False
+            out = []
+            for item in v:
+                nv = _sub_val(item)
+                if nv is not item:
+                    changed = True
+                out.append(nv)
+            return out if changed else v
+        if isinstance(v, dict):
+            changed = False
+            out = {}
+            for k, val in v.items():
+                nv = _sub_val(val) if k in ("text", "content", "reasoning_content", "arguments") else val
+                if nv is not val:
+                    changed = True
+                out[k] = nv
+            return out if changed else v
+        return v
+
+    changed_any = False
+    out_msgs = []
+    for m in messages:
+        if not isinstance(m, dict):
+            out_msgs.append(m)
+            continue
+        nm = None
+        for field in ("content", "reasoning_content", "tool_calls"):
+            val = m.get(field)
+            if val is None:
+                continue
+            nval = _sub_val(val)
+            if nval is not val:
+                if nm is None:
+                    nm = dict(m)
+                nm[field] = nval
+        if nm is not None:
+            changed_any = True
+            out_msgs.append(nm)
+        else:
+            out_msgs.append(m)
+    return (out_msgs if changed_any else messages), literal_map
+
+
 class OutputParser:
     """Streams model text into (kind, text) pieces: kind is 'reasoning' or 'content'. Tool-call markup is held
-    back from the content stream and parsed at the end."""
+    back from the content stream and parsed at the end. When token IDs for </think> / ｜DSML｜ are provided and
+    feed_tokens() is used, transitions are matched by token ID rather than raw text so literal mentions inside
+    reasoning or content cannot prematurely close thinking or hijack tool-call parsing."""
 
-    def __init__(self, thinking: bool, tools=None):
+    def __init__(self, thinking: bool, tools=None, think_end_id: int | None = None,
+                 think_start_id: int | None = None, dsml_id: int | None = None):
         self.tools = tools   # the request's tool schemas: they type the parsed arguments
         self.mode = "reasoning" if thinking else "content"
+        self.think_end_id = think_end_id
+        self.think_start_id = think_start_id
+        self.dsml_id = dsml_id
+        self._lstrip_after_think = False
         self.buf = ""
         self.content_all = ""
         self.reasoning_all = ""
         self.in_tool = False
+        self._tool_start_pos: int | None = None
         self.partial_call = ""     # after finish(): tool-call markup that never closed (the generation was cut off)
         self.clean_content = ""    # after finish(): the content before that markup
+
+    def feed_tokens(self, ids: list[int], dec):
+        """Token-ID-aware streaming feed (deepseek-recipe pattern): matches </think> and ｜DSML｜ by token ID
+        when those IDs are configured, falling back to text matching otherwise."""
+        if self.think_end_id is None and self.dsml_id is None:
+            return self.feed(dec.feed(ids))
+        out = []
+        for tid in ids:
+            txt = dec.feed([tid])
+            if self.mode == "reasoning":
+                if self.think_end_id is not None:
+                    if tid == self.think_end_id:
+                        if self.buf:
+                            out.append(("reasoning", self.buf))
+                            self.reasoning_all += self.buf
+                            self.buf = ""
+                        self.mode = "content"
+                        self._lstrip_after_think = True
+                        continue
+                    if txt:
+                        out.append(("reasoning", txt))
+                        self.reasoning_all += txt
+                    continue
+                if txt:
+                    out.extend(self.feed(txt))
+                continue
+            # content mode
+            if self.in_tool:
+                if txt:
+                    self.content_all += txt
+                continue
+            if self._lstrip_after_think and txt:
+                txt = txt.lstrip("\n")
+                if txt:
+                    self._lstrip_after_think = False
+            if self.dsml_id is not None and tid == self.dsml_id:
+                if self.buf.endswith("<"):
+                    emit = self.buf[:-1]
+                    if emit:
+                        out.append(("content", emit))
+                        self.content_all += emit
+                    self._tool_start_pos = len(self.content_all)
+                    self.content_all += "<" + txt
+                else:
+                    if self.buf:
+                        out.append(("content", self.buf))
+                        self.content_all += self.buf
+                    self._tool_start_pos = len(self.content_all)
+                    self.content_all += txt
+                self.buf = ""
+                self.in_tool = True
+                continue
+            if (self.think_start_id is not None and tid == self.think_start_id
+                    and not self.content_all.strip() and not self.buf.strip()):
+                self.buf = ""
+                self.mode = "reasoning"
+                continue
+            if not txt:
+                continue
+            if self.dsml_id is not None:
+                # Hold back only a trailing '<' (so a following dsml_id token forms '<｜DSML｜') or a '<tool_call>' prefix.
+                self.buf += txt
+                if not self.content_all.strip() and not self.buf.strip():
+                    continue
+                if not self.content_all.strip():
+                    self.buf = self.buf.lstrip()
+                tc_i = self.buf.find("<tool_call>")
+                if tc_i >= 0:
+                    if tc_i:
+                        out.append(("content", self.buf[:tc_i]))
+                        self.content_all += self.buf[:tc_i]
+                    self._tool_start_pos = len(self.content_all)
+                    self.content_all += self.buf[tc_i:]
+                    self.buf = ""
+                    self.in_tool = True
+                    continue
+                keep = max(_partial_suffix(self.buf, "<tool_call>"), 1 if self.buf.endswith("<") else 0)
+                emit, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+                if emit:
+                    out.append(("content", emit))
+                    self.content_all += emit
+            else:
+                out.extend(self.feed(txt))
+        return out
 
     def feed(self, text: str):
         self.buf += text
@@ -259,6 +421,18 @@ class OutputParser:
             else:
                 self.content_all += self.buf
             self.buf = ""
+        if self._tool_start_pos is not None:
+            prefix = self.content_all[:self._tool_start_pos]
+            tool_part = self.content_all[self._tool_start_pos:]
+            tail_content, calls = parse_tool_calls(tool_part, self.tools)
+            if self.in_tool:
+                i = min((j for j in (tail_content.find(t) for t in TOOL_STARTS) if j >= 0), default=-1)
+                if i >= 0:
+                    self.partial_call = tail_content[i:]
+                    self.clean_content = prefix + tail_content[:i]
+                    tail_content = tail_content[:i]
+            content = (prefix + tail_content).strip() if calls else self.content_all
+            return out, content, calls
         content, calls = parse_tool_calls(self.content_all, self.tools)
         if self.in_tool:
             # markup left after the complete calls are taken out is a call that never closed (the generation was
@@ -640,14 +814,17 @@ class MuseGlimmerParser:
         return out, content, self.calls
 
 
-def make_parser(template: "ChatTemplate", thinking: bool, tools=None):
+def make_parser(template: "ChatTemplate", thinking: bool, tools=None, tok=None):
     if getattr(template, "inkling", False):
         return InklingParser(thinking, tools)
     if getattr(template, "mistral", False):
         return MistralParser(thinking, tools)
     if getattr(template, "muse", False):
         return MuseGlimmerParser(thinking, tools)
-    return OutputParser(thinking, tools)
+    think_end_id = tok.special.get("</think>") if tok is not None and hasattr(tok, "special") else None
+    think_start_id = tok.special.get("<think>") if tok is not None and hasattr(tok, "special") else None
+    dsml_id = tok.special.get(DSML) if tok is not None and hasattr(tok, "special") else None
+    return OutputParser(thinking, tools, think_end_id=think_end_id, think_start_id=think_start_id, dsml_id=dsml_id)
 
 
 def _partial_suffix(s: str, tag: str) -> int:

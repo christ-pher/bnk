@@ -121,7 +121,13 @@ size_t DsEngine::pf_carve(int N, int G, uint8_t * base) {
     put(p.comb, (size_t) NG * c.hc * c.hc);
     put(p.shared, (size_t) NG * E);
     put(p.vl, (size_t) NG);
-    if (n_blocks_max_ && cand_here) put(p.cand, (size_t) NG * ds_candidate_words(n_blocks_max_));
+    if (n_blocks_max_ && cand_here) {
+        put(p.cand, (size_t) NG * ds_candidate_words(n_blocks_max_));
+        if (c.cand_blocks > 0) {
+            put(p.cand_ids, (size_t) NG * c.cand_blocks);
+            put(p.cand_cnt, (size_t) NG);
+        }
+    }
     put(p.idx, (size_t) NG * c.idx_topk);
 
     // Alias non-overlapping Phase A (attention/engram/shared loop) and Phase B (pf_moe + hc_post) scratch buffers
@@ -138,6 +144,7 @@ size_t DsEngine::pf_carve(int N, int G, uint8_t * base) {
         };
         s(p.mixed, (size_t) N * E); s(p.xnc, (size_t) N * E); s(p.out, (size_t) N * E);
         s(p.attn_pre, (size_t) N * c.hc); s(p.postc, (size_t) N * c.hc); s(p.combc, (size_t) N * c.hc * c.hc);
+        s(p.hc_dots, (size_t) N * 24); s(p.hc_rss, (size_t) N);
         s(p.qr, (size_t) N * QL); s(p.qrn, (size_t) N * QL); s(p.q, (size_t) N * H * D); s(p.kvr, (size_t) N * D);
         s(p.attn_o, (size_t) N * H * D); s(p.oa, (size_t) N * OG * OL); s(p.ckv, (size_t) N * D); s(p.sc, (size_t) N * D);
         s(p.kwin, (size_t) (N + c.window) * D);
@@ -481,14 +488,14 @@ void DsEngine::pf_engram(int il, int c_, int N) {
 }
 
 // attention of chunk c_ (N rows at position pos0) from p.xnc into p.out
-void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
+void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim, int swa_lo, bool skip_compress) {
     const DsConfig & c = model_.ds;
     const DsLayer & L = model_.layers[il];
     const int E = c.n_embd, H = c.n_head, D = c.head_dim, QL = c.q_lora, R = c.n_rot, IH = c.idx_heads, ID = c.idx_dim;
     const int ratio = c.ratio[il];
-    const bool src = c.is_kv_src(il), isrc = c.is_idx_src(il);
+    const bool src = c.is_kv_src(il) && !skip_compress, isrc = c.is_idx_src(il);
     auto & p = pf_;
-    const int origin = std::max(0, pos0 - c.window);
+    const int origin = std::max({0, pos0 - c.window, swa_lo});
     const int * d_pos0 = &p.d_par[c_].pos0;
     // every projection of the layer input first (Gemm::run converts its own input into the same fp16 workspace)
     f32_to_f16(p.xnc, gemm_.xbuf(), (int64_t) N * E, st_);
@@ -524,13 +531,25 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
         const int ks = c.kv_src[il];
         if (isrc) {
             ds_rope_heads(p.iq, N, IH, ID, R, d_pos0, rope_comp_, st_);
+            static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+            const bool use_compact = compact_idx && c.cand_src >= 0 && c.cand_blocks > 0 && c.cand_bs > 0 && p.cand_ids.p != nullptr;
             for (int r0 = 0, j = 0; r0 < N; r0 += p.score_rows, ++j) {
                 const int n = std::min(p.score_rows, N - r0);
                 // Prefill is eager, so only launch keys visible to this tile's last row.
                 const int n_max = (pos0 + r0 + n) / ratio;
                 const int * pj = p.pos.p + c_ * p.n_sub + j;
                 const size_t row = (size_t) c_ * pf_max_ + chunk_trim + r0;   // the chunk's rows in the group-sized buffers
-                const uint32_t * cand = c.cand_src >= 0 && il > c.cand_src ? p.cand.p + row * ds_candidate_words(n_blocks_max_) : nullptr;
+                if (use_compact && il > c.cand_src) {
+                    const int64_t lds_c = (int64_t) c.cand_blocks * c.cand_bs;
+                    ds_index_scores_cand_compact(p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH,
+                                                 p.scores, lds_c, n, IH, ID, ratio, c.cand_bs, c.cand_blocks, pj,
+                                                 p.cand_ids.p + row * c.cand_blocks, p.cand_cnt.p + row, st_);
+                    ds_topk_select_cand_compact(p.scores, lds_c, n, ratio, c.cand_bs, c.cand_blocks, c.idx_topk, pj,
+                                                p.cand_ids.p + row * c.cand_blocks, p.cand_cnt.p + row,
+                                                p.idx.p + row * c.idx_topk, st_);
+                    continue;
+                }
+                const uint32_t * cand = !use_compact && c.cand_src >= 0 && il > c.cand_src ? p.cand.p + row * ds_candidate_words(n_blocks_max_) : nullptr;
                 static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
                 const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
                 static const bool tc_scores = env_int("BNK_DS_INDEX_TC", 0) != 0;
@@ -557,9 +576,14 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 else
                     ds_index_scores(p.iq.p + (size_t) r0 * IH * ID, cur_->ikc[ks], p.iw.p + (size_t) r0 * IH, p.scores, n, IH, ID, ratio, n_max,
                                     lds_, pj, st_, sparse_scores && can_prune ? cand : nullptr, c.cand_bs);
-                if (il == c.cand_src)
-                    ds_cand_blocks(p.scores, lds_, n, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs, pj,
-                                   p.cand_scratch, p.cand.p + row * ds_candidate_words(n_blocks_max_), st_);
+                if (il == c.cand_src) {
+                    if (use_compact)
+                        ds_cand_blocks_compact(p.scores, lds_, n, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs, pj,
+                                               p.cand_scratch, p.cand_ids.p + row * c.cand_blocks, p.cand_cnt.p + row, st_);
+                    else
+                        ds_cand_blocks(p.scores, lds_, n, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs, pj,
+                                       p.cand_scratch, p.cand.p + row * ds_candidate_words(n_blocks_max_), st_);
+                }
                 ds_topk_select(p.scores, lds_, n, ratio, c.idx_topk, pj, cand, c.cand_bs, p.idx.p + row * c.idx_topk, st_);
             }
         }
@@ -569,7 +593,7 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 const bool same = (p.bnkv_staged_ks == ks && p.bnkv_staged_seq == cur_);
                 int from_row = 0;
                 if (same) {
-                    from_row = (il == ks) ? std::min(p.bnkv_staged_rows, pos0 / ratio) : p.bnkv_staged_rows;
+                    from_row = (il == ks && !skip_compress) ? std::min(p.bnkv_staged_rows, pos0 / ratio) : p.bnkv_staged_rows;
                 }
                 if (n_rows > from_row) {
                     if (kv_bnkv_zh()) {
@@ -588,21 +612,23 @@ void DsEngine::pf_attn(int il, int c_, int N, int pos0, int chunk_trim) {
                 p.bnkv_staged_rows = same ? std::max(p.bnkv_staged_rows, n_rows) : n_rows;
                 ds_attention(p.q, p.kwin, p.bnkv_stage_ckc.p,
                              p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks),
-                             p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin);
+                             p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin,
+                             nullptr, nullptr, nullptr, 0, swa_lo);
             } else {
                 ds_attention_bnkv(p.q, p.kwin, cur_->ckc_q4[ks].p, cur_->ckc_sc[ks].p, cur_->ckc_host_dev[ks],
                                   p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks),
                                   p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin,
-                                  DsBnkvCache{}, nullptr, 0, cur_->ckc_qh[ks].p, ds_bnkv_zh_mode(kv_mode()));
+                                  DsBnkvCache{}, nullptr, 0, cur_->ckc_qh[ks].p, ds_bnkv_zh_mode(kv_mode()), swa_lo);
             }
         } else {
             ds_attention(p.q, p.kwin, cur_->ckc[ks].p,
                          p.idx.p + ((size_t) c_ * pf_max_ + chunk_trim) * c.idx_topk, c.idx_topk, F(L.sinks), p.attn_o,
-                         N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin);
+                         N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_, origin,
+                         nullptr, nullptr, nullptr, 0, swa_lo);
         }
     } else {
         ds_attention(p.q, p.kwin, nullptr, nullptr, 0, F(L.sinks), p.attn_o, N, H, D, c.window, R, d_pos0, rope_of(il), scale, st_,
-                     origin);
+                     origin, nullptr, nullptr, nullptr, 0, swa_lo);
     }
     // the ring takes the chunk's last positions for the chunks and decode windows that follow
     ds_ring_fill(p.kwin, origin, cur_->ring[il], std::max(pos0, pos0 + N - kDsRing), pos0 + N, D, st_);
@@ -1888,16 +1914,16 @@ void DsEngine::pf_push_kv(int pos0, int N, int lend) {
 }
 
 void DsEngine::pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone,
-                             bool release_after) {
+                             bool release_after, int swa_lo_dec) {
     // Pre-gather downstream stage's Layer 14 Engram rows into its ping-pong slot[buf] while THIS stage runs its
     // 3+ seconds of layers (the previous group on buf already completed on next_ before this stage's prior post!).
     if (next_ && next_->pf_.eg_pre_worker[buf]) next_->pf_engram_pregather_start(pos(), N, buf);
-    prefill_group_here(tokens, N, buf, skip, use_helper, layer_cone);
+    prefill_group_here(tokens, N, buf, skip, use_helper, layer_cone, swa_lo_dec);
     if (next_) {
         next_->pf_worker_->wait();
         pf_send_p2p();
-        next_->pf_worker_->post([next = next_.get(), tokens, N, buf, c0, skip, use_helper, layer_cone, release_after]() {
-            next->pf_post_stage(tokens, N, buf, c0, skip, use_helper, layer_cone, release_after);
+        next_->pf_worker_->post([next = next_.get(), tokens, N, buf, c0, skip, use_helper, layer_cone, release_after, swa_lo_dec]() {
+            next->pf_post_stage(tokens, N, buf, c0, skip, use_helper, layer_cone, release_after, swa_lo_dec);
         });
         if (release_after && pf_elastic_ && pf_on_) pf_release();
     } else {
@@ -1915,10 +1941,10 @@ void DsEngine::pf_wait_all() {
 }
 
 // ------------------------------------------------------------------------------------------------ a group
-void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone) {
+void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone, int swa_lo_dec) {
     const double t0 = now_ms();
     for (DsEngine * s = this; s; s = s->next_.get()) {
-        s->prefill_group_here(tokens, N, 0, skip, use_helper, layer_cone);
+        s->prefill_group_here(tokens, N, 0, skip, use_helper, layer_cone, swa_lo_dec);
         s->pf_send_p2p();
     }
     last_T = 1;
@@ -1926,7 +1952,8 @@ void DsEngine::prefill_group(const int32_t * tokens, int N, bool skip, bool use_
     times.total_ms += now_ms() - t0;
 }
 
-void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone) {
+void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone,
+                                  int swa_lo_dec) {
     cache_.wait_exchanges(st_);   // the exchange's copies settle before a prompt group reads the cache
     DeviceScope dsc(dev_);
     join_commit_here();
@@ -2076,17 +2103,35 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         ds_onehot(pre_, N, c.hc, st_);
     } else if (pf_p2p_) {
         // Zero-buffer direct P2P: previous stage already wrote directly into p.res and p.pre_a (pre_)!
-        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
-                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       cudaMemcpyHostToDevice, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_in_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_ids.p, pf_cand_ids_in_[buf],
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_cnt.p, pf_cand_ids_in_[buf] + (size_t) pf_group_ * c.cand_blocks,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, st_));
+            }
+        }
     } else {
         CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_in_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(pre_, pf_xfer_in_[buf] + (size_t) pf_group_ * HC, (size_t) N * c.hc * 4, cudaMemcpyHostToDevice, st_));
-        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
-                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       cudaMemcpyHostToDevice, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (need_cand_in_ && yl < 0 && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_in_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_ids.p, pf_cand_ids_in_[buf],
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_cnt.p, pf_cand_ids_in_[buf] + (size_t) pf_group_ * c.cand_blocks,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, st_));
+            }
+        }
     }
     double tl = now_ms();
     if (g_pf_prof) g_prof.setup += tl - t0 - g_prof.engram_host + prof_lap(st_, tl);
@@ -2117,6 +2162,9 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     } else if (!pf_rank_.empty() && N >= rank_min && lstart != yl) {
         pf_prefetch(lstart, pf_rank_[lstart], rank_bufs);
     }
+    static const bool pf_mhc_gemm = env_int("BNK_DS_PF_MHC_GEMM", 1) != 0;
+    static const bool skip_mask = env_int("BNK_DS_SKIP_MASK", 1) != 0;
+    const int yl_cfg = skip_layer();
     for (int il = lstart; il < lend; ++il) {
         const DsLayer & L = model_.layers[il];
         if (il == yl) {   // the skipped rows' compressed KV and index keys; the window rings of the layers from here
@@ -2127,10 +2175,12 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
             for (int i = 0; i < nc; ++i) {
                 const int n = csz[i];
                 float * res_c = p.res.p + (size_t) coff[i] * HC, * pre_c = pre_ + (size_t) coff[i] * c.hc;
-                ds_hc_mixes(res_c, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc, p.combc, n, c.hc, E,
-                            c.eps, c.hc_eps, c.sinkhorn, st_);
-                ds_hc_pre(res_c, pre_c, p.mixed, n, c.hc, E, st_);
-                rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, n, E, E, E, c.eps, st_);
+                if (pf_mhc_gemm) {
+                    ds_hc_pre_norm_f16(res_c, pre_c, F(L.attn_norm), p.xnc, nullptr, nullptr, n, c.hc, E, c.eps, st_);
+                } else {
+                    ds_hc_pre(res_c, pre_c, p.mixed, n, c.hc, E, st_);
+                    rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, n, E, E, E, c.eps, st_);
+                }
                 pf_kv_only(il, i, n);
             }
             g_prof.attn += prof_lap(st_, tl);
@@ -2139,6 +2189,7 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
         // The shared decoder latents were produced at cone_start. Each later layer needs only
         // its suffix plus the local-window reach of the layer after it.
         const int row0 = cone_start >= 0 && il > cone_start ? (il - cone_start) * (c.window - 1) : 0;
+        const int swa_lo_layer = (skip_mask && swa_lo_dec > 0 && yl_cfg >= 0 && il >= yl_cfg) ? swa_lo_dec : 0;
         for (int i = row0 / pf_max_; i < nc; ++i) {
             const int start = std::max(row0, coff[i]);
             const int trim = start - coff[i];
@@ -2153,17 +2204,32 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
             if (!tgt_index_.empty() && tgt_index_[il] >= 0)   // the DSpark drafter's capture (the prompt's tail seeds its rings)
                 ds_hc_mean_ring(res_c, tgt_.p + (size_t) tgt_index_[il] * E, (int64_t) spark_->n_targets() * E, n, c.hc, E,
                                 &p.d_par[i].pos0, kDsRing, st_);
-            ds_hc_mixes(res_c, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc, p.combc, n, c.hc, E, c.eps,
-                        c.hc_eps, c.sinkhorn, st_);
-            ds_hc_pre(res_c, pre_c, p.mixed, n, c.hc, E, st_);
-            rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, n, E, E, E, c.eps, st_);
-            pf_attn(il, i, n, pos0 + start, trim);
-            ds_hc_post(p.out, res_c, p.postc, p.combc, n, c.hc, E, st_);
-            ds_hc_mixes(res_c, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_ + (size_t) start * c.hc,
-                        p.post.p + (size_t) start * c.hc, p.comb.p + (size_t) start * c.hc * c.hc, n, c.hc, E, c.eps, c.hc_eps,
-                        c.sinkhorn, st_);
-            ds_hc_pre(res_c, p.attn_pre, p.mixed, n, c.hc, E, st_);
-            rmsnorm_rows(p.mixed, F(L.ffn_norm), p.xn.p + (size_t) start * E, n, E, E, E, c.eps, st_);
+            if (pf_mhc_gemm) {
+                ds_hc_pre_norm_f16(res_c, pre_c, F(L.attn_norm), p.xnc, nullptr, p.hc_rss, n, c.hc, E, c.eps, st_);
+                ds_hc_mixes_gemm(gemm_, res_c, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc,
+                                 p.combc, n, c.hc, E, c.eps, c.hc_eps, c.sinkhorn, p.hc_dots, p.hc_rss, st_);
+            } else {
+                ds_hc_mixes(res_c, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc, p.combc, n, c.hc, E, c.eps,
+                            c.hc_eps, c.sinkhorn, st_);
+                ds_hc_pre(res_c, pre_c, p.mixed, n, c.hc, E, st_);
+                rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, n, E, E, E, c.eps, st_);
+            }
+            pf_attn(il, i, n, pos0 + start, trim, swa_lo_layer, false);
+            if (pf_mhc_gemm) {
+                ds_hc_post_pre_norm_f16(p.out, res_c, p.postc, p.combc, p.attn_pre, F(L.ffn_norm),
+                                        p.xn.p + (size_t) start * E, nullptr, p.hc_rss, n, c.hc, E, c.eps, st_);
+                ds_hc_mixes_gemm(gemm_, res_c, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base),
+                                 pre_next_ + (size_t) start * c.hc, p.post.p + (size_t) start * c.hc,
+                                 p.comb.p + (size_t) start * c.hc * c.hc, n, c.hc, E, c.eps, c.hc_eps, c.sinkhorn,
+                                 p.hc_dots, p.hc_rss, st_);
+            } else {
+                ds_hc_post(p.out, res_c, p.postc, p.combc, n, c.hc, E, st_);
+                ds_hc_mixes(res_c, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_ + (size_t) start * c.hc,
+                            p.post.p + (size_t) start * c.hc, p.comb.p + (size_t) start * c.hc * c.hc, n, c.hc, E, c.eps, c.hc_eps,
+                            c.sinkhorn, st_);
+                ds_hc_pre(res_c, p.attn_pre, p.mixed, n, c.hc, E, st_);
+                rmsnorm_rows(p.mixed, F(L.ffn_norm), p.xn.p + (size_t) start * E, n, E, E, E, c.eps, st_);
+            }
             pf_shared(il, start, n);
         }
         g_prof.attn += prof_lap(st_, tl);
@@ -2180,20 +2246,38 @@ void DsEngine::prefill_group_here(const int32_t * tokens, int N, int buf, bool s
     } else if (last_) pf_head(N);
     else if (next_ && next_->pf_p2p_) {
         // Zero-buffer direct P2P: pf_send_p2p() copies p.res + pre_ directly into next_->pf_.res/pre_a once next_ is idle!
-        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
-                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       cudaMemcpyDeviceToHost, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_out_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf], p.cand_ids.p,
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf] + (size_t) pf_group_ * c.cand_blocks, p.cand_cnt.p,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, st_));
+            }
+        }
         pf_p2p_pending_ = true;
         pf_p2p_N_ = N;
         pf_p2p_pre_ = pre_;
     } else {
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf] + (size_t) pf_group_ * HC, pre_, (size_t) N * c.hc * 4, cudaMemcpyDeviceToHost, st_));
-        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
-                                       (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       cudaMemcpyDeviceToHost, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (send_cand_out_ && yl < 0 && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_out_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf], p.cand_ids.p,
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf] + (size_t) pf_group_ * c.cand_blocks, p.cand_cnt.p,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, st_));
+            }
+        }
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     g_prof.head += prof_lap(st_, tl);
@@ -2308,6 +2392,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
             if (is_image_id(tokens[k - 1])) img_end = k;
         const size_t keep = (size_t) skip_keep();
         const size_t cut = keep > 0 && n >= keep + (size_t) skip_min ? n - keep : 0;
+        const int swa_lo_tail = cut > 0 ? pos() + (int) cut : 0;
         // Hybrid EP3 / Pipeline selection:
         // - For 1-2 groups (cut <= 2 * pf_group_, i.e. 512..16K), EP3 collaborates on EVERY layer across all S
         //   independent PCIe 3.0 x16 links + CPU, eliminating 40-67% pipeline bubbles and 611 ms helper borrow/restore.
@@ -2373,8 +2458,9 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
         const size_t pf_min_entry = pf_elastic_ ? (size_t) std::max(opt_.prefill_min, elastic_min) : (size_t) std::max(1, opt_.prefill_min);
         const bool will_use_pf = (cut > 0) || (n >= pf_min_entry) || (img_end > 0);
         // Once elastic prefill is already acquired (e.g. cut > 0), run the 128-token tail through pf_moe too
-        // (using opt_.prefill_min) so layers 20..39 also collect routing counts for prompt-seeded cache warmup!
-        const size_t pf_min_eff = will_use_pf ? (size_t) std::max(1, opt_.prefill_min) : pf_min_entry;
+        // (using opt_.prefill_min, capped to keep when cut > 0 so SWA bounded-replay masking always applies)
+        const size_t pf_min_eff = cut > 0 ? std::min<size_t>((size_t) std::max(1, opt_.prefill_min), keep)
+                                          : (will_use_pf ? (size_t) std::max(1, opt_.prefill_min) : pf_min_entry);
         static const int help_min = std::max(0, env_int("BNK_DS_PF_HELP_MIN", 0));
         bool help = !use_ep && cut && n >= (size_t) help_min && hand_ >= 0 && has_helpers();
         const int yl_skip = cut ? skip_layer() : -1;
@@ -2636,9 +2722,10 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                     const int32_t * tk = tokens.data() + i;
                     const bool busy_interleave = (use_helper || pf_acquired) && on_prefill_progress && other_busy();
                     const bool is_final_pf_group = !skip && (end - (i + (size_t) N) < min_left) && (i + (size_t) N >= img_end);
+                    const int swa_lo_arg = skip ? 0 : swa_lo_tail;
                     if (pipeline) {
                         const double c0 = now_ms();
-                        prefill_group_here(tk, N, buf, skip, use_helper, layer_cone);
+                        prefill_group_here(tk, N, buf, skip, use_helper, layer_cone, swa_lo_arg);
                         if (!busy_interleave && on_prefill_progress && other_busy()) pf_wait_all();
                         else next_->pf_worker_->wait();   // stage 1 finished the previous group and forwarded it downstream
                         if (!busy_interleave && posted && on_prefill_progress) {
@@ -2651,8 +2738,8 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                         // restore its lent experts IMMEDIATELY while downstream stages finish the tail (~350-700 ms
                         // of otherwise idle GPU time -> hides restore_lent completely!).
                         const bool rel_pipe = is_final_pf_group && pf_elastic_ && !helped;
-                        next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe]() {
-                            next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe);
+                        next_->pf_worker_->post([next = next_.get(), tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe, swa_lo_arg]() {
+                            next->pf_post_stage(tk, N, b, c0, skip, use_helper, layer_cone, rel_pipe, swa_lo_arg);
                         });
                         if (rel_pipe && pf_on_) pf_release();
                         posted = true;
@@ -2663,7 +2750,7 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
                             EpGuard(bool & f, bool on) : flag(f) { flag = on; }
                             ~EpGuard() { flag = false; }
                         } ep_guard(pf_ep_active_, use_ep);
-                        prefill_group(tk, N, skip, use_helper, layer_cone);
+                        prefill_group(tk, N, skip, use_helper, layer_cone, swa_lo_arg);
                     }
                     i += N;
                     handed = i;
@@ -2738,6 +2825,196 @@ void DsEngine::prefill(const std::vector<int32_t> & tokens) {
     DsEngine * last = this;
     while (last->next_) last = last->next_.get();
     if (last->spark_) last->spark_->feed_range(std::max(0, pos() - model_.ds.window), pos());
+}
+
+// ------------------------------------------------------------------------------------------------ encoder SWA replay
+// Rebuilds all layers' 128-token sliding-window rings at an arbitrary even prefix position `target_pos` without
+// modifying already-computed compressed KV / index key rows [0, target_pos / ratio). Uses bounded SWA clamping
+// (p_lo = target_pos - window) so zeroed slots before the replay window cannot dilute softmax!
+void DsEngine::encoder_replay_here(int target_pos, int buf) {
+    DeviceScope dsc(dev_);
+    join_commit_here();
+    cache_.wait_exchanges(st_);
+    const DsConfig & c = model_.ds;
+    const int E = c.n_embd, HC = c.hc_dim(), W = c.window;
+    const int pos0 = target_pos - W;
+    auto & p = pf_;
+    // Reset rings, open groups (clean at even pos0 and even target_pos), and BNKV cache tags.
+    each_state([&](float * d, size_t n) { CUDA_CHECK(cudaMemsetAsync(d, 0, n * 4, st_)); });
+    for (int il = l0_; il < l1_; ++il)
+        if (cur_->ring[il].p) CUDA_CHECK(cudaMemsetAsync(cur_->ring[il].p, 0, cur_->ring[il].n * sizeof(half), st_));
+    if (kv_bnkv()) {
+        for (int il : kv_local_srcs_)
+            if (cur_->ckc_cache_tag[il].p)
+                ds_bnkv_cache_reset(DsBnkvCache{cur_->ckc_cache[il].p, cur_->ckc_cache_tag[il].p,
+                                                cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
+                                                bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
+    }
+    cur_->history.resize(target_pos);
+    cur_->pending_T = 0;
+    for (auto & k : cur_->ckpts)
+        if (k.pos > target_pos) k.pos = -1;
+    p.vl_on = false;
+    p.bnkv_staged_ks = -1;
+    p.bnkv_staged_rows = 0;
+    p.bnkv_staged_seq = nullptr;
+    pf_lend_ = l1_;
+    const int32_t * tokens = cur_->history.data() + pos0;
+    const int N = W;
+    p.h_par[0] = WinParams{pos0, N, ++seq_, 0};
+    std::vector<int32_t> ps((size_t) p.n_sub, 0);
+    for (int j = 0; j < p.n_sub; ++j) ps[j] = pos0 + j * p.score_rows;
+    CUDA_CHECK(cudaMemcpyAsync(p.d_par, p.h_par, sizeof(WinParams), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(p.pos.p, ps.data(), ps.size() * 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    p.eg_active_buf = 0;
+    if (p.eg_rows) {
+        for (size_t e = 0; e < c.engram_layers.size(); ++e)
+            if (c.engram_layers[e] >= l0_ && c.engram_layers[e] < l1_)
+                pf_engram_gather_into(cur_->history, pos0, (int) e, 0, N, p.eg_rows_slot[0]);
+    }
+    pre_ = p.pre_a;
+    pre_next_ = p.pre_b;
+    if (first()) {
+        CUDA_CHECK(cudaMemcpyAsync(p.tok.p, tokens, (size_t) N * 4, cudaMemcpyHostToDevice, st_));
+        CUDA_CHECK(cudaStreamSynchronize(st_));
+        dequant_gather(model_.tok_embd, p.tok, N, p.mixed, st_);
+        hc_init(p.mixed, p.res.p, N, c.hc, E, st_);
+        ds_onehot(pre_, N, c.hc, st_);
+    } else if (pf_p2p_) {
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (need_cand_in_ && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_in_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_ids.p, pf_cand_ids_in_[buf],
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_cnt.p, pf_cand_ids_in_[buf] + (size_t) pf_group_ * c.cand_blocks,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, st_));
+            }
+        }
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(p.res.p, pf_xfer_in_[buf], (size_t) N * HC * 4, cudaMemcpyHostToDevice, st_));
+        CUDA_CHECK(cudaMemcpyAsync(pre_, pf_xfer_in_[buf] + (size_t) pf_group_ * HC, (size_t) N * c.hc * 4, cudaMemcpyHostToDevice, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (need_cand_in_ && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_in_[buf] && p.cand_ids.p) {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_ids.p, pf_cand_ids_in_[buf],
+                                           (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+                CUDA_CHECK(cudaMemcpyAsync(p.cand_cnt.p, pf_cand_ids_in_[buf] + (size_t) pf_group_ * c.cand_blocks,
+                                           (size_t) N * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(p.cand.p, pf_cand_in_[buf],
+                                           (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, st_));
+            }
+        }
+    }
+    p.pre_layer = -1;
+    static const bool pf_mhc_gemm = env_int("BNK_DS_PF_MHC_GEMM", 1) != 0;
+    for (int il = l0_; il < l1_; ++il) {
+        const DsLayer & L = model_.layers[il];
+        if (c.engram_index(il) >= 0) pf_engram(il, 0, N);
+        if (!tgt_index_.empty() && tgt_index_[il] >= 0)
+            ds_hc_mean_ring(p.res.p, tgt_.p + (size_t) tgt_index_[il] * E, (int64_t) spark_->n_targets() * E, N, c.hc, E,
+                            &p.d_par[0].pos0, kDsRing, st_);
+        if (pf_mhc_gemm) {
+            ds_hc_pre_norm_f16(p.res.p, pre_, F(L.attn_norm), p.xnc, nullptr, p.hc_rss, N, c.hc, E, c.eps, st_);
+            ds_hc_mixes_gemm(gemm_, p.res.p, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc,
+                             p.combc, N, c.hc, E, c.eps, c.hc_eps, c.sinkhorn, p.hc_dots, p.hc_rss, st_);
+        } else {
+            ds_hc_mixes(p.res.p, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), p.attn_pre, p.postc, p.combc, N, c.hc, E, c.eps,
+                        c.hc_eps, c.sinkhorn, st_);
+            ds_hc_pre(p.res.p, pre_, p.mixed, N, c.hc, E, st_);
+            rmsnorm_rows(p.mixed, F(L.attn_norm), p.xnc, N, E, E, E, c.eps, st_);
+        }
+        pf_attn(il, 0, N, pos0, 0, pos0, /*skip_compress=*/true);
+        if (pf_mhc_gemm) {
+            ds_hc_post_pre_norm_f16(p.out, p.res.p, p.postc, p.combc, p.attn_pre, F(L.ffn_norm), p.xn.p, nullptr, p.hc_rss,
+                                    N, c.hc, E, c.eps, st_);
+            ds_hc_mixes_gemm(gemm_, p.res.p, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, p.post.p,
+                             p.comb.p, N, c.hc, E, c.eps, c.hc_eps, c.sinkhorn, p.hc_dots, p.hc_rss, st_);
+        } else {
+            ds_hc_post(p.out, p.res.p, p.postc, p.combc, N, c.hc, E, st_);
+            ds_hc_mixes(p.res.p, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, p.post.p, p.comb.p, N, c.hc, E, c.eps,
+                        c.hc_eps, c.sinkhorn, st_);
+            ds_hc_pre(p.res.p, p.attn_pre, p.mixed, N, c.hc, E, st_);
+            rmsnorm_rows(p.mixed, F(L.ffn_norm), p.xn.p, N, E, E, E, c.eps, st_);
+        }
+        pf_shared(il, 0, N);
+        pf_moe(il, N, 0);
+        ds_hc_post(p.moe, p.res.p, p.post.p, p.comb.p, N, c.hc, E, st_);
+        std::swap(pre_, pre_next_);
+    }
+    pf_p2p_pending_ = false;
+    if (!last_) {
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (next_ && next_->pf_p2p_) {
+            if (send_cand_out_ && n_blocks_max_ > 0) {
+                if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_out_[buf] && p.cand_ids.p) {
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf], p.cand_ids.p,
+                                               (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf] + (size_t) pf_group_ * c.cand_blocks, p.cand_cnt.p,
+                                               (size_t) N * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                               (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                               cudaMemcpyDeviceToHost, st_));
+                }
+            }
+            pf_p2p_pending_ = true;
+            pf_p2p_N_ = N;
+            pf_p2p_pre_ = pre_;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf], p.res.p, (size_t) N * HC * 4, cudaMemcpyDeviceToHost, st_));
+            CUDA_CHECK(cudaMemcpyAsync(pf_xfer_out_[buf] + (size_t) pf_group_ * HC, pre_, (size_t) N * c.hc * 4, cudaMemcpyDeviceToHost, st_));
+            if (send_cand_out_ && n_blocks_max_ > 0) {
+                if (compact_idx && c.cand_blocks > 0 && pf_cand_ids_out_[buf] && p.cand_ids.p) {
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf], p.cand_ids.p,
+                                               (size_t) N * c.cand_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_ids_out_[buf] + (size_t) pf_group_ * c.cand_blocks, p.cand_cnt.p,
+                                               (size_t) N * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(pf_cand_out_[buf], p.cand.p,
+                                               (size_t) N * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                               cudaMemcpyDeviceToHost, st_));
+                }
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    if (last_ && spark_) {
+        spark_->restart(target_pos);
+        spark_->feed_range(pos0, target_pos);
+    }
+}
+
+int DsEngine::rollback_replay(int target_pos) {
+    const int W = model_.ds.window;
+    if (pf_max_ <= 0 || target_pos < W || (target_pos & 1) != 0 || target_pos > pos()) return -1;
+    const double t0 = now_ms();
+    std::vector<DsEngine *> sts;
+    for (DsEngine * s = this; s; s = s->next_.get()) sts.push_back(s);
+    bool acquired = false;
+    if (pf_elastic_) {
+        for (DsEngine * s : sts) s->pf_acquire(1, 64ull << 20, W);
+        acquired = true;
+    }
+    try {
+        for (DsEngine * s : sts) {
+            s->encoder_replay_here(target_pos, 0);
+            s->pf_send_p2p();
+        }
+    } catch (...) {
+        if (acquired) for (DsEngine * s : sts) try { s->pf_release(); } catch (...) {}
+        throw;
+    }
+    if (acquired) for (DsEngine * s : sts) s->pf_release();
+    if (opt_.verbose)
+        fprintf(stderr, "bnk: encoder SWA bounded replay to pos %d (%d tokens) in %.0f ms\n", target_pos, W, now_ms() - t0);
+    return target_pos;
 }
 
 }  // namespace bnk

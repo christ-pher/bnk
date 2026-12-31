@@ -65,6 +65,11 @@ public:
     }
     // the positions [p_from, p_to) are captured (a prompt's tail): their latents into the rings
     void feed_range(int p_from, int p_to);
+    // Fold feed() directly into the target decode CUDA graph on the last stage (right after target layers capture
+    // tgt_). Safe even for rejected draft tokens: rejected ring slots are overwritten before ever being read.
+    void enqueue_feed_in_graph(cudaStream_t st, int slot, const int * pos0_dev, int n);
+    void mark_prefed(int slot, int pos0, int n);
+    bool dumping() const { return dumps_left_ > 0; }
     void select(int slot) { cur_ = slot; }
     // the ring is valid up to position `pos` (a new or rolled-back conversation in the current slot)
     void restart(int pos);
@@ -103,6 +108,11 @@ public:
     // Feed actual target verify timings (T rows, wall ms) so DSpark adapts round_ms_ / row_ms_ dynamically to
     // the hardware and model quant (e.g. MXFP4 vs IQ2_XS, cold vs warm cache) unless pinned by env vars.
     void observe_verify(int T, double ms);
+    // Optional online confidence calibration (BNK_DS_SPARK_CONF_AUTO=1) and cross-slot survival-probability
+    // budgeting (DeepInfer MTPVarlen pattern) for multi-slot batches.
+    void observe_accept(int slot, int drafted, int accepted) override;
+    bool budget_batch_rows(const std::vector<int> & slots, const std::vector<int> & max_drafts, int total_rows,
+                           std::vector<int> & out_rows) const override;
 
 private:
     bool loaded_ = false;
@@ -113,7 +123,8 @@ private:
     std::vector<DsLayer> stages_;
     Model ev_;                   // the stages' routed experts as the expert store / CPU pool see them
     ExpertStore store_;
-    QMat main_proj_, main_norm_, out_norm_, markov_w1_, markov_w2_, conf_proj_;
+    QMat main_proj_, main_norm_, out_norm_, markov_w1_, markov_w2_, conf_proj_, main_kv_all_;
+    void * main_kv_all_alloc_ = nullptr;
     std::vector<int> targets_;
     int block_ = 0;
     int32_t noise_id_ = 0;
@@ -121,6 +132,15 @@ private:
     // 100% lossless: the verifier receives the exact scaled proposal distribution q and runs rejection sampling.
     std::vector<float> temp_scales_;
     float temp_scale_for(int step_idx) const;
+    // Per-position confidence-head temperature calibration (BNK_DS_SPARK_CONF_TEMP, scalar or comma-separated;
+    // inv_temp = 1 / conf_temp scales the sigmoid logit in ds_spark_conf). Optional online calibration via
+    // BNK_DS_SPARK_CONF_AUTO=1 adjusts conf_auto_scale_ gently toward observed acceptance rates.
+    std::vector<float> conf_temps_;
+    float conf_inv_temp_for(int step_idx) const;
+    bool conf_auto_ = false;
+    float conf_auto_scale_ = 1.f;
+    double conf_pred_ema_ = 0.0, conf_obs_ema_ = 0.0;
+    int conf_obs_n_ = 0;
     // the schedule (docs/DSPARK.md): draft i is kept while its survival probability s_i (the confidences' product) adds
     // tokens per millisecond above the round's running average: s_i >= row_ms * (1 + sum s_j) / (round_ms + draft_ms +
     // row_ms * (i - 1)). round_ms / row_ms: a plain round and a verify row (BNK_DS_SPARK_ROUND_MS / _ROW_MS, defaults
@@ -142,7 +162,7 @@ private:
 
     // work buffers (T = block_ rows; the feed up to kMaxWindow rows)
     DevBuf<float> x_, res_blk_, mixed_, xn_, out_, pre_a_, pre_b_, attn_pre_, post_, comb_, mix_scratch_;
-    DevBuf<float> qr_, qrn_, q_, kvr_, attn_o_, oa_;
+    DevBuf<float> qr_, qrn_, q_, kvr_, kvr_all_, attn_o_, oa_;
     DevBuf<float> rlogits_, rw_, sg_, su_, shared_out_, cpu_out_, moe_out_, ones_, logits_, bias_, w1_row_, main_x_, main_xn_;
     DevBuf<int32_t> rids_, ids_, pos_;
     // the Markov step on the GPU: a position's logits + bias, its top kDraftK (the draft is sampled from them)
@@ -193,7 +213,7 @@ private:
     DsSparkSampleCfg * h_mk_cfg_p_ = nullptr;
     std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs_;   // (slot, T, markov_mode: 1=greedy, 2=stochastic)
     std::map<std::pair<int, int>, cudaGraphExec_t> feed_graphs_;    // (slot, n)
-    void stage_forward_graphed(int il, int T);
+    bool stage_forward_graphed(int il, int T, bool attn_pre_done = false);
     void enqueue_graph_block(int T, int markov_mode);
     void service_mailboxes(uint32_t seq, int T);
     void sync_vcounts();
@@ -209,6 +229,7 @@ private:
     struct Slot {
         std::vector<DevBuf<half>> ring;   // [stage][kDsRing][D]
         int fed_lo = 0, fed_hi = 0;       // the ring holds positions [fed_lo, fed_hi) (contiguous; a gap restarts it)
+        int prefed_pos0 = -1, prefed_T = 0; // range already fed inside the target decode CUDA graph
         SamplingParams sp;
         std::vector<float> temp_scales;
         Sampler draft_sampler;

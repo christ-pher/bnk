@@ -223,12 +223,14 @@ private:
     std::vector<DevBuf<uint8_t>> kv_xfer_dev_in_[kLanes];
     uint32_t * cand_xfer_in_[kLanes] = {}, * cand_xfer_out_[kLanes] = {};
     DevBuf<uint32_t> cand_xfer_dev_in_[kLanes];
+    int32_t * cand_ids_xfer_in_[kLanes] = {}, * cand_ids_xfer_out_[kLanes] = {};
+    DevBuf<int32_t> cand_ids_xfer_dev_in_[kLanes];
     DevBuf<uint8_t> kv_stage_;
     bool has_kv_src(int ks) const;
     bool map_has_kv_src(int ks) const;
     void pf_push_kv(int pos0, int N, int lend);
     void pf_post_stage(const int32_t * tokens, int N, int buf, double c0, bool skip, bool use_helper, bool layer_cone,
-                       bool release_after = false);
+                       bool release_after = false, int swa_lo_dec = 0);
     void pf_wait_all();
     bool other_busy() const {
         const int cur = current_slot();
@@ -300,11 +302,11 @@ private:
 
     // the decode forward
     void enqueue_forward(int T);
-    void layer_forward(int il, int T);
+    bool layer_forward(int il, int T, bool attn_pre_done = false);
     void engram(int il, int T);
     void attn(int il, int T);
     void moe(int il, int T);
-    void head(int T);
+    void head(int T, bool norm_done = false);
     void service_cpu(uint32_t seq, int T);
     void enqueue_commit(int c, bool shadow = false);
     void engram_advise();
@@ -479,7 +481,7 @@ private:
     float * pre_ = nullptr, * pre_next_ = nullptr;   // the pre-mix the next sublayer collapses with / the one after
     DevBuf<float> qr_, qrn_, q_, kvr_, attn_o_, oa_;
     DevBuf<float> iq_, iw_, scores_, cand_scratch_;
-    DevBuf<int32_t> idx_;
+    DevBuf<int32_t> idx_, cand_ids_, cand_cnt_;
     DevBuf<uint32_t> cand_;
     DevBuf<int32_t> bnkv_miss_tok_, bnkv_miss_cnt_;
     DevBuf<uint32_t> bnkv_miss_bits_, bnkv_step_ctr_;
@@ -577,15 +579,20 @@ private:
     int pf_group_ = 0;   // tokens per group (the MoE buffers): pf_max_ * chunks
     int pf_lend_ = 0;    // the group's layers end here for the experts (the skip layer on a skipped group)
     void prefill_alloc(int N, int G);
-    void prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone);
+    void prefill_group(const int32_t * tokens, int N, bool skip, bool use_helper, bool layer_cone, int swa_lo_dec = 0);
     // skip: a long prompt's group before its last skip_keep() rows (docs/PREFILL-SKIP-PLAN.md): the layers before
     // skip_layer() as usual, that layer's compressed KV and index keys only, none after it
-    void prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone);
+    void prefill_group_here(const int32_t * tokens, int N, int buf, bool skip, bool use_helper, bool layer_cone,
+                            int swa_lo_dec = 0);
+    // Encoder SWA bounded replay (DeepInfer pattern): rebuilds layers 0..yl-1 sliding-window rings for an arbitrary
+    // even prefix position `target_pos` without overwriting already-computed compressed KV/index caches.
+    int rollback_replay(int target_pos);
+    void encoder_replay_here(int target_pos, int buf);
     int skip_layer() const;
     int skip_keep() const;
     void pf_kv_only(int il, int c, int N);
     void pf_engram(int il, int c, int N);
-    void pf_attn(int il, int c, int N, int pos0, int chunk_trim);
+    void pf_attn(int il, int c, int N, int pos0, int chunk_trim, int swa_lo = 0, bool skip_compress = false);
     void pf_shared(int il, int row0, int N);
     void pf_moe(int il, int N, int row0);
     void pf_prefetch(int il, const std::vector<int> & order, int nbuf, bool ep_peer = false);
@@ -616,6 +623,7 @@ private:
     std::unique_ptr<Worker> la_svc_, la_worker_, spec_worker_;
     float * pf_xfer_in_[2] = {nullptr, nullptr}, * pf_xfer_out_[2] = {nullptr, nullptr};
     uint32_t * pf_cand_in_[2] = {nullptr, nullptr}, * pf_cand_out_[2] = {nullptr, nullptr};
+    int32_t * pf_cand_ids_in_[2] = {nullptr, nullptr}, * pf_cand_ids_out_[2] = {nullptr, nullptr};
     // Zero-buffer direct P2P prefill stage-to-stage transfer (copies directly into next_->pf_.res/pre_a after
     // next_->pf_worker_->wait() -> 0 bytes extra VRAM, 13.2 GB/s P2P, zero receiver HBM copy!)
     bool pf_p2p_ = false;
@@ -651,9 +659,9 @@ private:
         bool vl_on = false;                      // the group has image cells
         DevBuf<half> xg, hh, dd;
         // chunk-sized (pf_max_ rows)
-        DevBuf<float> mixed, xnc, out, attn_pre, postc, combc;
+        DevBuf<float> mixed, xnc, out, attn_pre, postc, combc, hc_dots, hc_rss;
         DevBuf<float> qr, qrn, q, kvr, attn_o, oa, ckv, sc, iq, iw, scores, cand_scratch, sg, sh;
-        DevBuf<int32_t> idx, tok;
+        DevBuf<int32_t> idx, tok, cand_ids, cand_cnt;
         DevBuf<uint32_t> cand;
         DevBuf<uint8_t> items;
         DevBuf<float> eg_emb, eg_kv;

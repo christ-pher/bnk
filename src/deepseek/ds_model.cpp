@@ -178,28 +178,90 @@ QMat DsModel::upload(const std::string & name, bool required) {
     return upload_tensor(*t, name);
 }
 
-bool DsModel::stack(const std::string & na, const std::string & nb, QMat & a, QMat & b, QMat & ab) {
-    const TensorRef * ta = gguf.find(na), * tb = gguf.find(nb);
-    if (!ta || !tb || ta->type != tb->type || ta->ne[0] != tb->ne[0] || ta->row_bytes() != tb->row_bytes()) return false;
-    if (ta->type == GGML_TYPE_BF16 || ta->type == GGML_TYPE_F32 || ta->type == GGML_TYPE_F16) return false;
-    std::vector<uint8_t> buf((size_t) (ta->nrows() + tb->nrows()) * ta->row_bytes());
-    memcpy(buf.data(), ta->data, (size_t) ta->nrows() * ta->row_bytes());
-    memcpy(buf.data() + (size_t) ta->nrows() * ta->row_bytes(), tb->data, (size_t) tb->nrows() * tb->row_bytes());
-    for (QMat * m : {&a, &b})
+bool DsModel::stack_f16(const std::vector<QMat *> & mats, QMat & out) {
+    if (mats.size() < 2) return false;
+    const int64_t cols = mats[0]->cols;
+    const size_t rb = mats[0]->row_bytes;
+    int64_t total_rows = 0;
+    for (const QMat * m : mats) {
+        if (!m || !m->valid() || m->type != GGML_TYPE_F16 || m->layout != 0 || m->cols != cols || m->row_bytes != rb)
+            return false;
+        total_rows += m->rows;
+    }
+    void * d = nullptr;
+    const size_t total_bytes = (size_t) total_rows * rb;
+    CUDA_CHECK(cudaMalloc(&d, total_bytes));
+    size_t off = 0;
+    for (const QMat * m : mats) {
+        const size_t nb = (size_t) m->rows * rb;
+        CUDA_CHECK(cudaMemcpy((uint8_t *) d + off, m->data, nb, cudaMemcpyDeviceToDevice));
+        off += nb;
+    }
+    for (QMat * m : mats)
         for (size_t i = 0; i < device_allocs_.size(); ++i)
             if (device_allocs_[i] == m->data) {
-                vram_dense_bytes -= m->row_bytes * m->rows;
+                vram_dense_bytes -= (size_t) m->row_bytes * (size_t) m->rows;
+                cudaFree(device_allocs_[i]);
+                device_allocs_.erase(device_allocs_.begin() + (long) i);
+                break;
+            }
+    device_allocs_.push_back(d);
+    vram_dense_bytes += total_bytes;
+    out = QMat{d, GGML_TYPE_F16, total_rows, cols, rb, 0, {0, 0, 0, 0, 0}, 1.f};
+    int64_t r0 = 0;
+    for (QMat * m : mats) {
+        *m = qmat_rows(out, r0, m->rows);
+        r0 += m->rows;
+    }
+    return true;
+}
+
+bool DsModel::stack_gguf(const GgufModel & g, const std::vector<std::string> & names, const std::vector<QMat *> & mats, QMat & out) {
+    if (names.size() < 2 || names.size() != mats.size()) return false;
+    std::vector<const TensorRef *> ts(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        ts[i] = g.find(names[i]);
+        if (!ts[i]) return false;
+    }
+    const ggml_type tp = ts[0]->type;
+    const int64_t cols = ts[0]->ne[0];
+    const size_t rb = ts[0]->row_bytes();
+    if (tp == GGML_TYPE_BF16 || tp == GGML_TYPE_F32 || tp == GGML_TYPE_F16) return false;
+    int64_t total_rows = 0;
+    for (const TensorRef * t : ts) {
+        if (t->type != tp || t->ne[0] != cols || t->row_bytes() != rb) return false;
+        total_rows += t->nrows();
+    }
+    std::vector<uint8_t> buf((size_t) total_rows * rb);
+    size_t off = 0;
+    for (const TensorRef * t : ts) {
+        const size_t nb = (size_t) t->nrows() * rb;
+        memcpy(buf.data() + off, t->data, nb);
+        off += nb;
+    }
+    for (QMat * m : mats)
+        for (size_t i = 0; i < device_allocs_.size(); ++i)
+            if (device_allocs_[i] == m->data) {
+                vram_dense_bytes -= (size_t) m->row_bytes * (size_t) m->rows;
                 cudaFree(device_allocs_[i]);
                 device_allocs_.erase(device_allocs_.begin() + (long) i);
                 break;
             }
     void * d = nullptr;
-    ab = upload_matrix(buf.data(), (int) ta->type, ta->nrows() + tb->nrows(), ta->ne[0], ta->row_bytes(), true, &d);
+    out = upload_matrix(buf.data(), (int) tp, total_rows, cols, rb, true, &d);
     device_allocs_.push_back(d);
-    vram_dense_bytes += ab.row_bytes * ab.rows;
-    a = qmat_rows(ab, 0, ta->nrows());
-    b = qmat_rows(ab, ta->nrows(), tb->nrows());
+    vram_dense_bytes += (size_t) out.row_bytes * (size_t) out.rows;
+    int64_t r0 = 0;
+    for (size_t i = 0; i < mats.size(); ++i) {
+        *mats[i] = qmat_rows(out, r0, ts[i]->nrows());
+        r0 += ts[i]->nrows();
+    }
     return true;
+}
+
+bool DsModel::stack(const std::string & na, const std::string & nb, QMat & a, QMat & b, QMat & ab) {
+    if (stack_gguf(gguf, {na, nb}, {&a, &b}, ab)) return true;
+    return stack_f16({&a, &b}, ab);
 }
 
 size_t DsModel::park_prompt_layers() {
@@ -209,10 +271,11 @@ size_t DsModel::park_prompt_layers() {
     std::vector<M> ms;
     for (int il = x0; il < x1; ++il) {
         DsLayer & L = layers[il];
-        for (QMat * m : {&L.attn_norm, &L.ffn_norm, &L.sinks, &L.q_a, &L.q_a_norm, &L.q_b, &L.kv, &L.kv_norm, &L.o_a, &L.o_b,
-                         &L.comp_kv, &L.comp_gate, &L.comp_norm, &L.idx_k, &L.idx_k_norm, &L.idx_q_b, &L.idx_proj,
-                         &L.hc_attn_fn, &L.hc_attn_base, &L.hc_attn_scale, &L.hc_ffn_fn, &L.hc_ffn_base, &L.hc_ffn_scale,
-                         &L.eg_wkv, &L.eg_gate, &L.router, &L.probs_b, &L.sh_gate, &L.sh_up, &L.sh_down, &L.sh_gu})
+        for (QMat * m : {&L.attn_norm, &L.ffn_norm, &L.sinks, &L.q_a, &L.q_a_norm, &L.q_b, &L.kv, &L.qkv_a, &L.kv_norm,
+                         &L.o_a, &L.o_b, &L.comp_kv, &L.comp_gate, &L.comp_all, &L.comp_norm, &L.idx_k, &L.idx_k_norm,
+                         &L.idx_q_b, &L.idx_proj, &L.hc_attn_fn, &L.hc_attn_base, &L.hc_attn_scale, &L.hc_ffn_fn,
+                         &L.hc_ffn_base, &L.hc_ffn_scale, &L.eg_wkv, &L.eg_gate, &L.router, &L.probs_b, &L.sh_gate,
+                         &L.sh_up, &L.sh_down, &L.sh_gu})
             if (m->data) ms.push_back(M{m, (uintptr_t) m->data, (size_t) m->row_bytes * (size_t) m->rows});
     }
     std::sort(ms.begin(), ms.end(), [](const M & a, const M & b) { return a.p != b.p ? a.p < b.p : a.n > b.n; });
@@ -372,7 +435,17 @@ void DsModel::load(const std::string & path, const std::string & engram_path, bo
         L.sh_up = upload(b + "ffn_up_shexp.weight");
         L.sh_down = upload(b + "ffn_down_shexp.weight");
         static const bool stacks = !getenv("BNK_STACK") || atoi(getenv("BNK_STACK")) != 0;
-        if (stacks) stack(b + "ffn_gate_shexp.weight", b + "ffn_up_shexp.weight", L.sh_gate, L.sh_up, L.sh_gu);
+        if (stacks) {
+            stack(b + "ffn_gate_shexp.weight", b + "ffn_up_shexp.weight", L.sh_gate, L.sh_up, L.sh_gu);
+            stack(b + "attn_q_a.weight", b + "attn_kv.weight", L.q_a, L.kv, L.qkv_a);
+            std::vector<QMat *> comp_parts;
+            if (c.is_kv_src(il)) {
+                comp_parts.push_back(&L.comp_kv);
+                if (c.ratio[il] > 1) comp_parts.push_back(&L.comp_gate);
+            }
+            if (c.is_idx_src(il)) comp_parts.push_back(&L.idx_proj);
+            if (comp_parts.size() >= 2) stack_f16(comp_parts, L.comp_all);
+        }
     }
     if (head) {
         output_norm = upload("output_norm.weight");

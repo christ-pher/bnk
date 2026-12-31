@@ -24,7 +24,8 @@ namespace {
 // How much of `prompt` a state with this history and these snapshots can keep (Generator::start's rule): all of the
 // history when the prompt extends it, else the last snapshot inside the shared prefix.
 template <typename C>
-int reuse_of(const std::vector<int32_t> & h, const std::vector<C> & ckpts, const std::vector<int32_t> & prompt) {
+int reuse_of(const std::vector<int32_t> & h, const std::vector<C> & ckpts, const std::vector<int32_t> & prompt,
+             int replay_window = 0, int replay_min = 0) {
     size_t common = 0;
     while (common < h.size() && common < prompt.size() && h[common] == prompt[common]) ++common;
     if (!h.empty() && common == h.size() && h.size() < prompt.size()) return (int) h.size();
@@ -33,6 +34,15 @@ int reuse_of(const std::vector<int32_t> & h, const std::vector<C> & ckpts, const
     int best = 0;
     for (const auto & k : ckpts)
         if (k.pos >= 0 && k.pos <= lim && k.pos <= (int) h.size()) best = std::max(best, k.pos);
+    if (replay_window > 0 && lim >= replay_window) {
+        const int even_pos = (lim / 2) * 2;
+        if (even_pos >= replay_window && even_pos - best >= replay_min) {
+            bool has_img = false;
+            for (int p = even_pos - replay_window; p < even_pos; ++p)
+                if (is_image_id(h[p])) { has_img = true; break; }
+            if (!has_img) best = even_pos;
+        }
+    }
     return best;
 }
 
@@ -376,11 +386,26 @@ void DsEngine::fork_parked(uint64_t id, int pos) {
     const double t0 = now_ms();
     ensure_ctx(pos + kMaxWindow);
     if (poison_on()) for (DsEngine * s = this; s; s = s->next_.get()) s->poison_here();
+    bool need_replay = false;
+    {
+        const int i = find_parked(id);
+        if (i >= 0) {
+            const Parked & p = parked_[i];
+            bool exact = (pos == (int) p.history.size());
+            for (const auto & k : p.ckpts) if (k.pos == pos) exact = true;
+            need_replay = !exact;
+        }
+    }
     for (DsEngine * s = this; s; s = s->next_.get()) s->fork_copy(id, pos, false);
     for (DsEngine * s = this; s; s = s->next_.get()) s->fork_copy(id, pos, true);
+    if (need_replay) {
+        if (rollback_replay(pos) != pos)
+            throw std::runtime_error("fork: encoder SWA replay failed at position " + std::to_string(pos));
+    }
     park_stats.forks++;
     park_stats.fork_ms += now_ms() - t0;
-    if (opt_.verbose) fprintf(stderr, "bnk: took %d tokens from a parked conversation in %.0f ms\n", pos, now_ms() - t0);
+    if (opt_.verbose) fprintf(stderr, "bnk: took %d tokens from a parked conversation%s in %.0f ms\n", pos,
+                              need_replay ? " (via SWA replay)" : "", now_ms() - t0);
 }
 
 void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
@@ -392,7 +417,9 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
     const Checkpoint * snap = nullptr;
     for (const auto & k : p.ckpts)
         if (k.pos == pos) snap = &k;
-    if (!whole && !snap) throw std::runtime_error("fork: no snapshot of the parked conversation at that position");
+    const bool replay_fork = !whole && !snap;
+    if (replay_fork && ((pos & 1) != 0 || pos < model_.ds.window || pos > (int) p.history.size()))
+        throw std::runtime_error("fork: no snapshot of the parked conversation at that position");
     if (!finish) {
         // each buffer's first rows (the entry holds every buffer's rows for its whole history, in each_ctx's order),
         // then the state: the snapshot at pos, or the entry's own state when pos is its end
@@ -411,12 +438,16 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
                                                     cur_->ckc_cache_stamp[il].p, bnkv_miss_tok_.p, bnkv_miss_cnt_.p,
                                                     bnkv_miss_bits_.p, bnkv_step_ctr_.p}, st_);
         }
-        const uint8_t * state = whole ? p.host + full : snap->host;
-        size_t so = 0;
-        each_snap([&](void * d, size_t b) {
-            CUDA_CHECK(cudaMemcpyAsync(d, state + so, b, cudaMemcpyHostToDevice, st_));
-            so += b;
-        });
+        if (replay_fork) {
+            each_snap([&](void * d, size_t b) { CUDA_CHECK(cudaMemsetAsync(d, 0, b, st_)); });
+        } else {
+            const uint8_t * state = whole ? p.host + full : snap->host;
+            size_t so = 0;
+            each_snap([&](void * d, size_t b) {
+                CUDA_CHECK(cudaMemcpyAsync(d, state + so, b, cudaMemcpyHostToDevice, st_));
+                so += b;
+            });
+        }
         if (spark_) {
             size_t ro = full + snap_bytes();
             spark_->each_ring([&](void * d, size_t b) {
@@ -449,12 +480,15 @@ void DsEngine::fork_copy(uint64_t id, int pos, bool finish) {
 }
 
 int DsEngine::reusable(const std::vector<int32_t> & prompt) const {
-    return reuse_of(cur_->history, cur_->ckpts, prompt);
+    static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    const int rw = (enc_replay && pf_max_ > 0 && skip_layer() > 0) ? model_.ds.window : 0;
+    return reuse_of(cur_->history, cur_->ckpts, prompt, rw, replay_min);
 }
 
 int DsEngine::reusable_for(const std::vector<int32_t> & prompt, float alpha) const {
     if (cur_->ablit_tag != ablit_tag_for(alpha)) return 0;
-    return reuse_of(cur_->history, cur_->ckpts, prompt);
+    return reusable(prompt);
 }
 
 // The state this request starts from: the live one (Generator::start continues or rewinds it), a parked conversation
@@ -476,12 +510,15 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt, float al
         }
         return;
     }
-    const int live = same_tag ? reuse_of(cur_->history, cur_->ckpts, prompt) : 0;
+    static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    const int rw = (enc_replay && pf_max_ > 0 && skip_layer() > 0) ? model_.ds.window : 0;
+    const int live = same_tag ? reuse_of(cur_->history, cur_->ckpts, prompt, rw, replay_min) : 0;
     int bestp = -1, bestp_r = live;
     bool bestp_ext = false;
     for (size_t i = 0; i < parked_.size(); ++i) {
         if (parked_[i].ablit_tag != want) continue;
-        const int r = reuse_of(parked_[i].history, parked_[i].ckpts, prompt);
+        const int r = reuse_of(parked_[i].history, parked_[i].ckpts, prompt, rw, replay_min);
         if (r > bestp_r) bestp = (int) i, bestp_r = r, bestp_ext = extends(parked_[i].history, prompt);
     }
     // a state on disk that does better (after a restart, or one that left RAM) - regular variant only
@@ -489,7 +526,7 @@ void DsEngine::select_conversation(const std::vector<int32_t> & prompt, float al
     if (want == 0) {
         std::lock_guard<std::mutex> lk(disk_mu_);
         for (size_t i = 0; i < disk_.size(); ++i) {
-            const int r = reuse_of(disk_[i].history, disk_[i].ckpts, prompt);
+            const int r = reuse_of(disk_[i].history, disk_[i].ckpts, prompt, rw, replay_min);
             if (r > bestp_r) bestd = (int) i, bestp_r = r, bestp_ext = extends(disk_[i].history, prompt);
         }
     }

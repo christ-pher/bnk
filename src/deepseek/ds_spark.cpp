@@ -46,6 +46,13 @@ DsSpark::~DsSpark() {
     if (h_mk_u_p_) cudaFreeHost(h_mk_u_p_);
     if (h_mk_inv_temp_p_) cudaFreeHost(h_mk_inv_temp_p_);
     if (h_mk_cfg_p_) cudaFreeHost(h_mk_cfg_p_);
+    if (main_kv_all_alloc_) cudaFree(main_kv_all_alloc_);
+}
+
+float DsSpark::conf_inv_temp_for(int step_idx) const {
+    if (conf_temps_.empty()) return 1.f;
+    const int i = std::min(step_idx, (int) conf_temps_.size() - 1);
+    return 1.f / std::max(conf_temps_[i], 1e-3f);
 }
 
 float DsSpark::temp_scale_for(int step_idx) const {
@@ -130,6 +137,18 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         // Override with BNK_DS_SPARK_TEMP_SCALE=1 for unscaled baseline, or diagnose with BNK_MTP_DIAG=1.
         temp_scales_ = {0.82f};
     }
+    conf_temps_.clear();
+    if (const char * ct = getenv("BNK_DS_SPARK_CONF_TEMP"); ct && *ct) {
+        for (const char * p = ct; *p;) {
+            char * end = nullptr;
+            const float v = std::max(1e-3f, strtof(p, &end));
+            if (end == p) break;
+            conf_temps_.push_back(v);
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    }
+    conf_auto_ = env_int("BNK_DS_SPARK_CONF_AUTO", 0) != 0;
 
     const double t_load0 = now_ms();
     if (verbose) fprintf(stderr, "bnk: DSpark drafter: loading %s (%d stages, blocks of %d)\n", path.c_str(), c_.n_layer, block_);
@@ -180,6 +199,13 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         L.sh_gate = upload(b + "ffn_gate_shexp.weight");
         L.sh_up = upload(b + "ffn_up_shexp.weight");
         L.sh_down = upload(b + "ffn_down_shexp.weight");
+        static const bool stacks = !getenv("BNK_STACK") || atoi(getenv("BNK_STACK")) != 0;
+        if (stacks) {
+            const size_t vb0 = main_->vram_dense_bytes;
+            if (!main_->stack_gguf(gguf_, {b + "ffn_gate_shexp.weight", b + "ffn_up_shexp.weight"}, {&L.sh_gate, &L.sh_up}, L.sh_gu))
+                main_->stack_f16({&L.sh_gate, &L.sh_up}, L.sh_gu);
+            vram_bytes_ += main_->vram_dense_bytes - vb0;
+        }
         // the routed experts: sources in the mapping, for the host store
         const TensorRef & g = gguf_.get(b + "ffn_gate_exps.weight");
         const TensorRef & u = gguf_.get(b + "ffn_up_exps.weight");
@@ -192,6 +218,58 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         W.gate_type = g.type; W.up_type = u.type; W.down_type = d.type;
         W.gate_bytes = g.nbytes / n; W.up_bytes = u.nbytes / n; W.down_bytes = d.nbytes / n;
         W.gate_src = g.data; W.up_src = u.data; W.down_src = d.data;
+    }
+    // Stack all 3 stages' kv projections into main_kv_all_ for 1-launch feed() (3x fewer GEMVs in feed),
+    // and stack each stage's q_a + kv into qkv_a for 1-launch stage attention projection!
+    {
+        static const bool stacks = !getenv("BNK_STACK") || atoi(getenv("BNK_STACK")) != 0;
+        if (stacks && c_.n_layer >= 2 && c_.n_layer <= 3) {
+            // 1. Build a compact stacked copy of stages_[0..n_layer-1].kv for feed()
+            bool all_f16 = true;
+            for (int il = 0; il < c_.n_layer; ++il)
+                all_f16 &= stages_[il].kv.valid() && stages_[il].kv.type == GGML_TYPE_F16 &&
+                           stages_[il].kv.layout == 0 && stages_[il].kv.cols == c_.n_embd &&
+                           stages_[il].kv.rows == c_.head_dim;
+            if (all_f16) {
+                const size_t one_b = (size_t) c_.head_dim * stages_[0].kv.row_bytes;
+                const size_t tot_b = one_b * (size_t) c_.n_layer;
+                CUDA_CHECK(cudaMalloc(&main_kv_all_alloc_, tot_b));
+                for (int il = 0; il < c_.n_layer; ++il)
+                    CUDA_CHECK(cudaMemcpy((uint8_t *) main_kv_all_alloc_ + (size_t) il * one_b,
+                                          stages_[il].kv.data, one_b, cudaMemcpyDeviceToDevice));
+                main_kv_all_ = QMat{main_kv_all_alloc_, GGML_TYPE_F16, (int64_t) c_.n_layer * c_.head_dim,
+                                    c_.n_embd, stages_[0].kv.row_bytes, 0, {0, 0, 0, 0, 0}, 1.f};
+                vram_bytes_ += tot_b;
+            } else {
+                // Quantized kv tensors: concatenate raw GGUF bytes and upload as R-layout copy
+                std::vector<const TensorRef *> ts;
+                bool ok = true;
+                for (int il = 0; il < c_.n_layer; ++il) {
+                    const TensorRef * t = gguf_.find("blk." + std::to_string(il) + ".attn_kv.weight");
+                    if (!t || t->type != gguf_.find("blk.0.attn_kv.weight")->type ||
+                        t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
+                        t->ne[0] != c_.n_embd || t->nrows() != c_.head_dim) { ok = false; break; }
+                    ts.push_back(t);
+                }
+                if (ok && !ts.empty()) {
+                    const size_t one_b = (size_t) ts[0]->nrows() * ts[0]->row_bytes();
+                    std::vector<uint8_t> buf(one_b * ts.size());
+                    for (size_t i = 0; i < ts.size(); ++i) memcpy(buf.data() + i * one_b, ts[i]->data, one_b);
+                    main_kv_all_ = upload_matrix(buf.data(), (int) ts[0]->type, (int64_t) c_.n_layer * c_.head_dim,
+                                                 c_.n_embd, ts[0]->row_bytes(), true, &main_kv_all_alloc_);
+                    vram_bytes_ += (size_t) main_kv_all_.row_bytes * (size_t) main_kv_all_.rows;
+                }
+            }
+            // 2. Stack per-stage q_a + kv into stages_[il].qkv_a
+            for (int il = 0; il < c_.n_layer; ++il) {
+                DsLayer & L = stages_[il];
+                const std::string b = "blk." + std::to_string(il) + ".";
+                const size_t vb0 = main_->vram_dense_bytes;
+                if (!main_->stack_gguf(gguf_, {b + "attn_q_a.weight", b + "attn_kv.weight"}, {&L.q_a, &L.kv}, L.qkv_a))
+                    main_->stack_f16({&L.q_a, &L.kv}, L.qkv_a);
+                vram_bytes_ += main_->vram_dense_bytes - vb0;
+            }
+        }
     }
     if (verbose) fprintf(stderr, "bnk: DSpark drafter: dense weights uploaded (%.2f GiB) in %.1f s; copying the experts into RAM\n", vram_bytes_ / 1073741824.0, (now_ms() - t_load0) / 1000);
     store_.build(ev_, std::min(threads, 16), verbose);
@@ -221,6 +299,7 @@ void DsSpark::load(const std::string & path, DsModel & m, CpuExpertPool & pool, 
         post_.alloc((size_t) T * c_.hc); comb_.alloc((size_t) T * c_.hc * c_.hc); mix_scratch_.alloc(kDsMixScratch);   // the mixer's scratch and counters (ds_hc_mixes: the counters must start at zero)
         CUDA_CHECK(cudaMemset(mix_scratch_.p, 0, kDsMixScratch * sizeof(float)));
         qr_.alloc((size_t) T * c_.q_lora); qrn_.alloc((size_t) T * c_.q_lora); q_.alloc((size_t) T * HD); kvr_.alloc((size_t) W * D);
+        kvr_all_.alloc((size_t) std::max(1, c_.n_layer) * W * D);
         attn_o_.alloc((size_t) T * HD); oa_.alloc((size_t) T * GO);
         rlogits_.alloc((size_t) T * c_.n_expert); rids_.alloc((size_t) T * c_.n_used); rw_.alloc((size_t) T * c_.n_used);
         sg_.alloc((size_t) T * c_.n_ff); su_.alloc((size_t) T * c_.n_ff); shared_out_.alloc((size_t) T * E); cpu_out_.alloc((size_t) T * E);
@@ -318,10 +397,57 @@ void DsSpark::restart(int pos) {
     // positions below pos stay valid when the ring still holds them; past a deep rewind the slots hold later positions
     if (pos < s.fed_lo || s.fed_hi - pos > nslots_ - c_.window) s.fed_lo = pos;
     s.fed_hi = std::min(s.fed_hi, pos);
+    s.prefed_pos0 = -1;
+    s.prefed_T = 0;
     blocks_[cur_] = Block{};
 }
 
 static const float * F(const QMat & m) { return (const float *) m.data; }
+
+void DsSpark::enqueue_feed_in_graph(cudaStream_t st, int slot, const int * pos0_dev, int n) {
+    if (!loaded_ || !targets_dev_ || n <= 0 || n > kMaxWindow || slot < 0 || slot >= (int) slots_.size()) return;
+    const int E = c_.n_embd, D = c_.head_dim, R = c_.n_rot;
+    const int64_t NT = (int64_t) targets_.size() * E;
+    Slot & sl = slots_[slot];
+    ds_spark_gather_ring(targets_dev_, pos0_dev, nslots_, n, NT, feed_in_.p, st);
+    quantize_act(feed_in_.p, NT, n, NT, act_, st);
+    gemv(main_proj_, &act_, nullptr, 0, n, main_x_, E, false, st);
+    rmsnorm_rows(main_x_, F(main_norm_), main_xn_, n, E, E, E, c_.eps, st);
+    quantize_act(main_xn_, E, n, E, act_, st);
+    if (main_kv_all_.valid() && c_.n_layer == 3) {
+        float * k0 = kvr_all_.p;
+        float * k1 = kvr_all_.p + (size_t) kMaxWindow * D;
+        float * k2 = kvr_all_.p + (size_t) 2 * kMaxWindow * D;
+        GemvSplit sp;
+        sp.r1 = D; sp.y2 = k1; sp.ldy2 = D;
+        sp.r2 = 2 * D; sp.y3 = k2; sp.ldy3 = D;
+        gemv(main_kv_all_, &act_, nullptr, 0, n, k0, D, false, st, sp);
+        ds_kv_prep(k0, F(stages_[0].kv_norm), sl.ring[0].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+        ds_kv_prep(k1, F(stages_[1].kv_norm), sl.ring[1].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+        ds_kv_prep(k2, F(stages_[2].kv_norm), sl.ring[2].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+    } else if (main_kv_all_.valid() && c_.n_layer == 2) {
+        float * k0 = kvr_all_.p;
+        float * k1 = kvr_all_.p + (size_t) kMaxWindow * D;
+        GemvSplit sp;
+        sp.r1 = D; sp.y2 = k1; sp.ldy2 = D;
+        gemv(main_kv_all_, &act_, nullptr, 0, n, k0, D, false, st, sp);
+        ds_kv_prep(k0, F(stages_[0].kv_norm), sl.ring[0].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+        ds_kv_prep(k1, F(stages_[1].kv_norm), sl.ring[1].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+    } else {
+        for (int il = 0; il < c_.n_layer; ++il) {
+            gemv(stages_[il].kv, &act_, nullptr, 0, n, kvr_, D, false, st);
+            ds_kv_prep(kvr_, F(stages_[il].kv_norm), sl.ring[il].p, n, D, R, pos0_dev, rope_, c_.eps, st);
+        }
+    }
+}
+
+void DsSpark::mark_prefed(int slot, int pos0, int n) {
+    if (slot < 0 || slot >= (int) slots_.size() || n <= 0) return;
+    Slot & sl = slots_[slot];
+    if (pos0 > sl.fed_hi || pos0 < sl.fed_lo) sl.fed_lo = pos0;
+    sl.prefed_pos0 = pos0;
+    sl.prefed_T = n;
+}
 
 void DsSpark::dump_host(const char * what, const void * host, size_t bytes) {
     if (dumps_left_ <= 0) return;
@@ -358,15 +484,7 @@ void DsSpark::feed(int pos0, int n, bool graphed) {
             cudaGraph_t g;
             CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
             CUDA_CHECK(cudaMemcpyAsync(pos_.p, h_feed_pos_, 4, cudaMemcpyHostToDevice, st_));
-            ds_spark_gather_ring(targets_dev_, pos_.p, nslots_, n, NT, feed_in_.p, st_);
-            quantize_act(feed_in_.p, NT, n, NT, act_, st_);
-            gemv(main_proj_, &act_, nullptr, 0, n, main_x_, E, false, st_);
-            rmsnorm_rows(main_x_, F(main_norm_), main_xn_, n, E, E, E, c_.eps, st_);
-            quantize_act(main_xn_, E, n, E, act_, st_);
-            for (int il = 0; il < c_.n_layer; ++il) {
-                gemv(stages_[il].kv, &act_, nullptr, 0, n, kvr_, D, false, st_);
-                ds_kv_prep(kvr_, F(stages_[il].kv_norm), sl.ring[il].p, n, D, R, pos_.p, rope_, c_.eps, st_);
-            }
+            enqueue_feed_in_graph(st_, cur_, pos_.p, n);
             CUDA_CHECK(cudaStreamEndCapture(st_, &g));
             CUDA_CHECK(cudaGraphInstantiate(&fexec, g, 0));
             cudaGraphDestroy(g);
@@ -554,18 +672,24 @@ void DsSpark::stage_forward(int il, int T) {
     std::swap(pre_, pre_next_);
 }
 
-void DsSpark::stage_forward_graphed(int il, int T) {
+bool DsSpark::stage_forward_graphed(int il, int T, bool attn_pre_done) {
     const DsLayer & L = stages_[il];
     const int E = c_.n_embd, H = c_.n_head, D = c_.head_dim, QL = c_.q_lora, R = c_.n_rot, k = c_.n_used, Fx = c_.n_ff;
+    static const bool mhc_fuse = env_int("BNK_DS_MHC_FUSE", 1) != 0;
     Slot & sl = slots_[cur_];
     ds_hc_mixes(res_blk_, F(L.hc_attn_fn), F(L.hc_attn_scale), F(L.hc_attn_base), attn_pre_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
                 c_.sinkhorn, st_, mix_scratch_.p);
-    ds_hc_pre_norm_q(res_blk_, pre_, F(L.attn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
-    gemv(L.q_a, &act_, nullptr, 0, T, qr_, QL, false, st_);
+    if (!attn_pre_done)
+        ds_hc_pre_norm_q(res_blk_, pre_, F(L.attn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    if (L.qkv_a.valid()) {
+        gemv(L.qkv_a, &act_, nullptr, 0, T, qr_, QL, false, st_, GemvSplit{QL, kvr_, D});
+    } else {
+        gemv(L.q_a, &act_, nullptr, 0, T, qr_, QL, false, st_);
+        gemv(L.kv, &act_, nullptr, 0, T, kvr_, D, false, st_);
+    }
     rmsnorm_rows(qr_, F(L.q_a_norm), qrn_, T, QL, QL, QL, c_.eps, st_);
     quantize_act(qrn_, QL, T, QL, act2_, st_);
     gemv(L.q_b, &act2_, nullptr, 0, T, q_, (int64_t) H * D, false, st_);
-    gemv(L.kv, &act_, nullptr, 0, T, kvr_, D, false, st_);
     ds_rope_kv_prep(q_, H, kvr_, F(L.kv_norm), sl.ring[il].p, T, D, R, pos_.p, rope_, c_.eps, st_);
     ds_attention_block(q_, sl.ring[il].p, F(L.sinks), attn_o_, T, H, D, c_.window, R, pos_.p, rope_, 1.f / sqrtf((float) D), st_, 0, d_fed_lo_.p);
     const int G = c_.o_groups, GW = H * D / G, OL = c_.o_lora;
@@ -585,11 +709,17 @@ void DsSpark::stage_forward_graphed(int il, int T) {
     }
     quantize_act(oa_, (int64_t) G * OL, T, (int64_t) G * OL, act2_, st_);
     gemv(L.o_b, &act2_, nullptr, 0, T, out_, E, false, st_);
-    ds_hc_post(out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
-    // FFN: fused route+plan+mailbox, fused resident moe_hits, shared expert, fused wait+reduce!
-    ds_hc_mixes(res_blk_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
-                c_.sinkhorn, st_, mix_scratch_.p);
-    ds_hc_pre_norm_q(res_blk_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    if (mhc_fuse) {
+        ds_hc_post_pre_norm_q(out_, res_blk_, post_, comb_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+        ds_hc_mixes(res_blk_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
+                    c_.sinkhorn, st_, mix_scratch_.p);
+    } else {
+        ds_hc_post(out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
+        // FFN: fused route+plan+mailbox, fused resident moe_hits, shared expert, fused wait+reduce!
+        ds_hc_mixes(res_blk_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c_.hc, E, c_.eps, c_.hc_eps,
+                    c_.sinkhorn, st_, mix_scratch_.p);
+        ds_hc_pre_norm_q(res_blk_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    }
     gemv(L.router, nullptr, xn_, E, T, rlogits_, c_.n_expert, false, st_);
     moe_route_plan_ds(rlogits_, F(L.probs_b), c_.n_expert, k, c_.route_scale, c_.route_norm, rids_, rw_, T,
                       vdesc_[il], moes_, msg(il), xn_, E, d_spark_seq_.p, vcounts_.p + (size_t) il * c_.n_expert, st_);
@@ -602,8 +732,16 @@ void DsSpark::stage_forward_graphed(int il, int T) {
     quantize_act_silu_mul(sg_, su_, Fx, T, Fx, act2_, st_);
     gemv(L.sh_down, &act2_, nullptr, 0, T, shared_out_, E, false, st_);
     moe_reduce(moes_, msg(il), shared_out_, ones_, moe_out_, T, k, E, st_, d_spark_seq_.p, false);
-    ds_hc_post(moe_out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
+    bool next_done = false;
+    if (mhc_fuse) {
+        const float * next_w = (il + 1 < c_.n_layer) ? F(stages_[il + 1].attn_norm) : F(out_norm_);
+        ds_hc_post_pre_norm_q(moe_out_, res_blk_, post_, comb_, pre_next_, next_w, mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+        next_done = true;
+    } else {
+        ds_hc_post(moe_out_, res_blk_, post_, comb_, T, c_.hc, E, st_);
+    }
     std::swap(pre_, pre_next_);
+    return next_done;
 }
 
 void DsSpark::enqueue_graph_block(int T, int markov_mode) {
@@ -622,8 +760,10 @@ void DsSpark::enqueue_graph_block(int T, int markov_mode) {
     pre_ = pre_a_;
     pre_next_ = pre_b_;
     ds_onehot(pre_, T, c_.hc, st_);
-    for (int il = 0; il < c_.n_layer; ++il) stage_forward_graphed(il, T);
-    ds_hc_pre_norm_q(res_blk_, pre_, F(out_norm_), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
+    bool norm_done = false;
+    for (int il = 0; il < c_.n_layer; ++il) norm_done = stage_forward_graphed(il, T, norm_done);
+    if (!norm_done)
+        ds_hc_pre_norm_q(res_blk_, pre_, F(out_norm_), mixed_, xn_, T, c_.hc, E, c_.eps, act_, st_);
     gemv(main_->output, &act_, nullptr, 0, T, logits_, V, false, st_);
     CUDA_CHECK(cudaMemcpyAsync(h_vcounts_, vcounts_.p, (size_t) c_.n_layer * c_.n_expert * 4, cudaMemcpyDeviceToHost, st_));
     if (markov_mode == 1) {
@@ -635,7 +775,8 @@ void DsSpark::enqueue_graph_block(int T, int markov_mode) {
             ds_spark_markov_argmax(logits_.p + (size_t) i * V, nullptr, V, d_mk_toks_.p + i, ids_.p,
                                    mk_part_val_.p, mk_part_idx_.p, st_);
             if (conf_proj_.valid())
-                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p + i, st_);
+                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p + i, st_,
+                              conf_inv_temp_for(i));
         }
         CUDA_CHECK(cudaMemcpyAsync(h_mk_toks_p_, d_mk_toks_.p, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
         if (conf_proj_.valid())
@@ -656,7 +797,8 @@ void DsSpark::enqueue_graph_block(int T, int markov_mode) {
                                    d_mk_all_probs_.p + (size_t) i * kDraftK,
                                    d_mk_all_cnts_.p + i, st_);
             if (conf_proj_.valid())
-                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p + i, st_);
+                ds_spark_conf(mixed_.p + (size_t) i * E, w1_row_.p, F(conf_proj_), E, RK, d_mk_confs_.p + i, st_,
+                              conf_inv_temp_for(i));
         }
         CUDA_CHECK(cudaMemcpyAsync(h_mk_toks_p_, d_mk_toks_.p, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(h_mk_all_ids_p_, d_mk_all_ids_.p, (size_t) T * kDraftK * 4, cudaMemcpyDeviceToHost, st_));
@@ -771,7 +913,11 @@ void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
         };
         float survival = 1.f, expected = 1.f, cum_row = 0.f;
         for (int i = 0; i < T; ++i) {
-            const float conf = conf_proj_.valid() ? h_mk_confs_p_[i] : 1.f;
+            float conf = conf_proj_.valid() ? h_mk_confs_p_[i] : 1.f;
+            if (conf_auto_ && conf_proj_.valid() && conf > 1e-6f && conf < 1.f - 1e-6f) {
+                const float lg = logf(conf / (1.f - conf)) * conf_auto_scale_;
+                conf = 1.f / (1.f + expf(-std::clamp(lg, -60.f, 60.f)));
+            }
             const float rc = row_cost(i);
             survival *= conf;
             const float avg = expected / (round_ms_ + draft_ms_ + cum_row);
@@ -872,7 +1018,8 @@ void DsSpark::draft_block(int32_t anchor, int pos, Block * out_blk) {
             const float * h = h_mixed_.data() + (size_t) i * E;
             for (int e = 0; e < E; ++e) a += (double) conf_w_[e] * h[e];
             for (int r = 0; r < RK; ++r) a += (double) conf_w_[E + r] * h_w1_[r];
-            conf = 1.f / (1.f + expf((float) -a));
+            a *= (double) conf_inv_temp_for(i) * (conf_auto_ ? (double) conf_auto_scale_ : 1.0);
+            conf = 1.f / (1.f + expf((float) -std::clamp(a, -60.0, 60.0)));
         }
         int32_t tok;
         std::vector<std::pair<int32_t, float>> dist;
@@ -966,6 +1113,84 @@ void DsSpark::observe_verify(int T, double ms) {
     ++verify_obs_;
     if (!pin_round) round_ms_ = (verify_obs_ == 1) ? base : ((1.f - alpha) * round_ms_ + alpha * base);
     if (!pin_row) row_ms_ = std::max(1.5f, 0.15f * round_ms_);
+}
+
+void DsSpark::observe_accept(int slot, int drafted, int accepted) {
+    if (!conf_auto_ || drafted <= 0 || slot < 0 || slot >= (int) blocks_.size()) return;
+    const Block & b = blocks_[slot];
+    if (b.conf.empty()) return;
+    const int n = std::min(drafted, (int) b.conf.size());
+    double pred = 0.0, surv = 1.0;
+    for (int i = 0; i < n; ++i) {
+        surv *= (double) b.conf[i];
+        pred += surv;
+    }
+    const double alpha = conf_obs_n_ < 16 ? 0.15 : 0.04;
+    if (conf_obs_n_ == 0) {
+        conf_pred_ema_ = pred;
+        conf_obs_ema_ = (double) accepted;
+    } else {
+        conf_pred_ema_ = (1.0 - alpha) * conf_pred_ema_ + alpha * pred;
+        conf_obs_ema_ = (1.0 - alpha) * conf_obs_ema_ + alpha * (double) accepted;
+    }
+    ++conf_obs_n_;
+    // Gently steer confidence-head logit scale (clamped to [0.5, 2.0]) so predicted expected acceptance matches reality.
+    if (conf_obs_n_ >= 8 && conf_pred_ema_ > 0.1) {
+        const double ratio = conf_obs_ema_ / conf_pred_ema_;
+        const double err = std::clamp(ratio - 1.0, -0.25, 0.25);
+        conf_auto_scale_ = std::clamp(conf_auto_scale_ * (float) (1.0 + 0.05 * err), 0.5f, 2.0f);
+    }
+}
+
+bool DsSpark::budget_batch_rows(const std::vector<int> & slots, const std::vector<int> & max_drafts, int total_rows,
+                                std::vector<int> & out_rows) const {
+    static const bool varlen_on = env_int("BNK_DS_SPARK_VARLEN", 1) != 0;
+    if (!varlen_on || slots.size() < 2 || slots.size() != max_drafts.size()) return false;
+    const int n = (int) slots.size();
+    out_rows.assign(n, 1);
+    int left = total_rows - n;
+    if (left <= 0) return true;
+    // DeepInfer MTPVarlen cross-slot survival-probability pooling: pool per-slot draft survival probabilities
+    // cumprod(conf[0..j]) across all active slots, sort descending, and allocate each extra verify row to the
+    // slot with the highest marginal expected-accepted-tokens gain (stopping if below marginal row cost).
+    struct Cand { int gi; int step; float surv; };
+    std::vector<Cand> cands;
+    for (int i = 0; i < n; ++i) {
+        const int sl = slots[i], md = max_drafts[i];
+        if (md <= 0 || sl < 0 || sl >= (int) blocks_.size()) continue;
+        const Block & b = blocks_[sl];
+        const int avail = std::min(md, (int) b.toks.size());
+        float surv = 1.f;
+        for (int j = 0; j < avail; ++j) {
+            const float c = j < (int) b.conf.size() ? b.conf[j] : 1.f;
+            surv *= c;
+            cands.push_back({i, j, surv});
+        }
+    }
+    if (cands.empty()) return false;
+    std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+        return a.surv != b.surv ? a.surv > b.surv : (a.step != b.step ? a.step < b.step : a.gi < b.gi);
+    });
+    static const bool pin_row = getenv("BNK_DS_SPARK_ROW_MS") != nullptr;
+    static const float marg_scale = (float) env_double("BNK_DS_SPARK_MARG_SCALE", 1.0);
+    static constexpr float kMarg[8] = {0.22f, 0.17f, 0.14f, 0.12f, 0.11f, 0.10f, 0.09f, 0.09f};
+    float expected = (float) n;
+    float cum_row = 0.f;
+    int added = 0;
+    // Track per-slot assigned drafts so we strictly assign prefixes 0, 1, 2... (monotonicity of cumprod ensures order)
+    for (const Cand & c : cands) {
+        if (left <= 0) break;
+        if (out_rows[c.gi] - 1 != c.step) continue;
+        const float rc = pin_row ? row_ms_ : (kMarg[std::min(added, 7)] * marg_scale * round_ms_);
+        const float avg = expected / (round_ms_ + draft_ms_ + cum_row);
+        if (added > 0 && (c.surv < p_min_ || c.surv < rc * avg)) break;
+        out_rows[c.gi]++;
+        --left;
+        expected += c.surv;
+        cum_row += rc;
+        ++added;
+    }
+    return true;
 }
 
 void DsSpark::vram_init(bool verbose) {
@@ -1136,7 +1361,18 @@ int DsSpark::run(const float * R_rows, const int32_t * next_tokens, int n, int c
     if (!targets_dev_) throw std::runtime_error("dspark: the engine has not bound the target rows");
     DeviceScope dsc(dev_);
     (void) R_rows;   // the rows come from the capture ring by position
-    feed(cell0, n, draft);
+    Slot & sl = slots_[cur_];
+    if (sl.prefed_pos0 == cell0 && n > 0 && n <= sl.prefed_T) {
+        // Target decode CUDA graph already fed ring[0..2] for [cell0, cell0 + prefed_T) (a superset of [cell0, cell0 + n)).
+        // Rejected positions >= cell0 + n are overwritten by draft_block / next target window before ever being read.
+        sl.fed_hi = cell0 + n;
+        sl.prefed_pos0 = -1;
+        sl.prefed_T = 0;
+    } else {
+        sl.prefed_pos0 = -1;
+        sl.prefed_T = 0;
+        feed(cell0, n, draft);
+    }
     spec_blocks_[cur_] = Block{};
     last_from_spec_ = false;
     if (!draft) return -1;

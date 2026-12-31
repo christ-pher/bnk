@@ -90,10 +90,12 @@ DsEngine::~DsEngine() {
     if (!first()) {
         for (float * b : pf_xfer_in_) if (b) cudaFreeHost(b);
         for (uint32_t * b : pf_cand_in_) if (b) cudaFreeHost(b);
+        for (int32_t * b : pf_cand_ids_in_) if (b) cudaFreeHost(b);
         if (!p2p_prev_) {
             for (int l = 0; l < kLanes; ++l) {
                 for (uint8_t * b : kv_xfer_in_[l]) if (b) cudaFreeHost(b);
                 if (cand_xfer_in_[l]) cudaFreeHost(cand_xfer_in_[l]);
+                if (cand_ids_xfer_in_[l]) cudaFreeHost(cand_ids_xfer_in_[l]);
             }
         }
     }
@@ -337,18 +339,28 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
                         if (st->need_cand_in_ && st->n_blocks_max_ > 0) {
                             st->cand_xfer_dev_in_[l].alloc((size_t) kMaxWindow * ds_candidate_words(st->n_blocks_max_));
                             st->cand_xfer_in_[l] = st->cand_xfer_dev_in_[l].p;
+                            if (dc.cand_blocks > 0) {
+                                st->cand_ids_xfer_dev_in_[l].alloc((size_t) kMaxWindow * (dc.cand_blocks + 1));
+                                st->cand_ids_xfer_in_[l] = st->cand_ids_xfer_dev_in_[l].p;
+                            }
                         }
                     } else {
                         for (size_t j = 0; j < st->remote_kv_srcs_.size(); ++j)
                             CUDA_CHECK(cudaHostAlloc((void **) &st->kv_xfer_in_[l][j], (size_t) kMaxWindow * lay.row_bytes,
                                                      cudaHostAllocPortable));
-                        if (st->need_cand_in_ && st->n_blocks_max_ > 0)
+                        if (st->need_cand_in_ && st->n_blocks_max_ > 0) {
                             CUDA_CHECK(cudaHostAlloc((void **) &st->cand_xfer_in_[l],
                                                      (size_t) kMaxWindow * ds_candidate_words(st->n_blocks_max_) * sizeof(uint32_t),
                                                      cudaHostAllocPortable));
+                            if (dc.cand_blocks > 0)
+                                CUDA_CHECK(cudaHostAlloc((void **) &st->cand_ids_xfer_in_[l],
+                                                         (size_t) kMaxWindow * (dc.cand_blocks + 1) * sizeof(int32_t),
+                                                         cudaHostAllocPortable));
+                        }
                     }
                     p->kv_xfer_out_[l] = st->kv_xfer_in_[l];
                     p->cand_xfer_out_[l] = st->cand_xfer_in_[l];
+                    p->cand_ids_xfer_out_[l] = st->cand_ids_xfer_in_[l];
                 }
             }
         }
@@ -522,6 +534,12 @@ void DsEngine::load(const std::string & path, const EngineOptions & opt) {
                                              (size_t) pf_group_ * ds_candidate_words(st->n_blocks_max_) * sizeof(uint32_t),
                                              cudaHostAllocPortable));
                     prev_st->pf_cand_out_[b] = st->pf_cand_in_[b];
+                    if (model_.ds.cand_blocks > 0) {
+                        CUDA_CHECK(cudaHostAlloc((void **) &st->pf_cand_ids_in_[b],
+                                                 (size_t) pf_group_ * (model_.ds.cand_blocks + 1) * sizeof(int32_t),
+                                                 cudaHostAllocPortable));
+                        prev_st->pf_cand_ids_out_[b] = st->pf_cand_ids_in_[b];
+                    }
                 }
             }
         }
@@ -651,12 +669,16 @@ void DsEngine::load_stage(const std::string & path, const EngineOptions & opt) {
     attn_o_.alloc((size_t) W * H * D); oa_.alloc((size_t) W * c.o_groups * c.o_lora);
     int max_ratio = 1;
     for (int il = 0; il < c.n_layer; ++il) max_ratio = std::max(max_ratio, c.ratio[il]);
-    lds_ = (int64_t) opt.max_ctx + kMaxWindow;   // compressed rows of the longest context at ratio 1
+    lds_ = std::max<int64_t>((int64_t) opt.max_ctx + kMaxWindow, (int64_t) c.cand_blocks * c.cand_bs);
     n_blocks_max_ = c.cand_bs > 0 ? (int) ((lds_ + c.cand_bs - 1) / c.cand_bs) : 0;
     iq_.alloc((size_t) W * c.idx_heads * c.idx_dim); iw_.alloc(W * c.idx_heads);
     scores_.alloc((size_t) W * lds_);
     idx_.alloc((size_t) W * c.idx_topk);
     if (n_blocks_max_) { cand_scratch_.alloc((size_t) W * n_blocks_max_); cand_.alloc((size_t) W * ds_candidate_words(n_blocks_max_)); }
+    if (c.cand_src >= 0 && c.cand_blocks > 0) {
+        cand_ids_.alloc((size_t) W * c.cand_blocks);
+        cand_cnt_.alloc((size_t) W);
+    }
     if (!c.engram_layers.empty()) {
         eg_emb_.alloc((size_t) W * c.eg_cols() * c.eg_dim);
         eg_kv_.alloc((size_t) W * (c.hc + 1) * E);
@@ -1457,6 +1479,29 @@ void DsEngine::checkpoint_here() {
 }
 
 int DsEngine::rollback(int max_pos) {
+    // Encoder SWA bounded replay (DeepInfer pattern): when the shared prefix extends well past the best saved
+    // checkpoint, keep the already-computed compressed KV/index rows up to even_pos and rebuild the 128-token
+    // sliding-window rings via bounded-SWA replay instead of throwing away tens of thousands of tokens.
+    static const bool enc_replay = env_int("BNK_DS_ENCODER_REPLAY", 1) != 0;
+    static const int replay_min = env_int("BNK_DS_ENCODER_REPLAY_MIN", 512);
+    if (enc_replay && pf_max_ > 0 && skip_layer() > 0 && max_pos >= model_.ds.window) {
+        const int cur_p = pos();
+        const int lim = std::min(max_pos, cur_p);
+        const int even_pos = (lim / 2) * 2;
+        int best_ckpt = -1;
+        for (const auto & k : cur_->ckpts)
+            if (k.pos >= 0 && k.pos <= lim && k.pos <= cur_p && k.pos > best_ckpt) best_ckpt = k.pos;
+        const int W = model_.ds.window;
+        if (even_pos >= W && even_pos < cur_p && (best_ckpt < 0 || even_pos - best_ckpt >= replay_min)) {
+            bool has_img = false;
+            for (int p = even_pos - W; p < even_pos; ++p)
+                if (is_image_id(cur_->history[p])) { has_img = true; break; }
+            if (!has_img) {
+                const int rr = rollback_replay(even_pos);
+                if (rr > 0) return rr;
+            }
+        }
+    }
     const int r = rollback_here(max_pos);
     for (DsEngine * s = next_.get(); s; s = s->next_.get())
         if (s->rollback_here(max_pos) != r) throw std::runtime_error("rollback: the pipeline stages disagree");
@@ -1713,13 +1758,34 @@ void DsEngine::attn(int il, int T) {
         CUDA_CHECK(cudaEventRecord(ev_aux0_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(st_aux_, ev_aux0_, 0));
     }
-    gemv(L.q_a, &act_, nullptr, 0, T, qr_, QL, false, st_);
-    gemv(L.kv, &act_, nullptr, 0, T, kvr_, D, false, s_kv);
-    if (src) {
-        gemv(L.comp_kv, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv);
-        if (ratio > 1) gemv(L.comp_gate, nullptr, xn_, E, T, sc_raw_[lane_][il], D, false, s_kv);
+    if (L.qkv_a.valid()) {
+        gemv(L.qkv_a, &act_, nullptr, 0, T, qr_, QL, false, st_, GemvSplit{QL, kvr_, D});
+    } else {
+        gemv(L.q_a, &act_, nullptr, 0, T, qr_, QL, false, st_);
+        gemv(L.kv, &act_, nullptr, 0, T, kvr_, D, false, s_kv);
     }
-    if (isrc) gemv(L.idx_proj, nullptr, xn_, E, T, iw_, IH, false, s_kv);
+    if (L.comp_all.valid() && src) {
+        if (ratio > 1 && isrc) {
+            GemvSplit sp;
+            sp.r1 = D; sp.y2 = sc_raw_[lane_][il].p; sp.ldy2 = D;
+            sp.r2 = 2 * D; sp.y3 = iw_.p; sp.ldy3 = IH;
+            gemv(L.comp_all, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv, sp);
+        } else if (ratio > 1) {
+            gemv(L.comp_all, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv,
+                 GemvSplit{D, sc_raw_[lane_][il].p, D});
+        } else if (isrc) {
+            gemv(L.comp_all, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv,
+                 GemvSplit{D, iw_.p, IH});
+        } else {
+            gemv(L.comp_kv, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv);
+        }
+    } else {
+        if (src) {
+            gemv(L.comp_kv, nullptr, xn_, E, T, ckv_raw_[lane_][il], D, false, s_kv);
+            if (ratio > 1) gemv(L.comp_gate, nullptr, xn_, E, T, sc_raw_[lane_][il], D, false, s_kv);
+        }
+        if (isrc) gemv(L.idx_proj, nullptr, xn_, E, T, iw_, IH, false, s_kv);
+    }
     rmsnorm_rows(qr_, F(L.q_a_norm), qrn_, T, QL, QL, QL, c.eps, st_);
     quantize_act(qrn_, QL, T, QL, act2_, st_);
     gemv(L.q_b, &act2_, nullptr, 0, T, q_, (int64_t) H * D, false, st_);
@@ -1763,15 +1829,40 @@ void DsEngine::attn(int il, int T) {
             if (isrc) {
                 ds_rope_heads(iq_.p + r * IH * ID, w.T, IH, ID, R, pos0, rope_comp_, st_);
                 const int n_max = (int) std::min<int64_t>(lds_, ctx_grid_ / ratio + 1);
-                const uint32_t * cand = c.cand_src >= 0 && il > c.cand_src ? cand_.p + r * ds_candidate_words(n_blocks_max_) : nullptr;
-                static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
-                const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
-                ds_index_scores(iq_.p + r * IH * ID, w.q->ikc[ks], iw_.p + r * IH, scores_.p + r * lds_, w.T, IH, ID, ratio, n_max,
-                                lds_, pos0, st_, sparse_scores && can_prune ? cand : nullptr, c.cand_bs);
-                if (il == c.cand_src)
-                    ds_cand_blocks(scores_.p + r * lds_, lds_, w.T, ratio, c.cand_bs, c.cand_blocks, (n_max + c.cand_bs - 1) / c.cand_bs,
-                                   pos0, cand_scratch_.p + r * n_blocks_max_, cand_.p + r * ds_candidate_words(n_blocks_max_), st_);
-                ds_topk_select(scores_.p + r * lds_, lds_, w.T, ratio, c.idx_topk, pos0, cand, c.cand_bs, idx_.p + r * c.idx_topk, st_);
+                static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+                const bool use_compact = compact_idx && c.cand_src >= 0 && c.cand_blocks > 0 && c.cand_bs > 0;
+                if (use_compact && il > c.cand_src) {
+                    const int64_t lds_c = (int64_t) c.cand_blocks * c.cand_bs;
+                    ds_index_scores_cand_compact(iq_.p + r * IH * ID, w.q->ikc[ks], iw_.p + r * IH,
+                                                 scores_.p + r * lds_c, lds_c, w.T, IH, ID, ratio, c.cand_bs,
+                                                 c.cand_blocks, pos0, cand_ids_.p + r * c.cand_blocks,
+                                                 cand_cnt_.p + r, st_);
+                    ds_topk_select_cand_compact(scores_.p + r * lds_c, lds_c, w.T, ratio, c.cand_bs, c.cand_blocks,
+                                                c.idx_topk, pos0, cand_ids_.p + r * c.cand_blocks, cand_cnt_.p + r,
+                                                idx_.p + r * c.idx_topk, st_);
+                } else {
+                    const uint32_t * cand = !use_compact && c.cand_src >= 0 && il > c.cand_src
+                                                ? cand_.p + r * ds_candidate_words(n_blocks_max_)
+                                                : nullptr;
+                    static const bool sparse_scores = env_int("BNK_DS_INDEX_MASK_SCORES", 0) != 0;
+                    const bool can_prune = (int64_t) n_max > (int64_t) c.cand_blocks * c.cand_bs;
+                    ds_index_scores(iq_.p + r * IH * ID, w.q->ikc[ks], iw_.p + r * IH, scores_.p + r * lds_, w.T, IH, ID,
+                                    ratio, n_max, lds_, pos0, st_, sparse_scores && can_prune ? cand : nullptr, c.cand_bs);
+                    if (il == c.cand_src) {
+                        if (use_compact)
+                            ds_cand_blocks_compact(scores_.p + r * lds_, lds_, w.T, ratio, c.cand_bs, c.cand_blocks,
+                                                   (n_max + c.cand_bs - 1) / c.cand_bs, pos0,
+                                                   cand_scratch_.p + r * n_blocks_max_, cand_ids_.p + r * c.cand_blocks,
+                                                   cand_cnt_.p + r, st_);
+                        else
+                            ds_cand_blocks(scores_.p + r * lds_, lds_, w.T, ratio, c.cand_bs, c.cand_blocks,
+                                           (n_max + c.cand_bs - 1) / c.cand_bs, pos0,
+                                           cand_scratch_.p + r * n_blocks_max_,
+                                           cand_.p + r * ds_candidate_words(n_blocks_max_), st_);
+                    }
+                    ds_topk_select(scores_.p + r * lds_, lds_, w.T, ratio, c.idx_topk, pos0, cand, c.cand_bs,
+                                   idx_.p + r * c.idx_topk, st_);
+                }
             }
             lap(op_prof_.attn_idx, t_op);
             if (use_bnkv) {
@@ -2004,13 +2095,14 @@ void DsEngine::peer_miss_join() {
     CUDA_CHECK(cudaStreamSynchronize(peer_.st));
 }
 
-void DsEngine::head(int T) {
+void DsEngine::head(int T, bool norm_done) {
     const DsConfig & c = model_.ds;
-    ds_hc_pre_norm_q(res_, pre_, F(model_.output_norm), mixed_, xn_, T, c.hc, c.n_embd, c.eps, act_, st_);
+    if (!norm_done)
+        ds_hc_pre_norm_q(res_, pre_, F(model_.output_norm), mixed_, xn_, T, c.hc, c.n_embd, c.eps, act_, st_);
     gemv(model_.output, &act_, nullptr, 0, T, logits_, c.n_vocab, false, st_);
 }
 
-void DsEngine::layer_forward(int il, int T) {
+bool DsEngine::layer_forward(int il, int T, bool attn_pre_done) {
     const DsConfig & c = model_.ds;
     const DsLayer & L = model_.layers[il];
     const int E = c.n_embd;
@@ -2018,6 +2110,9 @@ void DsEngine::layer_forward(int il, int T) {
     const bool do_prof = op_prof && !opt_.use_graphs;
     static const bool dual_st = env_int("BNK_DS_DUAL_STREAM", 1) != 0;
     const bool use_aux = dual_st && !do_prof && st_aux_ != nullptr;
+    static const bool mhc_fuse = env_int("BNK_DS_MHC_FUSE", 1) != 0;
+    static const bool fold_feed = env_int("BNK_DS_SPARK_FOLD_FEED", 1) != 0;
+    const bool do_fuse = mhc_fuse && !trace_layer(il);
     auto lap = [&](double & dst, double & t_last) {
         if (!do_prof) return;
         CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -2046,7 +2141,8 @@ void DsEngine::layer_forward(int il, int T) {
     trace(st_, il, "attn_pre", attn_pre_, T, c.hc);
     trace(st_, il, "post", post_, T, c.hc);
     trace(st_, il, "comb", comb_, T, c.hc * c.hc);
-    ds_hc_pre_norm_q(res_, pre_, F(L.attn_norm), mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
+    if (!attn_pre_done)
+        ds_hc_pre_norm_q(res_, pre_, F(L.attn_norm), mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
     lap(op_prof_.hc_attn, t_op);
     trace(st_, il, "mixed", mixed_, T, E);
     trace(st_, il, "xn", xn_, T, E);
@@ -2054,16 +2150,39 @@ void DsEngine::layer_forward(int il, int T) {
     if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(st_)); t_op = now_ms(); }
     if (fwd_any_ablit_ && ablit_has_layer(il))
         project_out_rows_per_row(out_, ablit_vec_for(il), d_ablit_scales_, T, E, st_);
-    ds_hc_post(out_, res_, post_, comb_, T, c.hc, E, st_);
-    trace(st_, il, "res_attn", res_, T, c.hc_dim());
-    // FFN mixes are independent of ds_hc_pre_norm_q(ffn) and moe(): run on st_aux_ while st_ launches router + mailbox!
-    if (use_aux) {
-        CUDA_CHECK(cudaEventRecord(ev_aux0_, st_));
-        CUDA_CHECK(cudaStreamWaitEvent(st_aux_, ev_aux0_, 0));
+    if (do_fuse) {
+        // Fused mHC attn post + ffn pre + rmsnorm + Q8 quantize (halves res_ HBM traffic & saves 1 launch/layer).
+        ds_hc_post_pre_norm_q(out_, res_, post_, comb_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
+        if (use_aux) {
+            CUDA_CHECK(cudaEventRecord(ev_aux0_, st_));
+            CUDA_CHECK(cudaStreamWaitEvent(st_aux_, ev_aux0_, 0));
+        }
+        ds_hc_mixes(res_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c.hc, E, c.eps, c.hc_eps,
+                    c.sinkhorn, use_aux ? st_aux_ : st_, mix_scratch_.p);
+    } else {
+        ds_hc_post(out_, res_, post_, comb_, T, c.hc, E, st_);
+        trace(st_, il, "res_attn", res_, T, c.hc_dim());
+        // FFN mixes are independent of ds_hc_pre_norm_q(ffn) and moe(): run on st_aux_ while st_ launches router + mailbox!
+        if (use_aux) {
+            CUDA_CHECK(cudaEventRecord(ev_aux0_, st_));
+            CUDA_CHECK(cudaStreamWaitEvent(st_aux_, ev_aux0_, 0));
+        }
+        ds_hc_mixes(res_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c.hc, E, c.eps, c.hc_eps,
+                    c.sinkhorn, use_aux ? st_aux_ : st_, mix_scratch_.p);
+        ds_hc_pre_norm_q(res_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
     }
-    ds_hc_mixes(res_, F(L.hc_ffn_fn), F(L.hc_ffn_scale), F(L.hc_ffn_base), pre_next_, post_, comb_, T, c.hc, E, c.eps, c.hc_eps,
-                c.sinkhorn, use_aux ? st_aux_ : st_, mix_scratch_.p);
-    ds_hc_pre_norm_q(res_, attn_pre_, F(L.ffn_norm), mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
+    // Fold DSpark::feed() into the last layer's decode CUDA graph on st_aux_ right after ds_hc_mixes(ffn):
+    // all target layers (37-39) have already written tgt_, and st_aux_ executes completely in parallel with
+    // layer 39's CPU MoE wait!
+    if (last_ && il == l1_ - 1 && spark_ && fold_feed && !head_->dump_all && !spark_->dumping() && !spec_) {
+        cudaStream_t s_feed = use_aux ? st_aux_ : st_;
+        for (size_t wi = 0; wi < wins_.size(); ++wi) {
+            int sl_idx = -1;
+            for (size_t si = 0; si < seqs_.size(); ++si)
+                if (seqs_[si].get() == wins_[wi].q) { sl_idx = (int) si; break; }
+            if (sl_idx >= 0) spark_->enqueue_feed_in_graph(s_feed, sl_idx, &d_par_[wi].pos0, wins_[wi].T);
+        }
+    }
     lap(op_prof_.hc_ffn, t_op);
     trace(st_, il, "xn_ffn", xn_, T, E);
     if (pull_P_) {
@@ -2078,7 +2197,18 @@ void DsEngine::layer_forward(int il, int T) {
         CUDA_CHECK(cudaStreamWaitEvent(st_, ev_aux1_, 0));
     }
     if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(st_)); t_op = now_ms(); }
-    ds_hc_post(moe_out_, res_, post_, comb_, T, c.hc, E, st_);
+    const bool fuse_next_attn = do_fuse && (il + 1 < l1_) && (c.engram_index(il + 1) < 0) &&
+                                (tgt_index_.empty() || tgt_index_[il + 1] < 0) &&
+                                !head_->dump_all && !trace_layer(il + 1);
+    const bool fuse_head = do_fuse && (il == l1_ - 1) && last_ && !head_->dump_all;
+    bool next_pre_done = false;
+    if (fuse_next_attn || fuse_head) {
+        const float * next_w = fuse_next_attn ? F(model_.layers[il + 1].attn_norm) : F(model_.output_norm);
+        ds_hc_post_pre_norm_q(moe_out_, res_, post_, comb_, pre_next_, next_w, mixed_, xn_, T, c.hc, E, c.eps, act_, st_);
+        next_pre_done = true;
+    } else {
+        ds_hc_post(moe_out_, res_, post_, comb_, T, c.hc, E, st_);
+    }
     lap(op_prof_.hc_ffn, t_op);
     trace(st_, il, "res_out", res_, T, c.hc_dim());
     std::swap(pre_, pre_next_);
@@ -2089,6 +2219,7 @@ void DsEngine::layer_forward(int il, int T) {
         CUDA_CHECK(cudaMemcpyAsync(dl[il].data(), res_.p, dl[il].size() * 4, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaStreamSynchronize(st_));
     }
+    return next_pre_done;
 }
 
 void DsEngine::enqueue_forward(int T) {
@@ -2125,19 +2256,29 @@ void DsEngine::enqueue_forward(int T) {
                                   w.T, c.ratio[ks], &d_par_[wi].pos0, st_);
             }
         }
-        if (need_cand_in_ && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(cand_.p, cand_xfer_in_[lane_],
-                                       (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       in_kind, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (need_cand_in_ && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && cand_ids_xfer_in_[lane_]) {
+                CUDA_CHECK(cudaMemcpyAsync(cand_ids_.p, cand_ids_xfer_in_[lane_],
+                                           (size_t) T * c.cand_blocks * sizeof(int32_t), in_kind, st_));
+                CUDA_CHECK(cudaMemcpyAsync(cand_cnt_.p, cand_ids_xfer_in_[lane_] + (size_t) kMaxWindow * c.cand_blocks,
+                                           (size_t) T * sizeof(int32_t), in_kind, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(cand_.p, cand_xfer_in_[lane_],
+                                           (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           in_kind, st_));
+            }
+        }
     }
     static const bool op_prof = env_int("BNK_DS_OP_PROF", 0) != 0;
     const bool do_prof = op_prof && !opt_.use_graphs;
     if (do_prof) op_prof_ = OpProf{};
-    for (int il = l0_; il < l1_; ++il) layer_forward(il, T);
+    bool norm_done = false;
+    for (int il = l0_; il < l1_; ++il) norm_done = layer_forward(il, T, norm_done);
     if (pull_P_ && l1_ - l0_ >= 2) CUDA_CHECK(cudaStreamWaitEvent(st_, ev_pull_join_, 0));   // the pull stream rejoins
     double t_x0 = 0.0;
     if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(st_)); t_x0 = now_ms(); }
-    if (last_) head(T);
+    if (last_) head(T, norm_done);
     else {
         const cudaMemcpyKind xkind = p2p_next_ ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
         CUDA_CHECK(cudaMemcpyAsync(xfer_out_[lane_], res_.p, (size_t) T * HC * 4, xkind, st_));
@@ -2153,10 +2294,19 @@ void DsEngine::enqueue_forward(int T) {
             CUDA_CHECK(cudaMemcpyAsync(kv_xfer_out_[lane_][j], kv_stage_.p, (size_t) T * kv_xfer_lay_.row_bytes,
                                        xkind, st_));
         }
-        if (send_cand_out_ && n_blocks_max_ > 0)
-            CUDA_CHECK(cudaMemcpyAsync(cand_xfer_out_[lane_], cand_.p,
-                                       (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
-                                       xkind, st_));
+        static const bool compact_idx = env_int("BNK_DS_INDEX_COMPACT", 1) != 0;
+        if (send_cand_out_ && n_blocks_max_ > 0) {
+            if (compact_idx && c.cand_blocks > 0 && cand_ids_xfer_out_[lane_]) {
+                CUDA_CHECK(cudaMemcpyAsync(cand_ids_xfer_out_[lane_], cand_ids_.p,
+                                           (size_t) T * c.cand_blocks * sizeof(int32_t), xkind, st_));
+                CUDA_CHECK(cudaMemcpyAsync(cand_ids_xfer_out_[lane_] + (size_t) kMaxWindow * c.cand_blocks, cand_cnt_.p,
+                                           (size_t) T * sizeof(int32_t), xkind, st_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(cand_xfer_out_[lane_], cand_.p,
+                                           (size_t) T * ds_candidate_words(n_blocks_max_) * sizeof(uint32_t),
+                                           xkind, st_));
+            }
+        }
     }
     if (do_prof) {
         CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -2664,6 +2814,15 @@ void DsEngine::fwd_end() {
     if (spec_) {
         for (const Win & w : wins_) w.q->spec_T = w.T;
         return;
+    }
+    static const bool fold_feed = env_int("BNK_DS_SPARK_FOLD_FEED", 1) != 0;
+    if (last_ && spark_ && fold_feed && !head_->dump_all && !spark_->dumping()) {
+        for (const Win & w : wins_) {
+            int sl_idx = -1;
+            for (size_t si = 0; si < seqs_.size(); ++si)
+                if (seqs_[si].get() == w.q) { sl_idx = (int) si; break; }
+            if (sl_idx >= 0) spark_->mark_prefed(sl_idx, w.pos0, w.T);
+        }
     }
     for (const Win & w : wins_) w.q->pending_T = w.commit ? 0 : w.T;
     // the adaptive exchange, between forwards (the CPU pool and the prompt path are idle here)

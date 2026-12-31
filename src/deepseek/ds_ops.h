@@ -15,6 +15,8 @@
 
 namespace bnk {
 
+class Gemm;
+
 constexpr int kDsRing = 128 + kMaxWindow;   // slots of the sliding-window ring: the window plus a decode window
 constexpr int kDsMixSlots = 16;              // tokens the small-window mixes' scratch holds (ds_hc_mixes)
 // the scratch of ds_hc_mixes' small-window path: kDsMixSlots x 25 dots, then kDsMixSlots counters (zero at rest)
@@ -36,6 +38,22 @@ void ds_hc_pre_norm_q(const float * res, const float * pre, const float * w, flo
                       float eps, ActQ8 & q, cudaStream_t s);
 // res[t][k][e] = post[t][k] * x[t][e] + sum_j comb[t][j*hc + k] * res[t][j][e]   (in place)
 void ds_hc_post(const float * x, float * res, const float * post, const float * comb, int T, int hc, int E, cudaStream_t s);
+// Fused decode mHC: ds_hc_post(x, res, post, comb) + ds_hc_pre_norm_q(res, next_pre, w, mixed, xn, q) in one pass!
+void ds_hc_post_pre_norm_q(const float * x, float * res, const float * post, const float * comb, const float * next_pre,
+                           const float * w, float * mixed, float * xn, int T, int hc, int E, float eps, ActQ8 & q,
+                           cudaStream_t s);
+// Fused prefill mHC: ds_hc_post + ds_hc_pre + rmsnorm (+ optional fp16 output & optional per-token res sum-of-squares)
+void ds_hc_post_pre_norm_f16(const float * x, float * res, const float * post, const float * comb, const float * next_pre,
+                             const float * w, float * xn, half * x16, float * res_ss, int T, int hc, int E, float eps,
+                             cudaStream_t s);
+// Fused prefill mHC pre + rmsnorm (+ optional fp16 output & optional per-token res sum-of-squares)
+void ds_hc_pre_norm_f16(const float * res, const float * pre, const float * w, float * xn, half * x16, float * res_ss,
+                        int T, int hc, int E, float eps, cudaStream_t s);
+// Prefill GEMM-backed mHC mixes: computes res @ fn^T via cuBLAS SGEMM (reads 2 MB fn once per tile instead of per token)
+// + Sinkhorn finish. dots_scratch: [T][24] floats; res_ss (optional [T] floats): precomputed sum(res[t]^2).
+void ds_hc_mixes_gemm(Gemm & gemm, const float * res, const float * fn, const float * scale, const float * base,
+                      float * pre, float * post, float * comb, int T, int hc, int E, float eps, float hc_eps, int iters,
+                      float * dots_scratch, const float * res_ss, cudaStream_t s);
 // pre[t][s] = (s == 0)
 void ds_onehot(float * pre, int T, int hc, cudaStream_t s);
 
@@ -56,7 +74,8 @@ void ds_rope_kv_prep(float * q, int H, const float * kv, const float * w, half *
 void ds_attention(const float * q, const half * ring, const half * comp, const int32_t * idx, int k_sel,
                   const float * sinks, float * out, int T, int H, int D, int W, int n_rot, const int * pos0,
                   const float * inv_freq, float scale, cudaStream_t s, int origin = -1,
-                  float * part_o = nullptr, float * part_ml = nullptr, ActQ8 * q_out = nullptr, int q_row0 = 0);
+                  float * part_o = nullptr, float * part_ml = nullptr, ActQ8 * q_out = nullptr, int q_row0 = 0,
+                  int p_lo = 0);
 // the DSpark drafter's block: T rows at positions pos0..pos0+T-1 whose keys are in the ring, every row attending to
 // the W positions before pos0 (none below p_lo: unfed ring slots) and to all T block rows (not causal), with the sinks;
 // the output de-rotated per row
@@ -92,7 +111,7 @@ void ds_attention_bnkv(const float * q, const half * ring, const uint8_t * ckc_q
                        const half * host_ckc, const int32_t * idx, int k_sel, const float * sinks, float * out,
                        int T, int H, int D, int W, int n_rot, const int * pos0, const float * inv_freq, float scale,
                        cudaStream_t s, int origin = -1, DsBnkvCache cache = {}, ActQ8 * q_out = nullptr, int q_row0 = 0,
-                       const uint8_t * ckc_qh = nullptr, int zh_mode = 0);
+                       const uint8_t * ckc_qh = nullptr, int zh_mode = 0, int p_lo = 0);
 void ds_bnkv6_dequant_to_f16(const uint8_t * ckc_q4, const uint8_t * ckc_qh, const half * ckc_sc, int from_row,
                              int n_rows, half * dst_f16, cudaStream_t s, int zh_mode = 1);
 void ds_attention_block(const float * q, const half * ring, const float * sinks, float * out, int T, int H, int D, int W, int n_rot,
@@ -126,7 +145,6 @@ void ds_compress_commit(const float * kv, const float * score, float * st_kv, fl
 // (up to n_max rows of the key cache; grid sized for n_max). Masked blocks may be left unwritten.
 void ds_index_scores(const float * iq, const half * ikc, const float * iw, float * scores, int T, int IH, int ID,
                      int ratio, int n_max, int64_t lds, const int * pos0, cudaStream_t s, const uint32_t * cand = nullptr, int bs = 0);
-class Gemm;
 inline constexpr int kDsIndexTcKeyTile = 4096;
 // Dense eager prefill. Store only causal scores, with bounded scratch for one key tile.
 void ds_index_scores_tc(Gemm & gemm, const float * iq, const half * ikc, const float * iw, float * scores,
@@ -150,6 +168,17 @@ void ds_topk_select(const float * scores, int64_t lds, int T, int ratio, int k, 
 // [T][ldb] float scores where ldb = ceil(lds / bs).
 void ds_cand_blocks(const float * scores, int64_t lds, int T, int ratio, int bs, int k_blocks, int n_blocks,
                     const int * pos0, float * scratch, uint32_t * cand, cudaStream_t s);
+// Compact candidate-block pipeline (DeepInfer pattern): layer 20 emits compact int32[T][k_blocks] block IDs +
+// cand_cnt[T]; downstream layers 24/28/32/36 score ONLY those <= k_blocks*bs keys densely into scores_compact
+// [T][lds_c] (<= 16,384 wide, via Volta WMMA TC) and run radix top-k over <= 16,384 keys with fused index restore!
+void ds_cand_blocks_compact(const float * scores, int64_t lds, int T, int ratio, int bs, int k_blocks, int n_blocks,
+                            const int * pos0, float * scratch, int32_t * cand_ids, int32_t * cand_cnt, cudaStream_t s);
+void ds_index_scores_cand_compact(const float * iq, const half * ikc, const float * iw, float * scores_compact,
+                                  int64_t lds_c, int T, int IH, int ID, int ratio, int bs, int k_blocks,
+                                  const int * pos0, const int32_t * cand_ids, const int32_t * cand_cnt, cudaStream_t s);
+void ds_topk_select_cand_compact(const float * scores_compact, int64_t lds_c, int T, int ratio, int bs, int k_blocks,
+                                 int k, const int * pos0, const int32_t * cand_ids, const int32_t * cand_cnt,
+                                 int32_t * idx, cudaStream_t s);
 
 // Update a trimmed prefill chunk's position and its index score tile positions on the same stream.
 void ds_prefill_positions(int * position, int * tile_positions, int tiles, int base, int tile_rows, cudaStream_t s);
@@ -213,7 +242,7 @@ void ds_spark_markov_sample(const int32_t * ids, const float * vals, int K, cons
 void ds_spark_gather_ring(const float * ring, const int32_t * pos0, int nslots, int m, int64_t cols, float * out,
                           cudaStream_t s);
 void ds_spark_conf(const float * mixed_row, const float * w1_row, const float * conf_w, int E, int RK,
-                   float * out_conf, cudaStream_t s);
+                   float * out_conf, cudaStream_t s, float inv_temp = 1.f);
 
 void ds_zero_half(half * p, size_t n, cudaStream_t s);
 // y[i] = a[i] + b[i]

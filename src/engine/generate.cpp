@@ -198,6 +198,7 @@ void Generator::count_round(int accepted, int drafted) {
         stats.mtp_rounds++;
         stats.mtp_drafted += drafted;
         stats.mtp_accepted += accepted;
+        if (mtp_) mtp_->observe_accept(slot_, drafted, accepted);
     }
 }
 
@@ -389,6 +390,18 @@ const std::vector<int32_t> & Generator::window(int max_rows) {
 std::vector<int> Generator::share_rows(const std::vector<Generator *> & gens, int total) {
     const int n = (int) gens.size();
     if (n && total <= 0) total = gens[0]->eng_.max_window();
+    // Cross-slot survival-probability budgeting (DeepInfer MTPVarlen pattern) when all slots use a calibrated block drafter.
+    if (n >= 2 && gens[0]->mtp_) {
+        bool all_mtp = true;
+        std::vector<int> slots(n), max_d(n);
+        for (int i = 0; i < n; ++i) {
+            if (gens[i]->mtp_ != gens[0]->mtp_ || gens[i]->drafts_from_lookup_) { all_mtp = false; break; }
+            slots[i] = gens[i]->slot_;
+            max_d[i] = gens[i]->drafts();
+        }
+        std::vector<int> rows;
+        if (all_mtp && gens[0]->mtp_->budget_batch_rows(slots, max_d, total, rows)) return rows;
+    }
     std::vector<int> rows(n, 1);
     int left = total - n;
     for (bool more = true; left > 0 && more;) {

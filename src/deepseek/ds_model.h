@@ -52,8 +52,10 @@ struct DsConfig {
 struct DsLayer {
     QMat attn_norm, ffn_norm, sinks;                         // f32
     QMat q_a, q_a_norm, q_b, kv, kv_norm, o_a, o_b;          // o_a: [o_groups * o_lora] rows of n_head*head_dim/o_groups
+    QMat qkv_a;                                              // q_a | kv stacked when compatible
     QMat comp_kv, comp_gate, comp_norm, idx_k, idx_k_norm;   // kv-source layers (comp_gate only for ratio > 1)
     QMat idx_q_b, idx_proj;                                  // index-source layers
+    QMat comp_all;                                           // comp_kv | [comp_gate] | [idx_proj] stacked (F16)
     QMat hc_attn_fn, hc_attn_base, hc_attn_scale, hc_ffn_fn, hc_ffn_base, hc_ffn_scale;   // f32
     QMat eg_wkv, eg_gate;                                    // Engram layers; eg_gate = q_weight * k_weight, f32 [hc][E]
     QMat router, probs_b;                                    // f32
@@ -92,6 +94,11 @@ struct DsModel {
 
     // a tensor of another GGUF (the DSpark drafter's) to this device by the same rules (BF16 -> F16 / F32, quantized as is)
     QMat upload_tensor(const TensorRef & t, const std::string & name);
+    // stack already-uploaded contiguous F16 matrices (same cols, layout == 0) into one device allocation;
+    // updates each input QMat to a qmat_rows() view inside `out` and frees the old allocations.
+    bool stack_f16(const std::vector<QMat *> & mats, QMat & out);
+    // stack quantized matrices from an arbitrary GGUF (e.g. DSpark) into one R-layout device allocation.
+    bool stack_gguf(const GgufModel & g, const std::vector<std::string> & names, const std::vector<QMat *> & mats, QMat & out);
 
 private:
     std::vector<QMat *> px_mats_;      // the prompt-only layers' matrices

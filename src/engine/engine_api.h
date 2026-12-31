@@ -72,6 +72,12 @@ public:
     virtual const std::vector<std::pair<int32_t, float>> * draft_dist(int /*slot*/, int /*i*/) const { return nullptr; }
     // the distribution of the most recent run()/step() on `slot` (used by lookahead chaining to preserve exact q)
     virtual const std::vector<std::pair<int32_t, float>> * last_dist(int /*slot*/) const { return nullptr; }
+    // Optional feedback after a verified round so a calibrated drafter can track observed acceptance.
+    virtual void observe_accept(int /*slot*/, int /*drafted*/, int /*accepted*/) {}
+    // Optional cross-slot verify-row allocator for multi-slot batches (e.g. DSpark survival-probability pooling).
+    // Returns false to fall back to uniform round-robin sharing.
+    virtual bool budget_batch_rows(const std::vector<int> & /*slots*/, const std::vector<int> & /*max_drafts*/,
+                                   int /*total_rows*/, std::vector<int> & /*out_rows*/) const { return false; }
     double ms = 0;
     int64_t calls = 0;
 };

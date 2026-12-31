@@ -20,7 +20,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .chat import ChatTemplate, InklingParser, MistralParser, MuseGlimmerParser, OutputParser, dsml_v41_template, make_parser
+from .chat import (ChatTemplate, InklingParser, MistralParser, MuseGlimmerParser, OutputParser, dsml_v41_template,
+                   make_parser, shield_special_tokens)
 from .console import LEVELS, Console
 from .conversations import Conversations
 from .engine import Engine, EngineError, EnginePair
@@ -625,7 +626,7 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
     generated so far). The engine parks its conversation meanwhile, so coming back costs well under a second and
     one long generation no longer holds every other agent up."""
     dec = StreamDecoder(S.tok)
-    parser = make_parser(S.template, thinking, tools)
+    parser = make_parser(S.template, thinking, tools, tok=S.tok)
     wrap_up = (WRAP_UP.replace("\n</think>\n\n", InklingParser.WRAP_CLOSE) if S.template.inkling else
                WRAP_UP.replace("\n</think>\n\n", MistralParser.WRAP_CLOSE) if S.template.mistral else
                WRAP_UP.replace("\n</think>\n\n", MuseGlimmerParser.WRAP_CLOSE) if getattr(S.template, "muse", False) else
@@ -738,21 +739,28 @@ def run(prompt_ids: list[int], params: dict, max_tokens: int, stops: list[str], 
                 tail.extend(ev["ids"])
                 S.usage.add(key=key, output=len(ev["ids"]))
                 S.convs.produced(cid, len(ev["ids"]))
-                piece = dec.feed(ev["ids"])
                 with S.lock:
                     if S.active:
                         S.active["gen_tokens"] += len(ev["ids"])
-                if stops:
-                    text_so_far += piece
-                    hit = min((text_so_far.find(x) for x in stops if x and x in text_so_far), default=-1)
-                    if hit >= 0:
-                        cut = len(text_so_far) - hit
-                        piece = piece[:max(0, len(piece) - cut)]
-                        stopped = True
-                        outcome = "stop"
-                        S.engine.cancel(rid)
                 in_thinking = parser.mode == "reasoning"
-                for kind, txt in parser.feed(piece):
+                use_tok_parser = (not stops and isinstance(parser, OutputParser)
+                                  and (parser.think_end_id is not None or parser.dsml_id is not None))
+                if use_tok_parser:
+                    emitted = parser.feed_tokens(ev["ids"], dec)
+                    piece = "".join(txt for kind, txt in emitted if kind == "reasoning")
+                else:
+                    piece = dec.feed(ev["ids"])
+                    if stops:
+                        text_so_far += piece
+                        hit = min((text_so_far.find(x) for x in stops if x and x in text_so_far), default=-1)
+                        if hit >= 0:
+                            cut = len(text_so_far) - hit
+                            piece = piece[:max(0, len(piece) - cut)]
+                            stopped = True
+                            outcome = "stop"
+                            S.engine.cancel(rid)
+                    emitted = parser.feed(piece)
+                for kind, txt in emitted:
                     emit(kind, txt)
                 if cguard and not in_thinking and outcome is None and cguard.push(ev["ids"]):
                     outcome, content_loop = "length", True
@@ -1001,7 +1009,8 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
     messages = body.get("messages", [])
     if getattr(S.template, "native_system", False):   # DeepSeek's order of parallel tool results (and of the images in them)
         messages = call_order(messages)
-    text = S.template.render(messages, tools=body.get("tools"), add_generation_prompt=True, **kwargs)
+    safe_messages, literal_map = shield_special_tokens(messages, getattr(S.tok, "special_re", None))
+    text = S.template.render(safe_messages, tools=body.get("tools"), add_generation_prompt=True, **kwargs)
     # the rendered prompt decides, not the request: some templates (CYBER-FROST's) always open a think block
     tail = text[max(text.rfind("<|im_start|>assistant"), text.rfind("<｜Assistant｜>")):]
     thinking = "<think>" in tail and "</think>" not in tail
@@ -1014,7 +1023,7 @@ def chat_prompt(body: dict) -> tuple[list[int], bool]:
     if title and thinking and not getattr(S.template, "inkling", False) and not getattr(S.template, "mistral", False) and not getattr(S.template, "muse", False):   # such a template's title request: an empty think block, as Qwen's own no-think renders
         text, thinking = text + "\n</think>\n\n", False
     t0 = time.perf_counter()
-    ids = S.tok.encode_chat(text)
+    ids = S.tok.encode_chat(text, literal_map=literal_map) if literal_map else S.tok.encode_chat(text)
     # each image's pad token becomes its run of placeholder ids (one per merged 32x32 block)
     REQ.images = []
     if S.images:

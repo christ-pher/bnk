@@ -258,21 +258,50 @@ class Tokenizer:
             return self._encode_plain(text)
         return self._encode_marked(text)[0]
 
-    def _encode_marked(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
+    def encode_segments(self, segments: list[tuple[str, bool]]) -> list[int]:
+        """Encodes (text, parse_special) segments sequentially: template scaffolding with parse_special=True,
+        untrusted user/tool payloads with parse_special=False so literal control strings cannot inject tokens."""
+        out: list[int] = []
+        for seg, allow_special in segments:
+            if seg:
+                out.extend(self.encode(seg, parse_special=allow_special))
+        return out
+
+    def _encode_marked(self, text: str, literal_map: dict[str, str] | None = None) -> tuple[list[int], list[tuple[int, int]]]:
         """The tokens, and (character, token) offsets just past each special token: text is encoded segment by
-        segment between special tokens, so the tokens of text[:c] for such a c are exactly the first t tokens."""
+        segment between special tokens, so the tokens of text[:c] for such a c are exactly the first t tokens.
+        When `literal_map` is supplied, sentinel placeholders are restored to their literal text and encoded with
+        parse_special=False (no split marks recorded inside literal payloads)."""
+        if not literal_map:
+            out, pos, marks = [], 0, []
+            for m in self.special_re.finditer(text):
+                if m.start() > pos:
+                    out.extend(self._encode_plain(text[pos:m.start()]))
+                out.append(self.special[m.group(0)])
+                pos = m.end()
+                marks.append((pos, len(out)))
+            if pos < len(text):
+                out.extend(self._encode_plain(text[pos:]))
+            return out, marks
+        lit_re = regex.compile("|".join(regex.escape(k) for k in sorted(literal_map, key=len, reverse=True)))
         out, pos, marks = [], 0, []
-        for m in self.special_re.finditer(text):
-            if m.start() > pos:
-                out.extend(self._encode_plain(text[pos:m.start()]))
-            out.append(self.special[m.group(0)])
-            pos = m.end()
-            marks.append((pos, len(out)))
+        for lm in lit_re.finditer(text):
+            if lm.start() > pos:
+                chunk = text[pos:lm.start()]
+                c_out, c_marks = self._encode_marked(chunk)
+                base_t = len(out)
+                out.extend(c_out)
+                marks.extend((pos + c, base_t + t) for c, t in c_marks)
+            out.extend(self._encode_plain(literal_map[lm.group(0)]))
+            pos = lm.end()
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            c_out, c_marks = self._encode_marked(text[pos:])
+            base_t = len(out)
+            out.extend(c_out)
+            marks.extend((pos + c, base_t + t) for c, t in c_marks)
         return out, marks
 
-    def encode_chat(self, text: str) -> list[int]:
+    def encode_chat(self, text: str, literal_map: dict[str, str] | None = None) -> list[int]:
         """encode(text), reusing a recent prompt's tokens up to the last special token inside the text they share:
         a conversation's next turn re-renders every earlier message, and encoding all of it again cost ~0.5-0.7 s
         per turn at 256K tokens."""
@@ -290,11 +319,11 @@ class Tokenizer:
                     prev_marks = best[2][:i + 1]
                     break
         if start:
-            ids, marks = self._encode_marked(text[start:])
+            ids, marks = self._encode_marked(text[start:], literal_map=literal_map)
             ids = best[1][:keep] + ids
             marks = prev_marks + [(c + start, t + keep) for c, t in marks]
         else:
-            ids, marks = self._encode_marked(text)
+            ids, marks = self._encode_marked(text, literal_map=literal_map)
         with self._recent_lock:
             self._recent.insert(0, (text, ids, marks))
             del self._recent[RECENT_PROMPTS:]
