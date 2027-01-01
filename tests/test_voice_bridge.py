@@ -74,7 +74,44 @@ def main():
     assert "<|audio_end|>" not in parsed["result"]
     assert "Sunny  22C" in parsed["result"]
 
-    # 3. Model discovery + OpenAI delegation call against mock bnk HTTP server
+    # 3. Web index default patching (execute delegation + lower auto silence floor)
+    sample_html = (
+        b'<output id="autoFloorValue">-30 dBFS</output>'
+        b'<input id="autoFloor" type="range" min="-72" max="-6" step="1" value="-30" />'
+        b'<select id="delegationMode">'
+        b'<option value="disabled">off</option>'
+        b'<option value="execute" disabled>exec</option>'
+        b'<option value="preview" selected>prev</option>'
+        b'</select>'
+    )
+    patched = voice_bridge.patch_web_index(sample_html, default_execute=True, default_auto_min_db=-42).decode()
+    assert '<option value="execute" selected>' in patched, patched
+    assert '<option value="preview">' in patched and '<option value="preview" selected>' not in patched, patched
+    assert '<output id="autoFloorValue">-42 dBFS</output>' in patched, patched
+    assert 'value="-42"' in patched, patched
+
+    unchanged = voice_bridge.patch_web_index(sample_html, default_execute=False, default_auto_min_db=-30).decode()
+    assert '<option value="preview" selected>' in unchanged and 'value="-30"' in unchanged
+
+    # 4. llama.cpp / ggml log filter suppresses DEBUG/INFO and keeps WARN/ERROR
+    installed_cbs = {}
+
+    class FakeSym:
+        def __init__(self, key):
+            self.key = key
+
+        def __call__(self, cb, ud):
+            installed_cbs[self.key] = cb
+
+    class FakeLib:
+        llama_log_set = FakeSym("llama")
+        ggml_log_set = FakeSym("ggml")
+
+    assert not voice_bridge.install_llama_log_filter(FakeLib(), verbose=True)
+    assert voice_bridge.install_llama_log_filter(FakeLib(), verbose=False)
+    assert set(installed_cbs) == {"llama", "ggml"}
+
+    # 5. Model discovery + OpenAI delegation call against mock bnk HTTP server
     httpd = HTTPServer(("127.0.0.1", 0), FakeBnkHandler)
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
