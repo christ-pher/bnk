@@ -18,6 +18,11 @@ struct Config {
     int n_rot = 0;                                         // rotary dims per head (NeoX pairing)
     float rope_base = 1e7f;
     int rope_sec[3] = {0, 0, 0};                           // M-RoPE: rotary pairs for time / row / column
+    float rope_yarn_factor = 1.f;                          // YaRN scaling factor (1.0 = disabled)
+    int rope_yarn_orig_ctx = 0;                            // YaRN original_max_position_embeddings
+    float rope_yarn_beta_fast = 32.f;
+    float rope_yarn_beta_slow = 1.f;
+    float rope_yarn_mscale = 1.f;                          // YaRN attention_scaling applied to cos/sin
     float rms_eps = 1e-6f;
     int n_ff = 0;                                          // dense FFN width (0: MoE layers)
     int n_expert = 0, n_expert_used = 0, n_ff_exp = 0, n_ff_shexp = 0;

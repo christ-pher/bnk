@@ -1035,8 +1035,180 @@ __global__ void __launch_bounds__(128, 4) moe_down_mma_mxfp4_k(
     }
 }
 
+// ---- Full-precision BF16 routed-expert decode kernels (128-bit uint4 BF16 loads x FP32 activations, zero Q8 quant)
+template <int LPR, int N, bool USE_F32>
+__device__ __forceinline__ void bf16_row_dots(const uint8_t * row, int nb, int sub, uint32_t tp,
+                                              const float * xf, const half * xh, int64_t xstride, float (&acc)[4]) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) acc[i] = 0.f;
+    for (int sb = sub; sb < nb; sb += LPR) {
+        const uint4 * wp = (const uint4 *) (row + (size_t) sb * 64);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint4 wv = __ldg(wp + q);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+            const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const int t = (tp >> (4 * i)) & 15;
+                if constexpr (USE_F32) {
+                    const float4 * xp = (const float4 *) (xf + (size_t) t * xstride + (size_t) sb * 32 + q * 8);
+                    const float4 a0 = __ldg(xp), a1 = __ldg(xp + 1);
+                    acc[i] = fmaf(w0, a0.x, fmaf(w1, a0.y, fmaf(w2, a0.z, fmaf(w3, a0.w, acc[i]))));
+                    acc[i] = fmaf(w4, a1.x, fmaf(w5, a1.y, fmaf(w6, a1.z, fmaf(w7, a1.w, acc[i]))));
+                } else {
+                    const uint4 hv = __ldg((const uint4 *) (xh + (size_t) t * xstride + (size_t) sb * 32 + q * 8));
+                    const half2 * h2 = (const half2 *) &hv;
+                    const float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+                    const float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+                    acc[i] = fmaf(w0, f0.x, fmaf(w1, f0.y, fmaf(w2, f1.x, fmaf(w3, f1.y, acc[i]))));
+                    acc[i] = fmaf(w4, f2.x, fmaf(w5, f2.y, fmaf(w6, f3.x, fmaf(w7, f3.y, acc[i]))));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+#pragma unroll
+        for (int off = LPR / 2; off > 0; off >>= 1) acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], off);
+    }
+}
+
+template <int NT, int LPR, bool USE_F32>
+__device__ __forceinline__ void bf16_row_dots_n(int n, const uint8_t * row, int nb, int sub, uint32_t tp,
+                                                const float * xf, const half * xh, int64_t xstride, float (&acc)[4]) {
+    switch (n) {
+        case 1: bf16_row_dots<LPR, 1, USE_F32>(row, nb, sub, tp, xf, xh, xstride, acc); break;
+        case 2: if constexpr (NT >= 2) bf16_row_dots<LPR, 2, USE_F32>(row, nb, sub, tp, xf, xh, xstride, acc); break;
+        case 3: if constexpr (NT >= 4) bf16_row_dots<LPR, 3, USE_F32>(row, nb, sub, tp, xf, xh, xstride, acc); break;
+        default: if constexpr (NT >= 4) bf16_row_dots<LPR, 4, USE_F32>(row, nb, sub, tp, xf, xh, xstride, acc); break;
+    }
+}
+
+template <int NT, int LPR, bool USE_F32>
+__global__ void __launch_bounds__(256, 4) moe_gu_bf16_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
+                                                        size_t blob, size_t up_off, size_t grow, int F, int E,
+                                                        const float * __restrict__ xf, const half * __restrict__ xh,
+                                                        int64_t xstride, float * __restrict__ gu_out, int slot_lo, int slot_hi) {
+    const int ent = blockIdx.y;
+    if (ent >= hits->n) return;
+    if (hits->e[ent].slot < slot_lo || hits->e[ent].slot >= slot_hi) return;
+    int n;
+    const uint32_t tp = pack_tokens(hits->e[ent].mask, n);
+    constexpr int RPW = 32 / LPR;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int sub = lane % LPR;
+    const int r0 = blockIdx.x * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, 2 * F - 1);
+    const uint8_t * row = base + (size_t) (hits->e[ent].slot - slot_lo) * blob +
+                          (r < F ? (size_t) r * grow : up_off + (size_t) (r - F) * grow);
+    for (int p0 = 0; p0 < n; p0 += 4) {
+        const uint32_t tq = tp >> (4 * p0);
+        float acc[4];
+        bf16_row_dots_n<NT, LPR, USE_F32>(min(4, n - p0), row, E / 32, sub, tq, xf, xh, xstride, acc);
+        if (sub == 0 && r0 < 2 * F) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (p0 + i < n) gu_out[((size_t) ent * kMaxWindow + ((tq >> (4 * i)) & 15)) * 2 * F + r] = acc[i];
+        }
+    }
+}
+
+// In-place exact FP32 SwiGLU: gu[base][0..F) = silu(gu[base][0..F)) * gu[base][F..2F)
+__global__ void moe_act_bf16_k(const HitList * __restrict__ hits, float * __restrict__ gu, int F) {
+    const int ent = blockIdx.x, t = blockIdx.y;
+    if (ent >= hits->n || !(hits->e[ent].mask & (1u << t))) return;
+    float * g = gu + ((size_t) ent * kMaxWindow + t) * 2 * F;
+    const float lim = g_moe_limit;
+    for (int r = threadIdx.x; r < F; r += blockDim.x) {
+        float gv = g[r], uv = g[F + r];
+        if (lim > 0.f) { gv = fminf(gv, lim); uv = fminf(fmaxf(uv, -lim), lim); }
+        g[r] = gv / (1.f + __expf(-gv)) * uv;
+    }
+}
+
+template <int NT, int LPR>
+__global__ void __launch_bounds__(256, 4) moe_down_bf16_k(const HitList * __restrict__ hits, const uint8_t * __restrict__ base,
+                                                          size_t blob, size_t down_off, size_t drow, int F, int E,
+                                                          const float * __restrict__ h_gu, float * __restrict__ part,
+                                                          int slot_lo, int slot_hi) {
+    const int ent = blockIdx.y;
+    if (ent >= hits->n) return;
+    if (hits->e[ent].slot < slot_lo || hits->e[ent].slot >= slot_hi) return;
+    int n;
+    const uint32_t tp = pack_tokens(hits->e[ent].mask, n);
+    constexpr int RPW = 32 / LPR;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int sub = lane % LPR;
+    const int r0 = blockIdx.x * (8 * RPW) + warp * RPW + lane / LPR, r = min(r0, E - 1);
+    const uint8_t * row = base + (size_t) (hits->e[ent].slot - slot_lo) * blob + down_off + (size_t) r * drow;
+    const size_t b0 = (size_t) ent * kMaxWindow;
+    const float * hf = h_gu + b0 * 2 * F;
+    for (int p0 = 0; p0 < n; p0 += 4) {
+        const uint32_t tq = tp >> (4 * p0);
+        float acc[4];
+        bf16_row_dots_n<NT, LPR, true>(min(4, n - p0), row, F / 32, sub, tq, hf, nullptr, 2 * F, acc);
+        if (sub == 0 && r0 < E) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (p0 + i < n) part[(b0 + ((tq >> (4 * i)) & 15)) * E + r] = acc[i];
+        }
+    }
+}
+
+template <int NT>
+static void hits_launch_bf16(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & xq, int T, int k, int E, int F,
+                             cudaStream_t st, int phase) {
+    const int maxent = T * k;
+    if (phase == 0) {
+        const int lpr = NT == 1 ? lpr_for(E / 32) : std::min(8, lpr_for(E / 32));
+        const bool use_f32 = (xq.f != nullptr);
+        const int64_t xstride = use_f32 ? E : xq.cols_pad;
+        auto go = [&]<int LPR>() {
+            constexpr int rows = 8 * (32 / LPR);
+            if (use_f32)
+                moe_gu_bf16_k<NT, LPR, true><<<dim3((2 * F + rows - 1) / rows, maxent), 256, 0, st>>>(
+                    s.hits, d.base, d.blob, d.gate_bytes, d.grow, F, E, xq.f, nullptr, xstride, s.gu, d.slot_lo, d.slot_hi);
+            else
+                moe_gu_bf16_k<NT, LPR, false><<<dim3((2 * F + rows - 1) / rows, maxent), 256, 0, st>>>(
+                    s.hits, d.base, d.blob, d.gate_bytes, d.grow, F, E, nullptr, xq.h, xstride, s.gu, d.slot_lo, d.slot_hi);
+        };
+        switch (lpr) {
+            case 32: go.template operator()<32>(); break;
+            case 16: go.template operator()<16>(); break;
+            case 8: go.template operator()<8>(); break;
+            default: go.template operator()<4>(); break;
+        }
+    }
+    if (phase == 1) moe_act_bf16_k<<<dim3(maxent, T), F <= 1024 ? F : 1024, 0, st>>>(s.hits, s.gu, F);
+    if (phase == 2) {
+        auto dn = [&]<int LPR>() {
+            constexpr int rows = 8 * (32 / LPR);
+            moe_down_bf16_k<NT, LPR><<<dim3((E + rows - 1) / rows, maxent), 256, 0, st>>>(
+                s.hits, d.base, d.blob, d.gate_bytes + d.up_bytes, d.drow, F, E, s.gu, s.part, d.slot_lo, d.slot_hi);
+        };
+        switch (lpr_for(F / 32)) {
+            case 32: dn.template operator()<32>(); break;
+            case 16: dn.template operator()<16>(); break;
+            case 8: dn.template operator()<8>(); break;
+            default: dn.template operator()<4>(); break;
+        }
+    }
+}
+
 void moe_hits(const MoeLayerDesc & d, MoeScratch & s, const ActQ8 & xq, int T, int k, int E, int F, cudaStream_t st,
               int phase, int cold_lo) {
+    if (d.gate_type == QT_BF16 && d.down_type == QT_BF16) {
+        for (int ph = phase < 0 ? 0 : phase; ph <= (phase < 0 ? 2 : phase); ++ph) {
+            if (T == 1) hits_launch_bf16<1>(d, s, xq, T, k, E, F, st, ph);
+            else if (T == 2) hits_launch_bf16<2>(d, s, xq, T, k, E, F, st, ph);
+            else if (T <= 4) hits_launch_bf16<4>(d, s, xq, T, k, E, F, st, ph);
+            else hits_launch_bf16<8>(d, s, xq, T, k, E, F, st, ph);
+        }
+        check_launch("moe_hits_bf16");
+        return;
+    }
     // Coalesced moe_gu_r_k hits 578-709 GB/s on decode windows (most experts have 1-3 tokens); MMA single-pass
     // beats it when every hit expert has >= 5 tokens (zero double-read). Opt-in via BNK_MOE_MMA_MIN.
     static const int mma_min = getenv("BNK_MOE_MMA_MIN") ? atoi(getenv("BNK_MOE_MMA_MIN")) : 0;

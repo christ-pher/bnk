@@ -1945,4 +1945,80 @@ void mdot_sep_mxfp4_4rows(int n, const uint8_t * base, size_t rstride, size_t of
     }
 }
 
+namespace {
+
+inline __m256 bf16_load8(const uint16_t * p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) p)), 16));
+}
+
+template <int NT>
+void bf16_rows(const uint16_t * __restrict w, int n, const float * const * __restrict x, float * __restrict out) {
+    __m256 acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = _mm256_setzero_ps();
+        acc1[t] = _mm256_setzero_ps();
+    }
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        const __m256 w0 = bf16_load8(w + i);
+        const __m256 w1 = bf16_load8(w + i + 8);
+#pragma GCC unroll 4
+        for (int t = 0; t < NT; ++t) {
+            acc0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + i), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x[t] + i + 8), acc1[t]);
+        }
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 w0 = bf16_load8(w + i);
+#pragma GCC unroll 4
+        for (int t = 0; t < NT; ++t) acc0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + i), acc0[t]);
+    }
+    for (int t = 0; t < NT; ++t) out[t] = hsum8(_mm256_add_ps(acc0[t], acc1[t]));
+    for (; i < n; ++i) {
+        const uint32_t bits = (uint32_t) w[i] << 16;
+        float wf;
+        memcpy(&wf, &bits, 4);
+        for (int t = 0; t < NT; ++t) out[t] += wf * x[t][i];
+    }
+}
+
+}  // namespace
+
+void mdot_bf16(int n, const uint16_t * row, const float * const * x, int T, float * s) {
+    for (int t0 = 0; t0 < T; t0 += 4) {
+        const int nt = T - t0 < 4 ? T - t0 : 4;
+        switch (nt) {
+            case 1: bf16_rows<1>(row, n, x + t0, s + t0); break;
+            case 2: bf16_rows<2>(row, n, x + t0, s + t0); break;
+            case 3: bf16_rows<3>(row, n, x + t0, s + t0); break;
+            default: bf16_rows<4>(row, n, x + t0, s + t0); break;
+        }
+    }
+}
+
+void mdot_bf16_4rows(int n, const uint16_t * __restrict base, size_t row_elems, const float * __restrict x,
+                     float * s0, float * s1, float * s2, float * s3) {
+    const uint16_t * r0 = base;
+    const uint16_t * r1 = base + row_elems;
+    const uint16_t * r2 = base + 2 * row_elems;
+    const uint16_t * r3 = base + 3 * row_elems;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(bf16_load8(r0 + i), xv, a0);
+        a1 = _mm256_fmadd_ps(bf16_load8(r1 + i), xv, a1);
+        a2 = _mm256_fmadd_ps(bf16_load8(r2 + i), xv, a2);
+        a3 = _mm256_fmadd_ps(bf16_load8(r3 + i), xv, a3);
+    }
+    float v0 = hsum8(a0), v1 = hsum8(a1), v2 = hsum8(a2), v3 = hsum8(a3);
+    for (; i < n; ++i) {
+        const float xv = x[i];
+        auto f = [](uint16_t u) { uint32_t b = (uint32_t) u << 16; float r; memcpy(&r, &b, 4); return r; };
+        v0 += f(r0[i]) * xv; v1 += f(r1[i]) * xv; v2 += f(r2[i]) * xv; v3 += f(r3[i]) * xv;
+    }
+    *s0 = v0; *s1 = v1; *s2 = v2; *s3 = v3;
+}
+
 }  // namespace bnk

@@ -437,6 +437,31 @@ void Engine::load(const std::string & path, const EngineOptions & opt) {
     for (int d : gpus)
         if (d < 0 || d >= count) throw std::runtime_error("no CUDA device " + std::to_string(d) + " (" + std::to_string(count) + " visible)");
     const std::vector<int> bounds = gpus.size() > 1 ? plan_split(path, opt, gpus) : std::vector<int>{0, -1};
+    // Disjoint VRAM + RAM expert placement: mandatory when full expert weights exceed available host RAM
+    // (e.g. full-precision BF16 Agnes-3.1-Pro: 262.5 GiB experts -> ~72 GiB VRAM + ~190 GiB RAM, zero duplicates).
+    bool disjoint = false;
+    {
+        const int env_dis = env_int("BNK_DISJOINT_EXPERTS", -1);
+        if (env_dis >= 0) {
+            disjoint = env_dis != 0;
+        } else {
+            GgufModel gprobe;
+            gprobe.open(path);
+            size_t exp_bytes = 0;
+            for (const TensorRef & t : gprobe.tensors())
+                if (t.name.find("_exps.weight") != std::string::npos) exp_bytes += t.nbytes;
+            size_t mem_avail = 0;
+            if (FILE * fm = fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (fgets(line, sizeof line, fm)) {
+                    unsigned long long kb = 0;
+                    if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { mem_avail = (size_t) kb * 1024; break; }
+                }
+                fclose(fm);
+            }
+            if (mem_avail > 0 && exp_bytes + (24ull << 30) > mem_avail) disjoint = true;
+        }
+    }
     Engine * s = this, * prev = nullptr;
     for (size_t k = 0; k < gpus.size(); ++k) {
         s->head_ = this;
@@ -444,6 +469,7 @@ void Engine::load(const std::string & path, const EngineOptions & opt) {
         s->l0_ = bounds[k];
         s->l1_ = bounds[k + 1];
         s->last_ = k + 1 == gpus.size();
+        s->disjoint_experts_ = disjoint;
         s->store_ = &own_store_;
         s->cold_store_ = &own_cold_;
         s->cpu_ = &own_cpu_;
@@ -499,6 +525,30 @@ void Engine::load(const std::string & path, const EngineOptions & opt) {
             s = s->next_.get();
         }
     }
+    if (disjoint) {
+        // Every stage already populated its VRAM expert cache straight from the mapped GGUF; build the host store
+        // ONLY for experts not resident in any stage's VRAM (plus spare blobs per layer for adapt_exchange).
+        const Config & c = model_.cfg;
+        std::vector<char> skip((size_t) c.n_layer * c.n_expert, 0);
+        int resident = 0;
+        for (Engine * st = this; st; st = st->next_.get()) {
+            DeviceScope d2(st->dev_);
+            st->cache_.release_init_stage();
+            for (int il = st->l0_; il < st->l1_; ++il)
+                for (int e : st->cache_.slot_experts(il)) {
+                    skip[(size_t) il * c.n_expert + e] = 1;
+                    ++resident;
+                }
+            st->model_.gguf.drop_page_cache();
+        }
+        const int spare = opt.adapt_every > 0 ? std::max(2, env_int("BNK_DISJOINT_SPARE", 2)) : 0;
+        own_store_.build(model_, std::min(opt.cpu_threads, 16), opt.verbose, &skip, spare);
+        own_cpu_.init(model_, own_store_, opt.cpu_threads, true);
+        own_cpu_.set_chunks(8);
+        if (opt.verbose)
+            fprintf(stderr, "bnk: disjoint experts: %d of %d resident in VRAM (no host copy), %d in RAM\n",
+                    resident, c.n_layer * c.n_expert, own_store_.kept());
+    }
     CUDA_CHECK(cudaSetDevice(dev_));
     if (!opt.mmproj.empty()) {
         // the encoder runs on the first stage, its activations borrowed from that GPU's expert cache per image
@@ -548,16 +598,42 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     if (head) {
         layer_routed.assign(model_.cfg.n_layer, 0);
         layer_misses.assign(model_.cfg.n_layer, 0);
-        store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
-        if (!opt.cold_experts.empty()) cold_store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
-        cpu_->init(model_, *store_, opt.cpu_threads);
-        // work claimed in shrinking ranges, not one fixed slice a thread: on this EPYC some cores run intermittently
-        // slower under all-core load and a fixed split waits for them (Q8_0 experts, 24 threads: decode-shaped calls
-        // -9..-13%, 256-token prompt windows -22%, results identical; docs/CEILINGS.md). BNK_CPU_CHUNKS=1: one slice.
-        cpu_->set_chunks(8);
+        if (disjoint_experts_) {
+            store_->layout(model_);
+            if (!opt.cold_experts.empty()) cold_store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
+        } else {
+            store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
+            if (!opt.cold_experts.empty()) cold_store_->build(model_, std::min(opt.cpu_threads, 16), opt.verbose);
+            cpu_->init(model_, *store_, opt.cpu_threads);
+            // work claimed in shrinking ranges, not one fixed slice a thread: on this EPYC some cores run intermittently
+            // slower under all-core load and a fixed split waits for them (Q8_0 experts, 24 threads: decode-shaped calls
+            // -9..-13%, 256-token prompt windows -22%, results identical; docs/CEILINGS.md). BNK_CPU_CHUNKS=1: one slice.
+            cpu_->set_chunks(8);
+        }
     }
 
     const Config & c = model_.cfg;
+    if (c.rope_yarn_orig_ctx > 0 && c.rope_yarn_factor > 1.f && c.n_rot > 0) {
+        const int half = c.n_rot / 2;
+        std::vector<float> inv(half);
+        auto cd = [&](double rot) {
+            return c.n_rot * std::log((double) c.rope_yarn_orig_ctx / (rot * 2.0 * M_PI)) / (2.0 * std::log((double) c.rope_base));
+        };
+        const int low = std::max((int) std::floor(cd(c.rope_yarn_beta_fast)), 0);
+        const int high = std::min((int) std::ceil(cd(c.rope_yarn_beta_slow)), c.n_rot - 1);
+        for (int i = 0; i < half; ++i) {
+            const double base_f = std::pow((double) c.rope_base, -2.0 * i / c.n_rot);
+            double ramp = ((double) i - low) / std::max((double) (high - low), 1e-3);
+            ramp = std::min(1.0, std::max(0.0, ramp));
+            const double smooth = 1.0 - ramp;
+            inv[i] = (float) (base_f / c.rope_yarn_factor * (1.0 - smooth) + base_f * smooth);
+        }
+        yarn_inv_freq_.alloc(half);
+        CUDA_CHECK(cudaMemcpy(yarn_inv_freq_.p, inv.data(), (size_t) half * 4, cudaMemcpyHostToDevice));
+        if (opt.verbose && head)
+            fprintf(stderr, "bnk: YaRN RoPE enabled (factor %.1f, orig_ctx %d, mscale %.4f, n_rot %d)\n",
+                    c.rope_yarn_factor, c.rope_yarn_orig_ctx, c.rope_yarn_mscale, c.n_rot);
+    }
     const int W = kMaxWindow, E = c.n_embd, HC = c.hc_dim();
     x_.alloc(W * E); res_.alloc(W * HC); xn_.alloc(W * HC); lo_.alloc(W * c.hc_rank);
     gpre_.alloc(W * HC); mixed_.alloc(W * E); inj_.alloc(W * c.hc); out_.alloc(W * E);
@@ -579,7 +655,7 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     acth_.alloc(W * maxcols);
     act_.q = actq_; act_.d = actd_; act_.s = acts_; act_.h = acth_;
     mixq_.alloc(W * E + 64); mixd_.alloc(W * E / 32 + 8); mixs_.alloc(W * E / 16 + 16); mixh_.alloc(W * E + 64);
-    mixact_.q = mixq_; mixact_.d = mixd_; mixact_.s = mixs_; mixact_.h = mixh_;
+    mixact_.q = mixq_; mixact_.d = mixd_; mixact_.s = mixs_; mixact_.h = mixh_; mixact_.f = mixed_.p;
 
     // MoE scratch
     const int F = c.n_ff_exp;
@@ -675,7 +751,7 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
                         "recurrent state %.2f GiB, %d CPU expert threads%s\n",
                 first() && last_ ? "" : ("layers " + std::to_string(l0_) + "-" + std::to_string(l1_ - 1) + ": ").c_str(),
                 opt.max_ctx, kv_cell_bytes / 1024.0, opt.kv_mode_eff() ? (std::string(kv_mode_name(opt.kv_mode_eff())) + " ").c_str() : "", (double) kv_cell_bytes * opt.max_ctx / 1073741824.0,
-                state_bytes / 1073741824.0, cpu_->threads(),
+                state_bytes / 1073741824.0, disjoint_experts_ ? opt.cpu_threads : cpu_->threads(),
                 seqs_.size() > 1 ? (", " + std::to_string(seqs_.size()) + " conversation slots").c_str() : "");
 
     if (const char * rl = getenv("BNK_ROUTE_LOG")) {
@@ -691,10 +767,19 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     // NVFP4 experts carry their global scales outside the blocks; only the tensor-core prompt path applies them
     // (the cuBLAS path's fp16 copies of the unscaled weights would overflow)
     for (const auto & L : model_.layers)
-        if (L.exp_scales.gate && !pf_tc_) { fprintf(stderr, "bnk: NVFP4 experts: BNK_PF_TC=0 ignored\n"); pf_tc_ = true; break; }
+        if ((L.exp_scales.gate || L.gate_type == GGML_TYPE_BF16) && !pf_tc_) {
+            fprintf(stderr, "bnk: %s experts: BNK_PF_TC=0 ignored\n", L.gate_type == GGML_TYPE_BF16 ? "BF16" : "NVFP4");
+            pf_tc_ = true;
+            break;
+        }
     pf_base_ = opt.prefill_chunk;
-    pf_small_ = std::min(opt.prefill_chunk, std::max(64, opt.prefill_small));
-    pf_big_ = std::max(opt.prefill_chunk, opt.prefill_chunk_max);
+    pf_small_ = disjoint_experts_ ? pf_base_ : std::min(opt.prefill_chunk, std::max(64, opt.prefill_small));
+    pf_big_ = disjoint_experts_ ? pf_base_ : std::max(opt.prefill_chunk, opt.prefill_chunk_max);
+    if (disjoint_experts_) {
+        // Keep staging bounded in disjoint mode so prefill never borrows/shrinks VRAM-only resident experts.
+        const int cap_mib = env_int("BNK_DISJOINT_STAGE_MIB", 512);
+        if (opt_.stage_small_mib > cap_mib) opt_.stage_small_mib = cap_mib;
+    }
     if (opt.prefill_chunk > 0) {
         prefill_alloc(pf_big_);
         pf_arena_.reserve(prefill_arena_bytes(pf_big_), &budget_, "prompt buffers", true, vmem_bulk_piece());
@@ -715,20 +800,29 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
     const size_t reserve = (size_t) (opt.vram_reserve_gib * 1073741824.0);
     budget_.set_limit(free_b > reserve ? free_b - reserve : 0);
     budget_.set_reserve(reserve);
-    budget_.reclaim = [this](size_t need) { return cache_ready_ ? cache_.shrink(need, st_) : (size_t) 0; };
+    if (!disjoint_experts_)
+        budget_.reclaim = [this](size_t need) { return cache_ready_ ? cache_.shrink(need, st_) : (size_t) 0; };
     ensure_ctx_here(std::min(opt.max_ctx, kCtxBaseline));
     if (opt.prefill_chunk > 0) prefill_layout(pf_small_);
     Ranking rank = load_ranking(opt.profile, c.n_layer, c.n_expert);
     bool warm = false;
     if (rank.empty() && !opt.counts_out.empty()) rank = warm_ranking(opt.counts_out, c.n_layer, c.n_expert, &warm);
     if (opt.verbose && head) fprintf(stderr, "bnk: expert ranking: %s\n", rank.empty() ? "none (uniform)" : warm ? "the last run's resident set, then the counts" : "loaded");
-    const size_t avail = budget_.free();
+    size_t avail = budget_.free();
+    if (disjoint_experts_) {
+        // Reserve headroom for full --ctx KV growth + forward graphs so disjoint mode never needs cache_.shrink().
+        const int extra_ctx = std::max(0, opt.max_ctx - kCtxBaseline);
+        const size_t kv_extra = (size_t) extra_ctx * kv_cell_bytes * (size_t) std::max(1, opt.slots);
+        const size_t graph_headroom = 512ull << 20;
+        const size_t hold = kv_extra + graph_headroom;
+        avail = avail > hold ? avail - hold : 0;
+    }
     size_t budget = avail;
     if (opt.expert_cache_gib >= 0) budget = std::min(budget, (size_t) (opt.expert_cache_gib * 1073741824.0));
     if (opt.prefill_chunk > 0) {
         // the expert stage kept between prompts (two of them) depends on how many experts each layer leaves
         // outside the cache: iterate to a fixed point
-        const size_t small = (size_t) opt.stage_small_mib << 20;
+        const size_t small = (size_t) opt_.stage_small_mib << 20;
         for (int it = 0; it < 6; ++it) {
             const auto slots = ExpertCache::plan(model_, *store_, budget, rank, l0_, l1_);
             size_t need = 0;
@@ -1090,7 +1184,7 @@ void Engine::rebalance_here() {
     // only on the requests, not on how many decode forwards ran since
     static const bool grow_async = env_int("BNK_GROW_ASYNC", 1) != 0 && opt_.adapt_every > 0;
     const double b2 = now_ms();
-    if (room > 0) {
+    if (!disjoint_experts_ && room > 0) {
         if (grow_async) cache_.grow_async(room, st_);
         else cache_.grow(room, st_);
     }
@@ -2399,6 +2493,7 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
 
 void Engine::fwd_launch(cudaEvent_t after) {
     DeviceScope ds(dev_);
+    if (disjoint_experts_) cache_.wait_exchanges(st_);
     if (after) CUDA_CHECK(cudaStreamWaitEvent(st_, after, 0));   // the previous stage's residual rows
     CUDA_CHECK(cudaEventRecord(ev_t0_, st_));
     if (fwd_graph_) {
@@ -2565,9 +2660,11 @@ void Engine::fwd_end() {
     // slots a prompt gave back (grow_async) are filled first, a batch a forward; the adaptive swaps wait for them
     // skip adapt() when 100% of this stage's experts are already resident (avoids D2H+sync and ~60 MiB swap_stage_)
     const int total_exp = (l1_ - l0_) * model_.cfg.n_expert;
-    if (cache_.has_empty()) cache_.fill_empty(st_, std::max(1, opt_.adapt_swaps));
-    else if (opt_.adapt_every > 0 && cache_.resident() < total_exp && ++fwd_count_ % opt_.adapt_every == 0)
-        cache_.adapt(counts_, st_, opt_.adapt_swaps);
+    if (!disjoint_experts_ && cache_.has_empty()) cache_.fill_empty(st_, std::max(1, opt_.adapt_swaps));
+    else if (opt_.adapt_every > 0 && cache_.resident() < total_exp && ++fwd_count_ % opt_.adapt_every == 0) {
+        if (disjoint_experts_) cache_.adapt_exchange(counts_, st_, opt_.adapt_swaps, *store_);
+        else cache_.adapt(counts_, st_, opt_.adapt_swaps);
+    }
 }
 
 // The MTP layer's K/V for rows just processed: each row pairs with the token after it; the last row waits
@@ -2799,7 +2896,7 @@ void Engine::prefill(const std::vector<int32_t> & tokens) {
         pt_lay = now_ms();
         for (Engine * s = this; s; s = s->next_.get()) {
             DeviceScope d2(s->dev_);
-            s->pf_full_ = n >= opt_.stage_full_min || std::min(lay, n) >= opt_.prefetch_min;
+            s->pf_full_ = !s->disjoint_experts_ && (n >= opt_.stage_full_min || std::min(lay, n) >= opt_.prefetch_min);
             s->staging_fit();
             if (opt_.prefill_selective) s->pf_.prefetch_used.assign(model_.cfg.n_layer, {});
         }

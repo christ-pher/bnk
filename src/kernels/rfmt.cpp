@@ -42,6 +42,7 @@ RLayout r_layout(int fmt, int64_t cols) {
         case F_Q2_0: sz[0] = 8 * n; sz[1] = 2 * (cols / 64); break;
         case F_MXFP4: sz[0] = 16 * n; sz[1] = n; break;
         case F_NVFP4: case F_NVFP4_16: sz[0] = 16 * n; sz[1] = 2 * n; break;
+        case F_BF16: sz[0] = 64 * n; break;
         default: throw std::runtime_error("R layout: unsupported format");
     }
     uint32_t * offs[5] = {&L.off_a, &L.off_b, &L.off_c, &L.off_d, &L.off_e};

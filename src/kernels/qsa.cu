@@ -40,9 +40,8 @@ __device__ __forceinline__ float qsa_rope(const float * x, int i, int n_rot, flo
     if (i >= n_rot) return x[i];
     const int half = n_rot / 2;
     const int p = i < half ? i : i - half;
-    const float theta = mrope_pos(mr, cell, p) * powf(base, -2.f * p / n_rot);
     float sn, cs;
-    sincosf(theta, &sn, &cs);
+    mrope_sincos(mr, cell, p, n_rot, base, sn, cs);
     return i < half ? x[i] * cs - x[i + half] * sn : x[i] * cs + x[i - half] * sn;
 }
 

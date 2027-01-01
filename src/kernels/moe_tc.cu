@@ -31,19 +31,32 @@ constexpr int kTcRows = 8 * kTcWarps;   // rows per row group of a block
 // a row's sub-block as A fragments: R-layout rows (tables in shared memory when the format has them) or ggml rows
 template <int FMT, bool RL>
 __device__ __forceinline__ void tc_weights(const uint8_t * row, const ROff & o, int sb, uint32_t (&w)[16]) {
-    if constexpr (FMT == QT_MXFP4 && RL) {
+    if constexpr (FMT == QT_BF16) {
+        const uint4 * wp = (const uint4 *) (row + (size_t) sb * 64);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint4 v = __ldg(wp + i);
+            const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float f0 = __uint_as_float(u[j] << 16);
+                const float f1 = __uint_as_float(u[j] & 0xFFFF0000u);
+                w[4 * i + j] = h2u(__floats2half2_rn(sat_h(f0), sat_h(f1)));
+            }
+        }
+    } else if constexpr (FMT == QT_MXFP4 && RL) {
         const uint4 q = __ldg((const uint4 *) (row + o.a + 16 * sb));
         const uint32_t e = (uint32_t) __ldg(row + o.b + sb);
         mma_weights_mxfp4_raw(q, e, w);
-        return;
-    }
-    Unpacked u;
-    if constexpr (RL) {
-        unpack_sm<FMT>(row, o, sb, u);
-        mma_weights_u<RT<FMT>::HAS_MIN>(u, w);
     } else {
-        unpack_sub<FMT>(row, sb, u);
-        mma_weights_u<QTraits<FMT>::HAS_MIN>(u, w);
+        Unpacked u;
+        if constexpr (RL) {
+            unpack_sm<FMT>(row, o, sb, u);
+            mma_weights_u<RT<FMT>::HAS_MIN>(u, w);
+        } else {
+            unpack_sub<FMT>(row, sb, u);
+            mma_weights_u<QTraits<FMT>::HAS_MIN>(u, w);
+        }
     }
 }
 
@@ -62,14 +75,17 @@ template <> struct RFields<QT_IQ2_XS> { static constexpr int A = 8, B = 1; };
 template <> struct RFields<QT_IQ3_XXS> { static constexpr int A = 8, B = 4; };
 template <> struct RFields<QT_IQ3_S> { static constexpr int A = 8, B = 4; };
 template <> struct RFields<QT_Q2_0> { static constexpr int A = 8, B = 1; };
+template <> struct RFields<QT_BF16> { static constexpr int A = 64, B = 0; };
 
 template <int FMT, bool RL>
 __device__ __forceinline__ void tc_prefetch(const uint8_t * row, const ROff & o, int sb) {
     if constexpr (RL) {
         const uint8_t * a = row + o.a + (size_t) RFields<FMT>::A * sb;
-        const uint8_t * b = row + o.b + (size_t) RFields<FMT>::B * sb;
         asm volatile("prefetch.global.L1 [%0];" ::"l"(a));
-        asm volatile("prefetch.global.L1 [%0];" ::"l"(b));
+        if constexpr (RFields<FMT>::B > 0) {
+            const uint8_t * b = row + o.b + (size_t) RFields<FMT>::B * sb;
+            asm volatile("prefetch.global.L1 [%0];" ::"l"(b));
+        }
     }
 }
 
@@ -99,7 +115,7 @@ __global__ void __launch_bounds__(kTcThreads, Tile == kTcNarrowTile ? 2 : 1) moe
     const int p0 = it.p0 + bk.t0;                   // the tile's first pair
     const int n = min(Tile, it.n - bk.t0);       // its tokens
     const int ngrp = (n + 7) >> 3;                  // token groups of 8
-    if constexpr (RL) rt_tables_load<FMT>();        // (synchronized below, before the first unpack)
+    if constexpr (RL && FMT != QT_BF16) rt_tables_load<FMT>();        // (synchronized below, before the first unpack)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qp = (lane >> 2) & 3, j = (lane & 3) | ((lane >> 4) << 2);   // quad pair; row / token within it
     const uint8_t * rowp[2];
@@ -276,6 +292,11 @@ void moe_tc_gu_tile(const TcItem * items, const TcBlock * blocks, int nblocks, c
     const ROff go{d.go[0], d.go[1], d.go[2], d.go[3], d.go[4]};
     const dim3 grid(nblocks, F / kTcRows);
     if (d.rlay) {
+        if (d.gate_type == QT_BF16) {
+            moe_tc_k<QT_BF16, true, true><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
+            check_launch("moe_tc_gu");
+            return;
+        }
         auto f = [&]<int FMT>() {
             if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
                 if (tile == kTcNarrowTile) {
@@ -308,7 +329,8 @@ void moe_tc_gu_tile(const TcItem * items, const TcBlock * blocks, int nblocks, c
             }
             moe_tc_k<FMT, false, true><<<grid, kTcThreads, 0, st>>>(items, blocks, d.gate_bytes, d.grow, F, E, x, ldx, perm, h, F, go, d.scales);
         };
-        if (d.gate_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
+        if (d.gate_type == QT_BF16) f.template operator()<QT_BF16>();
+        else if (d.gate_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
         else BNK_DISPATCH_DP4A(d.gate_type, f);
     }
     check_launch("moe_tc_gu");
@@ -327,6 +349,11 @@ void moe_tc_down_tile(const TcItem * items, const TcBlock * blocks, int nblocks,
     const size_t off = d.gate_bytes + d.up_bytes;
     const dim3 grid(nblocks, E / (2 * kTcRows));
     if (d.rlay) {
+        if (d.down_type == QT_BF16) {
+            moe_tc_k<QT_BF16, true, false><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
+            check_launch("moe_tc_down");
+            return;
+        }
         auto f = [&]<int FMT>() {
             if constexpr (FMT == QT_IQ2_XXS || FMT == QT_IQ2_XS || FMT == QT_IQ2_S || FMT == QT_MXFP4) {
                 if (tile == kTcNarrowTile) {
@@ -359,7 +386,8 @@ void moe_tc_down_tile(const TcItem * items, const TcBlock * blocks, int nblocks,
             }
             moe_tc_k<FMT, false, false><<<grid, kTcThreads, 0, st>>>(items, blocks, off, d.drow, E, F, h, F, nullptr, D, E, dof, d.scales);
         };
-        if (d.down_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
+        if (d.down_type == QT_BF16) f.template operator()<QT_BF16>();
+        else if (d.down_type == QT_MXFP4) f.template operator()<QT_MXFP4>();
         else BNK_DISPATCH_DP4A(d.down_type, f);
     }
     check_launch("moe_tc_down");

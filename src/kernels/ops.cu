@@ -707,9 +707,8 @@ __global__ void attn_prep_k(const float * qfull, const float * k, const float * 
     const int half_rot = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half_rot ? i : i - half_rot;
-        const float theta = mrope_pos(mr, pos0 + t, p) * powf(base, -2.f * p / n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        mrope_sincos(mr, pos0 + t, p, n_rot, base, sn, cs);
         r = i < half_rot ? buf[i] * cs - buf[i + half_rot] * sn : buf[i] * cs + buf[i - half_rot] * sn;
     }
     if (isq) {
@@ -750,9 +749,8 @@ __global__ void attn_prep_bnkv_k(const float * qfull, float * k, const float * q
     const int half_rot = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half_rot ? i : i - half_rot;
-        const float theta = mrope_pos(mr, pos0 + t, p) * powf(base, -2.f * p / n_rot);
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        mrope_sincos(mr, pos0 + t, p, n_rot, base, sn, cs);
         r = i < half_rot ? buf[i] * cs - buf[i + half_rot] * sn : buf[i] * cs + buf[i - half_rot] * sn;
     }
     if (isq) q[((int64_t) t * H + h) * D + i] = r;

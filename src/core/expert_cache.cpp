@@ -152,12 +152,32 @@ void ExpertCache::fill(int il, const std::vector<int> & slots, const std::vector
     const bool direct_rlay = st_->is_rlay(il);
     std::vector<uint8_t *> dst(slots.size());
     for (size_t i = 0; i < slots.size(); ++i) dst[i] = layer_base_[il] + (size_t) slots[i] * sb_[il];
-    // Fast path: host store already holds R-layout blobs -> direct PCIe DMA straight into cache slots
+    // Fast path: host store already holds R-layout blobs -> direct PCIe DMA straight into cache slots;
+    // identity BF16 rows without a host copy also copy straight from the mapped file with zero repack.
+    const bool direct_bf16 = (L.gate_type == GGML_TYPE_BF16 && L.up_type == GGML_TYPE_BF16 && L.down_type == GGML_TYPE_BF16);
     std::vector<size_t> staged_idx;
     if (direct_rlay) {
+        if (direct_bf16 && fast_read()) {
+            std::vector<std::pair<const void *, size_t>> ranges;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const int e = experts[i];
+                if (!st_->blob(il, e)) {
+                    ranges.push_back({L.gate_src + (size_t) e * L.gate_bytes, L.gate_bytes});
+                    ranges.push_back({L.up_src + (size_t) e * L.up_bytes, L.up_bytes});
+                    ranges.push_back({L.down_src + (size_t) e * L.down_bytes, L.down_bytes});
+                }
+            }
+            if (!ranges.empty()) prefetch_mapped(ranges, 8);
+        }
         for (size_t i = 0; i < slots.size(); ++i) {
             if (const uint8_t * src = st_->blob(il, experts[i])) {
                 CUDA_CHECK(cudaMemcpyAsync(dst[i], src, sb_[il], cudaMemcpyHostToDevice, s));
+            } else if (direct_bf16) {
+                const int e = experts[i];
+                CUDA_CHECK(cudaMemcpyAsync(dst[i], L.gate_src + (size_t) e * L.gate_bytes, L.gate_bytes, cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(dst[i] + L.gate_bytes, L.up_src + (size_t) e * L.up_bytes, L.up_bytes, cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(dst[i] + L.gate_bytes + L.up_bytes, L.down_src + (size_t) e * L.down_bytes, L.down_bytes,
+                                           cudaMemcpyHostToDevice, s));
             } else {
                 staged_idx.push_back(i);
             }
@@ -825,9 +845,12 @@ void ExpertCache::init(const Model & m, const ExpertStore & st, size_t budget, R
         if (!st.is_rlay(l)) { all_rlay_ = false; need_stage = true; }
     }
     if (!need_stage) {
-        for (int l = l0_; l < l1_ && !need_stage; ++l)
+        for (int l = l0_; l < l1_ && !need_stage; ++l) {
+            const LayerWeights & Lw = m.layers[l];
+            if (Lw.gate_type == GGML_TYPE_BF16 && Lw.up_type == GGML_TYPE_BF16 && Lw.down_type == GGML_TYPE_BF16) continue;
             for (int e = 0; e < n_expert_; ++e)
                 if (!st.blob(l, e)) { need_stage = true; break; }
+        }
     }
     if (need_stage && stage_bytes_ > 0) {
         const size_t stage_mem = stage_bytes_ * (size_t) stage_n_;
