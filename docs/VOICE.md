@@ -94,6 +94,10 @@ clone):
 - Pass `--no-delegation` to keep delegations in preview-only mode, or `./voice.sh --upstream --web` to run
   upstream `gguf/run.py` directly.
 
+For building an application client or handing off integration specs to another coding agent, see
+**[`docs/VOICE-INTEGRATION-GUIDE.md`](VOICE-INTEGRATION-GUIDE.md)** (complete HTTP/WebSocket wire protocol,
+16 kHz / 24 kHz audio framing, mandatory `playback` acknowledgments, and custom app delegation hooks).
+
 ## Environment variables
 
 | Variable | Default | Purpose |

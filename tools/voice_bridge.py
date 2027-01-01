@@ -384,6 +384,25 @@ async def serve_voice_web(args, tokenizer, model, talker, backend_label: str) ->
                 elif kind == "input_settings":
                     gate.configure(_silence_cfg(msg))
                     await self.send("input_settings", settings=gate.snapshot())
+                elif kind == "inject_task_result":
+                    tid = str(msg.get("task_id") or uuid.uuid4().hex)
+                    goal = str(msg.get("goal") or "")
+                    result = str(msg.get("result") or "")
+                    status = "failed" if msg.get("status") == "failed" else "completed"
+                    self.injections.append(format_delegation_injection(tid, goal, result, status=status))
+                    await self.send(
+                        "task",
+                        task=dict(
+                            task_id=tid,
+                            revision=int(msg.get("revision") or 1),
+                            status=status,
+                            goal=goal,
+                            backend_model=str(msg.get("backend_model") or "app"),
+                            foreground_summary=result[:1200],
+                            result=result,
+                            message="Completed" if status == "completed" else "Failed",
+                        ),
+                    )
                 elif kind != "ping":
                     raise ValueError("Unsupported control")
 
