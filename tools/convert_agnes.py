@@ -587,7 +587,7 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
             add(f"{b}attn_output.weight", f"{p}self_attn.o_proj.weight", GGML_BF16, "bf16")
             add(f"{b}attn_q_norm.weight", f"{p}self_attn.q_norm.weight", GGML_F32, "norm_p1")
             add(f"{b}attn_k_norm.weight", f"{p}self_attn.k_norm.weight", GGML_F32, "norm_p1")
-            idx_q_rows = tc["indexer_num_heads"] * tc["indexer_head_dim"]
+            idx_q_rows = tc["indexer_n_heads"] * tc["indexer_head_dim"]
             idx_k_rows = tc["indexer_head_dim"]
             add(f"{b}indexer.q_proj.weight", f"{p}self_attn.indexer.index_qk_proj.weight", GGML_BF16, "idx_q", [E, idx_q_rows])
             add(f"{b}indexer.k_proj.weight", f"{p}self_attn.indexer.index_qk_proj.weight", GGML_BF16, "idx_k", [E, idx_k_rows])
@@ -655,10 +655,10 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
         elif kind == "norm_p1":
             data = np.ascontiguousarray(to_f32(arr) + 1.0, dtype=np.float32).tobytes()
         elif kind == "idx_q":
-            q_rows = tc["indexer_num_heads"] * tc["indexer_head_dim"]
+            q_rows = tc["indexer_n_heads"] * tc["indexer_head_dim"]
             data = as_bf16_bytes(arr[:q_rows, :])
         elif kind == "idx_k":
-            q_rows = tc["indexer_num_heads"] * tc["indexer_head_dim"]
+            q_rows = tc["indexer_n_heads"] * tc["indexer_head_dim"]
             data = as_bf16_bytes(arr[q_rows:, :])
         elif kind == "gdn_qkv":
             out = np.array(arr, copy=True)
@@ -757,7 +757,7 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
             w.add_u32(f"{A}.full_attention_interval", tc["full_attention_interval"])
             w.add_u32(f"{A}.hyper_connection.count", tc["hc_count"])
             w.add_u32(f"{A}.hyper_connection.low_rank", tc["hc_lowrank"])
-            w.add_u32(f"{A}.attention.indexer.head_count", tc["indexer_num_heads"])
+            w.add_u32(f"{A}.attention.indexer.head_count", tc["indexer_n_heads"])
             w.add_u32(f"{A}.attention.indexer.key_length", tc["indexer_head_dim"])
             w.add_u32(f"{A}.attention.indexer.top_k", tc["indexer_budget"])
             ratios = [tc["indexer_compress_ratio"] if ((il + 1) % tc["full_attention_interval"] == 0) else 0 for il in range(n_layer)]
