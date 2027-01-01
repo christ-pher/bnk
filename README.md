@@ -241,7 +241,7 @@ Questions and bug reports: [GitHub issues](https://github.com/christ-pher/bnk/is
 | `docs/INKLING-PLAN.md`, `DENSE.md`, `DEEPSEEK.md`, `DSPARK.md`, `NEMOCHONK.md`, `MUSE.md` | the other five engines and DeepSeek's drafter |
 | `docs/BNKV.md`, `bnkv/` | universal `bnkv` KV-cache compression (PR-DREA / zero-host E8-DSO) and standalone MIT library |
 | `docs/TOKS.md` | native AVX2 `toks` tokenization across all model families |
-| `docs/VISION.md`, `ABLIT-HOTLOAD.md`, `RESPONSES-API.md`, `SECURITY.md`, `NVFP4.md`, `EXPERT-MIX.md`, `LORA.md`, `SERVICE.md` | images, hot-loadable abliteration, Responses API, API keys, NVFP4, mixed experts, LoRA, systemd service |
+| `docs/VISION.md`, `VOICE.md`, `ABLIT-HOTLOAD.md`, `RESPONSES-API.md`, `SECURITY.md`, `NVFP4.md`, `EXPERT-MIX.md`, `LORA.md`, `SERVICE.md` | images, 2+1 voice split (`LLaDA3.0-Live`), hot-loadable abliteration, Responses API, API keys, NVFP4, mixed experts, LoRA, systemd service |
 
 Repository: `src/` the engines and kernels (`core`, `kernels`, `cpu`, `engine` for Flash-Next / Qwen4, `dense`,
 `deepseek`, `inkling`, `chonk`, `muse`, `vision`, `server`), `serve/` the HTTP server and dashboard, `configs/` the
