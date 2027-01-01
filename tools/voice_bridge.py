@@ -145,7 +145,7 @@ def is_allowed_host(host: str | None, port: int, bind_host: str, public_origins:
         hostname = host.rsplit(":", 1)[0].strip("[]") if ":" in host and not host.endswith("]") else host.strip("[]")
         try:
             ip = ipaddress.ip_address(hostname)
-            return ip.is_private or ip.is_loopback or ip.is_link_local
+            return not ip.is_global   # allows RFC1918 LAN, loopback, link-local, and 100.64.0.0/10 Tailscale CGNAT
         except ValueError:
             return hostname.endswith(".local") or hostname.endswith(".ts.net")
     return False

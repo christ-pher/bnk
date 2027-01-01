@@ -54,6 +54,8 @@ def main():
     assert voice_bridge.is_allowed_host("localhost:18884", 18884, "127.0.0.1", set())
     assert not voice_bridge.is_allowed_host("192.168.1.50:18884", 18884, "127.0.0.1", set())
     assert voice_bridge.is_allowed_host("192.168.1.50:18884", 18884, "0.0.0.0", set())
+    assert voice_bridge.is_allowed_host("10.0.75.254:18884", 18884, "0.0.0.0", set())
+    assert voice_bridge.is_allowed_host("100.67.0.21:18884", 18884, "0.0.0.0", set())
     assert voice_bridge.is_allowed_host("voice.example.com", 18884, "0.0.0.0", {"voice.example.com"})
     assert not voice_bridge.is_allowed_host("evil.example.com", 18884, "0.0.0.0", {"voice.example.com"})
     assert voice_bridge.is_allowed_origin("http://127.0.0.1:18884", "127.0.0.1:18884", set())

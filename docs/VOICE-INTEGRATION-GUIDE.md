@@ -261,8 +261,19 @@ function handleAudioPacket(packet, audioCtx, ws) {
 
 ### 4. Host / Origin Guard on the Voice Bridge
 `tools/voice_bridge.py` validates `Host` and WebSocket `Origin`:
-- `localhost`, `127.0.0.1`, private LAN IPs (`10.x`, `172.16-31.x`, `192.168.x`), `.local`, and `.ts.net` (Tailscale) are allowed automatically when bound to `0.0.0.0`.
+- `localhost`, `127.0.0.1`, private LAN IPs (`10.x`, `172.16-31.x`, `192.168.x`), Tailscale CGNAT IPs (`100.64.0.0/10`), `.local`, and `.ts.net` (Tailscale) are allowed automatically when bound to `0.0.0.0`.
+- Native clients (e.g. iOS `URLSessionWebSocketTask`, Python/Node backend proxies) that omit the `Origin` header are accepted automatically.
 - For any custom domain (e.g. behind Cloudflare Tunnel / Nginx / Caddy), either pass `--public-origin voice.mydomain.com` to `run-2plus1.sh` / `voice.sh`, OR have your app's reverse proxy rewrite `Host: 127.0.0.1:18884` and `Origin: http://127.0.0.1:18884`.
+
+### 5. Native iOS App + Agent VM Topology (Recommended)
+For an iOS app whose agent backend runs on a VM in the same LAN (`10.0.75.0/24`) or Tailscale tailnet:
+- **Network reachability on this host:** Both services bind to `0.0.0.0` (LAN **`10.0.75.254`**, Tailscale **`100.67.0.21`**):
+  - `bnk` LLM API: `http://10.0.75.254:8080/v1` (or `http://100.67.0.21:8080/v1`)
+  - Voice Bridge: `http://10.0.75.254:18884` / `ws://10.0.75.254:18884/api/conversation` (or `100.67.0.21:18884`)
+- **Recommended architecture (iOS → Agent VM → GPU host):**
+  - Have the iOS app connect over **WSS/HTTPS** to your existing Agent VM (which already handles auth, TLS, and tool access for your iOS app), and have the Agent VM proxy the WebSocket to `ws://10.0.75.254:18884/api/conversation` (using `"delegation_mode": "preview"` if your VM agents should execute delegated tasks with your own tools and send `inject_task_result` back into the call, or `"delegation_mode": "execute"` to let `voice_bridge.py` call `bnk` directly).
+  - **Direct from iOS (LAN/Tailscale):** Native iOS (`AVAudioEngine` + `URLSessionWebSocketTask`) does **not** have the browser HTTPS-only mic restriction—just allow local networking / ATS exception for `ws://10.0.75.254:18884` (or expose over Tailscale Serve `wss://<host>.ts.net` for clean TLS).
+  - **iOS audio setup (`AVAudioSession`):** Use `.playAndRecord` with mode **`.voiceChat`** (enables hardware acoustic echo cancellation so speaker playback doesn't trigger false `model_listen` barge-in!), capture/resample to **16 kHz mono Float32** (`6,400` samples = `25,600` bytes every 400 ms), and schedule incoming **24 kHz mono Float32** `AVAudioPCMBuffer`s on an `AVAudioPlayerNode`, sending `{"type": "playback", ...}` in each buffer's `.dataPlayedBack` completion callback.
 
 ---
 
