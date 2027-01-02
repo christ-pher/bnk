@@ -28,10 +28,14 @@ Key architecture transforms matching bnk's qwen4exp engine:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import hashlib
 import json
 import math
+import mmap
 import os
 import struct
+import subprocess
 import sys
 import time
 from typing import Any
@@ -47,8 +51,8 @@ ALIGN = 32
 T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL, T_STR, T_ARR, T_U64, T_I64, T_F64 = range(13)
 
 # GGML tensor types
-GGML_F32, GGML_F16, GGML_BF16 = 0, 1, 30
-ELEM_BYTES = {GGML_F32: 4, GGML_F16: 2, GGML_BF16: 2}
+GGML_F32, GGML_F16, GGML_Q8_0, GGML_BF16 = 0, 1, 8, 30
+BLOCK = {GGML_F32: (1, 4), GGML_F16: (1, 2), GGML_Q8_0: (32, 34), GGML_BF16: (1, 2)}
 
 # Token types
 TT_NORMAL, TT_UNKNOWN, TT_CONTROL, TT_USER_DEFINED, TT_UNUSED = 1, 2, 3, 4, 5
@@ -82,8 +86,24 @@ class SafetensorsShard:
 
     def close(self) -> None:
         if self._mm is not None:
+            try:
+                self._mm._mmap.madvise(mmap.MADV_DONTNEED)
+            except Exception:
+                pass
+            try:
+                os.posix_fadvise(self._mm._mmap.fileno() if hasattr(self._mm._mmap, "fileno") else -1, 0, 0, os.POSIX_FADV_DONTNEED)
+            except Exception:
+                pass
             self._mm._mmap.close()
             self._mm = None
+            try:
+                fd = os.open(self.path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
 
     def meta(self, name: str) -> dict[str, Any]:
         return self.header[name]
@@ -158,6 +178,143 @@ def as_f32_bytes(a: np.ndarray) -> bytes:
     return np.ascontiguousarray(to_f32(a), dtype=np.float32).tobytes()
 
 
+# ---------------------------------------------------------------- fast bit-exact ggml Q8_0 quantizer
+_Q8_C_SRC = r"""
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#ifdef __F16C__
+#include <immintrin.h>
+#endif
+
+static inline uint16_t f32_to_f16_rne(float f) {
+#ifdef __F16C__
+    return (uint16_t) _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT);
+#else
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t) (14 - exp);
+        uint32_t round_bit = 1u << (shift - 1);
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t res = mant >> shift;
+        if (rem > round_bit || (rem == round_bit && (res & 1u))) res++;
+        return (uint16_t) (sign | res);
+    }
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+    uint32_t rem = mant & 0x1FFFu;
+    uint32_t res = mant >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) {
+        res++;
+        if (res == 0x400u) { res = 0; exp++; if (exp >= 31) return (uint16_t) (sign | 0x7C00u); }
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | res);
+#endif
+}
+
+extern "C" void quantize_bf16_to_q8_0(const uint16_t * src, uint8_t * dst, int64_t n_blocks, int n_threads) {
+    #pragma omp parallel for schedule(static) num_threads(n_threads)
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const uint16_t * sp = src + b * 32;
+        float vals[32];
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            uint32_t u = ((uint32_t) sp[j]) << 16;
+            float v;
+            memcpy(&v, &u, 4);
+            vals[j] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        uint8_t * dp = dst + b * 34;
+        uint16_t d16 = f32_to_f16_rne(d);
+        memcpy(dp, &d16, 2);
+        int8_t * qs = (int8_t *) (dp + 2);
+        for (int j = 0; j < 32; ++j) {
+            float qf = roundf(vals[j] * id);
+            if (qf > 127.0f) qf = 127.0f;
+            if (qf < -127.0f) qf = -127.0f;
+            qs[j] = (int8_t) qf;
+        }
+    }
+}
+"""
+
+_Q8_LIB = None
+
+
+def _get_q8_lib():
+    global _Q8_LIB
+    if _Q8_LIB is not None:
+        return _Q8_LIB
+    h = hashlib.sha256(_Q8_C_SRC.encode("utf-8")).hexdigest()[:12]
+    so_path = f"/tmp/bnk_q8_0_quant_{h}.so"
+    if not os.path.exists(so_path):
+        cpp_path = f"/tmp/bnk_q8_0_quant_{h}.cpp"
+        tmp_so = f"{so_path}.{os.getpid()}"
+        try:
+            with open(cpp_path, "w", encoding="utf-8") as f:
+                f.write(_Q8_C_SRC)
+            subprocess.run(
+                ["g++", "-O3", "-march=native", "-fno-math-errno", "-fopenmp", "-shared", "-fPIC", cpp_path, "-o", tmp_so],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            os.replace(tmp_so, so_path)
+        except Exception:
+            _Q8_LIB = False
+            return False
+    lib = ctypes.CDLL(so_path)
+    lib.quantize_bf16_to_q8_0.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+    ]
+    lib.quantize_bf16_to_q8_0.restype = None
+    _Q8_LIB = lib
+    return _Q8_LIB
+
+
+def q8_0_from_bf16_numpy(arr_u16: np.ndarray) -> np.ndarray:
+    """Pure-NumPy fallback matching ggml's quantize_row_q8_0_ref bit-for-bit."""
+    b = bf16_to_f32(arr_u16).reshape(-1, 32)
+    amax = np.abs(b).max(axis=1)
+    d = amax / np.float32(127.0)
+    inv = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=d != 0)
+    v = b * inv[:, None]
+    q = np.clip(np.sign(v) * np.floor(np.abs(v) + np.float32(0.5)), -127.0, 127.0).astype(np.int8)
+    out = np.empty((b.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q.view(np.uint8)
+    return out
+
+
+def q8_0_from_bf16_into(arr: np.ndarray, out_u8: np.ndarray, threads: int = 8) -> None:
+    """Quantize BF16 uint16 array into preallocated uint8 buffer of shape (n_blocks * 34,)."""
+    if arr.dtype != np.uint16:
+        arr = f32_to_bf16_u16(to_f32(arr))
+    src = np.ascontiguousarray(arr, dtype=np.uint16)
+    n_elems = src.size
+    assert n_elems % 32 == 0, f"q8_0 size {n_elems} not divisible by 32"
+    n_blocks = n_elems // 32
+    assert out_u8.size >= n_blocks * 34
+    lib = _get_q8_lib()
+    if lib:
+        lib.quantize_bf16_to_q8_0(src.ctypes.data, out_u8.ctypes.data, n_blocks, max(1, int(threads)))
+    else:
+        q = q8_0_from_bf16_numpy(src).reshape(-1)
+        out_u8[: q.size] = q
+
+
 def perm_vheads(nk: int, nv: int) -> np.ndarray:
     """Map bnk tiled v-head index h_bnk (hk = h_bnk % nk) -> HF grouped index h_hf (hk = h_hf // r)."""
     r = nv // nk
@@ -219,10 +376,12 @@ class GGUFWriter:
 
     @staticmethod
     def tensor_nbytes(ne: list[int], ttype: int) -> int:
-        n = 1
-        for d in ne:
-            n *= int(d)
-        return n * ELEM_BYTES[ttype]
+        bs, bsz = BLOCK[ttype]
+        assert int(ne[0]) % bs == 0, f"ne[0]={ne[0]} not divisible by block size {bs}"
+        rows = 1
+        for d in ne[1:]:
+            rows *= int(d)
+        return rows * (int(ne[0]) // bs) * bsz
 
     def open(self, path: str) -> dict[str, int]:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -283,9 +442,27 @@ class GGUFWriter:
         self.f.seek(offset)
         self.f.write(data)
 
+    def drop_written(self, offset: int, length: int) -> None:
+        """Flush and advise kernel to drop written output pages from page cache (keeps RAM flat)."""
+        if self.f is None or length <= 0:
+            return
+        self.f.flush()
+        fd = self.f.fileno()
+        try:
+            os.fdatasync(fd)
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except Exception:
+            pass
+
     def close(self) -> None:
         if self.f is not None:
             self.f.flush()
+            try:
+                fd = self.f.fileno()
+                os.fdatasync(fd)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except Exception:
+                pass
             self.f.close()
             self.f = None
 
@@ -518,9 +695,25 @@ def convert_ple(repo: SafetensorsRepo, cfg: dict[str, Any], out_path: str) -> No
     print(f"[ple] wrote {out_path} ({written / 1e9:.2f} GB) in {time.time() - t0:.1f}s", flush=True)
 
 
-# ---------------------------------------------------------------- 3. Main multi-shard BF16 GGUF
-def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_dir: str, n_shards: int) -> None:
+# ---------------------------------------------------------------- 3. Main multi-shard BF16 / Q8_0 GGUF
+def convert_main(
+    repo: SafetensorsRepo,
+    cfg: dict[str, Any],
+    src_dir: str,
+    out_dir: str,
+    n_shards: int,
+    expert_type: str = "bf16",
+    threads: int = 8,
+    low_mem: bool = False,
+) -> None:
     t0 = time.time()
+    exp_tt = GGML_Q8_0 if expert_type == "q8_0" else GGML_BF16
+    tag = "Q8_0" if expert_type == "q8_0" else "BF16"
+    file_type = 7 if expert_type == "q8_0" else 32  # MOSTLY_Q8_0 vs MOSTLY_BF16
+    model_name = "Agnes-3.1-Pro-Q8_0" if expert_type == "q8_0" else "Agnes-3.1-Pro"
+    if expert_type == "q8_0":
+        lib = _get_q8_lib()
+        print(f"[main] expert quantization: Q8_0 ({'C++/OpenMP' if lib else 'NumPy fallback'}, threads={threads})", flush=True)
     tc = cfg["text_config"]
     n_layer = tc["num_hidden_layers"]
     E = tc["hidden_size"]
@@ -615,15 +808,15 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
             add(f"{b}ple_norm_conv.weight", f"{p}ple.norm_conv.weight", GGML_F32, "norm_p1")
             add(f"{b}ple_conv1d.weight", f"{p}ple.conv1d.weight", GGML_F32, "ple_conv", [tc["ple_conv_kernel_size"], tc["hc_count"] * E])
 
-        # MoE: router + shared expert + routed experts (full BF16)
+        # MoE: router + shared expert (full precision) + routed experts (BF16 or Q8_0)
         add(f"{b}ffn_gate_inp.weight", f"{p}mlp.gate.weight", GGML_F32, "f32")
         add(f"{b}ffn_gate_inp_shexp.weight", f"{p}mlp.shared_expert_gate.weight", GGML_F32, "f32")
         add(f"{b}ffn_gate_shexp.weight", f"{p}mlp.shared_expert.gate_proj.weight", GGML_BF16, "bf16")
         add(f"{b}ffn_up_shexp.weight", f"{p}mlp.shared_expert.up_proj.weight", GGML_BF16, "bf16")
         add(f"{b}ffn_down_shexp.weight", f"{p}mlp.shared_expert.down_proj.weight", GGML_BF16, "bf16")
-        add(f"{b}ffn_gate_exps.weight", f"{p}mlp.experts.gate_up_proj", GGML_BF16, "exp_gate", [E, F_exp, n_exp])
-        add(f"{b}ffn_up_exps.weight", f"{p}mlp.experts.gate_up_proj", GGML_BF16, "exp_up", [E, F_exp, n_exp])
-        add(f"{b}ffn_down_exps.weight", f"{p}mlp.experts.down_proj", GGML_BF16, "exp_down", [F_exp, E, n_exp])
+        add(f"{b}ffn_gate_exps.weight", f"{p}mlp.experts.gate_up_proj", exp_tt, "exp_gate", [E, F_exp, n_exp])
+        add(f"{b}ffn_up_exps.weight", f"{p}mlp.experts.gate_up_proj", exp_tt, "exp_up", [E, F_exp, n_exp])
+        add(f"{b}ffn_down_exps.weight", f"{p}mlp.experts.down_proj", exp_tt, "exp_down", [F_exp, E, n_exp])
         return out
 
     global_jobs = [
@@ -646,8 +839,29 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
     tokens, ttypes, merges, chat_template = load_tokenizer(src_dir, V)
     A = "qwen4exp"
 
+    # Reusable ~27 MiB output buffer for batched Q8_0 expert quantization (zero per-expert allocations)
+    q8_exp_bytes = (F_exp * E // 32) * 34
+    q8_batch = min(16, n_exp)
+    q8_buf = np.empty(q8_batch * q8_exp_bytes, dtype=np.uint8) if exp_tt == GGML_Q8_0 else None
+
+    def write_exp_q8(w: GGUFWriter, offset: int, arr: np.ndarray, slc: str) -> int:
+        w.f.seek(offset)
+        written = 0
+        e = 0
+        while e < n_exp:
+            n = min(q8_batch, n_exp - e)
+            for j in range(n):
+                sub = arr[e + j, :F_exp, :] if slc == "gate" else (arr[e + j, F_exp:, :] if slc == "up" else arr[e + j])
+                q8_0_from_bf16_into(sub, q8_buf[j * q8_exp_bytes : (j + 1) * q8_exp_bytes], threads=threads)
+            nb = n * q8_exp_bytes
+            w.f.write(memoryview(q8_buf)[:nb])
+            written += nb
+            e += n
+        return written
+
     def write_tensor_job(w: GGUFWriter, offset: int, ne: list[int], tt: int, kind: str, hf: str) -> None:
         arr = repo.get(hf)
+        expect = GGUFWriter.tensor_nbytes(ne, tt)
         if kind == "bf16":
             data = as_bf16_bytes(arr)
         elif kind == "f32":
@@ -688,38 +902,56 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
             f = to_f32(arr).reshape(tc["hc_count"] * E, tc["ple_conv_kernel_size"])
             data = np.ascontiguousarray(f, dtype=np.float32).tobytes()
         elif kind == "exp_gate":
-            # Stream expert-by-expert to avoid a 1.6 GB temporary copy
-            w.f.seek(offset)
-            for e in range(n_exp):
-                w.f.write(as_bf16_bytes(arr[e, :F_exp, :]))
+            if tt == GGML_Q8_0:
+                written = write_exp_q8(w, offset, arr, "gate")
+                assert written == expect, f"{hf} ({kind}): got {written}, expected {expect}"
+            else:
+                w.f.seek(offset)
+                for e in range(n_exp):
+                    w.f.write(as_bf16_bytes(arr[e, :F_exp, :]))
+            if low_mem:
+                w.drop_written(offset, expect)
             return
         elif kind == "exp_up":
-            w.f.seek(offset)
-            for e in range(n_exp):
-                w.f.write(as_bf16_bytes(arr[e, F_exp:, :]))
+            if tt == GGML_Q8_0:
+                written = write_exp_q8(w, offset, arr, "up")
+                assert written == expect, f"{hf} ({kind}): got {written}, expected {expect}"
+            else:
+                w.f.seek(offset)
+                for e in range(n_exp):
+                    w.f.write(as_bf16_bytes(arr[e, F_exp:, :]))
+            if low_mem:
+                w.drop_written(offset, expect)
             return
         elif kind == "exp_down":
-            # Already contiguous [512, E, F_exp] BF16!
-            if arr.dtype == np.uint16:
+            if tt == GGML_Q8_0:
+                written = write_exp_q8(w, offset, arr, "down")
+                assert written == expect, f"{hf} ({kind}): got {written}, expected {expect}"
+            elif arr.dtype == np.uint16:
                 w.f.seek(offset)
                 for e in range(n_exp):
                     w.f.write(np.ascontiguousarray(arr[e]).tobytes())
-                return
-            data = as_bf16_bytes(arr)
+            else:
+                w.write_at(offset, as_bf16_bytes(arr))
+            if low_mem:
+                w.drop_written(offset, expect)
+                # Evict source safetensors mmap pages after each layer so page cache stays flat
+                repo.close_all()
+            return
         else:
             raise ValueError(f"unknown kind {kind}")
-        expect = GGUFWriter.tensor_nbytes(ne, tt)
         assert len(data) == expect, f"{hf} ({kind}): got {len(data)} bytes, expected {expect}"
         w.write_at(offset, data)
 
+    layers_done = 0
     for si in range(n_shards):
         ts = time.time()
-        out_path = os.path.join(out_dir, f"Agnes-3.1-Pro-BF16-{si + 1:05d}-of-{n_shards:05d}.gguf")
+        out_path = os.path.join(out_dir, f"Agnes-3.1-Pro-{tag}-{si + 1:05d}-of-{n_shards:05d}.gguf")
         w = GGUFWriter()
         w.add_str("general.architecture", A)
-        w.add_str("general.name", "Agnes-3.1-Pro")
+        w.add_str("general.name", model_name)
         w.add_u32("general.alignment", ALIGN)
-        w.add_u32("general.file_type", 32)  # MOSTLY_BF16
+        w.add_u32("general.file_type", file_type)
         w.add_u16("split.no", si)
         w.add_u16("split.count", n_shards)
         w.add_i32("split.tensors.count", total_tensors)
@@ -792,6 +1024,10 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
         offs = w.open(out_path)
         for gn, ne, tt, kind, hf in shard_plans[si]:
             write_tensor_job(w, offs[gn], ne, tt, kind, hf)
+            if kind == "exp_down":
+                layers_done += 1
+                if layers_done % 4 == 0 or layers_done == n_layer:
+                    print(f"[main] layer {layers_done}/{n_layer} ({time.time() - t0:.1f}s elapsed)", flush=True)
         w.close()
         repo.close_all()
         sz_gb = os.path.getsize(out_path) / 1e9
@@ -800,10 +1036,13 @@ def convert_main(repo: SafetensorsRepo, cfg: dict[str, Any], src_dir: str, out_d
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Convert Agnes-3.1-Pro safetensors -> full-precision BF16 bnk GGUF")
+    ap = argparse.ArgumentParser(description="Convert Agnes-3.1-Pro safetensors -> BF16 or Q8_0-experts bnk GGUF")
     ap.add_argument("--src", required=True, help="Directory with downloaded Agnes-3.1-Pro safetensors & config.json")
     ap.add_argument("--out-dir", required=True, help="Output directory on NVMe for GGUF files")
     ap.add_argument("--shards", type=int, default=8, help="Number of main GGUF shards (default 8)")
+    ap.add_argument("--expert-type", choices=["bf16", "q8_0"], default="bf16", help="Routed expert tensor type (default bf16)")
+    ap.add_argument("--threads", type=int, default=16, help="Worker threads for Q8_0 quantization (default 16)")
+    ap.add_argument("--low-mem", action="store_true", help="Evict page cache after every tensor/layer (for tight-RAM hosts)")
     ap.add_argument("--only", choices=["all", "mmproj", "ple", "main"], default="all")
     args = ap.parse_args()
 
@@ -818,7 +1057,10 @@ def main() -> None:
             convert_ple(repo, cfg, os.path.join(args.out_dir, "Agnes-3.1-Pro-PLE-BF16.gguf"))
             repo.close_all()
         if args.only in ("all", "main"):
-            convert_main(repo, cfg, args.src, args.out_dir, args.shards)
+            convert_main(
+                repo, cfg, args.src, args.out_dir, args.shards,
+                expert_type=args.expert_type, threads=args.threads, low_mem=args.low_mem,
+            )
     finally:
         repo.close_all()
 

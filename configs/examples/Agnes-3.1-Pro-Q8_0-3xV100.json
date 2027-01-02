@@ -1,0 +1,57 @@
+{
+  "notes": "Three-V100 (96 GB VRAM) + 256 GB DDR4 RAM Q8_0-experts + full-precision BF16 PLE/dense preset for Agnes-AI/Agnes-3.1-Pro (56 layers, 512 experts, top-10, YaRN 1M context). Dense trunk/attn/GDN/HC/router/shared/lm_head/token_embd stay lossless FP16/BF16 (BNK_HCQ8=none, BNK_HEAD_Q8=0), routed experts run in Q8_0 split disjointly across ~72 GiB VRAM (~52% resident) + ~68 GiB pinned host RAM with full-duplex adapt_exchange, and the full 95.4 GiB BF16 PLE table is locked in host RAM (BNK_PLE_LOCK=1) for ~0.1 ms/tok PLE lookups.",
+  "variant": "3xV100 (96 GB) + 256 GB RAM: Q8_0 experts, BF16 dense+PLE locked in RAM, disjoint VRAM+RAM",
+  "aliases": [
+    "agnes-q8",
+    "agnes-3.1-pro-q8",
+    "agnes-q8_0",
+    "agnes-3.1-pro-q8_0"
+  ],
+  "source": {
+    "path": "/mnt/pve/nvme/models/bnk/Agnes-3.1-Pro-Q8_0/Agnes-3.1-Pro-Q8_0-00001-of-00004.gguf",
+    "mmproj_path": "/mnt/pve/nvme/models/bnk/Agnes-3.1-Pro-BF16/mmproj-Agnes-3.1-Pro-BF16.gguf"
+  },
+  "ple_gguf": "/mnt/pve/nvme/models/bnk/Agnes-3.1-Pro-BF16/Agnes-3.1-Pro-PLE-BF16.gguf",
+  "mtp": "",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0
+  },
+  "thinking_loop_guard": true,
+  "server_args": [
+    "--model-id",
+    "Agnes-3.1-Pro-Q8_0",
+    "--max-tokens",
+    "32768",
+    "--slots",
+    "1",
+    "--ctx",
+    "131072"
+  ],
+  "engine_args": [
+    "--gpus",
+    "0,1,2",
+    "--kv8",
+    "0",
+    "--prefill-chunk",
+    "1024",
+    "--prefill-small",
+    "1024",
+    "--prefill-chunk-max",
+    "1024",
+    "--stage-small-mib",
+    "512",
+    "--vram-reserve-gib",
+    "0.75"
+  ],
+  "engine_env": {
+    "BNK_DISJOINT_EXPERTS": "1",
+    "BNK_PLE_LOCK": "1",
+    "BNK_HCQ8": "none",
+    "BNK_HEAD_Q8": "0",
+    "BNK_KV_TYPE": "f16",
+    "BNK_CACHE_DUAL": "1"
+  }
+}
