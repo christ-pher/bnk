@@ -36,6 +36,7 @@ struct ActQ8 {
     float * d = nullptr;    // [T][cols_pad/32]
     int16_t * s = nullptr;  // [T][cols_pad/16] sums of the codes per 16 (optional: kernels fall back to dp4a)
     half * h = nullptr;     // [T][cols_pad] the activations in fp16 (optional: the tensor-core GEMV)
+    const float * f = nullptr;  // [T][cols] optional raw fp32 activations (full-precision BF16 MoE)
     int64_t cols_pad = 0;   // row stride of q, multiple of 32
     int T = 0;
     int64_t cols = 0;
@@ -87,6 +88,7 @@ inline ActQ8 act_rows(const ActQ8 & a, int t0) {
     r.d = a.d + (int64_t) t0 * (a.cols_pad / 32);
     if (a.s) r.s = a.s + (int64_t) t0 * (a.cols_pad / 16);
     if (a.h) r.h = a.h + (int64_t) t0 * a.cols_pad;
+    if (a.f) r.f = a.f + (int64_t) t0 * a.cols;
     r.T = a.T - t0;
     return r;
 }

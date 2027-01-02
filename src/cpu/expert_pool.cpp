@@ -120,8 +120,9 @@ void ExpertStore::layout(const Model & m) {
         const LayerWeights & L = m.layers[il];
         const bool is_sep_q8 = use_sep_q8 && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0;
         const bool is_sep_mx = use_sep_mxfp4 && L.gate_type == GGML_TYPE_MXFP4 && L.up_type == GGML_TYPE_MXFP4 && L.down_type == GGML_TYPE_MXFP4;
-        if (is_sep_q8 || is_sep_mx) {
-            const int fmt = is_sep_q8 ? F_Q8_0 : F_MXFP4;
+        const bool is_bf16 = L.gate_type == GGML_TYPE_BF16 && L.up_type == GGML_TYPE_BF16 && L.down_type == GGML_TYPE_BF16;
+        if (is_sep_q8 || is_sep_mx || is_bf16) {
+            const int fmt = is_bf16 ? F_BF16 : is_sep_q8 ? F_Q8_0 : F_MXFP4;
             rlay_[il] = 1;
             gl_[il] = r_layout(fmt, c.n_embd);
             dl_[il] = r_layout(fmt, c.n_ff_exp);
@@ -178,8 +179,9 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
         const LayerWeights & L = m.layers[il];
         const bool is_sep_q8 = use_sep_q8 && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0;
         const bool is_sep_mx = use_sep_mxfp4 && L.gate_type == GGML_TYPE_MXFP4 && L.up_type == GGML_TYPE_MXFP4 && L.down_type == GGML_TYPE_MXFP4;
-        if (is_sep_q8 || is_sep_mx) {
-            const int fmt = is_sep_q8 ? F_Q8_0 : F_MXFP4;
+        const bool is_bf16 = L.gate_type == GGML_TYPE_BF16 && L.up_type == GGML_TYPE_BF16 && L.down_type == GGML_TYPE_BF16;
+        if (is_sep_q8 || is_sep_mx || is_bf16) {
+            const int fmt = is_bf16 ? F_BF16 : is_sep_q8 ? F_Q8_0 : F_MXFP4;
             rlay_[il] = 1;
             gl_[il] = r_layout(fmt, c.n_embd);
             dl_[il] = r_layout(fmt, c.n_ff_exp);
@@ -289,7 +291,7 @@ void ExpertStore::build(const Model & m, int threads, bool verbose, const std::v
             const size_t sz = mat == 0 ? L.gate_bytes : mat == 1 ? L.up_bytes : L.down_bytes;
             const size_t dst_off = mat == 0 ? 0 : mat == 1 ? gate_bytes_[il] : gate_bytes_[il] + up_bytes_[il];
             uint8_t * const dst0 = base_ + layer_off_[il] + dst_off;
-            const bool do_rlay = rlay_[il] != 0;
+            const bool do_rlay = rlay_[il] != 0 && L.gate_type != GGML_TYPE_BF16;
             const RLayout RL = do_rlay ? (mat < 2 ? gl_[il] : dl_[il]) : RLayout{};
             const int nrows = mat < 2 ? c.n_ff_exp : c.n_embd;
             const size_t src_rb = sz / (size_t) nrows;
@@ -607,6 +609,149 @@ void CpuExpertPool::run(const Model & m, const ExpertStore & st, int il, int T, 
     const int nt = (int) tasks.size();
     if (nt == 0) {
         memset(out, 0, sizeof(float) * T * E);
+        return;
+    }
+    const bool is_bf16 = L.gate_type == GGML_TYPE_BF16 && L.up_type == GGML_TYPE_BF16 && L.down_type == GGML_TYPE_BF16;
+    if (is_bf16) {
+        if ((int) exp_grp_.size() < c.n_expert) exp_grp_.assign(c.n_expert, -1);
+        for (auto & g : groups_) g.clear();
+        int ng = 0;
+        for (int i = 0; i < nt; ++i) {
+            int & g = exp_grp_[tasks[i].expert];
+            if (g < 0) {
+                g = ng++;
+                if (ng > (int) groups_.size()) groups_.emplace_back();
+            }
+            groups_[g].push_back(i);
+        }
+        g_off_.resize(ng + 1);
+        task_slot_.resize(nt);
+        int gpos = 0;
+        for (int gi = 0; gi < ng; ++gi) {
+            exp_grp_[tasks[groups_[gi][0]].expert] = -1;
+            g_off_[gi] = gpos;
+            for (int idx : groups_[gi]) task_slot_[idx] = gpos++;
+        }
+        g_off_[ng] = gpos;
+        gu_.resize((size_t) nt * 2 * F);
+        if (rows_done_n_ < ng) {
+            rows_done_.reset(new std::atomic<int>[ng]);
+            rows_done_n_ = ng;
+        }
+        for (int i = 0; i < ng; ++i) rows_done_[i].store(0, std::memory_order_relaxed);
+        const size_t gbytes = st.gate_bytes(il), ubytes = st.up_bytes(il);
+        const size_t grow = (size_t) E * 2, urow = (size_t) E * 2, drow = (size_t) F * 2;
+        const bool inline_p0 = (T <= 8);
+        if (!inline_p0) {
+            pool_->run([&](int part, int nparts) {
+                int b, e;
+                split(T, part, nparts, b, e);
+                if (e > b) memset(out + (size_t) b * E, 0, sizeof(float) * (size_t) (e - b) * E);
+            });
+        }
+        // Phase 1: full-precision BF16 gate/up x FP32 activations + in-place FP32 SwiGLU into gu_[gs][0..F)
+        const int R = ng * 2 * F;
+        RangeClaim claim1(R, chunks_per_thread_, pool_->size(), 16);
+        pool_->run([&](int part, int nparts) {
+            int b, e;
+            thread_local std::vector<const float *> xpv;
+            thread_local std::vector<float> valsv;
+            xpv.resize(nt);
+            valsv.resize(nt);
+            const float ** xp = xpv.data();
+            float * vals = valsv.data();
+            for (bool first = true; claim1.next(part, nparts, first, b, e); first = false) {
+                int g = b;
+                while (g < e) {
+                    const int gi = g / (2 * F);
+                    const int r_end = std::min(e, (gi + 1) * 2 * F);
+                    const std::vector<int> & grp = groups_[gi];
+                    const int n = (int) grp.size();
+                    const int s0 = g_off_[gi];
+                    const uint8_t * blob = st.blob(il, tasks[grp[0]].expert);
+                    for (int k = 0; k < n; ++k) xp[k] = x + (size_t) tasks[grp[k]].t * E;
+                    for (; g < r_end;) {
+                        const int r = g - gi * 2 * F;
+                        const bool in_gate = (r < F);
+                        const int rem = std::min(r_end - g, in_gate ? (F - r) : (2 * F - r));
+                        const uint16_t * w0 = (const uint16_t *) (in_gate ? blob + (size_t) r * grow : blob + gbytes + (size_t) (r - F) * urow);
+                        if (n == 1 && rem >= 4) {
+                            float v0, v1, v2, v3;
+                            mdot_bf16_4rows(E, w0, (size_t) E, xp[0], &v0, &v1, &v2, &v3);
+                            float * dst = gu_.data() + (size_t) s0 * 2 * F + r;
+                            dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
+                            g += 4;
+                        } else {
+                            mdot_bf16(E, w0, xp, n, vals);
+                            for (int k = 0; k < n; ++k) gu_[(size_t) (s0 + k) * 2 * F + r] = vals[k];
+                            ++g;
+                        }
+                    }
+                    const int mine = r_end - std::max(b, gi * 2 * F);
+                    if (rows_done_[gi].fetch_add(mine, std::memory_order_acq_rel) + mine == 2 * F) {
+                        for (int k = 0; k < n; ++k) {
+                            float * gu = gu_.data() + (size_t) (s0 + k) * 2 * F;
+                            if (g_cpu_limit > 0.f) {
+                                const float lim = g_cpu_limit;
+                                for (int r = 0; r < F; ++r)
+                                    gu[r] = silu(std::min(gu[r], lim)) * std::min(std::max(gu[F + r], -lim), lim);
+                            } else {
+                                for (int r = 0; r < F; ++r) gu[r] = silu(gu[r]) * gu[F + r];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        // Phase 2: full-precision BF16 down x FP32 hidden activations, blocked over output rows
+        RangeClaim claim2(E, chunks_per_thread_, pool_->size(), 16);
+        pool_->run([&](int part, int nparts) {
+            int b, e;
+            thread_local std::vector<const float *> hpv;
+            thread_local std::vector<float> valsv, tvb;
+            hpv.resize(nt);
+            valsv.resize(nt);
+            constexpr int kRb = 16;
+            tvb.resize((size_t) nt * kRb);
+            const float ** hp = hpv.data();
+            float * vals = valsv.data();
+            for (bool first = true; claim2.next(part, nparts, first, b, e); first = false) {
+                if (inline_p0) {
+                    for (int t = 0; t < T; ++t) memset(out + (size_t) t * E + b, 0, sizeof(float) * (size_t) (e - b));
+                }
+                for (int r0 = b; r0 < e; r0 += kRb) {
+                    const int nr = std::min(kRb, e - r0);
+                    for (int gi = 0; gi < ng; ++gi) {
+                        const std::vector<int> & grp = groups_[gi];
+                        const int n = (int) grp.size();
+                        const int s0 = g_off_[gi];
+                        const uint8_t * w0 = st.blob(il, tasks[grp[0]].expert) + gbytes + ubytes;
+                        for (int k = 0; k < n; ++k) hp[k] = gu_.data() + (size_t) (s0 + k) * 2 * F;
+                        for (int rr = 0; rr < nr;) {
+                            const uint16_t * wr = (const uint16_t *) (w0 + (size_t) (r0 + rr) * drow);
+                            if (n == 1 && rr + 3 < nr) {
+                                float v0, v1, v2, v3;
+                                mdot_bf16_4rows(F, wr, (size_t) F, hp[0], &v0, &v1, &v2, &v3);
+                                float * dst = tvb.data() + (size_t) s0 * kRb + rr;
+                                dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
+                                rr += 4;
+                            } else {
+                                mdot_bf16(F, wr, hp, n, vals);
+                                for (int k = 0; k < n; ++k) tvb[(size_t) (s0 + k) * kRb + rr] = vals[k];
+                                ++rr;
+                            }
+                        }
+                    }
+                    for (int i = 0; i < nt; ++i) {
+                        float * o = out + (size_t) tasks[i].t * E + r0;
+                        const float * tv = tvb.data() + (size_t) task_slot_[i] * kRb;
+                        const float wi = tasks[i].w;
+                        for (int rr = 0; rr < nr; ++rr) o[rr] += wi * tv[rr];
+                    }
+                }
+            }
+        });
+        last_ms = now_ms() - t0;
         return;
     }
     const bool sep_q8 = st.is_rlay(il) && L.gate_type == GGML_TYPE_Q8_0 && L.up_type == GGML_TYPE_Q8_0 && L.down_type == GGML_TYPE_Q8_0;

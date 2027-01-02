@@ -35,6 +35,14 @@ Config load_config(const GgufModel & g) {
         const auto sec = g.get_int_arr(k("rope.dimension_sections"));
         for (int i = 0; i < 3 && i < (int) sec.size(); ++i) c.rope_sec[i] = (int) sec[i];
     }
+    if (g.get_str(k("rope.scaling.type")) == "yarn") {
+        c.rope_yarn_factor = (float) g.get_f64(k("rope.scaling.factor"), 1.0);
+        c.rope_yarn_orig_ctx = (int) g.get_u64(k("rope.scaling.original_context_length"), 0);
+        c.rope_yarn_beta_fast = (float) g.get_f64(k("rope.scaling.yarn_beta_fast"), 32.0);
+        c.rope_yarn_beta_slow = (float) g.get_f64(k("rope.scaling.yarn_beta_slow"), 1.0);
+        const double def_mscale = c.rope_yarn_factor > 1.f ? 0.1 * std::log((double) c.rope_yarn_factor) + 1.0 : 1.0;
+        c.rope_yarn_mscale = (float) g.get_f64(k("rope.scaling.attention_factor"), def_mscale);
+    }
     c.rms_eps = (float) g.get_f64(k("attention.layer_norm_rms_epsilon"), 1e-6);
     c.n_expert = (int) g.get_u64(k("expert_count"));
     c.n_expert_used = (int) g.get_u64(k("expert_used_count"));

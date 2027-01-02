@@ -624,11 +624,17 @@ private:
     std::unique_ptr<ImageStore> images_;
     int32_t image_token_ = 0;   // the vocabulary's image placeholder token
     bool mrope_ = false;        // positions come from the slots' rpos tables
+    DevBuf<float> yarn_inv_freq_;  // [n_rot/2] YaRN inverse frequencies when rope.scaling.type == "yarn"
+    bool disjoint_experts_ = false; // VRAM-resident experts have no duplicate host copy (adapt_exchange)
     MRope mrope_of(const Seq * q) const {
         MRope m;
         if (mrope_) {
             m.pos = q->rpos.p;
             for (int i = 0; i < 3; ++i) m.sec[i] = model_.cfg.rope_sec[i];
+        }
+        if (yarn_inv_freq_.p) {
+            m.inv_freq = yarn_inv_freq_.p;
+            m.attn_scale = model_.cfg.rope_yarn_mscale;
         }
         return m;
     }

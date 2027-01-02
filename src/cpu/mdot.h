@@ -39,4 +39,9 @@ void mdot_sep_mxfp4_4rows(int n, const uint8_t * base, size_t rstride, size_t of
                           const int8_t * const * aq, const float * const * ad, const int32_t * const * as12,
                           int T, float * s0, float * s1, float * s2, float * s3);
 
+// Full-precision BF16 weights x FP32 activations (zero Q8 quantization loss; AVX2 multi-token & multi-row).
+void mdot_bf16(int n, const uint16_t * row, const float * const * x, int T, float * s);
+void mdot_bf16_4rows(int n, const uint16_t * base, size_t row_elems, const float * x, float * s0, float * s1,
+                     float * s2, float * s3);
+
 }  // namespace bnk
